@@ -32,6 +32,11 @@ const RUNTIME: [(&str, &str); 6] = [
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
 ];
 const LOCK: &str = include_str!("../app.lock");
+/// How often each part of the runtime ran in two example apps. Release builds
+/// use it to put the busy parts together. bench/record.sh makes it.
+const RECORDING: &[u8] = include_bytes!("../app.profdata");
+/// The Rust version it is for, then a hash of the code it was made from.
+const RECORDED: &str = include_str!("../app.profdata.txt");
 const GUIDE: &str = include_str!("../../GUIDE.md");
 const MANIFEST: &str = r#"[package]
 name = "app"
@@ -211,6 +216,31 @@ impl Source {
     }
 }
 
+/// The compiler setting that uses the recording, if it fits this Rust version.
+/// `OP_RECORDING=off` builds without it, any other value is a folder to record to.
+fn recording(dir: &Path) -> Result<Option<String>, String> {
+    match std::env::var("OP_RECORDING") {
+        Ok(v) if v == "off" => return Ok(None),
+        Ok(v) => return Ok(Some(format!("-Cprofile-generate={v}"))),
+        Err(_) => {}
+    }
+    let want = RECORDED.lines().next().unwrap_or_default();
+    let have = Command::new("rustc").arg("--version").output().map_err(|e| format!("cannot run rustc: {e}"))?;
+    let have = String::from_utf8_lossy(&have.stdout);
+    if have.split(' ').nth(1) != Some(want) {
+        eprintln!("Note: built without the speed recording, which needs Rust {want}. The program works the same.");
+        return Ok(None);
+    }
+    // The name changes with the content, so cargo notices a new recording.
+    let hash = RECORDING.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    let path = dir.join(format!("{hash:016x}.profdata"));
+    if !fs::metadata(&path).is_ok_and(|m| m.len() == RECORDING.len() as u64) {
+        fs::write(&path, RECORDING).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let path = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    Ok(Some(format!("-Cprofile-use={}", path.display())))
+}
+
 /// Writes the Rust project and builds it. Returns the program's path.
 fn build(s: &Source, rust: &str, release: bool) -> Result<PathBuf, String> {
     let dir = s.root.join(".oplang");
@@ -233,6 +263,12 @@ fn build(s: &Source, rust: &str, release: bool) -> Result<PathBuf, String> {
     c.args(["build", "--quiet", "--locked", "--manifest-path"]).arg(dir.join("Cargo.toml"));
     if release {
         c.arg("--release");
+        if let Some(flag) = recording(&dir)? {
+            let own = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+            let own = own.or_else(|| std::env::var("RUSTFLAGS").ok().map(|f| f.split_whitespace().collect::<Vec<_>>().join("\x1f")));
+            let flags: Vec<String> = own.into_iter().filter(|f| !f.is_empty()).chain([flag]).collect();
+            c.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+        }
     }
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or(dir.join("target"), PathBuf::from);
     c.env("CARGO_TARGET_DIR", &target);

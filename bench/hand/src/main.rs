@@ -20,7 +20,7 @@ static LIST: Query = Query { id: 1, sql: "SELECT id, title, body FROM \"note\" O
 const COL: Column = Column { name: "title", sql: "text", null: false, unique: false, default: None, check: None, refs: None };
 struct Hand;
 impl App for Hand {
-    const TABLES: &'static [Table] = &[Table { name: "note", columns: &[COL, Column { name: "body", ..COL }], indexes: &[] }];
+    const TABLES: &'static [Table] = &[Table { name: "note", columns: &[COL, Column { name: "body", ..COL }], indexes: &[], uniques: &[] }];
     const STYLE: &'static str = "";
     const LOGIN: Option<&'static str> = None;
     async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {

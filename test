@@ -8,6 +8,8 @@ docker rm -f oplang-test-db >/dev/null 2>&1 || true
 docker run -d --name oplang-test-db --network host --cpus 2 -m 1g -e POSTGRES_PASSWORD=test \
   postgres:17-alpine -p 55438 -c listen_addresses=127.0.0.1 >/dev/null
 docker run --rm --init --network host --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev bash -c '
-  (cd compiler && CARGO_TARGET_DIR=/t/c cargo test --quiet --locked) & unit=$!
+  (cd compiler && CARGO_TARGET_DIR=/t/c cargo test --quiet --locked &&
+    cd ../bench/hand && CARGO_TARGET_DIR=/t/hand cargo check --quiet --locked) & unit=$!
   CARGO_TARGET_DIR=/t/live tests/live.sh; live=$?
   wait $unit && exit $live'
+bench/record.sh check

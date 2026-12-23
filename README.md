@@ -33,6 +33,7 @@ You need Docker, nothing else.
 ./oplang build examples/notes     # one native program
 ./test                            # every test
 bench/run.sh                      # the speed test
+bench/record.sh                   # remakes the speed recording, before a release
 ```
 
 To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplang check --json`. In a chat app, attach that one file to the project. Coding agents find it through [AGENTS.md](AGENTS.md). What comes next is in [TODO.md](TODO.md).
@@ -54,11 +55,14 @@ Requests per second on 2 laptop cores, 64 connections. Median of 3 runs.
 
 | | No database | One row | 50 rows |
 | --- | --- | --- | --- |
-| **OPlang** | **120,227** | **79,265** | **21,818** |
-| The same design, hand-written in Rust | 119,631 | 79,482 | 21,947 |
-| Rust: Axum, tuned database access | 98,626 | 52,764 | 18,123 |
-| Rust: Axum + sqlx, as usually written | 96,088 | 24,796 | 11,542 |
-| Node: Fastify + pg | 30,559 | 12,026 | 3,613 |
+| **OPlang** | **141,449** | **88,202** | **22,390** |
+| OPlang without its speed recording | 116,114 | 77,825 | 21,628 |
+| The same design, hand-written in Rust | 119,986 | 75,494 | 21,789 |
+| Rust: Axum, tuned database access | 92,049 | 51,079 | 17,684 |
+| Rust: Axum + sqlx, as usually written | 99,086 | 24,838 | 11,650 |
+| Node: Fastify + pg | 25,250 | 11,626 | 3,631 |
+
+The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build`. It was made from two example apps, not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
 
 Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this.
 

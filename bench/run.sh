@@ -1,20 +1,22 @@
 #!/bin/bash
 # Speed test. Servers share 2 cores, Postgres and wrk get their own.
 # Usage: bench/run.sh            compares everything
-#        bench/run.sh name ...   only: oplang hand axum axum-tuned node
+#        bench/run.sh name ...   only: oplang oplang-plain hand axum axum-tuned node
 set -eu
 cd "$(dirname "$0")/.."
 ROUNDS=${ROUNDS:-3} SECS=${SECS:-2} CONNS=${CONNS:-64}
 export DATABASE_URL=postgres://postgres:bench@127.0.0.1:55439/postgres
-[ $# -gt 0 ] || set -- oplang hand axum axum-tuned node
-declare -A bin=([oplang]=/t/bench-oplang/release/app [hand]=/t/hand/release/hand [axum]=/t/axum/release/typical [axum-tuned]=/t/axum/release/tuned)
+[ $# -gt 0 ] || set -- oplang oplang-plain hand axum axum-tuned node
+declare -A bin=([oplang]=/t/bench-oplang/release/app [oplang-plain]=/t/bench-plain/release/app [hand]=/t/hand/release/hand [axum]=/t/axum/release/typical [axum-tuned]=/t/axum/release/tuned)
 docker build -q --target dev -t oplang-dev . >/dev/null
 docker run --rm --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t oplang-dev bash -c '
-  cp -r /w/bench/oplang /tmp/app
+  cp -r /w/bench/oplang /tmp/app; cp -r /w/bench/oplang /tmp/plain
   CARGO_TARGET_DIR=/t/bench-oplang oplang build /tmp/app >/dev/null & a=$!
+  # oplang-plain: without the recording from bench/record.sh
+  OP_RECORDING=off CARGO_TARGET_DIR=/t/bench-plain oplang build /tmp/plain >/dev/null & d=$!
   (cd /w/bench/hand && CARGO_TARGET_DIR=/t/hand cargo build --release --quiet --locked) & b=$!
   (cd /w/bench/axum && CARGO_TARGET_DIR=/t/axum cargo build --release --quiet --locked) & c=$!
-  wait $a && wait $b && wait $c'
+  wait $a && wait $b && wait $c && wait $d'
 [ -d bench/node/node_modules ] || docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD/bench/node":/w -w /w node:22-slim npm ci --silent
 stop() { docker rm -f opbench-pg opbench-dev opbench-node >/dev/null 2>&1 || true; }
 trap stop EXIT; stop

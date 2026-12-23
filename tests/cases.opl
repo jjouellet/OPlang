@@ -198,3 +198,84 @@ table Row { a: Int index: Int index .a, .index desc index .id }
 table Row { a: Int index .b }
 //# OP001 an index outside a table
 type Row { a: Int index .a }
+//# ok dates
+table Bill { due: Date = today paid: Date? at: Time = now }
+route POST "/x" access public form { due: Date, until: Date? } uses db.read, db.write, clock {
+  let b = db.insert(Bill { due: form.due, paid: form.until })
+  let late = time.now().date().days_until(b.due) < 0 or b.due.plus_months(1).month() == 2
+  let n = db.count(Bill where .due < form.due and .at.date() == form.due and .at >= form.due.start() and .paid == none)
+  if let d = "2026-01-31".to_date() { return page("{d}", <p title={d}>{d} {if late { "late" } else { "" }} {n} {b.at.date()}</p>) }
+  return redirect("/login")
+}
+//# OP105 a date is not text
+fn f(t: Text) -> Date { return t }
+//# OP105 dates cannot be subtracted
+fn f(a: Date, b: Date) -> Int { return a - b }
+//# OP105 a day is not a moment
+fn f(a: Date, b: Time) -> Bool { return a == b }
+//# OP103 `now` is not a day
+table Bill { due: Date = now }
+//# OP105 the day of something that is not a time
+route GET "/x" access public uses db.read { return json(db.count(Tag where .name.date() == .name.date())) }
+//# ok sorting, adding up and joining lists
+fn f(n: [Note]) -> [Text] { return [x.title for x in n if x.views > 1 order x.tag, x.created desc].concat(["a", "b"]) }
+fn g(n: [Note]) -> Int { return [x.views for x in n].sum() + ([x.views for x in n].max() ?? 0) }
+//# OP302 sorting by a password
+fn f(u: [User]) -> [Text] { return [x.name for x in u order x.password] }
+//# OP105 sorting by a choice
+fn f(u: [Status]) -> [Status] { return [x for x in u order x] }
+//# OP101 lists have no sort method
+fn f(u: [Int]) -> [Int] { return u.sort() }
+//# OP105 adding up text
+fn f(u: [Text]) -> Int { return u.concat([1]).len() }
+//# OP101 text has no sum
+fn f(u: [Text]) -> Int { return u.sum() }
+//# ok totals
+type Stat { day: Date tag: Text? n: Int views: Int most: Int average: Float extra: Text? }
+route GET "/x" access signed_in(user) uses db.read {
+  let sum = db.sum(Note .views * 2 where .owner == user.id)
+  let last = db.max(Note .created where .owner == user.id)
+  let days = db.group(Note into Stat { day: .created.date(), tag: .tag, n: count(), views: sum(.views * 2), most: max(.views), average: avg(.views) }
+    where .owner == user.id and .title contains "a" order .n desc, .day limit 30 offset 1)
+  if let l = last { return json(days) }
+  return json(sum)
+}
+//# ok totals of everything, in one row
+type All { n: Int most: Int? }
+route GET "/x" access public uses db.read { return json(db.group(Note any_owner into All { n: count(), most: max(.views) })) }
+//# OP301 a total over other people's rows
+route GET "/x" access signed_in(user) uses db.read { return json(db.sum(Note .views)) }
+//# OP301 grouping other people's rows
+type G { t: Text n: Int }
+route GET "/x" access signed_in(user) uses db.read { return json(db.group(Note into G { t: .title, n: count() } limit 9)) }
+//# OP302 the largest password
+route GET "/x" access public uses db.read { let p = db.max(User any_owner .password) return not_found() }
+//# OP302 grouping by password
+type G { t: Text n: Int }
+route GET "/x" access public uses db.read { return json(db.group(User any_owner into G { t: max(.password), n: count() } limit 9)) }
+//# OP105 filling text from a password
+type G { t: Text n: Int }
+route GET "/x" access public uses db.read { return json(db.group(User any_owner into G { t: .password, n: count() } limit 9)) }
+//# OP105 a total that may be empty
+type G { t: Int }
+route GET "/x" access public uses db.read { return json(db.group(Note any_owner into G { t: max(.views) })) }
+//# OP105 adding up text in the database
+route GET "/x" access public uses db.read { return json(db.sum(Tag .name)) }
+//# OP401 a sum of nothing
+route GET "/x" access public uses db.read { return json(db.sum(Tag)) }
+//# OP401 counting a column
+route GET "/x" access public uses db.read { return json(db.count(Tag .name)) }
+//# OP405 groups without a limit
+type G { t: Text n: Int }
+route GET "/x" access public uses db.read { return json(db.group(Tag into G { t: .name, n: count() })) }
+//# OP109 a group that leaves out a field
+type G { t: Text n: Int }
+route GET "/x" access public uses db.read { return json(db.group(Tag into G { t: .name } limit 9)) }
+//# OP401 sorting groups by something they do not have
+type G { t: Text n: Int }
+route GET "/x" access public uses db.read { return json(db.group(Tag into G { t: .name, n: count() } order .name, .id limit 9)) }
+//# OP402 a total in a loop
+route GET "/x" access public uses db.read { return json([db.sum(Note any_owner .views where .title == t) for t in ["a"]]) }
+//# ok fields named like field words
+type Range { avg: Float? min: Date? max: Int unique: Bool }
+fn f() -> Range { return Range { max: 1, unique: true } }

@@ -1,6 +1,6 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
-use crate::{Buf, Ctx, List, Stop, Time};
+use crate::{Buf, Ctx, Date, List, Stop, Time};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
 use std::cell::{Cell, RefCell};
@@ -353,6 +353,28 @@ impl<'r> FromSql<'r> for Time {
     }
     fn accepts(t: &Type) -> bool {
         *t == Type::TIMESTAMPTZ
+    }
+}
+
+/// Postgres counts days from 2000-01-01.
+const PG_DAY: i64 = 10_957;
+
+impl ToSql for Date {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_i32(i32::try_from(self.0 - PG_DAY)?);
+        Ok(IsNull::No)
+    }
+    fn accepts(t: &Type) -> bool {
+        *t == Type::DATE
+    }
+    to_sql_checked!();
+}
+impl<'r> FromSql<'r> for Date {
+    fn from_sql(_: &Type, raw: &'r [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        Ok(Date(i64::from(i32::from_be_bytes(raw.try_into()?)) + PG_DAY))
+    }
+    fn accepts(t: &Type) -> bool {
+        *t == Type::DATE
     }
 }
 

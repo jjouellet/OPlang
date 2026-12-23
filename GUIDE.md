@@ -61,7 +61,8 @@ route POST "/tasks"
 | --- | --- |
 | `Int` `Float` `Bool` `Text` | No automatic conversion. `n.to_float()`, `f.round()`, `t.to_int()` (gives `Int?`), `"{n}"` |
 | `Email` | A valid, lowercase address. Usable wherever Text is |
-| `Time` | `time.now()`, `.date()`, `.iso()`, `.plus_days(n)`, `.plus_seconds(n)`, compare with `<` |
+| `Time` | A moment, always UTC. `time.now()`. Not a form field, so ask for a `Date` |
+| `Date` | A calendar day, like a birthday or a due date. Shown and read as `2026-01-31`. Today is `time.now().date()` |
 | `Id<Table>` | Every table has `id` automatically. Ids of different tables do not mix |
 | `T?` | Optional. The empty value is `none` |
 | `[T]` | List |
@@ -99,11 +100,15 @@ return value
 - Optionals: `x ?? default`. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard.
 - `if c { a } else { b }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice.
 - `[f(x) for x in list if cond]` builds a list. `[1, 2]` is a list.
+- `[x for x in list order x.age desc, x.name]` builds a sorted list. Sort by any number, text, date, time or `Bool`. Capital letters sort before small ones, so use `x.name.lower()` for names. `none` comes last.
 
 Methods:
-- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t) to_int()`
-- List: `len() is_empty() first() last() get(i) take(n)`, and `join(t)` on `[Text]`. `first`, `last` and `get` give optionals. There is no `list[i]`.
+- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t) to_int() to_date()`. The last two give optionals.
+- List: `len() is_empty() first() last() get(i) take(n) concat(list)`, `join(t)` on `[Text]`, `sum()` on numbers, `min() max()` on numbers, text, dates and times. `first`, `last`, `get`, `min` and `max` give optionals. There is no `list[i]`.
 - Int: `to_float() min(n) max(n)`. Float: `round() min(n) max(n)`. Optional: `is_some() is_none()`.
+- Date: `year() month() day() weekday()` (Monday is 1, Sunday is 7), `plus_days(n) plus_months(n)` (January 31 plus one month is the last day of February), `days_until(date)`, `start()` (its first moment, a Time).
+- Time: `date() hour() minute() iso() plus_days(n) plus_seconds(n) seconds_until(time)`.
+- Compare dates and times with `<`, `==` and so on. They cannot be subtracted: use `days_until` or `seconds_until`.
 
 ## Functions and effects
 
@@ -116,7 +121,7 @@ fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task where .
 
 | Effect | Needed for |
 | --- | --- |
-| `db.read` | `db.one` `db.all` `db.count` |
+| `db.read` | `db.one` `db.all` `db.count` `db.sum` `db.avg` `db.min` `db.max` `db.group` |
 | `db.write` | `db.insert` `db.update` `db.delete` |
 | `auth` | `auth.login` `auth.logout` `password.hash` |
 | `clock` `random` `log` | `time.now()`, `random.token()`, `log.info(text)` |
@@ -133,7 +138,7 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a literal, or `now` for Time). Do not declare `id`.
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a literal, `now` for Time, `today` for Date). Do not declare `id`.
 
 `index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index.
 
@@ -151,8 +156,9 @@ db.update(Post where .id == id and .author == user.id set .body = b, .views = .v
 db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
 ```
 
-- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `.col == none`. No function calls on columns. In a query, `contains` ignores upper and lower case.
+- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `.col == none`. The only function on a column is `.created.date()`, the day of a Time. In a query, `contains` ignores upper and lower case.
 - `limit` is required on `db.all`, and never gives more than 10_000 rows. For pages use `offset`. `where` is required on one, update and delete.
+- To find a day in a Time column, compare with its start, which can use an index: `.created >= d.start() and .created < d.plus_days(1).start()`.
 - There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
 - An insert into a table with a unique column gives `none` if the value is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
@@ -160,6 +166,29 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 - **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
 - Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
 - Everything a non-GET route does is one transaction. It is undone if the route crashes or answers with an error.
+
+### Totals
+
+```
+db.sum(Sale .cents where .shop == id)              // Int or Float, 0 if there are no rows
+db.sum(Sale .cents * .amount where .shop == id)    // columns can be calculated with
+db.avg(Sale .cents where .shop == id)              // Float?, none if there are no rows
+db.min(Sale .day)   db.max(Sale .day)              // none if there are no rows
+```
+
+For totals per something, or several at once, declare a `type` and fill it with `db.group`:
+
+```
+type PerDay { day: Date, n: Int, cents: Int }
+
+db.group(Sale into PerDay { day: .created.date(), n: count(), cents: sum(.cents) }
+         where .shop == id order .day desc limit 31)                      // [PerDay]
+```
+
+- Each field is a column to group by (`.status`, or `.created.date()`), or a total: `count()`, `sum(.x)`, `avg(.x)`, `min(.x)`, `max(.x)`. `order` uses the field names of the type.
+- Without a column to group by there is exactly one row, and no `limit` is needed. Then `avg`, `min` and `max` can be `none`, so declare those fields optional.
+- Do not load rows only to count or add them up.
+- `any_owner` goes right after the table name, as everywhere: `db.sum(Sale any_owner .cents)`.
 
 ## Routes
 
@@ -171,6 +200,7 @@ route POST "/posts/{id: Id<Post>}/edit"
 { ... }
 ```
 
+- For a day, use a `Date` field and `<input type="date" name="due"/>`.
 - Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment.
 - `access` is required: `public`, `public(visitor)`, `signed_in(user)`, or `signed_in(user) when condition`.
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
@@ -251,6 +281,9 @@ Every line on the left is refused. Write the right side.
 | `let h = <button onclick="go()">x</button>` | `let h = <form method="post" action="/save"><button>x</button></form>` |
 | `let h = <p>{form.on}</p>` | `let h = <p>{if form.on { "yes" } else { "no" }}</p>` |
 | `fn twice(n) { return n * 2 }` | `fn twice(n: Int) -> Int { return n * 2 }` |
+| `let l = notes.sort()` | `let l = [n for n in notes order n.title]` |
+| `let l = [1] + [2]` | `let l = [1].concat([2])` |
+| `let n = db.count(Note .views)` | `let n = db.sum(Note .views where .owner == user.id)` |
 | `import "notes"` | `// all files are already one program` |
 
 Also: `${x}` is a dollar sign followed by the value, so write `{x}`. There is no `try`, `null`, `class`, `async`, `await` or `while`.
@@ -305,18 +338,19 @@ product   = unary { ( "*" | "/" | "%" ) unary } ;
 unary     = "-" unary | value { "." name | "(" [ expr { "," expr } ] ")" | "?" } ;
 value     = int | float | string | "true" | "false" | "none" | name | Name "." Name
           | "(" expr ")" | "[" [ expr { "," expr } ] "]"
-          | "[" expr "for" name "in" expr [ "if" expr ] "]"
+          | "[" expr "for" name "in" expr [ "if" expr ] [ "order" key { "," key } ] "]"
           | Name "{" [ name ":" expr { "," name ":" expr } ] "}"
           | "if" cond "{" expr "}" "else" ( "{" expr "}" | value )
           | "match" expr "{" { ( Name "." Name | "else" ) "=>" expr } "}"
           | query | html ;
+key       = expr [ "desc" ] ;
 string    = '"' { text | "{" expr "}" } '"' ;
 
 (* the parts of a query come in this order *)
-query     = "db." name "(" Name [ "any_owner" ] [ "{" name ":" expr { "," name ":" expr } "}" ]
+query     = "db." name "(" Name [ "any_owner" ] [ expr ] [ [ "into" Name ] "{" name ":" expr { "," name ":" expr } "}" ]
             [ "where" expr ] [ "set" "." name "=" expr { "," "." name "=" expr } ]
             [ "order" columns ] [ "limit" expr ] [ "offset" expr ] ")" ;
-(* inside where and set, a value can also be a column: "." name *)
+(* inside where, set, into and totals, a value can also be a column: "." name *)
 
 html      = "<" tag { attr } ">" { content } "</" tag ">" | "<" tag { attr } "/>" | "<>" { content } "</>" ;
 attr      = attrname [ "=" ( string | "{" expr "}" ) ] ;

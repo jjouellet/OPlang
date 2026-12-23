@@ -90,6 +90,89 @@ route GET "/memory" access public query { n: Int max 1_000_000_000 } {
 route GET "/overflow" access public query { n: Int } { return json(query.n * query.n) }
 route GET "/echo/{word: Text}" access public { return json(word) }
 
+table Sale owned by who {
+  who: Id<User> cascade
+  item: Text max 20
+  day: Date = today
+  cents: Int
+  rate: Float?
+  at: Time = now
+}
+type PerDay { day: Date n: Int cents: Int best: Int rate: Float? note: Text? }
+type Whole { n: Int cents: Int first: Date? item: Text? }
+route POST "/sales" access signed_in(user) form { item: Text max 20, day: Date, cents: Int, rate: Float?, back: Date? } uses db.write {
+  return json(db.insert(Sale { who: user.id, item: form.item, day: form.day, cents: form.cents, rate: form.rate }))
+}
+route GET "/sales" access signed_in(user) query { from: Date, to: Date? } uses db.read {
+  let s = db.all(Sale where .who == user.id and .day >= query.from and .day <= query.to ?? query.from.plus_months(1) order .day, .id limit 100)
+  return page("Sales", <main>{for x in s { <a href="/echo/{x.day}">{x.item} {x.day}</a> }}<input type="date" value={query.from}/></main>)
+}
+route GET "/sales/days" access signed_in(user) uses db.read {
+  return json(db.group(Sale into PerDay { best: max(.cents), n: count(), day: .day, cents: sum(.cents), rate: avg(.rate) } where .who == user.id and .item != "skip" order .cents desc, .day limit 2 offset 0))
+}
+route GET "/sales/all" access signed_in(user) uses db.read {
+  return json(db.group(Sale into Whole { n: count(), cents: sum(.cents * 2), first: min(.day), item: max(.item) } where .who == user.id))
+}
+route POST "/sales/today" access signed_in(user) uses db.write, clock {
+  let s = db.insert(Sale { who: user.id, item: "now", cents: 1 })
+  return json(s.day.days_until(time.now().date()))
+}
+type PerKind { kind: Kind tag: Text? n: Int }
+route GET "/kinds/count" access public uses db.read {
+  return json(db.group(Item into PerKind { kind: .kind, tag: .tag, n: count() } where .name in ["one", "two", "three"] order .kind, .tag limit 9))
+}
+type Moment { day: Date n: Int }
+route GET "/sales/when" access signed_in(user) uses db.read, clock {
+  let made = db.group(Sale into Moment { day: .at.date(), n: count() } where .who == user.id and .at.date() == time.now().date() limit 5)
+  return json([m.n for m in made])
+}
+type Totals { sum: Int rates: Float avg: Float? min: Date? max: Text? last: Time? in_days: Int }
+route GET "/sales/totals" access signed_in(user) query { item: Text max 20 } uses db.read {
+  let min = db.min(Sale .day where .who == user.id and .item == query.item)
+  return json(Totals {
+    sum: db.sum(Sale .cents where .who == user.id and .item == query.item),
+    rates: db.sum(Sale .rate where .who == user.id and .item == query.item),
+    avg: db.avg(Sale .cents where .who == user.id and .item == query.item),
+    min: min,
+    max: db.max(Sale .item where .who == user.id and .item == query.item),
+    in_days: db.count(Sale where .who == user.id and .day in ["2026-01-31".to_date()?, "2026-02-28".to_date()?])
+  })
+}
+
+fn moved(t: Text, months: Int, days: Int) -> Text? { return "{t.to_date()?.plus_months(months).plus_days(days)}" }
+fn parts(t: Text) -> Text? { let d = t.to_date()? return "{d.year()}/{d.month()}/{d.day()}/{d.weekday()}" }
+fn apart(a: Text, b: Text) -> [Int]? { return [a.to_date()?.days_until(b.to_date()?), a.to_date()?.start().seconds_until(b.to_date()?.start())] }
+fn after(t: Text, seconds: Int) -> Text? { let m = t.to_date()?.start().plus_seconds(seconds) return "{m.iso()} {m.date()} {m.hour()}:{m.minute()}" }
+fn read(t: Text) -> Bool { return t.to_date().is_some() }
+test "dates" {
+  assert read("2024-02-29") and not read("2026-02-29") and not read("1900-02-29") and read("2000-02-29")
+  assert not read("2026-1-1") and not read("2026-13-01") and not read("2026-00-10") and not read("2026-01-00") and not read("2026-04-31")
+  assert not read("0000-01-01") and not read("+026-01-01") and not read("") and not read("2026-01-01x") and not read("2026é01-1")
+  assert moved("0001-01-01", 0, 0) == "0001-01-01" and moved("9999-12-31", 0, 0) == "9999-12-31"
+  assert parts("2026-12-23") == "2026/12/23/3" and parts("1969-12-28") == "1969/12/28/7" and parts("1970-01-01") == "1970/1/1/4"
+  assert moved("2026-01-31", 1, 0) == "2026-02-28" and moved("2024-01-31", 1, 0) == "2024-02-29" and moved("2026-12-31", 0, 1) == "2027-01-01"
+  assert moved("2026-01-15", -1, 0) == "2025-12-15" and moved("2026-11-30", 15, 0) == "2028-02-29" and moved("2000-01-01", 0, -1) == "1999-12-31"
+  assert (apart("2026-12-23", "2027-01-01") ?? []).first() == 9 and (apart("2000-01-01", "2400-01-01") ?? []).first() == 146_097
+  assert (apart("2024-03-01", "2024-02-28") ?? []).last() == -172_800
+  assert after("2026-12-23", 90_065) == "2026-12-24T01:01:05Z 2026-12-24 1:1" and after("1960-05-06", -1) == "1960-05-05T23:59:59Z 1960-05-05 23:59"
+}
+type Person { name: Text age: Int? }
+fn names(p: [Person]) -> Text { return [x.name for x in p order x.age desc, x.name].join(",") }
+test "sorting" {
+  assert [n for n in [3, 1, 2] order n].len() == 3 and [n for n in [3, 1, 2] order n].first() == 1
+  assert ["{n}" for n in [3, 1, 2, 5] if n != 5 order n desc].join("") == "321"
+  assert names([Person { name: "b", age: 5 }, Person { name: "a", age: 5 }, Person { name: "c", age: 9 }, Person { name: "d" }]) == "d,c,a,b"
+  assert [t for t in ["b", "a", "C"] order t.lower()].join("") == "abC" and [t for t in ["b", "a", "C"] order t].join("") == "Cab"
+  assert ["{f}" for f in [2.5, -1.0, 0.5] order f].join(" ") == "-1 0.5 2.5"
+  assert [t for t in ["bb", "a", "cc", "d"] order t.len()].join(" ") == "a d bb cc"
+}
+test "adding up" {
+  assert [1, 2, 3].sum() == 6 and "{[n.to_float() for n in [1] if n > 1].sum()}" == "0"
+  assert [2, 9, 4].max() == 9 and [2.5, 1.5].min() == 1.5 and [n for n in [1] if n > 1].max() == none
+  assert ["b", "a"].min() == "a"
+  assert ["{n}" for n in [1, 2].concat([3])].join("") == "123"
+}
+
 test "text" {
   assert "  Ab ".trim().lower() == "ab"
   assert "a-b-c".split("-").join("+") == "a+b+c"

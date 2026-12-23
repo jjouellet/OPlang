@@ -1,6 +1,7 @@
 //! Values: text, HTML, URLs, secrets, time, and the input fields that make them.
-use crate::{Buf, Ctx, Reply, Stop};
+use crate::{Buf, Ctx, List, Reply, Stop};
 use bumpalo::Bump;
+use std::cmp::Ordering;
 use std::fmt::Write;
 
 /// Markup built by the compiler. There is no function from text to `Html`.
@@ -35,18 +36,79 @@ impl Time {
     pub fn plus_days(self, n: i64) -> Time {
         self.plus_seconds(n * 86_400)
     }
-    pub fn date<'a>(self, cx: &Ctx<'a>) -> &'a str {
-        let (y, m, d) = civil(self.0.div_euclid(86_400_000_000));
-        let mut o = cx.buf();
-        let _ = write!(o, "{y:04}-{m:02}-{d:02}");
-        o.into_bump_str()
+    pub fn date(self) -> Date {
+        Date(self.0.div_euclid(86_400_000_000))
+    }
+    pub fn hour(self) -> i64 {
+        self.0.div_euclid(3_600_000_000).rem_euclid(24)
+    }
+    pub fn minute(self) -> i64 {
+        self.0.div_euclid(60_000_000).rem_euclid(60)
+    }
+    pub fn seconds_until(self, t: Time) -> i64 {
+        (t.0 - self.0) / 1_000_000
     }
     pub fn iso<'a>(self, cx: &Ctx<'a>) -> &'a str {
         let s = self.0.rem_euclid(86_400_000_000) / 1_000_000;
         let mut o = cx.buf();
-        let _ = write!(o, "{}T{:02}:{:02}:{:02}Z", self.date(cx), s / 3600, s / 60 % 60, s % 60);
+        self.date().text(&mut o);
+        let _ = write!(o, "T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60);
         o.into_bump_str()
     }
+}
+
+/// A calendar day, as days since 1970-01-01.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Date(pub i64);
+
+impl Date {
+    pub fn civil(self) -> (i64, i64, i64) {
+        civil(self.0)
+    }
+    /// Monday is 1, Sunday is 7.
+    pub fn weekday(self) -> i64 {
+        (self.0 + 3).rem_euclid(7) + 1
+    }
+    pub fn plus_days(self, n: i64) -> Date {
+        Date(self.0 + n)
+    }
+    /// The same day of another month, or its last day if it is shorter.
+    pub fn plus_months(self, n: i64) -> Date {
+        let (y, m, d) = self.civil();
+        let months = y * 12 + m - 1 + n;
+        let (y, m) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        Date((days(y, m, 1) + d - 1).min(days(ny, nm, 1) - 1))
+    }
+    pub fn days_until(self, d: Date) -> i64 {
+        d.0 - self.0
+    }
+    /// Midnight UTC at the start of the day.
+    pub fn start(self) -> Time {
+        Time(self.0 * 86_400_000_000)
+    }
+}
+
+/// Exactly `2026-01-31`, and only days that exist.
+pub fn parse_date(s: &str) -> Option<Date> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() != 10 || !b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() }) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| b[r].iter().fold(0, |n, c| n * 10 + i64::from(c - b'0'));
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let ok = y >= 1 && (1..=12).contains(&m) && d >= 1;
+    ok.then(|| Date(days(y, m, d))).filter(|x| x.civil() == (y, m, d))
+}
+
+/// The opposite of `civil`.
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
@@ -122,6 +184,12 @@ impl Put for f64 {
         let _ = write!(o, "{self}");
     }
 }
+impl Put for Date {
+    fn text(&self, o: &mut Buf) {
+        let (y, m, d) = self.civil();
+        let _ = write!(o, "{y:04}-{m:02}-{d:02}");
+    }
+}
 /// An address written into an attribute. Not usable as page text.
 pub fn put_url(o: &mut Buf, u: Url) {
     esc(o, u.0)
@@ -172,6 +240,13 @@ impl ToJson for bool {
 impl ToJson for Time {
     fn json(&self, o: &mut Buf) {
         let _ = write!(o, "{}", self.0 / 1_000_000);
+    }
+}
+impl ToJson for Date {
+    fn json(&self, o: &mut Buf) {
+        o.push('"');
+        self.text(o);
+        o.push('"');
     }
 }
 impl ToJson for Url<'_> {
@@ -286,6 +361,48 @@ pub fn get<T: Copy>(l: &[T], i: i64) -> Option<T> {
 }
 pub fn take<T>(l: &[T], n: i64) -> &[T] {
     &l[..l.len().min(n.max(0) as usize)]
+}
+
+pub fn concat<'a, T: Copy>(cx: &Ctx<'a>, a: &[T], b: &[T]) -> &'a [T] {
+    let mut l = List::with_capacity_in(a.len() + b.len(), cx.arena);
+    l.extend_from_slice_copy(a);
+    l.extend_from_slice_copy(b);
+    l.into_bump_slice()
+}
+
+/// How values sort. Like in the database, `none` comes last.
+pub trait Order {
+    fn order(&self, other: &Self) -> Ordering;
+}
+macro_rules! ord {
+    ($($t:ty),*) => { $(impl Order for $t { fn order(&self, o: &Self) -> Ordering { self.cmp(o) } })* };
+}
+ord!(i64, bool, &str, Time, Date);
+impl Order for f64 {
+    fn order(&self, o: &Self) -> Ordering {
+        self.total_cmp(o)
+    }
+}
+impl<T: Order> Order for Option<T> {
+    fn order(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (Some(a), Some(b)) => a.order(b),
+            _ => self.is_none().cmp(&o.is_none()),
+        }
+    }
+}
+/// Sorts by the keys and keeps the values. Equal keys keep their order.
+pub fn ordered<'a, K, T: Copy>(cx: &Ctx<'a>, mut l: List<'a, (K, T)>, by: impl Fn(&K, &K) -> Ordering) -> &'a [T] {
+    l.sort_by(|a, b| by(&a.0, &b.0));
+    let mut out = List::with_capacity_in(l.len(), cx.arena);
+    out.extend(l.iter().map(|x| x.1));
+    out.into_bump_slice()
+}
+pub fn lowest<T: Order + Copy>(l: &[T]) -> Option<T> {
+    l.iter().copied().min_by(|a, b| a.order(b))
+}
+pub fn highest<T: Order + Copy>(l: &[T]) -> Option<T> {
+    l.iter().copied().max_by(|a, b| a.order(b))
 }
 
 // ---- input ------------------------------------------------------------------
@@ -424,6 +541,9 @@ pub fn in_email<'a>(cx: &Ctx<'a>, s: &str, name: &str) -> Result<&'a str, Stop> 
     } else {
         Err(Stop::Invalid(format!("{name} must be a valid email address.")))
     }
+}
+pub fn in_date(s: &str, name: &str) -> Result<Date, Stop> {
+    parse_date(s).ok_or_else(|| Stop::Invalid(format!("{name} must be a date, like 2026-01-31.")))
 }
 pub fn in_enum<T>(v: Option<T>, name: &str) -> Result<T, Stop> {
     v.ok_or_else(|| Stop::Invalid(format!("{name} is not one of the choices.")))

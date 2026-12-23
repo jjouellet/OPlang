@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 pub(crate) const EFFECTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
-const BUILT_IN: [&str; 13] =
-    ["Int", "Float", "Bool", "Text", "Email", "Time", "Url", "Html", "Reply", "Secret", "Password", "SignedIn", "Id"];
+const BUILT_IN: [&str; 14] =
+    ["Int", "Float", "Bool", "Text", "Email", "Time", "Date", "Url", "Html", "Reply", "Secret", "Password", "SignedIn", "Id"];
 const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
 
 #[derive(Clone)]
@@ -30,6 +30,8 @@ pub(crate) struct Gen<'p> {
     src: &'p str,
     pub diags: Vec<Diag>,
     pub queries: Vec<String>,
+    /// Types that `db.group` fills from the database.
+    pub grouped: HashSet<String>,
     scopes: Vec<Vec<Var>>,
     /// Effects used by the function being checked, and where first.
     used: BTreeMap<&'static str, Span>,
@@ -67,6 +69,7 @@ fn rust(t: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Text | Ty::Email => "&'a str".into(),
         Ty::Time => "Time".into(),
+        Ty::Date => "Date".into(),
         Ty::Url | Ty::Html | Ty::Reply | Ty::Secret | Ty::Password => format!("{t:?}<'a>"),
         Ty::Row(n) => format!("T_{n}<'a>"),
         Ty::SignedIn => "T_User<'a>".into(),
@@ -187,7 +190,7 @@ impl<'p> Gen<'p> {
             }
             self.check_type(&c.ty, c.s);
             let base = if let Ty::Opt(t) = &c.ty { &**t } else { &c.ty };
-            let plain = matches!(base, Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Enum(_) | Ty::Err);
+            let plain = matches!(base, Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Date | Ty::Id(_) | Ty::Enum(_) | Ty::Err);
             let ok = match kind {
                 "table" => plain || matches!(base, Ty::Time | Ty::Password),
                 "type" => !matches!(base, Ty::Secret | Ty::Password | Ty::Reply | Ty::SignedIn),
@@ -222,7 +225,7 @@ impl<'p> Gen<'p> {
             if let Some(e) = &c.default {
                 if sql::default(self.p, base, e).is_none() {
                     let what = show(base);
-                    self.err("OP103", format!("This default does not fit {what}. Use a literal, or `now` for Time."), e.s);
+                    self.err("OP103", format!("This default does not fit {what}. Use a literal, `now` for Time or `today` for Date."), e.s);
                 }
             }
         }
@@ -616,7 +619,7 @@ impl<'p> Gen<'p> {
     fn printable(&mut self, t: &Ty, s: Span, place: &str) -> bool {
         let (code, help) = match t {
             Ty::Err => return true,
-            Ty::Text | Ty::Email | Ty::Int | Ty::Float | Ty::Id(_) | Ty::Enum(_) => return true,
+            Ty::Text | Ty::Email | Ty::Int | Ty::Float | Ty::Date | Ty::Id(_) | Ty::Enum(_) => return true,
             Ty::Secret | Ty::Password => ("OP302", "Secrets can never be shown, logged or sent."),
             Ty::Opt(_) => ("OP105", "Give it a default with `?? \"\"`, or use `if let`."),
             Ty::Time => ("OP105", "Use `.date()` or `.iso()`."),
@@ -696,16 +699,27 @@ impl<'p> Gen<'p> {
                 all.extend(rest.iter().map(|x| self.want(x, &t)));
                 (list(t), format!("(&*cx.arena.alloc_slice_copy(&[{}]))", all.join(", ")))
             }
-            E::Comp { body, var, vs, over, cond } => {
+            E::Comp { body, var, vs, over, cond, order } => {
                 let (t, it) = self.iter(over);
                 let l = self.tmp();
-                let (v, (c, (t, b))) = self.looped(var, *vs, t, |g| {
+                let (v, (c, keys, (t, b))) = self.looped(var, *vs, t, |g| {
                     let c = cond.as_ref().map(|c| g.want(c, &Ty::Bool));
-                    (c, g.expr(body, None))
+                    let keys: Vec<_> = order.iter().map(|(k, _)| g.sort_key(k)).collect();
+                    (c, keys, g.expr(body, None))
                 });
-                let push = format!("{l}.push({b});");
+                let sorted = !order.is_empty();
+                let push = if sorted { format!("{l}.push((({},), {b}));", keys.join(", ")) } else { format!("{l}.push({b});") };
                 let push = c.map(|c| format!("if {c} {{ {push} }}")).unwrap_or(push);
-                (list(t), format!("{{ let mut {l} = cx.list(); for {v} in {it} {{ cx.tick(); {push} }} &*{l}.into_bump_slice() }}"))
+                let end = if sorted {
+                    let by: Vec<_> = order.iter().enumerate().map(|(i, (_, desc))| {
+                        let (a, b) = if *desc { ("b", "a") } else { ("a", "b") };
+                        format!("{a}.{i}.order(&{b}.{i})")
+                    }).collect();
+                    format!("rt::ordered(cx, {l}, |a, b| {})", by.join(".then_with(|| ") + &")".repeat(by.len() - 1))
+                } else {
+                    format!("&*{l}.into_bump_slice()")
+                };
+                (list(t), format!("{{ let mut {l} = cx.list(); for {v} in {it} {{ cx.tick(); {push} }} {end} }}"))
             }
             E::If(c, y, n) => {
                 let (c, (t, y)) = self.cond(c, |g| g.expr(y, want));
@@ -722,6 +736,23 @@ impl<'p> Gen<'p> {
             }
             E::Db(op, q) => self.db(op, q, e.s),
         }
+    }
+
+    /// A value to sort by, after `order` in a list.
+    fn sort_key(&mut self, e: &'p Expr) -> String {
+        let (t, c) = self.expr(e, None);
+        let base = if let Ty::Opt(t) = &t { &**t } else { &t };
+        match base {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Time | Ty::Date | Ty::Id(_) | Ty::Err => {}
+            Ty::Secret | Ty::Password => _ = self.err("OP302", "Secrets cannot be compared.", e.s),
+            _ => {
+                let d = self.err("OP105", format!("{} has no order to sort by.", show(&t)), e.s);
+                if let Ty::Enum(_) = base {
+                    d.help = Some("Give each choice a number: `match x { A.One => 1, else => 2 }`.".into());
+                }
+            }
+        }
+        c
     }
 
     /// Makes a second branch agree with the first.
@@ -916,8 +947,12 @@ impl<'p> Gen<'p> {
             let d = self.err("OP105", format!("Cannot do arithmetic on {}.", show(&t)), s);
             if t == Ty::Text {
                 d.help = Some("Join text with a string: `\"{a}{b}\"`.".into());
+            } else if let Ty::List(_) = t {
+                d.help = Some("Join lists with `a.concat(b)`.".into());
+            } else if matches!(t, Ty::Time | Ty::Date) {
+                d.help = Some("Use `.plus_days(n)`, or `a.days_until(b)` on dates and `a.seconds_until(b)` on times.".into());
             }
-        } else if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Text) {
+        } else if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::Text) {
             self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
         } else if !math && !order {
             self.comparable(&t, s);
@@ -943,7 +978,7 @@ impl<'p> Gen<'p> {
             Ty::Secret | Ty::Password => {
                 self.err("OP302", "Secrets cannot be compared.", s).help = Some("Use `auth.login(email, password)`.".into());
             }
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Time | Ty::Enum(_) | Ty::Never | Ty::Err => {}
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Time | Ty::Date | Ty::Enum(_) | Ty::Never | Ty::Err => {}
             _ => _ = self.err("OP105", format!("{} cannot be compared.", show(t)), s),
         }
     }
@@ -1101,6 +1136,7 @@ impl<'p> Gen<'p> {
                 ("first", vec![Int], Text, "rt::first_chars({s}, {0})"),
                 ("split", vec![Text], list(Text), "rt::split(cx, {s}, {0})"),
                 ("to_int", vec![], opt(Int), "{s}.trim().parse::<i64>().ok()"),
+                ("to_date", vec![], opt(Date), "rt::parse_date({s})"),
             ],
             Int => vec![
                 ("to_float", vec![], Float, "({s} as f64)"),
@@ -1113,10 +1149,23 @@ impl<'p> Gen<'p> {
                 ("max", vec![Float], Float, "({s}).max({0})"),
             ],
             Time => vec![
-                ("date", vec![], Text, "{s}.date(cx)"),
+                ("date", vec![], Date, "{s}.date()"),
+                ("hour", vec![], Int, "{s}.hour()"),
+                ("minute", vec![], Int, "{s}.minute()"),
+                ("seconds_until", vec![Time], Int, "{s}.seconds_until({0})"),
                 ("iso", vec![], Text, "{s}.iso(cx)"),
                 ("plus_days", vec![Int], Time, "{s}.plus_days({0})"),
                 ("plus_seconds", vec![Int], Time, "{s}.plus_seconds({0})"),
+            ],
+            Date => vec![
+                ("year", vec![], Int, "{s}.civil().0"),
+                ("month", vec![], Int, "{s}.civil().1"),
+                ("day", vec![], Int, "{s}.civil().2"),
+                ("weekday", vec![], Int, "{s}.weekday()"),
+                ("plus_days", vec![Int], Date, "{s}.plus_days({0})"),
+                ("plus_months", vec![Int], Date, "{s}.plus_months({0})"),
+                ("days_until", vec![Date], Int, "{s}.days_until({0})"),
+                ("start", vec![], Time, "{s}.start()"),
             ],
             List(i) => {
                 let mut v: Vec<M> = vec![
@@ -1126,7 +1175,16 @@ impl<'p> Gen<'p> {
                     ("last", vec![], opt((**i).clone()), "{s}.last().copied()"),
                     ("get", vec![Int], opt((**i).clone()), "rt::get({s}, {0})"),
                     ("take", vec![Int], t.clone(), "rt::take({s}, {0})"),
+                    ("concat", vec![t.clone()], t.clone(), "rt::concat(cx, {s}, {0})"),
                 ];
+                if matches!(**i, Int | Float) {
+                    let code = if **i == Int { "{s}.iter().fold(0i64, |a, b| a + b)" } else { "{s}.iter().fold(0f64, |a, b| a + b)" };
+                    v.push(("sum", vec![], (**i).clone(), code));
+                }
+                if matches!(**i, Int | Float | Time | Date | Text) {
+                    v.push(("min", vec![], opt((**i).clone()), "rt::lowest({s})"));
+                    v.push(("max", vec![], opt((**i).clone()), "rt::highest({s})"));
+                }
                 if **i == Text {
                     v.push(("join", vec![Text], Text, "rt::join(cx, {s}, {0})"));
                 }
@@ -1140,6 +1198,9 @@ impl<'p> Gen<'p> {
                 let known: Vec<_> = all.iter().map(|x| x.0.to_string()).collect();
                 if let Opt(_) = t {
                     self.err("OP105", format!("{} may be `none`, so it has no `{m}`.", show(&t)), ms).help = Some("Use `if let`, `?` or `??` first.".into());
+                } else if matches!((&t, m), (List(_), "sort" | "sort_by" | "sorted" | "order" | "reverse")) {
+                    self.err("OP101", format!("There is no method on lists `{m}`."), ms).help =
+                        Some("Build a sorted list: `[x for x in list order x.name, x.id desc]`.".into());
                 } else if m == "contains" {
                     self.err("OP105", "`contains` is an operator.", ms).help = Some("Write `a contains b`, or `item in list`.".into());
                 } else {
@@ -1539,6 +1600,7 @@ fn read_field(c: &Column) -> String {
         Ty::Id(_) => format!("rt::in_int({v}, {n:?}, 1, i64::MAX)?"),
         Ty::Float => format!("rt::in_float({v}, {n:?})?"),
         Ty::Email => format!("rt::in_email(cx, {v}, {n:?})?"),
+        Ty::Date => format!("rt::in_date({v}, {n:?})?"),
         Ty::Enum(e) => format!("rt::in_enum(E_{e}::parse({v}), {n:?})?"),
         _ => format!("rt::in_bool(Some({v}))"),
     };
@@ -1569,6 +1631,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
         src,
         diags: vec![],
         queries: vec![],
+        grouped: HashSet::new(),
         scopes: vec![],
         used: BTreeMap::new(),
         loops: 0,
@@ -1651,6 +1714,10 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
     out.push_str(&bodies);
     for (i, q) in g.queries.iter().enumerate() {
         _ = write!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};\n");
+    }
+    for t in p.tables.iter().filter(|t| g.grouped.contains(&t.name)) {
+        let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(&c.ty, i))).collect();
+        _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, {reads}}} }}\n}}\n", t.name);
     }
     out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
     g.diags.sort_by_key(|d| d.span);

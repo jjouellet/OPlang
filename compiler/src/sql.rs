@@ -11,12 +11,14 @@ fn pg(t: &Ty) -> &'static str {
         Ty::Float => "double precision",
         Ty::Bool => "boolean",
         Ty::Time => "timestamp with time zone",
+        Ty::Date => "date",
         Ty::Opt(t) => pg(t),
         Ty::List(t) => match **t {
             Ty::Int | Ty::Id(_) => "bigint[]",
             Ty::Float => "double precision[]",
             Ty::Bool => "boolean[]",
             Ty::Time => "timestamp with time zone[]",
+            Ty::Date => "date[]",
             _ => "text[]",
         },
         _ => "text",
@@ -59,6 +61,7 @@ fn bind(t: &Ty, c: &str) -> String {
 pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
     Some(match (&e.k, t) {
         (E::Name(n), Ty::Time) if n == "now" => "now()".into(),
+        (E::Name(n), Ty::Date) if n == "today" => "(now() AT TIME ZONE 'UTC')::date".into(),
         (E::Int(n), Ty::Int) => n.to_string(),
         (E::Neg(x), Ty::Int) => match x.k {
             E::Int(n) => format!("-{n}"),
@@ -171,6 +174,20 @@ impl<'p> Gen<'p> {
                 (Ty::Bool, format!("({x} {} {y})", if *op == Op::And { "AND" } else { "OR" }))
             }
             E::Bin(op, a, b) => self.compare(t, *op, a, b, ps, not, e.s),
+            E::Call(f, args) if args.is_empty() && matches!(&f.k, E::Field(x, m, _) if m == "date" && matches!(x.k, E::Col(_))) => {
+                let E::Field(x, ..) = &f.k else { unreachable!() };
+                let (ty, c) = self.sql(t, x, None, ps, not);
+                let day = match ty {
+                    Ty::Time => Ty::Date,
+                    Ty::Opt(b) if *b == Ty::Time => opt(Ty::Date),
+                    Ty::Err => Ty::Err,
+                    ty => {
+                        self.err("OP105", format!("`.date()` works on a Time column, this is {}.", show(&ty)), e.s);
+                        Ty::Err
+                    }
+                };
+                (day, format!("(({c} AT TIME ZONE 'UTC')::date)"))
+            }
             _ => {
                 self.err("OP401", "This cannot run inside a query.", e.s).help =
                     Some("Compare a column with a value, like `.title == name`.".into());
@@ -261,7 +278,7 @@ impl<'p> Gen<'p> {
                 "="
             }
         };
-        if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && !matches!(base, Ty::Int | Ty::Float | Ty::Time | Ty::Text | Ty::Err) {
+        if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && !matches!(base, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::Text | Ty::Err) {
             self.err("OP105", format!("{} has no order to compare.", show(&ta)), s);
         }
         let c = format!("({x} {word} {y})");
@@ -291,6 +308,100 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// One total over columns. `rows` means there is always at least one row,
+    /// so a column that is never empty gives a total that is never empty.
+    fn total(&mut self, t: &'p Table, f: &str, e: &'p Expr, ps: &mut Params, rows: bool) -> (Ty, String) {
+        if !has_col(e) {
+            self.err("OP401", format!("`{f}` needs a column, like `.price`."), e.s);
+            return (Ty::Err, String::new());
+        }
+        let (ty, c) = self.sql(t, e, None, ps, false);
+        let (base, empty) = match &ty {
+            Ty::Opt(b) => (&**b, true),
+            b => (b, !rows),
+        };
+        let maybe = |t: Ty| if empty { opt(t) } else { t };
+        let number = matches!(base, Ty::Int | Ty::Float);
+        match f {
+            _ if *base == Ty::Err => (Ty::Err, c),
+            "sum" if number => (base.clone(), format!("coalesce(sum({c}), 0)::{}", pg(base))),
+            "avg" if number => (maybe(Ty::Float), format!("avg({c})::double precision")),
+            "min" | "max" if number || matches!(base, Ty::Time | Ty::Date | Ty::Text | Ty::Email) => (maybe(base.clone()), format!("{f}({c})")),
+            _ => {
+                let code = if *base == Ty::Password { "OP302" } else { "OP105" };
+                self.err(code, format!("`{f}` does not work on {}.", show(&ty)), e.s);
+                (Ty::Err, c)
+            }
+        }
+    }
+
+    /// The columns of `db.group`, in the order the type declares them, and
+    /// which of them are what the rows are grouped by.
+    fn group(&mut self, t: &'p Table, q: &'p Query, ps: &mut Params, s: Span) -> Option<(&'p Table, Vec<String>, Vec<String>)> {
+        let Some((name, ns)) = &q.into else {
+            self.err("OP401", "`db.group` needs a type to fill.", s).help = Some(format!(
+                "Declare `type Total {{ day: Date, n: Int }}` and write `db.group({} into Total {{ day: .created.date(), n: count() }} where ... limit 100)`.",
+                t.name
+            ));
+            return None;
+        };
+        let Some(to) = self.table(name).filter(|t| !t.stored) else {
+            self.err("OP101", format!("There is no type `{name}`."), *ns).help = Some("Declare it with `type`.".into());
+            return None;
+        };
+        self.known_fields(to, &q.fields);
+        let is_total = |e: &Expr| matches!(&e.k, E::Call(f, _) if matches!(f.k, E::Name(_)));
+        let keyed = q.fields.iter().any(|f| !is_total(&f.2));
+        let (mut cols, mut keys) = (vec![], vec![]);
+        for c in &to.cols {
+            let base = if let Ty::Opt(b) = &c.ty { &**b } else { &c.ty };
+            if matches!(base, Ty::List(_) | Ty::Row(_) | Ty::Url | Ty::Html) {
+                self.err("OP105", format!("`db.group` cannot fill `{}`, which is {}.", c.name, show(&c.ty)), *ns);
+                continue;
+            }
+            let Some((_, fs, e)) = q.fields.iter().find(|f| f.0 == c.name) else {
+                if !matches!(c.ty, Ty::Opt(_)) {
+                    self.err("OP109", format!("`{}` is missing.", c.name), s);
+                }
+                cols.push(format!("NULL::{}", pg(&c.ty)));
+                continue;
+            };
+            let (ty, code) = match &e.k {
+                E::Call(f, args) if is_total(e) => {
+                    let E::Name(f) = &f.k else { unreachable!() };
+                    match (f.as_str(), args.as_slice()) {
+                        ("count", []) => (Ty::Int, "count(*)".into()),
+                        ("sum" | "avg" | "min" | "max", [x]) => self.total(t, f, x, ps, keyed),
+                        _ => {
+                            self.err("OP401", format!("`{f}` cannot be used here like this."), e.s).help =
+                                Some("Totals are `count()`, `sum(.x)`, `avg(.x)`, `min(.x)` and `max(.x)`.".into());
+                            (Ty::Err, String::new())
+                        }
+                    }
+                }
+                E::Col(_) | E::Call(..) if has_col(e) => {
+                    keys.push((cols.len() + 1).to_string());
+                    self.sql(t, e, None, ps, false)
+                }
+                _ => {
+                    self.err("OP401", "This cannot be grouped by.", e.s).help =
+                        Some("Use a column like `.status`, a day like `.created.date()`, or a total like `count()`.".into());
+                    (Ty::Err, String::new())
+                }
+            };
+            let fits = ty == c.ty || c.ty == opt(ty.clone()) || (ty == Ty::Email && *base == Ty::Text) || ty == Ty::Err;
+            if !fits {
+                let d = self.err("OP105", format!("`{}` is {}, this is {}.", c.name, show(&c.ty), show(&ty)), *fs);
+                if ty == opt(c.ty.clone()) {
+                    d.help = Some(format!("It is `none` when there is nothing to work with. Declare `{}: {}`.", c.name, show(&ty)));
+                }
+            }
+            cols.push(code);
+        }
+        self.grouped.insert(name.clone());
+        Some((to, cols, keys))
+    }
+
     pub fn db(&mut self, op: &str, q: &'p Query, s: Span) -> (Ty, String) {
         let bad = (Ty::Err, String::new());
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
@@ -302,8 +413,9 @@ impl<'p> Gen<'p> {
         };
         let (one, all, count) = (op == "one", op == "all", op == "count");
         let (insert, update, delete) = (op == "insert", op == "update", op == "delete");
-        if !(one || all || count || insert || update || delete) {
-            self.err("OP401", format!("There is no `db.{op}`."), s).help = Some("Use db.one, db.all, db.count, db.insert, db.update or db.delete.".into());
+        let (total, group) = (["sum", "avg", "min", "max"].contains(&op), op == "group");
+        if !(one || all || count || insert || update || delete || total || group) {
+            self.err("OP401", format!("There is no `db.{op}`."), s).help = Some("Use db.one, db.all, db.count, db.sum, db.avg, db.min, db.max, db.group, db.insert, db.update or db.delete.".into());
             return bad;
         }
 
@@ -315,14 +427,22 @@ impl<'p> Gen<'p> {
         };
         need(insert && q.filter.is_some(), "has no `where`", self);
         need(update && q.fields.is_empty(), "needs `set .column = value`", self);
-        need(!update && !insert && !q.fields.is_empty(), "cannot set columns", self);
-        need(!all && !one && !q.order.is_empty(), "has no `order`", self);
-        need(!all && (q.limit.is_some() || q.offset.is_some()), "has no `limit`", self);
+        need(!update && !insert && !group && !q.fields.is_empty(), "cannot set columns", self);
+        need(!group && q.into.is_some(), "has no `into`", self);
+        need(!total && q.of.is_some(), "does not take a column", self);
+        if total && q.of.is_none() {
+            self.err("OP401", format!("`db.{op}` needs a column."), s).help = Some(format!("Write it after the table: `db.{op}({} .price where ...)`.", t.name));
+            return bad;
+        }
+        need(!all && !one && !group && !q.order.is_empty(), "has no `order`", self);
+        need(!all && !group && (q.limit.is_some() || q.offset.is_some()), "has no `limit`", self);
         if (one || update || delete) && q.filter.is_none() {
             let d = self.err("OP404", format!("`db.{op}` needs a `where`."), s);
             d.help = Some(if one { "Say which row, like `where .id == id`." } else { "To change every row on purpose, write `where true`." }.into());
         }
-        if all && q.limit.is_none() {
+        // Without a column to group by there is only one row.
+        let grouped = group && q.fields.iter().any(|f| !matches!(&f.2.k, E::Call(f, _) if matches!(f.k, E::Name(_))));
+        if (all || grouped) && q.limit.is_none() {
             let d = self.err("OP405", "This could load the whole table.", s);
             d.help = Some("Add a `limit`.".into());
             d.edit = Some(((q.end, q.end), " limit 100".into()));
@@ -365,12 +485,12 @@ impl<'p> Gen<'p> {
         let name = format!("\"{}\"", table_name(&t.name));
         let cols: String = std::iter::once("id".to_string()).chain(t.cols.iter().map(|c| format!("\"{}\"", c.name))).collect::<Vec<_>>().join(", ");
         let row = Ty::Row(t.name.clone());
-        if !q.fields.is_empty() || insert {
+        if (!q.fields.is_empty() && !group) || insert {
             self.known_fields(t, &q.fields);
         }
         let mut checks = String::new();
         let mut sets = vec![];
-        for (n, fs, e) in &q.fields {
+        for (n, fs, e) in q.fields.iter().filter(|_| !group) {
             let Some(c) = t.cols.iter().find(|c| c.name == *n) else { continue };
             let v = if update && has_col(e) {
                 let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, false);
@@ -389,7 +509,22 @@ impl<'p> Gen<'p> {
             sets.push((n, v));
         }
         let mut sql;
-        if insert {
+        let (mut result, mut by) = (Ty::Err, String::new());
+        let mut sort_by = t;
+        if group {
+            let Some((to, cols, keys)) = self.group(t, q, &mut ps, s) else { return bad };
+            // Named, so that ORDER BY can use them.
+            let cols: Vec<_> = cols.iter().zip(&to.cols).map(|(c, to)| format!("{c} AS \"{}\"", to.name)).collect();
+            sql = format!("SELECT {} FROM {name}", cols.join(", "));
+            if !keys.is_empty() {
+                by = format!(" GROUP BY {}", keys.join(", "));
+            }
+            (result, sort_by) = (Ty::Row(to.name.clone()), to);
+        } else if total {
+            let c;
+            (result, c) = self.total(t, op, q.of.as_ref().unwrap(), &mut ps, false);
+            sql = format!("SELECT {c} FROM {name}");
+        } else if insert {
             for c in &t.cols {
                 let optional = c.default.is_some() || matches!(c.ty, Ty::Opt(_));
                 if !optional && !q.fields.iter().any(|f| f.0 == c.name) {
@@ -417,8 +552,13 @@ impl<'p> Gen<'p> {
         if let Some(f) = &q.filter {
             _ = write!(sql, " WHERE {}", self.truth(t, f, &mut ps, false));
         }
+        sql.push_str(&by);
         for (n, s, _) in &q.order {
-            self.column(t, n, *s);
+            if group && n == "id" && !sort_by.cols.iter().any(|c| c.name == "id") {
+                self.err("OP401", format!("{} has no field `id`.", sort_by.name), *s);
+            } else {
+                self.column(sort_by, n, *s);
+            }
         }
         if !q.order.is_empty() {
             _ = write!(sql, " ORDER BY {}", sorted(&q.order));
@@ -451,6 +591,11 @@ impl<'p> Gen<'p> {
             "insert" if unique => (opt(row), run(&format!("one::<T_{}>", t.name))),
             "insert" => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::Conflict)?"),
             "count" => (Ty::Int, run("count")),
+            "group" => (list(result.clone()), run(&format!("all::<T_{}>", sort_by.name))),
+            _ if total => {
+                let read = read(&result, 0);
+                (result, format!("{{ let rows = {}; let (a, r) = (cx.arena, &rows[0]); {read} }}", run("rows")))
+            }
             _ if password => (Ty::Int, run("count")),
             _ => (Ty::Int, run("exec")),
         };

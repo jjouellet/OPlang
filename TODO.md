@@ -3,9 +3,10 @@
 Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Rails, in the order to build them. Every new feature needs cases in `tests/cases.opl` or checks in `tests/live.py`, and a place in `GUIDE.md`.
 
 ## 1. Language basics
-- [ ] Dates: a date in a form, reading one from text, year/month/day, the time between two dates
-- [ ] Lists: sort, sum, join two lists together
-- [ ] Database totals: sum, average, smallest, largest, grouped counts
+- [x] Dates: a date in a form, reading one from text, year/month/day, the time between two dates
+- [ ] A time of day in a form, time zones, month names, and writing a fixed date in code
+- [x] Lists: sort, sum, join two lists together
+- [x] Database totals: sum, average, smallest, largest, grouped counts
 - [ ] Unique together, like one vote per person per post
 - [ ] Several choices for one form field, and nested JSON input
 - [ ] Exact decimals for money

@@ -22,6 +22,7 @@ pub enum Ty {
     Text,
     Email,
     Time,
+    Date,
     Url,
     Html,
     Reply,
@@ -81,7 +82,7 @@ pub enum E {
     Not(Box<Expr>),
     Rec(String, Vec<(String, Span, Expr)>),
     List(Vec<Expr>),
-    Comp { body: Box<Expr>, var: String, vs: Span, over: Box<Expr>, cond: Option<Box<Expr>> },
+    Comp { body: Box<Expr>, var: String, vs: Span, over: Box<Expr>, cond: Option<Box<Expr>>, order: Vec<(Expr, bool)> },
     If(Box<Cond>, Box<Expr>, Box<Expr>),
     /// Arms are (enum, variant, span, value). `None` is `else`.
     Match(Box<Expr>, Vec<(Option<(String, String)>, Span, Expr)>),
@@ -93,6 +94,10 @@ pub struct Query {
     pub table: String,
     pub ts: Span,
     pub any_owner: Option<Span>,
+    /// What `db.sum(Table .column)` and its kind work on.
+    pub of: Option<Expr>,
+    /// The type `db.group` fills. Its fields are in `fields`.
+    pub into: Option<(String, Span)>,
     pub filter: Option<Expr>,
     pub fields: Vec<(String, Span, Expr)>,
     pub order: Vec<(String, Span, bool)>,
@@ -521,6 +526,10 @@ impl<'s> Parser<'s> {
             let ty = self.ty()?;
             let mut c = Column { name, s, ty, min: None, max: None, unique: false, cascade: false, default: None };
             loop {
+                // `min: Int` is the next field, not a limit on this one.
+                if self.src[self.pos..].trim_start().starts_with(':') {
+                    break;
+                }
                 if self.eat("max") {
                     c.max = Some(self.int()?);
                 } else if self.eat("min") {
@@ -582,6 +591,7 @@ impl<'s> Parser<'s> {
                     "Text" => Ty::Text,
                     "Email" => Ty::Email,
                     "Time" => Ty::Time,
+                    "Date" => Ty::Date,
                     "Url" => Ty::Url,
                     "Html" => Ty::Html,
                     "Reply" => Ty::Reply,
@@ -597,7 +607,7 @@ impl<'s> Parser<'s> {
                     _ => {
                         let known = [("String", "Text"), ("string", "Text"), ("str", "Text"), ("int", "Int"), ("number", "Int"),
                             ("i64", "Int"), ("bool", "Bool"), ("boolean", "Bool"), ("Boolean", "Bool"), ("float", "Float"),
-                            ("DateTime", "Time"), ("Date", "Time"), ("Page", "Reply"), ("Response", "Reply")];
+                            ("DateTime", "Time"), ("Page", "Reply"), ("Response", "Reply")];
                         if let Some((_, to)) = known.iter().find(|k| k.0 == n) {
                             p.diag("OP101", format!("There is no type `{n}`. Use `{to}`."), s, None, Some((s, to)));
                             Ty::Err
@@ -955,8 +965,23 @@ impl<'s> Parser<'s> {
                         self.expect("in")?;
                         let over = Box::new(self.expr()?);
                         let cond = if self.eat("if") { Some(Box::new(self.expr()?)) } else { None };
+                        let mut order = vec![];
+                        if self.eat("order") {
+                            self.eat("by");
+                            loop {
+                                let key = self.expr()?;
+                                let desc = self.eat("desc");
+                                if !desc {
+                                    self.eat("asc");
+                                }
+                                order.push((key, desc));
+                                if !self.eat(",") {
+                                    break;
+                                }
+                            }
+                        }
                         self.expect("]")?;
-                        E::Comp { body: Box::new(first), var, vs, over, cond }
+                        E::Comp { body: Box::new(first), var, vs, over, cond, order }
                     } else {
                         let mut all = vec![first];
                         if !self.eat("]") {
@@ -1041,12 +1066,18 @@ impl<'s> Parser<'s> {
     fn query(&mut self, name: String) -> P<E> {
         self.expect("(")?;
         let (table, ts) = self.cased(true, "a table name")?;
-        let mut q = Query { table, ts, any_owner: None, filter: None, fields: vec![], order: vec![], limit: None, offset: None, end: 0 };
+        let mut q = Query { table, ts, any_owner: None, of: None, into: None, filter: None, fields: vec![], order: vec![], limit: None, offset: None, end: 0 };
         let at = self.at;
         if self.eat("any_owner") {
             q.any_owner = Some(at);
         }
-        if self.eat("{") {
+        if self.is(".") {
+            q.of = Some(self.expr()?);
+        } else if self.eat("into") {
+            q.into = Some(self.cased(true, "a type name")?);
+            self.expect("{")?;
+            q.fields = self.fields(":")?;
+        } else if self.eat("{") {
             q.fields = self.fields(":")?;
         }
         if self.eat("where") {

@@ -70,9 +70,10 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
         }
         E::Rec(_, v) => v.iter().for_each(|x| expr(&x.2, f)),
         E::List(v) => v.iter().for_each(|e| expr(e, f)),
-        E::Comp { body, over, cond, .. } => {
+        E::Comp { body, over, cond, order, .. } => {
             expr(over, f);
             cond.iter().for_each(|e| expr(e, f));
+            order.iter().for_each(|k| expr(&k.0, f));
             expr(body, f);
         }
         E::If(c, a, b) => {
@@ -86,7 +87,7 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
         }
         E::Html(n) => nodes(n, f),
         E::Db(_, q) => {
-            q.filter.iter().chain(&q.limit).chain(&q.offset).for_each(|e| expr(e, f));
+            q.of.iter().chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr(e, f));
             q.fields.iter().for_each(|x| expr(&x.2, f));
         }
     }

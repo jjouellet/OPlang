@@ -210,6 +210,30 @@ check("runaway loop stopped", feat("GET", "/spin?n=1000000")[0] == 500)
 check("memory limit", feat("GET", "/memory?n=100000000")[0] == 500)
 check("normal loop fine", feat("GET", "/spin?n=100")[0] == 200)
 check("path decoding", json.loads(feat("GET", "/echo/a%2Fb%20%C3%A9")[1]) == "a/b é")
+
+# ---- dates and totals ----
+def seller(e): return token(feat("POST", "/register", {"email": e, "password": "correct horse"})[2])
+sue, tom = seller("sue@example.com"), seller("tom@example.com")
+def sell(who, item, day, cents, **more): return feat("POST", "/sales", {"item": item, "day": day, "cents": cents, **more}, who)
+s, t, _ = sell(sue, "pen", "2026-01-31", 150, rate="0.5", back="")
+check("date stored and sent back", s == 200 and json.loads(t)["day"] == "2026-01-31", (s, t))
+sell(sue, "ink", "2026-01-31", 50, rate="1.5"); sell(sue, "cap", "2026-02-28", 700); sell(sue, "pen", "2026-03-01", 5); sell(sue, "skip", "2026-01-31", 9000)
+sell(tom, "secret", "2026-01-31", 1_000_000)
+check("bad dates refused", [sell(sue, "x", d, 1)[0] for d in ("2026-02-30", "31/01/2026", "", "tomorrow", "2026-01-01T00:00", "infinity")] == [400] * 6)
+s, t, _ = feat("GET", "/sales?from=2026-01-31", cookie=sue)
+check("dates in conditions, links and inputs", t.count("<a ") == 4 and 'href="/echo/2026-02-28">cap 2026-02-28' in t and 'value="2026-01-31"' in t, t)
+check("the end of a date range", feat("GET", "/sales?from=2026-01-01&to=2026-01-31", cookie=sue)[1].count("<a ") == 3)
+check("grouped totals", json.loads(feat("GET", "/sales/days", cookie=sue)[1]) == [
+    {"day": "2026-02-28", "n": 1, "cents": 700, "best": 700, "rate": None, "note": None},
+    {"day": "2026-01-31", "n": 2, "cents": 200, "best": 150, "rate": 1, "note": None}], feat("GET", "/sales/days", cookie=sue)[1])
+check("totals of everything", json.loads(feat("GET", "/sales/all", cookie=sue)[1]) == [{"n": 5, "cents": 19810, "first": "2026-01-31", "item": "skip"}], feat("GET", "/sales/all", cookie=sue)[1])
+check("totals of nothing", json.loads(feat("GET", "/sales/all", cookie=seller("new@example.com"))[1]) == [{"n": 0, "cents": 0, "first": None, "item": None}])
+check("grouping by the day of a time", json.loads(feat("GET", "/sales/when", cookie=sue)[1]) == [5], feat("GET", "/sales/when", cookie=sue)[1])
+check("today as a default", feat("POST", "/sales/today", {}, tom)[1] == "0")
+check("grouping by a choice and an optional", [(x["kind"], x["tag"], x["n"]) for x in json.loads(feat("GET", "/kinds/count")[1])] == [("Big", "x", 1), ("Small", "ax", 1), ("Small", None, 1)], feat("GET", "/kinds/count")[1])
+total = lambda q: json.loads(feat("GET", "/sales/totals?item=" + q, cookie=sue)[1])
+check("single totals", total("pen") == {"sum": 155, "rates": 0.5, "avg": 77.5, "min": "2026-01-31", "max": "pen", "last": None, "in_days": 4}, total("pen"))
+check("single totals of nothing", total("secret") == {"sum": 0, "rates": 0, "avg": None, "min": None, "max": None, "last": None, "in_days": 4}, total("secret"))
 with concurrent.futures.ThreadPoolExecutor(32) as ex:
     done = list(ex.map(lambda _: feat("POST", f"/bump/{one['id']}", {})[0], range(400)))
 size = json.loads(feat("GET", f"/items/{one['id']}")[1])["size"]

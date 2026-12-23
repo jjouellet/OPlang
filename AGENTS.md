@@ -1,6 +1,6 @@
 # For AI agents
 
-**Writing an app in OPlang:** read [GUIDE.md](GUIDE.md) first, all of it. It is the whole language. You have not seen OPlang before, so do not fill gaps from other languages. `examples/` has two complete apps.
+**Writing an app in OPlang:** read [GUIDE.md](GUIDE.md) first, all of it. It is the whole language. You have not seen OPlang before, so do not fill gaps from other languages. `examples/` has three complete apps.
 
 1. Write `.opl` files in one folder.
 2. Run `./oplang check --json <folder>` after every change and fix each problem it reports.

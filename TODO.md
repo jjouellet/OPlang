@@ -4,7 +4,7 @@
 - [ ] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy. Running it again updates the site. Test it on a throwaway server in Docker.
 
 ## Language and framework
-- [ ] A small site like WordPress as an example: sign in, write pages and posts, publish
+- [ ] Grow `examples/blog` into a small site like WordPress: pages as well as posts, a menu to edit, more than one author role
 - [ ] File and image uploads
 - [ ] Sending email, so passwords can be reset
 - [ ] Browser interactivity

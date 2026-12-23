@@ -15,8 +15,9 @@ prepare() { # app, name: separate build folders, so both can build at once
 prepare examples/notes t19201 & a=$!
 prepare tests/features t19202 & b=$!
 prepare examples/tracker t19203 & c=$!
-wait $a; wait $b; wait $c
-for port in 19201 19202 19203; do
+prepare examples/blog t19204 & d=$!
+wait $a; wait $b; wait $c; wait $d
+for port in 19201 19202 19203 19204; do
   db=t$port
   psql -qc "drop database if exists $db" -c "create database $db" 2>/dev/null
   export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/$db
@@ -51,4 +52,4 @@ export DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3Dapart"
 PORT=19209 OP_THREADS=1 /tmp/t19202 serve >/dev/null 2>&1 & s=$!
 sleep 0.7; curl -s -XPOST -H 'content-type: application/json' -d '{"name":"x"}' http://127.0.0.1:19209/items >/dev/null; kill $s
 expect "own schema" "$(ask rules "select count(*) from apart.item")/$(ask rules "select count(*) from public.item")" 1/0
-python3 tests/live.py 19201 19202 19203 || { cat /tmp/t*.log | tail -20; exit 1; }
+python3 tests/live.py 19201 19202 19203 19204 || { cat /tmp/t*.log | tail -20; exit 1; }

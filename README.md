@@ -27,6 +27,7 @@ You need Docker, nothing else.
 ```sh
 ./demo                            # a notes app with accounts and sharing, on http://localhost:8080
 ./demo examples/tracker           # an issue tracker, mostly written by an AI that had only read GUIDE.md
+./demo examples/blog              # a blog with drafts and search, also written by an AI from GUIDE.md
 ./oplang check examples/notes     # find problems
 ./oplang explain examples/notes   # what the app can do, in plain English
 ./oplang build examples/notes     # one native program

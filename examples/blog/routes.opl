@@ -1,0 +1,145 @@
+// Public pages
+
+route GET "/" access public(visitor) query { q: Text? max 100, page: Int? } uses db.read {
+  let p = (query.page ?? 1).max(1)
+  let search = query.q ?? ""
+  let found = if let term = query.q {
+    db.all(Post any_owner where .status == Status.Published and (.title contains term or .body contains term) order .created desc, .id desc limit 11 offset page_offset(p))
+  } else {
+    db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 11 offset page_offset(p))
+  }
+  let more = found.len() > 10
+  let shown = found.take(10)
+  return layout("Posts", visitor, <>
+    <h1>Posts</h1>
+    <form method="get" action="/">
+      <input name="q" value={search}/>
+      <button>Search</button>
+    </form>
+    <ul>
+      {for post in shown {
+        <li><a href="/posts/{post.slug}">{post.title}</a> <small>{post.created.date()}</small></li>
+      }}
+    </ul>
+    {if shown.is_empty() { <p>No posts found.</p> }}
+    <nav class="pager">
+      {if p > 1 { <a href="/?q={search}&page={p - 1}">Previous</a> }}
+      {if more { <a href="/?q={search}&page={p + 1}">Next</a> }}
+    </nav>
+  </>)
+}
+
+route GET "/posts/{slug: Text}" access public(visitor) uses db.read {
+  let post = db.one(Post any_owner where .slug == slug and .status == Status.Published)?
+  let author = db.one(User any_owner where .id == post.author)?
+  return layout(post.title, visitor, <article>
+    <h1>{post.title}</h1>
+    <p><small>By {author.name} on {post.created.date()}</small></p>
+    <div class="body">{post.body}</div>
+  </article>)
+}
+
+route GET "/login" access public(visitor) {
+  return layout("Sign in", visitor, <form method="post" action="/login">
+    <label>Email <input name="email" type="email" required/></label>
+    <label>Password <input name="password" type="password" required/></label>
+    <button>Sign in</button>
+  </form>)
+}
+
+route POST "/login" access public form { email: Email, password: Secret } uses auth {
+  if auth.login(form.email, form.password) { return redirect("/my/posts") }
+  return bad_request("The email or password is wrong.")
+}
+
+route GET "/register" access public(visitor) {
+  return layout("Register", visitor, <form method="post" action="/register">
+    <label>Name <input name="name" required/></label>
+    <label>Email <input name="email" type="email" required/></label>
+    <label>Password (10 or more characters) <input name="password" type="password" required/></label>
+    <button>Register</button>
+  </form>)
+}
+
+route POST "/register" access public form { name: Text min 1 max 80, email: Email, password: Secret min 10 } uses db.write, auth {
+  let hash = password.hash(form.password)
+  if let u = db.insert(User { name: form.name, email: form.email, password: hash }) {
+    if auth.login(u.email, form.password) { return redirect("/my/posts") }
+  }
+  return bad_request("That email is already in use.")
+}
+
+route POST "/logout" access signed_in(user) uses auth {
+  auth.logout()
+  return redirect("/")
+}
+
+route GET "/api/posts" access public uses db.read {
+  return json(db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 100))
+}
+
+// Private pages: only the author sees and changes their posts
+
+route GET "/my/posts" access signed_in(user) uses db.read {
+  let posts = db.all(Post where .author == user.id order .created desc, .id desc limit 100)
+  return layout("My posts", user, <>
+    <h1>My posts</h1>
+    <ul>
+      {for post in posts {
+        <li>
+          {post.title} <small class={if post.status == Status.Published { "published" } else { "draft" }}>{status_label(post.status)}</small>
+          <a href="/posts/{post.slug}">view</a>
+          <a href="/my/posts/{post.id}/edit">edit</a>
+          {if post.status == Status.Published {
+            <form method="post" action="/my/posts/{post.id}/unpublish"><button>Unpublish</button></form>
+          } else {
+            <form method="post" action="/my/posts/{post.id}/publish"><button>Publish</button></form>
+          }}
+          <form method="post" action="/my/posts/{post.id}/delete"><button>Delete</button></form>
+        </li>
+      }}
+    </ul>
+  </>)
+}
+
+route GET "/my/posts/new" access signed_in(user) {
+  return layout("New post", user, <form method="post" action="/my/posts">{post_fields("", "", "")}</form>)
+}
+
+route POST "/my/posts" access signed_in(user) form { title: Text min 1 max 200, slug: Text min 1 max 80, body: Text max 10_000 } uses db.write {
+  if not slug_ok(form.slug) { return bad_request("The address may not contain spaces, slashes or capitals.") }
+  if let p = db.insert(Post { author: user.id, title: form.title, slug: form.slug, body: form.body }) {
+    return redirect("/my/posts/{p.id}/edit")
+  }
+  return bad_request("That address is already used.")
+}
+
+route GET "/my/posts/{id: Id<Post>}/edit" access signed_in(user) uses db.read {
+  let post = db.one(Post where .id == id and .author == user.id)?
+  return layout("Edit post", user, <form method="post" action="/my/posts/{post.id}/edit">{post_fields(post.title, post.slug, post.body)}</form>)
+}
+
+route POST "/my/posts/{id: Id<Post>}/edit" access signed_in(user) form { title: Text min 1 max 200, slug: Text min 1 max 80, body: Text max 10_000 } uses db.read, db.write {
+  if not slug_ok(form.slug) { return bad_request("The address may not contain spaces, slashes or capitals.") }
+  if let other = db.one(Post any_owner where .slug == form.slug) {
+    if other.id != id { return bad_request("That address is already used.") }
+  }
+  let n = db.update(Post where .id == id and .author == user.id set .title = form.title, .slug = form.slug, .body = form.body)
+  if n == 0 { return not_found() }
+  return redirect("/my/posts")
+}
+
+route POST "/my/posts/{id: Id<Post>}/publish" access signed_in(user) uses db.write {
+  if set_status(id, user, Status.Published) == 0 { return not_found() }
+  return redirect("/my/posts")
+}
+
+route POST "/my/posts/{id: Id<Post>}/unpublish" access signed_in(user) uses db.write {
+  if set_status(id, user, Status.Draft) == 0 { return not_found() }
+  return redirect("/my/posts")
+}
+
+route POST "/my/posts/{id: Id<Post>}/delete" access signed_in(user) uses db.write {
+  if db.delete(Post where .id == id and .author == user.id) == 0 { return not_found() }
+  return redirect("/my/posts")
+}

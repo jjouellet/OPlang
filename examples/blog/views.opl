@@ -1,0 +1,56 @@
+// Shared layout, menu, and helpers
+
+style """
+  body { font-family: Georgia, serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+  nav.menu a, nav.menu span { margin-right: 1rem; }
+  nav.menu form { display: inline; }
+  .body { white-space: pre-wrap; }
+  .draft { color: #888; }
+  .error { color: #a00; }
+  label { display: block; margin: 0.5rem 0; }
+  textarea { width: 100%; }
+"""
+
+fn menu(who: SignedIn?) -> Html {
+  return <nav class="menu">
+    <a href="/">Home</a>
+    {if let u = who {
+      <a href="/my/posts">My posts</a>
+      <a href="/my/posts/new">New post</a>
+      <span>{u.name}</span>
+      <form method="post" action="/logout"><button>Sign out</button></form>
+    } else {
+      <a href="/login">Sign in</a>
+      <a href="/register">Register</a>
+    }}
+  </nav>
+}
+
+fn layout(title: Text, who: SignedIn?, body: Html) -> Reply {
+  return page(title, <main>{menu(who)}{body}</main>)
+}
+
+fn post_fields(title: Text, slug: Text, body: Text) -> Html {
+  return <>
+    <label>Title <input name="title" value={title} required/></label>
+    <label>Address (slug) <input name="slug" value={slug} required/></label>
+    <label>Body <textarea name="body" rows="12" required>{body}</textarea></label>
+    <button>Save</button>
+  </>
+}
+
+fn status_label(s: Status) -> Text {
+  return match s { Status.Draft => "Draft", Status.Published => "Published" }
+}
+
+fn slug_ok(s: Text) -> Bool {
+  return not s.is_empty() and s == s.lower() and not (s contains " ") and not (s contains "/")
+}
+
+fn page_offset(p: Int) -> Int {
+  return (p.max(1) - 1) * 10
+}
+
+fn set_status(id: Id<Post>, owner: SignedIn, s: Status) -> Int uses db.write {
+  return db.update(Post where .id == id and .author == owner.id set .status = s)
+}

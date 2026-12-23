@@ -1,0 +1,19 @@
+// Accounts and posts
+
+table User {
+  name: Text min 1 max 80
+  email: Email unique
+  password: Password
+}
+
+enum Status { Draft, Published }
+
+table Post owned by author {
+  author: Id<User> cascade
+  title: Text max 200
+  slug: Text max 80 unique
+  body: Text max 10_000
+  status: Status = Status.Draft
+  created: Time = now
+  index .status, .created desc
+}

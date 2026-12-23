@@ -1,7 +1,7 @@
-"""Attacks the running example apps. Usage: live.py notes_port features_port tracker_port"""
-import concurrent.futures, glob, http.client, json, socket, subprocess, sys, time, urllib.parse as U
+"""Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
+import concurrent.futures, glob, http.client, json, re, socket, subprocess, sys, time, urllib.parse as U
 
-NOTES, FEATURES, TRACKER = map(int, sys.argv[1:4])
+NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 bad, count = [], 0
 
 def check(name, ok, detail=""):
@@ -250,6 +250,25 @@ check("cannot manage another's project", track("GET", open_at, cookie=sam)[0] ==
 check("owner sees private project", track("GET", hidden_at, cookie=olga)[0] == 200)
 track("POST", open_at, {"description": "closed"}, olga)
 check("going private hides issues", track("GET", at)[0] == 404 and track("GET", "/p/open")[0] == 404)
+
+# ---- the blog, also written by an AI from GUIDE.md ----
+def blog(*a, **k): return ask(BLOG, *a, **k)
+def writer(name): return token(blog("POST", "/register", {"name": name, "email": name + "@example.com", "password": "correct horse"})[2])
+wendy, carl = writer("wendy"), writer("carl")
+posts = [blog("POST", "/my/posts", {"title": "red fox & co", "slug": f"p{i}", "body": xss}, wendy)[2].getheader("location").split("/")[3] for i in range(12)]
+check("drafts hidden", blog("GET", "/posts/p0")[0] == blog("GET", "/posts/p0", cookie=wendy)[0] == 404 and blog("GET", "/api/posts")[1] == "[]")
+tries = [("publish", {}), ("edit", {"title": "x", "slug": "zz", "body": ""}), ("delete", {})]
+check("cannot touch another's post", [blog("POST", f"/my/posts/{posts[0]}/{x}", f, carl)[0] for x, f in tries] == [404] * 3)
+for i in posts: blog("POST", f"/my/posts/{i}/publish", {}, wendy)
+s, t, _ = blog("GET", "/posts/p0")
+check("public post", s == 200 and "wendy" in t and "wendy@" not in t and "<script" not in t, t)
+check("menu follows sign-in", "Sign out" in blog("GET", "/", cookie=wendy)[1] and "Sign out" not in blog("GET", "/")[1])
+links = lambda t: t.count('href="/posts/')
+s, t, _ = blog("GET", "/?" + U.urlencode({"q": "red fox & co"}))
+more = re.findall(r'href="([^"]*)">Next', t)
+check("first page of a search", links(t) == 10 and len(more) == 1, t)
+check("next page of a search", more and links(blog("GET", more[0].replace("&amp;", "&"))[1]) == 2, more)
+check("blog api", len(json.loads(blog("GET", "/api/posts")[1])) == 12)
 
 print(f"{count - len(bad)} of {count} live checks passed")
 sys.exit(bool(bad))

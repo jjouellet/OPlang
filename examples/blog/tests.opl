@@ -1,0 +1,17 @@
+test "slug rules" {
+  assert slug_ok("hello-world")
+  assert not slug_ok("Hello World")
+  assert not slug_ok("a/b")
+  assert not slug_ok("")
+}
+
+test "status labels" {
+  assert status_label(Status.Draft) == "Draft"
+  assert status_label(Status.Published) == "Published"
+}
+
+test "page offsets" {
+  assert page_offset(1) == 0
+  assert page_offset(3) == 20
+  assert page_offset(0) == 0
+}

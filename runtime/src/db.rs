@@ -5,9 +5,11 @@ use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
+use futures_util::TryStreamExt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, NoTls, Row, Statement};
@@ -26,9 +28,70 @@ pub trait FromRow<'a>: Copy {
 pub struct Conn {
     client: Client,
     prepared: RefCell<Vec<Option<Statement>>>,
+    /// Queries waiting for an answer, and when the last answer came (or, with
+    /// nothing waiting before, when the first query was sent).
+    busy: Cell<usize>,
+    since: Cell<Instant>,
+    extra: bool,
+}
+
+/// Spare read connections open right now, over all threads.
+static EXTRA: AtomicUsize = AtomicUsize::new(0);
+/// Queries on a shared connection are answered in order. Once one takes this
+/// long, new reads go elsewhere.
+const STUCK: Duration = Duration::from_millis(20);
+const EXTRA_IDLE: Duration = Duration::from_secs(30);
+/// Most data one query may load. Rows live outside the request's arena.
+const MAX_ROWS_SIZE: usize = 64 << 20;
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.extra {
+            EXTRA.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// A connection in use for one query.
+struct Lease {
+    conn: Rc<Conn>,
+    shared: bool,
+    done: bool,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if !self.shared {
+            return;
+        }
+        let conn = self.conn.clone();
+        if self.done {
+            return conn.release();
+        }
+        // The request went away but Postgres is still working. An empty query
+        // is answered after it, which is when the connection is free again.
+        tokio::task::spawn_local(async move {
+            let _ = conn.client.simple_query("").await;
+            conn.release();
+        });
+    }
 }
 
 impl Conn {
+    fn lease(self: Rc<Self>) -> Lease {
+        if self.busy.get() == 0 {
+            self.since.set(Instant::now());
+        }
+        self.busy.set(self.busy.get() + 1);
+        Lease { conn: self, shared: true, done: false }
+    }
+    fn release(&self) {
+        self.busy.set(self.busy.get() - 1);
+        self.since.set(Instant::now());
+    }
+    fn stuck(&self, now: Instant) -> bool {
+        self.busy.get() > 0 && now.saturating_duration_since(self.since.get()) > STUCK
+    }
+
     async fn statement(&self, q: &Query) -> Result<Statement, tokio_postgres::Error> {
         if let Some(Some(s)) = self.prepared.borrow().get(q.id) {
             return Ok(s.clone());
@@ -43,14 +106,17 @@ impl Conn {
     }
 }
 
-type Slot = (RefCell<Option<Rc<Conn>>>, Mutex<()>);
-
 /// One pool per thread. Reads share a few pipelined connections. Each request
 /// that writes gets a connection to itself, because it runs in a transaction.
 pub struct Pool {
     config: Config,
-    readers: Vec<Slot>,
-    next: Cell<usize>,
+    readers: RefCell<Vec<Rc<Conn>>>,
+    base: usize,
+    /// Limit on `EXTRA`.
+    extra: usize,
+    connecting: Mutex<()>,
+    /// Do not try to open spares before this, after one failed.
+    retry: Cell<Instant>,
     idle: RefCell<Vec<Rc<Conn>>>,
     writers: Arc<Semaphore>,
 }
@@ -63,39 +129,68 @@ pub struct Tx {
 }
 
 impl Pool {
-    pub fn new(config: Config, readers: usize, writers: usize) -> Rc<Pool> {
+    pub fn new(config: Config, readers: usize, extra: usize, writers: usize) -> Rc<Pool> {
         Rc::new(Pool {
             config,
-            readers: (0..readers).map(|_| Default::default()).collect(),
-            next: Cell::new(0),
+            readers: RefCell::new(Vec::new()),
+            base: readers,
+            extra,
+            connecting: Mutex::new(()),
+            retry: Cell::new(Instant::now()),
             idle: RefCell::new(Vec::new()),
             writers: Arc::new(Semaphore::new(writers)),
         })
     }
 
-    async fn connect(&self) -> Result<Rc<Conn>, Stop> {
+    async fn connect(&self, extra: bool) -> Result<Rc<Conn>, Stop> {
         let (client, connection) = self.config.connect(NoTls).await?;
         tokio::task::spawn_local(async move {
             let _ = connection.await;
         });
-        Ok(Rc::new(Conn { client, prepared: RefCell::new(Vec::new()) }))
+        let (busy, since) = (Cell::new(0), Cell::new(Instant::now()));
+        Ok(Rc::new(Conn { client, prepared: RefCell::new(Vec::new()), busy, since, extra }))
     }
 
-    async fn reader(&self) -> Result<Rc<Conn>, Stop> {
-        let n = self.next.get();
-        self.next.set((n + 1) % self.readers.len());
-        let (slot, connecting) = &self.readers[n];
-        let live = || slot.borrow().as_ref().filter(|c| !c.client.is_closed()).cloned();
-        if let Some(c) = live() {
-            return Ok(c);
+    /// The least busy read connection, or `None` if one should be opened.
+    /// `any` takes what there is.
+    fn pick(&self, any: bool) -> Option<Rc<Conn>> {
+        let now = Instant::now();
+        let mut all = self.readers.borrow_mut();
+        all.retain(|c| {
+            let unused = c.extra && c.busy.get() == 0 && now.saturating_duration_since(c.since.get()) > EXTRA_IDLE;
+            !c.client.is_closed() && !unused
+        });
+        let best = all.iter().min_by_key(|c| (c.stuck(now), c.busy.get()))?;
+        let enough = all.len() >= self.base && (!best.stuck(now) || EXTRA.load(Relaxed) >= self.extra);
+        (any || enough || now < self.retry.get()).then(|| best.clone())
+    }
+
+    async fn reader(&self) -> Result<Lease, Stop> {
+        if let Some(c) = self.pick(false) {
+            return Ok(c.lease());
         }
-        let _one_at_a_time = connecting.lock().await;
-        if let Some(c) = live() {
-            return Ok(c);
+        let _one_at_a_time = self.connecting.lock().await;
+        if let Some(c) = self.pick(false) {
+            return Ok(c.lease());
         }
-        let c = self.connect().await?;
-        *slot.borrow_mut() = Some(c.clone());
-        Ok(c)
+        let extra = self.readers.borrow().len() >= self.base;
+        if extra && EXTRA.fetch_add(1, Relaxed) >= self.extra {
+            EXTRA.fetch_sub(1, Relaxed);
+            return self.pick(true).map(Conn::lease).ok_or(Stop::Busy);
+        }
+        // Gives the spare's place back if connecting fails or is cancelled.
+        let mut place = Place(extra);
+        match self.connect(extra).await {
+            Ok(c) => {
+                place.0 = false;
+                self.readers.borrow_mut().push(c.clone());
+                Ok(c.lease())
+            }
+            Err(e) => {
+                self.retry.set(Instant::now() + Duration::from_secs(1));
+                self.pick(true).map(Conn::lease).ok_or(e)
+            }
+        }
     }
 
     async fn begin(self: &Rc<Self>) -> Result<Tx, Stop> {
@@ -104,11 +199,20 @@ impl Pool {
         let idle = self.idle.borrow_mut().pop().filter(|c| !c.client.is_closed());
         let conn = match idle {
             Some(c) => c,
-            None => self.connect().await?,
+            None => self.connect(false).await?,
         };
         let tx = Tx { conn, pool: self.clone(), permit: Some(permit), open: true };
         tx.conn.client.batch_execute("BEGIN").await?;
         Ok(tx)
+    }
+}
+
+struct Place(bool);
+impl Drop for Place {
+    fn drop(&mut self) {
+        if self.0 {
+            EXTRA.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -156,23 +260,32 @@ impl From<tokio_postgres::Error> for Stop {
 }
 
 impl<'a> Ctx<'a> {
-    async fn conn(&self) -> Result<Rc<Conn>, Stop> {
+    async fn conn(&self) -> Result<Lease, Stop> {
         if *self.method() == hyper::Method::GET {
             return self.pool.reader().await;
         }
-        if let Some(t) = &*self.tx.borrow() {
-            return Ok(t.conn.clone());
-        }
-        let tx = self.pool.begin().await?;
-        let conn = tx.conn.clone();
-        *self.tx.borrow_mut() = Some(tx);
-        Ok(conn)
+        let open = self.tx.borrow().as_ref().map(|t| t.conn.clone());
+        let conn = match open {
+            Some(c) => c,
+            None => {
+                let tx = self.pool.begin().await?;
+                let conn = tx.conn.clone();
+                *self.tx.borrow_mut() = Some(tx);
+                conn
+            }
+        };
+        Ok(Lease { conn, shared: false, done: false })
     }
 
     pub async fn rows(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
-        let c = self.conn().await?;
-        let s = c.statement(q).await?;
-        Ok(c.client.query(&s, p).await?)
+        fetch(self.conn().await?, q, p).await
+    }
+    /// A read that does not open a transaction. Sign-in uses it, so that slow
+    /// password hashing never sits on a write connection.
+    pub(crate) async fn lookup(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
+        let open = self.tx.borrow().is_some();
+        let c = if open { self.conn().await? } else { self.pool.reader().await? };
+        fetch(c, q, p).await
     }
     pub async fn all<T: FromRow<'a> + 'a>(&self, q: &Query, p: &[Param<'_>]) -> Result<&'a [T], Stop> {
         let rows = self.rows(q, p).await?;
@@ -189,9 +302,24 @@ impl<'a> Ctx<'a> {
     }
     pub async fn exec(&self, q: &Query, p: &[Param<'_>]) -> Result<i64, Stop> {
         let c = self.conn().await?;
-        let s = c.statement(q).await?;
-        Ok(c.client.execute(&s, p).await? as i64)
+        let s = c.conn.statement(q).await?;
+        Ok(c.conn.client.execute(&s, p).await? as i64)
     }
+}
+
+async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
+    let s = c.conn.statement(q).await?;
+    let mut rows = std::pin::pin!(c.conn.client.query_raw(&s, p.iter().copied()).await?);
+    let (mut out, mut size) = (Vec::new(), 0);
+    while let Some(r) = rows.try_next().await? {
+        size += r.raw_size_bytes();
+        if size > MAX_ROWS_SIZE {
+            return Err(Stop::Internal("a query returned more than 64 MB".into()));
+        }
+        out.push(r);
+    }
+    c.done = true;
+    Ok(out)
 }
 
 pub fn col_text<'a>(arena: &'a Bump, r: &Row, i: usize) -> &'a str {
@@ -244,7 +372,61 @@ pub struct Column {
 pub struct Table {
     pub name: &'static str,
     pub columns: &'static [Column],
+    /// Column lists, as SQL.
+    pub indexes: &'static [&'static str],
 }
+
+/// An index or constraint the program needs. The name contains a hash of the
+/// definition, so names cannot clash and a change gets a new name.
+struct Rule {
+    table: &'static str,
+    name: String,
+    sql: String,
+}
+
+fn rules(tables: &[Table]) -> Vec<Rule> {
+    let mut out = Vec::new();
+    for t in tables {
+        let table = t.name;
+        let mut add = |kind: &str, about: &str, make: &dyn Fn(&str) -> String| {
+            let id = format!("{table}\n{about}\n{}", make(""));
+            let h = id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            let mut name = format!("op_{kind}_{h:016x}_{table}_{about}");
+            // Postgres would cut it here anyway.
+            name.truncate(63);
+            out.push(Rule { table, sql: make(&name), name });
+        };
+        for c in t.columns {
+            let n = c.name;
+            if let Some(check) = c.check {
+                add("ck", n, &|name| format!("ALTER TABLE \"{table}\" ADD CONSTRAINT \"{name}\" CHECK ({check});"));
+            }
+            if c.unique {
+                add("uq", n, &|name| format!("CREATE UNIQUE INDEX \"{name}\" ON \"{table}\" (\"{n}\");"));
+            }
+            if let Some((to, cascade)) = c.refs {
+                let del = if cascade { " ON DELETE CASCADE" } else { "" };
+                add("fk", n, &|name| {
+                    format!("ALTER TABLE \"{table}\" ADD CONSTRAINT \"{name}\" FOREIGN KEY (\"{n}\") REFERENCES \"{to}\"(id){del};")
+                });
+                add("ix", n, &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" (\"{n}\");"));
+            }
+        }
+        for (i, cols) in t.indexes.iter().enumerate() {
+            add("ix", &i.to_string(), &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" ({cols});"));
+        }
+    }
+    out
+}
+
+/// Our indexes and constraints that exist: (table, name, is a constraint).
+const EXISTING: &str = "SELECT t.relname::text, k.conname::text, true FROM pg_constraint k \
+     JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
+     WHERE n.nspname = current_schema() AND k.contype IN ('c', 'f') AND left(k.conname, 3) = 'op_' \
+     UNION ALL SELECT t.relname::text, i.relname::text, false FROM pg_index x \
+     JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid \
+     JOIN pg_namespace n ON n.oid = t.relnamespace \
+     WHERE n.nspname = current_schema() AND NOT x.indisprimary AND left(i.relname, 3) = 'op_'";
 
 pub async fn connect(config: &Config) -> Result<Client, String> {
     let (client, connection) = config.connect(NoTls).await.map_err(|e| format!("cannot reach the database: {e}"))?;
@@ -254,46 +436,59 @@ pub async fn connect(config: &Config) -> Result<Client, String> {
     Ok(client)
 }
 
-/// Adds what is missing. Never drops a table or a column.
+fn refused(e: tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => format!("migration refused: {}", d.message()),
+        None => e.to_string(),
+    }
+}
+
+/// Adds what is missing, and replaces our own indexes and constraints that
+/// changed. Never drops a table or a column.
 pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String> {
     use std::fmt::Write;
+    let tx = client.transaction().await.map_err(refused)?;
+    // Two servers starting at once take turns.
+    tx.batch_execute("SELECT pg_advisory_xact_lock(7310577101)").await.map_err(refused)?;
     let mut sql = String::new();
     for t in tables {
         let _ = writeln!(sql, "CREATE TABLE IF NOT EXISTS \"{}\" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);", t.name);
     }
     for t in tables {
         for c in t.columns {
-            let (tn, cn) = (t.name, c.name);
             let null = if c.null { "" } else { " NOT NULL" };
             let default = c.default.map(|d| format!(" DEFAULT {d}")).unwrap_or_default();
-            let _ = writeln!(sql, "ALTER TABLE \"{tn}\" ADD COLUMN IF NOT EXISTS \"{cn}\" {}{null}{default};", c.sql);
-            let _ = writeln!(sql, "ALTER TABLE \"{tn}\" DROP CONSTRAINT IF EXISTS \"op_{tn}_{cn}_ck\";");
-            if let Some(check) = c.check {
-                let _ = writeln!(sql, "ALTER TABLE \"{tn}\" ADD CONSTRAINT \"op_{tn}_{cn}_ck\" CHECK ({check});");
-            }
-            if c.unique {
-                let _ = writeln!(sql, "CREATE UNIQUE INDEX IF NOT EXISTS \"op_{tn}_{cn}_uq\" ON \"{tn}\" (\"{cn}\");");
-            }
-            if let Some((to, cascade)) = c.refs {
-                let del = if cascade { " ON DELETE CASCADE" } else { "" };
-                let _ = writeln!(sql, "ALTER TABLE \"{tn}\" DROP CONSTRAINT IF EXISTS \"op_{tn}_{cn}_fk\";");
-                let _ = writeln!(sql, "ALTER TABLE \"{tn}\" ADD CONSTRAINT \"op_{tn}_{cn}_fk\" FOREIGN KEY (\"{cn}\") REFERENCES \"{to}\"(id){del};");
-                let _ = writeln!(sql, "CREATE INDEX IF NOT EXISTS \"op_{tn}_{cn}_ix\" ON \"{tn}\" (\"{cn}\");");
-            }
+            let _ = writeln!(sql, "ALTER TABLE \"{}\" ADD COLUMN IF NOT EXISTS \"{}\" {}{null}{default};", t.name, c.name, c.sql);
         }
     }
     if tables.iter().any(|t| t.name == "user") {
         sql.push_str(
             "CREATE TABLE IF NOT EXISTS op_session (token bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES \"user\"(id) ON DELETE CASCADE, expires timestamptz NOT NULL);\n\
-             CREATE INDEX IF NOT EXISTS op_session_user_ix ON op_session (user_id);\n",
+             CREATE INDEX IF NOT EXISTS op_session_user_ix ON op_session (user_id);\n\
+             CREATE INDEX IF NOT EXISTS op_session_expires_ix ON op_session (expires);\n",
         );
     }
-    let tx = client.transaction().await.map_err(|e| e.to_string())?;
-    tx.batch_execute(&sql).await.map_err(|e| match e.as_db_error() {
-        Some(d) => format!("migration refused: {}", d.message()),
-        None => e.to_string(),
-    })?;
-    tx.commit().await.map_err(|e| e.to_string())
+    tx.batch_execute(&sql).await.map_err(refused)?;
+
+    let rules = rules(tables);
+    let found = tx.query(EXISTING, &[]).await.map_err(refused)?;
+    let found: Vec<(&str, &str, bool)> = found.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let mut sql = String::new();
+    for (table, name, constraint) in &found {
+        if tables.iter().any(|t| t.name == *table) && !rules.iter().any(|r| r.name == *name) {
+            let _ = match constraint {
+                true => writeln!(sql, "ALTER TABLE \"{table}\" DROP CONSTRAINT \"{name}\";"),
+                false => writeln!(sql, "DROP INDEX \"{name}\";"),
+            };
+        }
+    }
+    for r in rules.iter().filter(|r| !found.iter().any(|f| f.0 == r.table && f.1 == r.name)) {
+        sql.push_str(&r.sql);
+        sql.push('\n');
+    }
+    tx.batch_execute(&sql).await.map_err(refused)?;
+    tx.commit().await.map_err(refused)?;
+    verify(client, tables).await
 }
 
 /// Compares the real database with the program, so a mismatch stops the server
@@ -315,6 +510,12 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
                     }
                 }
             }
+        }
+    }
+    let found = client.query(EXISTING, &[]).await.map_err(|e| e.to_string())?;
+    for r in rules(tables) {
+        if !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name) {
+            problems.push(format!("{} on {} is missing", r.name, r.table));
         }
     }
     if problems.is_empty() {

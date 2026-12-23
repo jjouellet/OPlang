@@ -50,7 +50,7 @@ route POST "/logout" access signed_in(user) uses auth {
 }
 
 route GET "/admin" access signed_in(user) when user.admin uses db.read {
-  let people = db.count(User)
+  let people = db.count(User any_owner)
   let notes = db.count(Note any_owner)
   return layout("Admin", <p>{people} people, {notes} notes</p>)
 }

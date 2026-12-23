@@ -77,16 +77,17 @@ impl<'a> Ctx<'a> {
     }
 
     /// Path segments, percent-decoded. "/" has none.
-    pub fn path(&self) -> &'a [&'a str] {
+    pub fn path(&self) -> Result<&'a [&'a str], Stop> {
         let mut out = self.list();
         let path = self.req.parts.uri.path();
         for seg in path.trim_start_matches('/').split('/') {
-            out.push(decode(self.arena, seg, false).unwrap_or("\u{fffd}"));
+            // Postgres text cannot hold NUL, so no such page can exist.
+            out.push(decode(self.arena, seg, false).filter(|s| !s.contains('\0')).ok_or(Stop::NotFound)?);
         }
         if out.len() == 1 && out[0].is_empty() {
             out.clear();
         }
-        out.into_bump_slice()
+        Ok(out.into_bump_slice())
     }
 
     pub fn log(&self, message: &str) {

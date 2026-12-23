@@ -80,7 +80,7 @@ route POST "/notes/{id: Id<Note>}/share"
   uses db.read, db.write
 {
   let note = db.one(Note where .id == id and .owner == user.id)?
-  if let other = db.one(User where .email == form.email) {
+  if let other = db.one(User any_owner where .email == form.email) {
     db.insert(Share { owner: user.id, note: note.id, with: other.id })
     return redirect("/notes/{note.id}")
   }

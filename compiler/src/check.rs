@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 pub(crate) const EFFECTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
+const BUILT_IN: [&str; 13] =
+    ["Int", "Float", "Bool", "Text", "Email", "Time", "Url", "Html", "Reply", "Secret", "Password", "SignedIn", "Id"];
 const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
 
 #[derive(Clone)]
@@ -226,13 +228,27 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// Whether `t` contains the type `root`, at any depth.
+    fn holds(&self, t: &Ty, root: &str, seen: &mut HashSet<String>) -> bool {
+        match t {
+            Ty::List(t) | Ty::Opt(t) => self.holds(t, root, seen),
+            Ty::Row(n) => {
+                n == root || (seen.insert(n.clone()) && self.table(n).is_some_and(|t| t.cols.iter().any(|c| self.holds(&c.ty, root, seen))))
+            }
+            _ => false,
+        }
+    }
+
     fn declarations(&mut self) {
         let p = self.p;
-        let mut names = HashSet::new();
+        let (mut names, mut tables) = (HashSet::new(), HashSet::new());
         let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.0, e.1)));
         for (n, s) in types {
             if !names.insert(n.clone()) {
                 self.err("OP102", format!("`{n}` is declared twice."), s);
+            }
+            if BUILT_IN.contains(&n.as_str()) {
+                self.err("OP102", format!("`{n}` is built in. Pick a different name."), s);
             }
         }
         for (_, _, vs) in &p.enums {
@@ -250,7 +266,22 @@ impl<'p> Gen<'p> {
                     self.err("OP301", format!("`owned by {o}` needs a column `{o}: Id<User>`."), *s);
                 }
             }
-            if t.stored && table_name(&t.name).starts_with("op_") {
+            for c in &t.cols {
+                if self.holds(&c.ty, &t.name, &mut HashSet::new()) {
+                    self.err("OP103", format!("{} contains itself.", t.name), c.s).help = Some("Use a flat list, with an id that points to the parent.".into());
+                }
+            }
+            for (n, s, _) in t.indexes.iter().flatten() {
+                self.column(t, n, *s);
+            }
+            let sql = table_name(&t.name);
+            if t.stored && !tables.insert(sql.clone()) {
+                self.err("OP102", format!("Another table is also called `{sql}` in the database."), t.s);
+            }
+            if t.stored && (sql.len() > 63 || t.cols.iter().any(|c| c.name.len() > 63)) {
+                self.err("OP102", "Postgres names have at most 63 characters.", t.s);
+            }
+            if t.stored && sql.starts_with("op_") {
                 self.err("OP102", "Table names starting with `Op` are reserved.", t.s);
             }
         }
@@ -743,7 +774,7 @@ impl<'p> Gen<'p> {
                         self.unknown("OP101", "choice", &format!("{en}.{v}"), *ps, &known);
                     }
                     left.retain(|l| l != v);
-                    _ = write!(code, "E_{en}::{v} => ");
+                    _ = write!(code, "E_{en}::V_{v} => ");
                 }
             }
             let c = match &out {
@@ -813,7 +844,7 @@ impl<'p> Gen<'p> {
                     let known: Vec<_> = e.2.iter().map(|v| v.0.clone()).collect();
                     self.unknown("OP101", &format!("choice in {en}"), n, s, &known);
                 }
-                return (Ty::Enum(en.clone()), format!("E_{en}::{n}"));
+                return (Ty::Enum(en.clone()), format!("E_{en}::V_{n}"));
             }
         }
         let (t, c) = self.expr(b, None);
@@ -997,9 +1028,13 @@ impl<'p> Gen<'p> {
 
     /// The part of a type that has no JSON form, if any.
     fn no_json(&self, t: &Ty) -> Option<Ty> {
+        self.no_json_in(t, &mut HashSet::new())
+    }
+    fn no_json_in(&self, t: &Ty, seen: &mut HashSet<String>) -> Option<Ty> {
         match t {
-            Ty::List(t) | Ty::Opt(t) => self.no_json(t),
-            Ty::Row(n) => self.table(n).and_then(|t| t.cols.iter().find_map(|c| self.no_json(&c.ty))),
+            Ty::List(t) | Ty::Opt(t) => self.no_json_in(t, seen),
+            Ty::Row(n) if !seen.insert(n.clone()) => None,
+            Ty::Row(n) => self.table(n).and_then(|t| t.cols.iter().find_map(|c| self.no_json_in(&c.ty, seen))),
             Ty::SignedIn => Some(Ty::Password),
             Ty::Secret | Ty::Password | Ty::Html | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
             _ => None,
@@ -1029,7 +1064,7 @@ impl<'p> Gen<'p> {
             "login" => {
                 self.needs_user(s);
                 let find = self.query("SELECT id, \"password\" FROM \"user\" WHERE \"email\" = $1::text".into());
-                let start = self.query("INSERT INTO op_session (token, user_id, expires) VALUES ($1, $2, $3)".into());
+                let start = self.query("WITH old AS (DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE expires < now() LIMIT 100 FOR UPDATE SKIP LOCKED)) INSERT INTO op_session (token, user_id, expires) VALUES ($1, $2, $3)".into());
                 format!("cx.login(&Q{find}, &Q{start}, {}, {}).await?", a[0], a[1])
             }
             "logout" => {
@@ -1089,7 +1124,7 @@ impl<'p> Gen<'p> {
                     ("is_empty", vec![], Bool, "{s}.is_empty()"),
                     ("first", vec![], opt((**i).clone()), "{s}.first().copied()"),
                     ("last", vec![], opt((**i).clone()), "{s}.last().copied()"),
-                    ("get", vec![Int], opt((**i).clone()), "usize::try_from({0}).ok().and_then(|i| {s}.get(i)).copied()"),
+                    ("get", vec![Int], opt((**i).clone()), "rt::get({s}, {0})"),
                     ("take", vec![Int], t.clone(), "rt::take({s}, {0})"),
                 ];
                 if **i == Text {
@@ -1325,7 +1360,11 @@ impl<'p> Gen<'p> {
         if !local {
             return;
         }
-        segs.retain(|s| !s.0.is_empty() || !s.1.is_empty());
+        // The first entry is what comes before the leading slash: nothing.
+        segs.remove(0);
+        if segs.len() == 1 && segs[0].0.is_empty() && segs[0].1.is_empty() {
+            segs.clear();
+        }
         let ok = self.p.routes.iter().any(|r| r.method == method && goes_to(r, &segs));
         if !ok {
             let path = self.src.get(s.0..s.1).unwrap_or("").trim_matches('"').to_string();
@@ -1347,7 +1386,7 @@ impl<'p> Gen<'p> {
         }).collect();
         let segs: Vec<_> = path.split(['?', '#']).next().unwrap_or("").split('/').filter(|s| !s.is_empty()).map(String::from).collect();
         let method = if post { "POST" } else { "GET" };
-        let route = self.p.routes.iter().find(|r| {
+        let fits = self.p.routes.iter().filter(|r| {
             r.method == method
                 && r.segs.len() == segs.len()
                 && r.segs.iter().zip(&segs).all(|(a, b)| match a {
@@ -1355,7 +1394,8 @@ impl<'p> Gen<'p> {
                     Seg::Param(..) => true,
                 })
         });
-        let Some(route) = route else { return };
+        // Fixed segments win over parameters, as they do in the server.
+        let Some(route) = fits.min_by_key(|r| params(r)) else { return };
         let empty = vec![];
         let (kind, fields) = route.input.as_ref().map_or(("", &empty), |i| (i.0.as_str(), &i.2));
         if kind == "body" {
@@ -1394,6 +1434,11 @@ fn flush(o: &str, c: &mut String, lit: &mut String) {
         _ = write!(c, "{o}.push_str({lit:?});\n");
         lit.clear();
     }
+}
+
+/// Which segments are parameters. Sorts fixed ones first.
+fn params(r: &Route) -> Vec<bool> {
+    r.segs.iter().map(|s| matches!(s, Seg::Param(..))).collect()
 }
 
 fn goes_to(r: &Route, segs: &[(String, Vec<Ty>)]) -> bool {
@@ -1537,9 +1582,9 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
 
     for (n, _, vs) in &p.enums {
         let names: Vec<_> = vs.iter().map(|v| v.0.as_str()).collect();
-        let arms: String = names.iter().map(|v| format!("E_{n}::{v} => {v:?}, ")).collect();
-        let back: String = names.iter().map(|v| format!("{v:?} => Some(E_{n}::{v}), ")).collect();
-        _ = write!(out, "#[derive(Clone, Copy, PartialEq)]\npub enum E_{n} {{ {} }}\nimpl E_{n} {{\nfn name(self) -> &'static str {{ match self {{ {arms}}} }}\nfn parse(s: &str) -> Option<Self> {{ match s {{ {back}_ => None }} }}\n}}\nimpl Put for E_{n} {{ fn text(&self, o: &mut Buf) {{ o.push_str(self.name()) }} }}\nimpl ToJson for E_{n} {{ fn json(&self, o: &mut Buf) {{ self.name().json(o) }} }}\n", names.join(", "));
+        let arms: String = names.iter().map(|v| format!("E_{n}::V_{v} => {v:?}, ")).collect();
+        let back: String = names.iter().map(|v| format!("{v:?} => Some(E_{n}::V_{v}), ")).collect();
+        _ = write!(out, "#[derive(Clone, Copy, PartialEq)]\npub enum E_{n} {{ {} }}\nimpl E_{n} {{\nfn name(self) -> &'static str {{ match self {{ {arms}}} }}\nfn parse(s: &str) -> Option<Self> {{ match s {{ {back}_ => None }} }}\n}}\nimpl Put for E_{n} {{ fn text(&self, o: &mut Buf) {{ o.push_str(self.name()) }} }}\nimpl ToJson for E_{n} {{ fn json(&self, o: &mut Buf) {{ self.name().json(o) }} }}\n", names.iter().map(|v| format!("V_{v}")).collect::<Vec<_>>().join(", "));
     }
     for t in &p.tables {
         out.push_str(&structure(&format!("T_{}", t.name), &t.cols, t.stored));
@@ -1670,7 +1715,7 @@ impl<'p> Gen<'p> {
                     Some("GET routes take `query`, others take `form` or `body`.".into());
             }
             for c in cols {
-                if kind == "query" && matches!(&c.ty, Ty::Secret) {
+                if kind == "query" && (c.ty == Ty::Secret || c.ty == opt(Ty::Secret)) {
                     self.err("OP302", "A Secret in the address would end up in logs and history.", c.s).help = Some("Use a POST form.".into());
                 }
             }
@@ -1720,7 +1765,7 @@ impl<'p> Gen<'p> {
         }
         let mut order: Vec<usize> = (0..p.routes.len()).collect();
         // Fixed segments win over parameters, so /notes/new beats /notes/{id}.
-        order.sort_by_key(|i| p.routes[*i].segs.iter().map(|s| matches!(s, Seg::Param(..))).collect::<Vec<_>>());
+        order.sort_by_key(|i| params(&p.routes[*i]));
         let tag = match p.style.trim() {
             "" => String::new(),
             s => {
@@ -1731,7 +1776,7 @@ impl<'p> Gen<'p> {
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
         _ = write!(out, "const STYLE_TAG: &str = {tag:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: &'static str = {:?};\nconst LOGIN: Option<&'static str> = {login};\nconst TABLES: &'static [Table] = &[\n{}];\n", p.style.trim(), sql::schema(p));
-        out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()) {\n");
+        out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()?) {\n");
         for i in order {
             let r = &p.routes[i];
             let (mut pat, mut parse, mut args) = (vec![], String::new(), String::new());

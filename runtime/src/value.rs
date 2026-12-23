@@ -281,6 +281,9 @@ pub fn join<'a>(cx: &Ctx<'a>, l: &[&str], by: &str) -> &'a str {
     }
     o.into_bump_str()
 }
+pub fn get<T: Copy>(l: &[T], i: i64) -> Option<T> {
+    l.get(usize::try_from(i).ok()?).copied()
+}
 pub fn take<T>(l: &[T], n: i64) -> &[T] {
     &l[..l.len().min(n.max(0) as usize)]
 }

@@ -12,7 +12,7 @@ input[type=checkbox] { display: inline; width: auto }
 .text { white-space: pre-wrap }
 """
 
-// Public routes have no user, so the menu cannot depend on who is signed in.
+// The menu is the same for everyone, signed in or not.
 fn layout(title: Text, body: Html) -> Reply {
   return page(title, <>
     <nav>

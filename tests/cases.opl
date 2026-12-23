@@ -16,7 +16,7 @@ route GET "/x" access signed_in(user) uses db.read { let n = db.all(Note where .
 //# OP301 an `or` lets other people's rows through
 route GET "/x" access signed_in(user) uses db.read { let n = db.all(Note where .owner == user.id or .title == "a" limit 5) return json(n) }
 //# OP301 a user loaded from the database is not the signed-in user
-route GET "/x/{id: Id<User>}" access public uses db.read { let user = db.one(User where .id == id)? let n = db.all(Note where .owner == user.id limit 5) return json(n) }
+route GET "/x/{id: Id<User>}" access public uses db.read { let user = db.one(User any_owner where .id == id)? let n = db.all(Note where .owner == user.id limit 5) return json(n) }
 //# OP301 deleting by id alone
 route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.write { db.delete(Note where .id == id) return redirect("/login") }
 //# OP301 creating a note for someone else
@@ -29,7 +29,7 @@ route GET "/x" access signed_in(user) uses db.read { let n = db.count(Note any_o
 route GET "/x" access signed_in(user) uses db.read { let n = db.count(Note any_owner) return json(n) }
 //# OP105 a plain User cannot stand in for the signed-in one
 fn f(u: SignedIn) -> Id<User> { return u.id }
-route GET "/x/{id: Id<User>}" access public uses db.read { let u = db.one(User where .id == id)? return json(f(u)) }
+route GET "/x/{id: Id<User>}" access public uses db.read { let u = db.one(User any_owner where .id == id)? return json(f(u)) }
 //# OP302 showing a secret
 route POST "/x" access public form { p: Secret } { return page("x", <p>{form.p}</p>) }
 //# OP302 logging a secret
@@ -37,11 +37,11 @@ route POST "/x" access public form { p: Secret } uses log { log.info("got {form.
 //# OP302 comparing a secret
 route POST "/x" access public form { p: Secret } { if form.p == form.p { return forbidden() } return not_found() }
 //# OP302 sending password hashes
-route GET "/x" access public uses db.read { return json(db.all(User limit 5)) }
+route GET "/x" access public uses db.read { return json(db.all(User any_owner limit 5)) }
 //# OP302 sending the signed-in user, hash included
 route GET "/x" access signed_in(user) { return json(user) }
 //# OP302 searching by password hash
-route POST "/x" access public form { p: Secret } uses db.read, auth { let h = password.hash(form.p) return json(db.count(User where .password == h)) }
+route POST "/x" access public form { p: Secret } uses db.read, auth { let h = password.hash(form.p) return json(db.count(User any_owner where .password == h)) }
 //# OP302 a secret in the address
 route GET "/x" access public query { p: Secret } { return not_found() }
 //# OP302 a visible password input
@@ -160,3 +160,41 @@ route GET "/x" access public(visitor) uses db.read {
 route GET "/x" access public(visitor) uses db.read { return json(db.count(Note where .owner == visitor.id)) }
 //# OP302 sending a visitor's row
 route GET "/x" access public(visitor) { return json(visitor) }
+//# OP301 changing anyone's password
+route POST "/x/{id: Id<User>}" access signed_in(user) form { p: Secret } uses auth, db.write { let h = password.hash(form.p) db.update(User where .id == id set .password = h) return redirect("/login") }
+//# OP301 deleting any account
+route POST "/x/{id: Id<User>}" access public uses db.write { db.delete(User where .id == id) return redirect("/login") }
+//# OP301 listing accounts
+route GET "/x" access public uses db.read { return json(db.count(User where .admin == true)) }
+//# ok changing your own account
+route POST "/x" access signed_in(user) form { p: Secret } uses auth, db.write { let h = password.hash(form.p) db.update(User where .id == user.id set .password = h) return redirect("/login") }
+//# OP302 an optional secret in the address
+route GET "/x" access public query { p: Secret? } { return not_found() }
+//# OP001 two access rules
+route GET "/x" access signed_in(user) access public { return not_found() }
+//# OP001 a path that ends in a slash
+route GET "/x/" access public { return not_found() }
+//# OP503 a link that ends in a slash
+route GET "/x" access public { return page("x", <a href="/login/">x</a>) }
+//# OP103 a type inside itself
+type Tree { name: Text kids: [Tree] }
+//# OP103 a type inside itself, the long way round
+type Aa { b: Bb? }
+type Bb { a: Aa? }
+//# OP102 two tables with one database name
+table BlogPost { a: Int }
+table Blog_post { a: Int }
+//# OP102 a type named like a built-in one
+type Time { a: Int }
+//# OP405 too many rows at once
+route GET "/x" access public uses db.read { return json(db.all(Tag limit 10_001).len()) }
+//# ok a form that posts to a fixed path next to a parameter
+route POST "/i/{id: Int}" access public form { a: Text max 5 } { return redirect("/login") }
+route POST "/i/new" access public form { b: Text max 5 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/i/new"><input name="b"/></form> }
+//# ok indexes, next to a column called index
+table Row { a: Int index: Int index .a, .index desc index .id }
+//# OP401 an index on a column that does not exist
+table Row { a: Int index .b }
+//# OP001 an index outside a table
+type Row { a: Int index .a }

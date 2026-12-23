@@ -27,6 +27,8 @@ docker exec opbench-pg psql -p 55439 -U postgres -qc "
   create table note (id bigint generated always as identity primary key, title text not null, body text not null);
   insert into note (title, body) select 'Note ' || i || ' & more', repeat('Some text with <b>markup</b> in it. ', 6) from generate_series(1, 10000) i;
   analyze note;"
+# Adds the checks the OPlang program declares. The others do not look at them.
+docker exec opbench-dev "${bin[oplang]}" migrate >/dev/null
 names=(); port=19100
 for n in "$@"; do
   port=$((port + 1)); names+=("$n:$port")

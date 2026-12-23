@@ -1,5 +1,5 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port"""
-import concurrent.futures, http.client, json, socket, subprocess, sys, time, urllib.parse as U
+import concurrent.futures, glob, http.client, json, socket, subprocess, sys, time, urllib.parse as U
 
 NOTES, FEATURES, TRACKER = map(int, sys.argv[1:4])
 bad, count = [], 0
@@ -28,7 +28,7 @@ def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=Non
 
 def notes(*a, **k): return ask(NOTES, *a, **k)
 def feat(*a, **k): return ask(FEATURES, *a, **k)
-def sql(q): return subprocess.run(["psql", "-qtAX", "-c", q], capture_output=True, text=True).stdout.strip()
+def sql(q, port=NOTES): return subprocess.run(["psql", "-d", f"t{port}", "-qtAX", "-c", q], capture_output=True, text=True).stdout.strip()
 def token(r): return (r.getheader("set-cookie") or "").split("=", 1)[-1].split(";")[0]
 
 def join(name, email):
@@ -135,6 +135,27 @@ check("login time does not reveal accounts", 0.5 < known / missing < 2, (known, 
 for _ in range(5): login("bob@example.com", "wrong")
 s, t, _ = login("bob@example.com", "correct horse")
 check("guessing is limited", s == 400 and "Too many" in t, (s, t))
+with concurrent.futures.ThreadPoolExecutor(60) as ex:
+    tries = [ex.submit(login, "ann@example.com", f"guess{i}") for i in range(120)]
+    open_tx = 0
+    while not all(t.done() for t in tries):
+        open_tx = max(open_tx, int(sql("select count(*) from pg_stat_activity where state = 'idle in transaction' and datname = current_database()")))
+guessed = sum("wrong" in t.result()[1] for t in tries)
+check("parallel guessing is limited too", guessed == 10, guessed)
+check("guessing holds no transactions", open_tx == 0, open_tx)
+def memory():
+    pid = next(p for p in glob.glob("/proc/[0-9]*") if open(p + "/cmdline").read().startswith(f"/tmp/t{NOTES}\0serve"))
+    return int(next(l for l in open(pid + "/status") if l.startswith("VmHWM")).split()[1]) // 1024
+for i in range(300):
+    b = f"name=a&email=gone{i}@example.com&password=correcthorse"
+    with socket.create_connection(("127.0.0.1", NOTES)) as c:
+        c.sendall(f"POST /register HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(b)}\r\n\r\n{b}".encode())
+        time.sleep(0.001)
+print("peak memory after 300 abandoned sign-ups:", memory(), "MB")
+check("hanging up does not pile up memory", memory() < 400, f"{memory()} MB")
+sql("insert into op_session select sha256(i::text::bytea), 1, now() - interval '1 day' from generate_series(1, 5) i")
+join("Cleo", "cleo@example.com")
+check("expired sessions are removed", sql("select count(*) from op_session where expires < now()") == "0")
 check("signing out ends the session", notes("POST", "/logout", {}, bob)[0] == 303 and notes("GET", "/", cookie=bob)[0] == 303)
 
 # ---- runtime ----
@@ -150,6 +171,34 @@ check("empty optional choice", json.loads(feat("GET", "/kinds?k=")[1]) == [3, 0,
 check("unknown choice refused", feat("GET", "/kinds?k=big")[0] == 400)
 check("visitor without a session", feat("GET", "/who")[1] == '"nobody"')
 check("visitor with a made-up session", feat("GET", "/who", cookie="b" * 64)[1] == '"nobody"')
+check("list queries", json.loads(feat("GET", "/lists")[1]) == [1, 1, 0, 2], feat("GET", "/lists")[1])
+check("unique whatever the names", [feat("POST", "/pair", {})[0] for _ in range(2)] == [200, 400])
+check("NUL in a path is a clean 404", feat("GET", "/echo/%00")[0] == 404)
+me = {"email": "me@example.com", "password": "first one"}
+mine, other = token(feat("POST", "/register", me)[2]), None
+check("signed in", feat("GET", "/who", cookie=mine)[1] == '"me@example.com"')
+check("password changed", feat("POST", "/password", {"password": "second"}, mine)[1] == "1")
+check("a new password ends old sessions", feat("GET", "/who", cookie=mine)[1] == '"nobody"')
+# Clients that ask for 4 MB and never read it, while a table is locked.
+def connections(): return sum(l.split()[1].endswith(f":{FEATURES:04X}") and l.split()[3] == "01" for l in open("/proc/net/tcp").readlines()[1:])
+idle, lazy = connections(), []
+for _ in range(20):
+    c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); c.connect(("127.0.0.1", FEATURES))
+    c.sendall(b"GET /big?n=100000 HTTP/1.1\r\nHost: x\r\n\r\n"); lazy.append(c)
+lazy_since = time.time(); time.sleep(0.5)
+check("lazy clients connected", connections() >= idle + 20, connections())
+lock = subprocess.Popen(["psql", "-d", f"t{FEATURES}", "-qc", "begin; lock table item; select pg_sleep(3)"], stdout=subprocess.DEVNULL); time.sleep(0.3)
+with concurrent.futures.ThreadPoolExecutor(12) as ex:
+    slow = [ex.submit(feat, "GET", "/items/all") for _ in range(8)]
+    for _ in range(4):  # these ask and hang up
+        with socket.create_connection(("127.0.0.1", FEATURES)) as c: c.sendall(b"GET /items/all HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(0.02)
+    time.sleep(0.3); a = time.time()
+    ok = [feat("GET", "/who", cookie="b" * 64)[0] for _ in range(10)]; took = time.time() - a
+    check("slow reads do not hold up others", ok == [200] * 10 and took < 1 and lock.poll() is None, (ok, took))
+    check("slow reads still finish", all(f.result()[0] == 200 for f in slow))
+lock.wait()
+while connections() > idle and time.time() - lazy_since < 12: time.sleep(0.2)
+check("lazy clients are dropped", connections() <= idle, connections())
 check("fixed path beats parameter", "one" in feat("GET", "/items/all")[1])
 check("error answer rolls back", feat("POST", "/undo", {})[0] == 400)
 check("crash answers 500", feat("POST", "/crash", {"by": 0})[0] == 500)

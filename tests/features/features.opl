@@ -8,6 +8,34 @@ table Item {
   size: Int = 0
   price: Float?
   at: Time = now
+  index .kind, .at desc
+}
+// These two once got the same index name, so the second was never unique.
+table Pair { x_y: Text max 9 unique }
+table PairX { y: Text max 9 unique }
+enum Whose { Self, Other }
+
+route POST "/pair" access public uses db.write {
+  if let p = db.insert(PairX { y: "same" }) { return json(p.id) }
+  return bad_request("taken")
+}
+route POST "/register" access public form { email: Email, password: Secret } uses db.write, auth {
+  let hash = password.hash(form.password)
+  db.insert(User { email: form.email, password: hash })?
+  return json(auth.login(form.email, form.password))
+}
+route POST "/password" access signed_in(user) form { password: Secret } uses db.write, auth {
+  let hash = password.hash(form.password)
+  return json(db.update(User where .id == user.id set .password = hash))
+}
+route GET "/lists" access public uses db.read {
+  let first = db.all(Item order .id limit 5).get(0)?
+  let priced = db.count(Item where .price in [1.5, 2.5])
+  let timed = db.count(Item where .at in [first.at])
+  return json([priced, timed, db.all(Item limit 0 - 5).len(), db.all(Item order .id limit 2 offset 1).len()])
+}
+route GET "/big" access public query { n: Int } {
+  return json(["0123456789012345678901234567890123456789" for i in range(0, query.n)])
 }
 
 // Writes, then answers with an error: nothing may remain.
@@ -84,6 +112,7 @@ test "choices" {
   assert (if 1 < 2 { "yes" } else { "no" }) == "yes"
   assert (match Kind.Big { Kind.Small => 1, else => 2 }) == 2
   assert "{Kind.Big}" == "Big"
+  assert "{Whose.Self}" == "Self" and (match Whose.Other { Whose.Self => 1, else => 2 }) == 2
 }
 fn maybe(n: Int) -> Int? { return if n > 9 { none } else if n > 5 { none } else { n } }
 test "optionals" {

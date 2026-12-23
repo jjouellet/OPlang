@@ -176,12 +176,15 @@ pub struct Route {
     pub body: Vec<Stmt>,
     pub end: Span,
 }
+/// Columns, each with whether it runs downwards.
+pub type Index = Vec<(String, Span, bool)>;
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
     pub s: Span,
     pub owner: Option<(String, Span)>,
     pub cols: Vec<Column>,
+    pub indexes: Vec<Index>,
     /// False for a plain `type`.
     pub stored: bool,
 }
@@ -435,8 +438,9 @@ impl<'s> Parser<'s> {
                     self.expect("by")?;
                     owner = Some(self.cased(false, "a column name")?);
                 }
-                let cols = self.columns()?;
-                p.tables.push(Table { name, s, owner, cols, stored });
+                let mut indexes = vec![];
+                let cols = self.columns(stored.then_some(&mut indexes))?;
+                p.tables.push(Table { name, s, owner, cols, indexes, stored });
             }
             "enum" => {
                 let (name, s) = self.cased(true, "a type name")?;
@@ -499,11 +503,20 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    fn columns(&mut self) -> P<Vec<Column>> {
+    /// Fields in braces. A table may also have `index .a, .b desc` lines.
+    fn columns(&mut self, mut indexes: Option<&mut Vec<Index>>) -> P<Vec<Column>> {
         self.expect("{")?;
         let mut out = vec![];
         while !self.eat("}") {
             let (name, s) = self.cased(false, "a field name")?;
+            if name == "index" && self.is(".") {
+                let i = self.sorted()?;
+                match &mut indexes {
+                    Some(all) => all.push(i),
+                    None => self.diag("OP001", "Only a table can have an index.", s, None, None),
+                }
+                continue;
+            }
             self.expect(":")?;
             let ty = self.ty()?;
             let mut c = Column { name, s, ty, min: None, max: None, unique: false, cascade: false, default: None };
@@ -526,6 +539,22 @@ impl<'s> Parser<'s> {
             out.push(c);
         }
         Ok(out)
+    }
+    /// `.a, .b desc`
+    fn sorted(&mut self) -> P<Index> {
+        let mut out = vec![];
+        loop {
+            self.expect(".")?;
+            let (n, s) = self.ident("a column name")?;
+            let desc = self.eat("desc");
+            if !desc {
+                self.eat("asc");
+            }
+            out.push((n, s, desc));
+            if !self.eat(",") {
+                return Ok(out);
+            }
+        }
     }
     fn int(&mut self) -> P<i64> {
         let neg = self.eat("-");
@@ -665,10 +694,18 @@ impl<'s> Parser<'s> {
         if !path.starts_with('/') {
             self.diag("OP001", "A path must start with `/`.", s, None, None);
         }
+        if path.contains("//") || (path.len() > 1 && path.ends_with('/')) {
+            self.diag("OP001", "A path has no empty parts.", s, Some("Remove the extra `/`."), None);
+        }
         self.next();
         let (mut access, mut input) = (None, None);
         let mut uses = Uses { names: vec![], s: (0, 0) };
         loop {
+            let at = self.at;
+            if (access.is_some() && self.is("access")) || (!uses.names.is_empty() && self.is("uses")) {
+                let f = self.found();
+                self.diag("OP001", format!("This route already has {f}."), at, Some("Write one clause with everything in it."), None);
+            }
             if self.eat("access") {
                 if self.eat("public") {
                     let mut who = None;
@@ -693,7 +730,7 @@ impl<'s> Parser<'s> {
                 if input.is_some() {
                     self.diag("OP001", "A route has one input: form, query or body.", ks, None, None);
                 }
-                input = Some((kind, ks, self.columns()?));
+                input = Some((kind, ks, self.columns(None)?));
             } else {
                 break;
             }
@@ -1028,18 +1065,7 @@ impl<'s> Parser<'s> {
         }
         if self.eat("order") {
             self.eat("by");
-            loop {
-                self.expect(".")?;
-                let (n, s) = self.ident("a column name")?;
-                let desc = self.eat("desc");
-                if !desc {
-                    self.eat("asc");
-                }
-                q.order.push((n, s, desc));
-                if !self.eat(",") {
-                    break;
-                }
-            }
+            q.order = self.sorted()?;
         }
         if self.eat("limit") {
             q.limit = Some(self.expr()?);

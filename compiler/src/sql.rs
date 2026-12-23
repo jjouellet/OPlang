@@ -14,6 +14,9 @@ fn pg(t: &Ty) -> &'static str {
         Ty::Opt(t) => pg(t),
         Ty::List(t) => match **t {
             Ty::Int | Ty::Id(_) => "bigint[]",
+            Ty::Float => "double precision[]",
+            Ty::Bool => "boolean[]",
+            Ty::Time => "timestamp with time zone[]",
             _ => "text[]",
         },
         _ => "text",
@@ -100,10 +103,20 @@ pub fn schema(p: &Program) -> String {
             _ = write!(out, "Column {{ name: {:?}, sql: {:?}, null: {}, unique: {}, default: {def:?}, check: {check:?}, refs: {refs} }},\n",
                 c.name, pg(&c.ty), matches!(c.ty, Ty::Opt(_)), c.unique);
         }
-        out.push_str("] },\n");
+        let indexes: Vec<String> = t.indexes.iter().map(|i| sorted(i)).collect();
+        _ = write!(out, "], indexes: &{indexes:?} }},\n");
     }
     out
 }
+
+/// Columns as SQL, for an index or ORDER BY.
+fn sorted(cols: &Index) -> String {
+    let cols: Vec<_> = cols.iter().map(|(n, _, desc)| format!("\"{n}\"{}", if *desc { " DESC" } else { "" })).collect();
+    cols.join(", ")
+}
+
+/// Most rows one query may load.
+const MAX_LIMIT: i64 = 10_000;
 
 /// Parameters collected while a query is built.
 #[derive(Default)]
@@ -116,7 +129,7 @@ fn has_col(e: &Expr) -> bool {
 }
 
 impl<'p> Gen<'p> {
-    fn column(&mut self, t: &'p Table, n: &str, s: Span) -> Ty {
+    pub fn column(&mut self, t: &'p Table, n: &str, s: Span) -> Ty {
         if n == "id" {
             return Ty::Id(t.name.clone());
         }
@@ -315,14 +328,24 @@ impl<'p> Gen<'p> {
             d.edit = Some(((q.end, q.end), " limit 100".into()));
         }
 
-        // Rows that belong to someone.
-        if let Some((owner, _)) = &t.owner {
+        if let Some(Expr { k: E::Int(n), s }) = &q.limit {
+            if *n > MAX_LIMIT {
+                self.err("OP405", format!("A query loads at most {MAX_LIMIT} rows."), *s).help = Some("Use `offset` for more pages.".into());
+            }
+        }
+
+        // Rows that belong to someone. An account belongs to the person it is
+        // for, and creating one crosses nothing.
+        let account = t.owner.is_none() && t.name == "User";
+        let owner = if account { Some("id") } else { t.owner.as_ref().map(|o| o.0.as_str()) };
+        if let Some(owner) = owner {
             let own_filter = q.filter.as_ref().is_some_and(|f| self.mine(owner, f));
-            let set = q.fields.iter().find(|f| f.0 == *owner);
+            let set = q.fields.iter().find(|f| f.0 == owner);
             let own_set = set.is_some_and(|f| self.is_me(&f.2));
-            let ok = if insert { own_set } else { own_filter && (set.is_none() || own_set) };
+            let ok = if insert { own_set || account } else { own_filter && (set.is_none() || own_set) };
             if !ok && q.any_owner.is_none() {
-                let d = self.err("OP301", format!("{} rows belong to `{owner}`, but this does not limit itself to the signed-in user.", t.name), s);
+                let whose = if account { "User rows belong to the person they are for".to_string() } else { format!("{} rows belong to `{owner}`", t.name) };
+                let d = self.err("OP301", format!("{whose}, but this does not limit itself to the signed-in user."), s);
                 d.help = Some(if insert {
                     format!("Set `{owner}: user.id`, or write `{} any_owner` if this is meant to cross accounts.", t.name)
                 } else {
@@ -394,9 +417,11 @@ impl<'p> Gen<'p> {
         if let Some(f) = &q.filter {
             _ = write!(sql, " WHERE {}", self.truth(t, f, &mut ps, false));
         }
-        for (i, (n, s, desc)) in q.order.iter().enumerate() {
+        for (n, s, _) in &q.order {
             self.column(t, n, *s);
-            _ = write!(sql, "{} \"{n}\"{}", if i == 0 { " ORDER BY" } else { "," }, if *desc { " DESC" } else { "" });
+        }
+        if !q.order.is_empty() {
+            _ = write!(sql, " ORDER BY {}", sorted(&q.order));
         }
         if one {
             sql.push_str(" LIMIT 1");
@@ -404,8 +429,16 @@ impl<'p> Gen<'p> {
         for (word, e) in [("LIMIT", &q.limit), ("OFFSET", &q.offset)] {
             if let Some(e) = e {
                 let v = self.param(e, Some(&Ty::Int), &mut ps).1;
-                _ = write!(sql, " {word} greatest({v}, 0)");
+                _ = match word {
+                    "LIMIT" => write!(sql, " LIMIT least(greatest({v}, 0), {MAX_LIMIT})"),
+                    _ => write!(sql, " OFFSET greatest({v}, 0)"),
+                };
             }
+        }
+        // A new password signs that person out everywhere.
+        let password = update && t.name == "User" && t.cols.iter().any(|c| c.ty == Ty::Password && q.fields.iter().any(|f| f.0 == c.name));
+        if password {
+            sql = format!("WITH changed AS ({sql} RETURNING id), gone AS (DELETE FROM op_session WHERE user_id IN (SELECT id FROM changed)) SELECT count(*) FROM changed");
         }
         let id = self.query(sql);
         let lets: String = ps.0.iter().enumerate().map(|(i, p)| format!("let p{} = {p}; ", i + 1)).collect();
@@ -418,6 +451,7 @@ impl<'p> Gen<'p> {
             "insert" if unique => (opt(row), run(&format!("one::<T_{}>", t.name))),
             "insert" => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::Conflict)?"),
             "count" => (Ty::Int, run("count")),
+            _ if password => (Ty::Int, run("count")),
             _ => (Ty::Int, run("exec")),
         };
         (ty, format!("{{ {lets}{checks}{call} }}"))

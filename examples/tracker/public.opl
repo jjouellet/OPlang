@@ -68,7 +68,7 @@ route POST "/p/{slug: Text}/issues"
 
 fn issue_thread(issue: Issue) -> Html uses db.read {
   let comments = db.all(Comment where .issue == issue.id order .created, .id limit 500)
-  let users = db.all(User where .id in [c.author for c in comments] limit 500)
+  let users = db.all(User any_owner where .id in [c.author for c in comments] limit 500)
   return <>
     <p class="meta">{status_label(issue.status)} - opened {issue.created.date()}</p>
     <p class="text">{issue.body}</p>

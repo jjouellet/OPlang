@@ -26,7 +26,7 @@ You need Docker, nothing else.
 
 ```sh
 ./demo                            # a notes app with accounts and sharing, on http://localhost:8080
-./demo examples/tracker           # an issue tracker, written by an AI that had only read GUIDE.md
+./demo examples/tracker           # an issue tracker, mostly written by an AI that had only read GUIDE.md
 ./oplang check examples/notes     # find problems
 ./oplang explain examples/notes   # what the app can do, in plain English
 ./oplang build examples/notes     # one native program
@@ -39,13 +39,13 @@ To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplan
 ## What does not compile
 
 - A route that does not say who may use it
-- A query on someone's data that is not limited to the signed-in user
+- A query on someone's data, or on accounts, that is not limited to the signed-in user (unless it says `any_owner`)
 - Text put into a page, an address or a query without being made safe
 - A password shown, logged, compared or sent
 - Code that uses the database, clock or log without declaring it
 - A link or form that leads to a route that does not exist, or a form that is missing a field
 - A link that changes data
-- A database query inside a loop, or one that could load a whole table
+- A database read inside a loop, or one that could load a whole table
 
 ## Speed
 
@@ -53,13 +53,13 @@ Requests per second on 2 laptop cores, 64 connections. Median of 3 runs.
 
 | | No database | One row | 50 rows |
 | --- | --- | --- | --- |
-| **OPlang** | **141,745** | **92,032** | **22,417** |
-| The same design, hand-written in Rust | 139,671 | 80,410 | 22,274 |
-| Rust: Axum, tuned database access | 110,647 | 53,462 | 20,761 |
-| Rust: Axum + sqlx, as usually written | 112,573 | 25,935 | 11,926 |
-| Node: Fastify + pg | 28,707 | 11,834 | 3,644 |
+| **OPlang** | **120,227** | **79,265** | **21,818** |
+| The same design, hand-written in Rust | 119,631 | 79,482 | 21,947 |
+| Rust: Axum, tuned database access | 98,626 | 52,764 | 18,123 |
+| Rust: Axum + sqlx, as usually written | 96,088 | 24,796 | 11,542 |
+| Node: Fastify + pg | 30,559 | 12,026 | 3,613 |
 
-Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it. Differences of around 10% are noise. In a real app, slow queries matter more than any of this.
+Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this.
 
 ## How it works
 

@@ -14,16 +14,21 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::time::{timeout, Sleep};
 
 const MAX_BODY: usize = 1 << 20;
 const MAX_ARENA: usize = 64 << 20;
 const KEEP_ARENA: usize = 1 << 20;
 const BODY_TIME: Duration = Duration::from_secs(15);
 const REQUEST_TIME: Duration = Duration::from_secs(30);
+/// Arenas kept for reuse, per thread.
+const KEEP_ARENAS: usize = 64;
 
 /// What the compiler generates for a program.
 pub trait App: 'static {
@@ -140,25 +145,28 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
         let cx = Ctx::new(&arena, &req, &w.pool);
         finish::<A>(&cx).await
     };
-    if arena.allocated_bytes() <= KEEP_ARENA {
+    let mut spare = w.arenas.borrow_mut();
+    if arena.allocated_bytes() <= KEEP_ARENA && spare.len() < KEEP_ARENAS {
         arena.reset();
-        w.arenas.borrow_mut().push(arena);
+        spare.push(arena);
     }
+    drop(spare);
     out
 }
 
 async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut result = guarded(A::handle(cx)).await;
     let tx = cx.tx.borrow_mut().take();
+    let mut ok = matches!(result, Ok(Reply::Page(_) | Reply::Json(_) | Reply::Redirect(_)));
     if let Some(tx) = tx {
         // Commit before answering, so success is never reported for lost work.
-        if matches!(result, Ok(Reply::Page(_) | Reply::Json(_) | Reply::Redirect(_))) {
+        if ok {
             if let Err(e) = tx.commit().await {
                 result = Err(e);
+                ok = false;
             }
         }
     }
-    let ok = result.is_ok();
     let mut out = match result {
         Ok(Reply::Page(s)) => respond(200, HTML, Bytes::copy_from_slice(s.as_bytes())),
         Ok(Reply::Json(s)) => respond(200, "application/json", Bytes::copy_from_slice(s.as_bytes())),
@@ -167,7 +175,10 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         Err(Stop::NotFound) => error_page(404, "Not found."),
         Err(Stop::Forbidden) => error_page(403, "You do not have access to this."),
         Err(Stop::Conflict) => error_page(409, "This conflicts with a change that already happened."),
-        Err(Stop::Busy) => error_page(503, "The server is busy. Try again soon."),
+        Err(Stop::Busy) => {
+            eprintln!("[busy] {} {}", cx.method(), cx.req.parts.uri.path().escape_debug());
+            error_page(503, "The server is busy. Try again soon.")
+        }
         Err(Stop::Invalid(m)) => error_page(400, &m),
         Err(Stop::SignIn) => match A::LOGIN {
             Some(to) if *cx.method() == Method::GET => redirect(to),
@@ -191,18 +202,62 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     out
 }
 
-fn listen(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+/// Closes a connection whose client has stopped reading its answer.
+struct Patient {
+    stream: TcpStream,
+    limit: Duration,
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+impl Patient {
+    fn watch(&mut self, cx: &mut Context<'_>, r: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if r.is_ready() {
+            self.stalled = None;
+            return r;
+        }
+        let limit = self.limit;
+        let timer = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        timer.as_mut().poll(cx).map(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    }
+}
+impl AsyncRead for Patient {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, b)
+    }
+}
+impl AsyncWrite for Patient {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.stream).poll_write(cx, b);
+        self.watch(cx, r)
+    }
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.stream).poll_write_vectored(cx, b);
+        self.watch(cx, r)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Each thread listens on the same port. That needs SO_REUSEPORT, which would
+/// also let a second server join in unnoticed, so `alone` checks without it.
+fn listen(addr: SocketAddr, alone: bool) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     s.set_reuse_address(true)?;
-    s.set_reuse_port(true)?;
+    s.set_reuse_port(!alone)?;
     s.set_nonblocking(true)?;
     s.bind(&addr.into())?;
     s.listen(1024)?;
     Ok(s.into())
 }
 
-async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, conns: usize) -> std::io::Result<()> {
+async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, conns: usize, limit: Duration) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let slots = Arc::new(tokio::sync::Semaphore::new(conns));
     loop {
@@ -226,7 +281,7 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, conns: usi
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(15))
                 .pipeline_flush(true)
-                .serve_connection(TokioIo::new(stream), service)
+                .serve_connection(TokioIo::new(Patient { stream, limit, stalled: None }), service)
                 .await;
             drop(slot);
         });
@@ -259,7 +314,15 @@ fn run<A: App>() -> Result<(), String> {
         }
         main.block_on(crate::verify(&client, A::TABLES))?;
         config.connect_timeout(Duration::from_secs(5));
-        config.options("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=30000");
+        // Ours first, so options in DATABASE_URL are kept and win.
+        let theirs = config.get_options().unwrap_or("").to_string();
+        config.options(format!("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=30000 {theirs}").trim());
+        if config.get_tcp_user_timeout().is_none() {
+            config.tcp_user_timeout(Duration::from_secs(30));
+        }
+        if A::TABLES.iter().any(|t| t.name == "user") {
+            crate::auth::prepare();
+        }
     }
     if command != "serve" {
         return Err(format!("unknown command `{command}`. Use serve, migrate or test."));
@@ -268,12 +331,15 @@ fn run<A: App>() -> Result<(), String> {
     let threads = setting("OP_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()))?.max(1);
     let readers = setting("OP_READERS", 2usize)?.max(1);
     let writers = setting("OP_WRITERS", 2usize)?.max(1);
+    let extra = setting("OP_EXTRA_READERS", 16usize)?;
+    let limit = Duration::from_secs(setting("OP_STALL_SECONDS", 20u64)?.max(1));
+    drop(listen(addr, true).map_err(|e| format!("cannot listen on {addr}: {e}"))?);
     for _ in 0..threads {
-        let listener = listen(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        let listener = listen(addr, false).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
         let (rt, config) = (rt()?, config.clone());
         std::thread::spawn(move || {
-            let w = Rc::new(Worker { pool: Pool::new(config, readers, writers), arenas: Default::default() });
-            tokio::task::LocalSet::new().block_on(&rt, work::<A>(listener, w, 8192))
+            let w = Rc::new(Worker { pool: Pool::new(config, readers, extra, writers), arenas: Default::default() });
+            tokio::task::LocalSet::new().block_on(&rt, work::<A>(listener, w, 8192, limit))
         });
     }
     println!("Listening on http://{addr} with {threads} threads");
@@ -289,7 +355,7 @@ fn test<A: App>() -> Result<(), String> {
     std::panic::set_hook(Box::new(|_| {}));
     let (parts, _) = Request::new(()).into_parts();
     let req = Req { parts, body: Bytes::new(), ip: IpAddr::from([127, 0, 0, 1]) };
-    let pool = Pool::new(tokio_postgres::Config::new(), 1, 1);
+    let pool = Pool::new(tokio_postgres::Config::new(), 1, 0, 1);
     let tests = A::tests();
     let mut failed = 0;
     for (name, f) in &tests {

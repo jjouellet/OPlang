@@ -133,6 +133,8 @@ table Post owned by author {
 
 Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a literal, or `now` for Time). Do not declare `id`.
 
+`index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index.
+
 ## Database
 
 Columns are written with a leading dot, everything else is an ordinary value:
@@ -148,11 +150,13 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 ```
 
 - In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `.col == none`. No function calls on columns. In a query, `contains` ignores upper and lower case.
-- `limit` is required on `db.all`, with no fixed maximum. For pages use `offset`. `where` is required on one, update and delete.
+- `limit` is required on `db.all`, and never gives more than 10_000 rows. For pages use `offset`. `where` is required on one, update and delete.
 - There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
-- Queries inside loops are refused. Load everything first, then loop.
+- Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
 - An insert into a table with a unique column gives `none` if the value is taken: `if let p = db.insert(...) { ... }`.
 - **Owned tables:** every query on a table `owned by owner` must include `.owner == user.id`, where `user` comes from the route's `access` line (or a `SignedIn` parameter). When crossing accounts is the point, such as public posts or sharing, write `any_owner` after the table name: `db.all(Post any_owner where .status == Status.Open limit 50)`. People review every `any_owner`, so use it only when needed.
+- **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
+- Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
 - Everything a non-GET route does is one transaction. It is undone if the route crashes or answers with an error.
 
 ## Routes

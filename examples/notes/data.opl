@@ -13,6 +13,7 @@ table Note owned by owner {
   body: Text max 10_000
   color: Color = Color.Plain
   created: Time = now
+  index .owner, .created desc, .id desc
 }
 
 table Share owned by owner {

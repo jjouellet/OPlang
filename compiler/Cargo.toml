@@ -8,6 +8,10 @@ publish = false
 [profile.dev]
 debug = 0
 
+[profile.test]
+# One of them compiles thousands of damaged programs.
+opt-level = 1
+
 [profile.release]
 # A wrong position must stop the compiler, not point somewhere else.
 overflow-checks = true

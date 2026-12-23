@@ -9,8 +9,8 @@ pub fn stmt<'p>(s: &'p Stmt, f: &mut dyn FnMut(&'p Expr)) {
             cond(c, f);
             y.iter().chain(n).for_each(|s| stmt(s, f));
         }
-        Stmt::For { over, body, .. } => {
-            expr(over, f);
+        Stmt::For(l, body) => {
+            expr(&l.over, f);
             body.iter().for_each(|s| stmt(s, f));
         }
     }
@@ -32,8 +32,8 @@ fn nodes<'p>(n: &'p [Node], f: &mut dyn FnMut(&'p Expr)) {
         match n {
             Node::Text(_) => {}
             Node::Ex(e) => expr(e, f),
-            Node::For { over, kids, .. } => {
-                expr(over, f);
+            Node::For(l, kids) => {
+                expr(&l.over, f);
                 nodes(kids, f);
             }
             Node::If { cond: c, yes, no } => {
@@ -70,11 +70,11 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
         }
         E::Rec(_, v) => v.iter().for_each(|x| expr(&x.2, f)),
         E::List(v) => v.iter().for_each(|e| expr(e, f)),
-        E::Comp { body, over, cond, order, .. } => {
-            expr(over, f);
-            cond.iter().for_each(|e| expr(e, f));
-            order.iter().for_each(|k| expr(&k.0, f));
-            expr(body, f);
+        E::Map(v) => v.iter().flat_map(|(k, v)| [k, v]).for_each(|e| expr(e, f)),
+        E::Comp(c) => {
+            c.turns.iter().for_each(|l| expr(&l.over, f));
+            c.key.iter().chain([&c.value]).chain(&c.cond).chain(&c.group).for_each(|e| expr(e, f));
+            c.order.iter().for_each(|k| expr(&k.0, f));
         }
         E::If(c, a, b) => {
             cond(c, f);

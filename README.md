@@ -55,7 +55,7 @@ To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplan
 - Text put into a page, an address or a query without being made safe
 - A password shown, logged, compared or sent
 - Code that uses the database, clock or log without declaring it
-- A link or form that leads to a route that does not exist, or a form that is missing a field
+- A link or form that leads to a route that does not exist, or that lacks a field which the route needs
 - A link that changes data
 - A database read inside a loop, or one that could load a whole table
 

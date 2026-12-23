@@ -4,20 +4,23 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 
 ## 1. Language basics
 - [x] Dates: a date in a form, reading one from text, year/month/day, the time between two dates
-- [ ] A time of day in a form, time zones, month names, and writing a fixed date in code
+- [x] A time of day in a form, time zones, month names, and writing a fixed date in code
 - [x] Lists: sort, sum, join two lists together
 - [x] Database totals: sum, average, smallest, largest, grouped counts
 - [x] Unique together, like one vote per person per post
-- [ ] Several choices for one form field, and nested JSON input
-- [ ] Exact decimals for money
-- [ ] Lookup tables (maps)
-- [ ] JSON and list columns
+- [x] Several choices for one form field, and nested JSON input
+- [x] Exact decimals for money
+- [x] Lookup tables (maps)
+- [x] JSON and list columns
+- [ ] Changing one value in a stored list or in stored JSON. Now an update sets the whole thing, so of two at the same moment the last one wins
+- [ ] Month names, dates and amounts in other languages than English
+- [ ] Declaring a set of form fields once, for routes that take the same ones, such as adding and editing
 - [ ] Pattern matching in text (regex), without patterns that can run forever
 
 ## 2. A real public website
 - [ ] Images, favicon and other fixed files
 - [ ] Page description, preview image and language, for search engines and sharing
-- [ ] Custom error pages
+- [ ] Custom error pages, and errors in JSON for programs. Now every error is a short HTML page with the right status
 - [ ] Plain text and XML replies, for sitemaps, RSS and robots.txt
 - [ ] Other status codes, permanent redirects, and redirects to other sites
 - [ ] Catch-all paths
@@ -52,13 +55,14 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Tests that request whole pages
 - [ ] Live reload while writing
 - [ ] Code formatter and editor support
-- [ ] Ready-made admin area
+- [ ] Ready-made admin area, and a command that makes someone the first admin
 - [ ] Grow `examples/blog` into a small site like WordPress: pages as well as posts, a menu to edit, more than one author role
 - [ ] Packages. Last, because they are the biggest security risk
 
 ## Project
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
+- [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again
 - [ ] Choose a license
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
 - [ ] A security review by someone outside the project

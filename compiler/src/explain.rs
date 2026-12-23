@@ -21,7 +21,9 @@ pub fn explain(p: &Program, src: &str, place: &dyn Fn(usize) -> String) {
         println!("  {}{who}", t.name);
         for c in &t.cols {
             let mut notes = vec![show(&c.ty)];
-            c.max.iter().for_each(|m| notes.push(format!("at most {m}")));
+            c.limits.min.iter().for_each(|m| notes.push(format!("at least {m}")));
+            c.limits.max.iter().for_each(|m| notes.push(format!("at most {m}")));
+            c.items.max.iter().for_each(|m| notes.push(format!("each at most {m}")));
             if c.unique {
                 notes.push("no duplicates".into());
             }

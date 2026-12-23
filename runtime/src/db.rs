@@ -1,7 +1,7 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
 use crate::limits::Held;
-use crate::{Buf, Ctx, Date, List, Stop, Time};
+use crate::{parse_zone, Choice, Ctx, Date, Decimal, List, Stop, Time, TimeOfDay, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
 use std::cell::{Cell, RefCell};
@@ -336,67 +336,114 @@ async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Sto
     Ok(out)
 }
 
-pub fn col_text<'a>(arena: &'a Bump, r: &Row, i: usize) -> &'a str {
-    arena.alloc_str(r.get::<_, &str>(i))
+/// A value that a column can hold. `Raw` and `Out` are what the driver reads
+/// and writes.
+pub trait Col<'a>: Copy {
+    type Raw<'r>: FromSql<'r>;
+    type Out: ToSql + Sync + 'a;
+    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Self;
+    fn write(self, arena: &'a Bump) -> Self::Out;
 }
-pub fn col_opt_text<'a>(arena: &'a Bump, r: &Row, i: usize) -> Option<&'a str> {
-    r.get::<_, Option<&str>>(i).map(|s| &*arena.alloc_str(s))
+pub fn col<'a, T: Col<'a>>(arena: &'a Bump, r: &Row, i: usize) -> T {
+    T::read(arena, r.get(i))
 }
-
-/// Postgres counts microseconds from 2000-01-01.
-const PG_EPOCH: i64 = 946_684_800_000_000;
-
-impl std::fmt::Debug for Time {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}us", self.0)
-    }
-}
-impl ToSql for Time {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        out.put_i64(self.0 - PG_EPOCH);
-        Ok(IsNull::No)
-    }
-    fn accepts(t: &Type) -> bool {
-        *t == Type::TIMESTAMPTZ
-    }
-    to_sql_checked!();
-}
-impl<'r> FromSql<'r> for Time {
-    fn from_sql(_: &Type, raw: &'r [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
-        Ok(Time(i64::from_be_bytes(raw.try_into()?).saturating_add(PG_EPOCH)))
-    }
-    fn accepts(t: &Type) -> bool {
-        *t == Type::TIMESTAMPTZ
-    }
+pub fn bind<'a, T: Col<'a>>(cx: &Ctx<'a>, v: T) -> T::Out {
+    v.write(cx.arena)
 }
 
-/// Postgres counts days from 2000-01-01.
-const PG_DAY: i64 = 10_957;
+macro_rules! as_it_is {
+    ($([$($n:tt)*] $t:ty),*) => { $(impl<'a, $($n)*> Col<'a> for $t {
+        type Raw<'r> = Self;
+        type Out = Self;
+        fn read(_: &'a Bump, raw: Self) -> Self { raw }
+        fn write(self, _: &'a Bump) -> Self { self }
+    })* };
+}
+as_it_is!([] i64, [] f64, [] bool, [] Time, [] Date, [] TimeOfDay, [const N: u32] Decimal<N>);
+impl<'a> Col<'a> for &'a str {
+    type Raw<'r> = &'r str;
+    type Out = &'a str;
+    fn read(arena: &'a Bump, raw: &str) -> Self {
+        arena.alloc_str(raw)
+    }
+    fn write(self, _: &'a Bump) -> &'a str {
+        self
+    }
+}
+impl<'a> Col<'a> for Zone {
+    type Raw<'r> = &'r str;
+    type Out = &'static str;
+    fn read(_: &'a Bump, raw: &str) -> Self {
+        parse_zone(raw).expect("unknown time zone in the database")
+    }
+    fn write(self, _: &'a Bump) -> &'static str {
+        self.name()
+    }
+}
+impl<'a, T: Choice> Col<'a> for T {
+    type Raw<'r> = &'r str;
+    type Out = &'static str;
+    fn read(_: &'a Bump, raw: &str) -> Self {
+        T::parse(raw).expect("unknown choice in the database")
+    }
+    fn write(self, _: &'a Bump) -> &'static str {
+        self.name()
+    }
+}
+impl<'a, T: Col<'a>> Col<'a> for Option<T> {
+    type Raw<'r> = Option<T::Raw<'r>>;
+    type Out = Option<T::Out>;
+    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Self {
+        raw.map(|r| T::read(arena, r))
+    }
+    fn write(self, arena: &'a Bump) -> Self::Out {
+        self.map(|v| v.write(arena))
+    }
+}
+impl<'a, T: Col<'a>> Col<'a> for &'a [T] {
+    type Raw<'r> = Vec<T::Raw<'r>>;
+    type Out = &'a [T::Out];
+    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Self {
+        arena.alloc_slice_fill_iter(raw.into_iter().map(|r| T::read(arena, r)))
+    }
+    fn write(self, arena: &'a Bump) -> Self::Out {
+        arena.alloc_slice_fill_iter(self.iter().map(|v| v.write(arena)))
+    }
+}
 
-impl ToSql for Date {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        out.put_i32(i32::try_from(self.0 - PG_DAY)?);
-        Ok(IsNull::No)
-    }
-    fn accepts(t: &Type) -> bool {
-        *t == Type::DATE
-    }
-    to_sql_checked!();
+/// Numbers that Postgres counts from another moment than we do.
+macro_rules! counted {
+    ($t:ident, $raw:ty, $start:expr, $type:ident) => {
+        impl ToSql for $t {
+            fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+                out.put_slice(&<$raw>::try_from(self.0 - $start)?.to_be_bytes());
+                Ok(IsNull::No)
+            }
+            fn accepts(t: &Type) -> bool {
+                *t == Type::$type
+            }
+            to_sql_checked!();
+        }
+        impl<'r> FromSql<'r> for $t {
+            fn from_sql(_: &Type, raw: &'r [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+                Ok($t(i64::from(<$raw>::from_be_bytes(raw.try_into()?)).saturating_add($start)))
+            }
+            fn accepts(t: &Type) -> bool {
+                *t == Type::$type
+            }
+        }
+    };
 }
-impl<'r> FromSql<'r> for Date {
-    fn from_sql(_: &Type, raw: &'r [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
-        Ok(Date(i64::from(i32::from_be_bytes(raw.try_into()?)) + PG_DAY))
-    }
-    fn accepts(t: &Type) -> bool {
-        *t == Type::DATE
-    }
-}
+// Microseconds and days from 2000-01-01, and microseconds from midnight.
+counted!(Time, i64, 946_684_800_000_000, TIMESTAMPTZ);
+counted!(Date, i32, 10_957, DATE);
+counted!(TimeOfDay, i64, 0, TIME);
 
 // ---- schema -----------------------------------------------------------------
 
 pub struct Column {
     pub name: &'static str,
-    /// Postgres type as information_schema reports it.
+    /// Its type, written the way Postgres does.
     pub sql: &'static str,
     pub null: bool,
     pub unique: bool,
@@ -408,8 +455,9 @@ pub struct Column {
 pub struct Table {
     pub name: &'static str,
     pub columns: &'static [Column],
-    /// Column lists, as SQL.
+    /// What comes after the table's name, as SQL.
     pub indexes: &'static [&'static str],
+    /// Column lists, as SQL.
     pub uniques: &'static [&'static str],
     /// Whether the program adds rows.
     pub inserts: bool,
@@ -451,8 +499,8 @@ fn rules(tables: &[Table]) -> Vec<Rule> {
                 add("ix", n, &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" (\"{n}\");"));
             }
         }
-        for (i, cols) in t.indexes.iter().enumerate() {
-            add("ix", &i.to_string(), &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" ({cols});"));
+        for (i, on) in t.indexes.iter().enumerate() {
+            add("ix", &i.to_string(), &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" {on};"));
         }
         for cols in t.uniques {
             let about = cols.replace('"', "").replace(", ", "_");
@@ -472,8 +520,14 @@ const EXISTING: &str = "SELECT t.relname::text, k.conname::text, true FROM pg_co
      JOIN pg_namespace n ON n.oid = t.relnamespace \
      WHERE n.nspname = current_schema() AND NOT x.indisprimary AND i.relname ~ '^op_(uq|ix)_[0-9a-f]{16}_'";
 
-const COLUMNS: &str = "SELECT table_name::text, column_name::text, data_type::text, is_nullable = 'YES' \
-     FROM information_schema.columns WHERE table_schema = current_schema()";
+/// Every column we may use: (table, column, type, can be empty). For a domain,
+/// the type that it is made of. Only for exact numbers does the size matter.
+const COLUMNS: &str = "SELECT t.relname::text, a.attname::text, format_type(b.oid, CASE WHEN b.oid IN ('numeric'::regtype, 'numeric[]'::regtype) \
+     THEN CASE y.typtype WHEN 'd' THEN y.typtypmod ELSE a.atttypmod END END), NOT (a.attnotnull OR y.typtype = 'd' AND y.typnotnull) \
+     FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
+     JOIN pg_type y ON y.oid = a.atttypid JOIN pg_type b ON b.oid = CASE y.typtype WHEN 'd' THEN y.typbasetype ELSE y.oid END \
+     WHERE n.nspname = current_schema() AND t.relkind IN ('r', 'p', 'v', 'f') AND a.attnum > 0 AND NOT a.attisdropped \
+     AND has_column_privilege(t.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')";
 
 /// Columns that whoever adds a row has to fill in: (table, column). A trigger
 /// may do that, so tables with one that runs before inserts are left out.
@@ -559,11 +613,23 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
     verify(client, tables).await
 }
 
+/// Whether the program can use a column of the type `found`. Exact numbers may
+/// have fewer digits than it asks for, like the `numeric(10,2)` of many existing
+/// tables, because the database refuses what does not fit. The decimals have to
+/// be the same: it would round silently.
+fn usable(found: &str, wanted: &str) -> bool {
+    let parts = |t: &str| {
+        let (digits, rest) = t.strip_prefix("numeric(")?.split_once(',')?;
+        Some((digits.parse::<u32>().ok()?, rest.to_string()))
+    };
+    found == wanted || matches!((parts(found), parts(wanted)), (Some((n, a)), Some((most, b))) if a == b && n <= most)
+}
+
 /// Compares the real database with the program, so a mismatch stops the server
 /// at startup instead of failing on someone's request.
 pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
     let rows = client.query(COLUMNS, &[]).await.map_err(|e| e.to_string())?;
-    let mut problems = Vec::new();
+    let (mut problems, mut other) = (Vec::new(), false);
     for t in tables {
         for c in t.columns {
             let found = rows.iter().find(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name);
@@ -571,9 +637,14 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
                 None => problems.push(format!("{}.{} is missing", t.name, c.name)),
                 Some(r) => {
                     let (sql, null): (&str, bool) = (r.get(2), r.get(3));
-                    if sql != c.sql || null != c.null {
-                        problems.push(format!("{}.{} has a different type", t.name, c.name));
-                    }
+                    let why = match (usable(sql, c.sql), null, c.null) {
+                        (false, ..) => format!("is {sql}, but the program needs {}", c.sql),
+                        (_, true, false) => "can be empty in the database, but not in the program".into(),
+                        (_, false, true) => "can be empty in the program, but not in the database".into(),
+                        _ => continue,
+                    };
+                    problems.push(format!("{}.{} {why}", t.name, c.name));
+                    other = true;
                 }
             }
         }
@@ -585,7 +656,11 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
         }
     }
     if !problems.is_empty() {
-        return Err(format!("the database does not match the program: {}. Run the `migrate` command.", problems.join(", ")));
+        let what = match other {
+            true => "`migrate` never changes a column that is there, so change it yourself, or change the program",
+            false => "Run the `migrate` command",
+        };
+        return Err(format!("the database does not match the program: {}. {what}.", problems.join(", ")));
     }
     // For example a column that an older version of the program had.
     for r in client.query(REQUIRED, &[]).await.map_err(|e| e.to_string())? {
@@ -599,8 +674,25 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn text<'a>(cx: &Ctx<'a>, f: impl FnOnce(&mut Buf<'a>)) -> &'a str {
-    let mut o = cx.buf();
-    f(&mut o);
-    o.into_bump_str()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaller_numbers_are_usable() {
+        for (found, wanted, ok) in [
+            ("numeric(38,2)", "numeric(38,2)", true),
+            ("numeric(10,2)", "numeric(38,2)", true),
+            ("numeric(10,2)[]", "numeric(38,2)[]", true),
+            ("numeric(10,2)", "numeric(38,2)[]", false),
+            ("numeric(10,4)", "numeric(38,2)", false),
+            ("numeric(10,1)", "numeric(38,2)", false),
+            ("numeric(50,2)", "numeric(38,2)", false),
+            ("numeric", "numeric(38,2)", false),
+            ("text", "text", true),
+            ("bigint", "integer", false),
+        ] {
+            assert_eq!(usable(found, wanted), ok, "{found} for {wanted}");
+        }
+    }
 }

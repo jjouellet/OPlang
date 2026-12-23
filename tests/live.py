@@ -224,6 +224,99 @@ check("grouping by a choice and an optional", [(x["kind"], x["tag"], x["n"]) for
 total = lambda q: json.loads(feat("GET", "/sales/totals?item=" + q, cookie=sue)[1])
 check("single totals", total("pen") == {"sum": 155, "rates": 0.5, "avg": 77.5, "min": "2026-01-31", "max": "pen", "last": None, "in_days": 4}, total("pen"))
 check("single totals of nothing", total("secret") == {"sum": 0, "rates": 0, "avg": None, "min": None, "max": None, "last": None, "in_days": 4}, total("secret"))
+# ---- lookup tables, nested JSON, lists, exact numbers, time zones ----
+s, t, _ = feat("GET", "/tables")
+check("lookup tables as JSON", json.loads(t) == {"ages": {"ann": 30, "bob": 25, "cy": 41, "di": 19}, "one": {"\"<b>": 1}, "none": {}} and "<" not in t, t)
+check("a loop over a lookup table keeps its order", "<li>ann is 30</li><li>bob is 25</li><li>cy is 41</li>" in feat("GET", "/tables/page")[1])
+line = {"sku": "a", "amount": 2, "price": "19.99", "note": None, "gift": True, "colors": ["Red", "Blue"]}
+other = {**line, "price": 0.01, "note": "hi \"<é>\"", "gift": False, "colors": []}
+order = {"code": "A1", "lines": [line, other], "tags": ["new", "x y"], "colors": ["Green"], "rate": 0.2125, "address": {
+    "street": "Main 1", "since": "2020-02-29", "open": "08:30", "zone": "US/Eastern", "at": 1.0, "weight": 1.5e-3, "email": "A@B.co"}}
+s, t, _ = feat("POST", "/orders", js=order); saved = json.loads(t) if s == 200 else {}
+check("nested JSON is stored and sent back", saved.get("lines") == [line, {**other, "price": "0.01"}] and "<" not in t, (s, t))
+check("in the one way that we write it", saved["address"] == {"street": "Main 1", "zip": None, "since": "2020-02-29", "open": "08:30", "zone": "America/New_York", "at": 1, "weight": 0.0015, "email": "a@b.co"}, t)
+check("defaults of every kind", [saved[k] for k in ("sizes", "prices", "days", "open", "zone", "due")] == [[], [], [], "09:00", "Europe/Paris", "2026-12-31"], t)
+check("money in JSON is text", (saved["total"], saved["rate"]) == ("40.00", "0.2125"), t)
+at = f"/orders/{saved['id']}"
+def stored(): return json.loads(feat("GET", at)[1])
+check("the same from the database", stored() == saved, stored())
+def order_with(**k): return feat("POST", "/orders", js={n: v for n, v in {**order, "code": "B", **k}.items() if v != "GONE"})
+def line_with(**k): return order_with(lines=[line, {n: v for n, v in {**line, **k}.items() if v != "GONE"}])
+def raw_order(b): return feat("POST", "/orders", raw=b, headers={"Content-Type": "application/json"})
+for why, (s, t, _) in {
+    "taken": feat("POST", "/orders", js=order),
+    "lines needs at least 1 value.": order_with(lines=[]), "lines can have at most 50 values.": order_with(lines=[line] * 51),
+    "lines is required.": order_with(lines="GONE"), "lines must be a list.": order_with(lines="x"), "tags is required.": order_with(tags="GONE"),
+    "lines[1].amount must be at least 1.": line_with(amount=0), "lines[1].amount must be a whole number.": line_with(amount=1.5),
+    "lines[1].amount must be a number.": line_with(amount="2"), "lines[1].price can have at most 2 decimals.": line_with(price="1.005"),
+    "lines[1].price must be at least 0": line_with(price=-1), "lines[1].price must be a number": line_with(price="abc"), "lines[1].price is too large.": line_with(price="9" * 40),
+    "lines[1].sku is required.": line_with(sku="GONE"), "lines[1].sku must be at most 20 characters.": line_with(sku="x" * 21),
+    "lines[1].gift is required.": line_with(gift="GONE"), "lines[1].gift must be true or false.": line_with(gift=1),
+    "lines[1].colors[1] is not one of the choices.": line_with(colors=["Red", "Pink"]), "lines[1].colors can have at most 3 values.": line_with(colors=["Red"] * 4),
+    "tags can have at most 6 values.": order_with(tags=["x"] * 7), "tags[0] must be at most 12 characters.": order_with(tags=["x" * 13]),
+    "tags[1] must be at most 10 characters.": order_with(tags=["x", "x" * 11]), "tags[0] must be at least 1 character.": order_with(tags=[""]),
+    "tags can have at most 5 values.": order_with(tags=["x"] * 6), "tags[0] contains an invalid character.": order_with(tags=["a\0b"]),
+    "address must be an object.": order_with(address=[]), "address.street is required.": order_with(address={}),
+    "address.since must be a date": order_with(address={"street": "x", "since": "2021-02-29"}), "address.zone must be a time zone": order_with(address={"street": "x", "zone": "Mars"}),
+    "address.email must be a valid email address.": order_with(address={"street": "x", "email": "no"}),
+    "code is given twice.": raw_order('{"code":"D","code":"E"}'), "This is not valid JSON, from character 13.": raw_order('{"code":"D",'),
+    "This JSON is nested too deeply.": raw_order('{"x":' + "[" * 100_000), "The input must be an object.": raw_order("[]"), "The input is not valid text.": raw_order(b'{"code":"\xff"}'),
+    "Expected application/json.": feat("POST", "/orders", {"code": "x"})}.items():
+    check(f"refused: {why}", s == 400 and why in t, (s, t))
+check("fields that nobody asked for are skipped", order_with(code="C", extra={"a": [1, {"b": None}]}, address=None)[0] == 200)
+# Others write to the database too. What they write has to be readable.
+def meddle(change): return sql(f"update \"order\" set {change} where code = 'A1' returning id", FEATURES) != ""
+broken = ["lines = '[]'", "lines = '{}'", "lines = '[{\"sku\": \"a\"}]'", "lines = jsonb_set(lines, '{0,price}', '1.005')", "lines = jsonb_set(lines, '{0,colors}', '[\"Pink\"]')",
+    "lines = jsonb_set(lines, '{0,amount}', '1.5')", "address = 'null'", "address = jsonb_set(address, '{zone}', '\"Mars/Base\"')", "address = jsonb_set(address, '{since}', '\"2026-02-30\"')",
+    "address = jsonb_set(address, '{open}', '\"24:00\"')", "address = jsonb_set(address, '{at}', '1e15')", "tags = '{a,NULL}'", "tags = '{{a,b}}'", "tags = '{a,b,c,d,e,f}'", "colors = '{Pink}'",
+    "sizes = '{10}'", "prices = '{NaN}'", "days = '{infinity}'", "rate = 'NaN'", "total = -1", "open = '24:00'", "zone = 'Mars/Base'", "due = 'infinity'", "at = '-infinity'"]
+check("the database refuses what cannot be read", [b for b in broken if meddle(b)] == [] and stored() == saved, [b for b in broken if meddle(b)])
+check("and takes what can", meddle("lines = jsonb_set(lines, '{0,price}', '19.9'), address = address - 'zip' || '{\"more\": 1}'") and stored()["lines"][0]["price"] == "19.90" and stored()["address"] == saved["address"], stored())
+found = [json.loads(feat("GET", "/orders?" + q)[1]) for q in ("tag=new&tag=x+y&above=39.99", "tag=nope", "color=Green&tag=", "above=40.0001")]
+check("several values in an address", found == [["A1", "C"], [], ["A1", "C"], []], found)
+tagged = lambda t: json.loads(feat("GET", "/orders/tagged/" + t)[1])
+check("searching in lists", [tagged("new"), tagged("%27%3B--")] == [[2, 0, 0, 0], [0, 2, 0, 0]], tagged("new"))
+plan = [sql(f"set enable_seqscan = off; explain select from \"order\" where tags {how} array['new']", FEATURES) for how in ("@>", "&&")]
+check("with an index", all("Index Scan on op_ix" in p for p in plan), plan)
+check("all lines of all orders", feat("GET", "/orders/skus")[1] == '{"a":4}', feat("GET", "/orders/skus"))
+odd = ["a,b", "{c}", "\"d\"", "NULL"]
+s, t, _ = feat("POST", at, {"sizes": [5, 9, ""], "prices": ["1.5", "2.25"], "days": ["2026-01-31"], "tags": odd})
+check("lists from a form", t == "1" and [stored()[k] for k in ("sizes", "prices", "days", "tags")] == [[5, 9], ["1.50", "2.25"], ["2026-01-31"], odd], stored())
+check("values of several types in lists", tagged("NULL") == [1, 1, 0, 1], tagged("NULL"))
+some = [json.loads(feat("GET", "/orders/with" + q)[1]) for q in ("?any=Red&any=Green&all=Green&tags=new", "", "?any=Red&all=Green&all=Red&tags=new&tags=NULL")]
+check("some of several values, and all of them", some == [[2, 2, 1, 1, 2], [0, 2, 2, 1, 2], [0, 0, 0, 1, 2]], some)
+for form, why in [({"sizes": [5, 10]}, "sizes[1] must be at most 9."), ({"sizes": range(1, 12)}, "sizes can have at most 9 values."), ({"sizes": [5, "x"]}, "sizes[1] must be a whole number."),
+                  ({"sizes": [1, 2, 3, 4, 5]}, "sizes can have at most 4 values."), ({"up": "9" * 37}, "up is too large."), ({"up": "1.001"}, "up can have at most 2 decimals."), ({"up": "99999"}, "not allowed")]:
+    s, t, _ = feat("POST", at, form)
+    check(f"refused: {why}", s == 400 and why in t, (s, t))
+check("exact math in the database", feat("POST", at, {"up": "0.01"})[1] == "1" and [stored()[k] for k in ("total", "address", "rate")] == ["42.21", None, None], stored())
+sql("update \"order\" set at = '2026-03-08T04:30:00Z'", FEATURES)
+days = lambda z: [d["day"] for d in json.loads(feat("GET", "/orders/days?zone=" + z)[1])]
+check("the day depends on the zone", [days(z) for z in ("UTC", "America/New_York", "Asia/Tokyo", "US/Pacific")] == [["2026-03-08"], ["2026-03-07"], ["2026-03-08"], ["2026-03-07"]], days("UTC"))
+check("exact totals", json.loads(feat("GET", "/orders/days?zone=UTC")[1]) == [{"day": "2026-03-08", "orders": 2, "total": "82.21", "best": "42.21", "each": 41.105}], feat("GET", "/orders/days?zone=UTC")[1])
+s, t, _ = feat("GET", "/orders/sums?zone=Asia/Tokyo&day=2026-03-08")
+check("single exact totals", json.loads(t) == {"sum": "82.21", "with_rate": "3381.684100", "min": "40.00", "open": "09:00", "avg": 41.105, "late": 2}, t)
+s, t, _ = feat("GET", "/prefs?colors=Red&colors=Blue")
+check("a page with choices", all(x in t for x in ['value="Red" checked>', 'value="Green">', 'value="Blue" checked>', "<option selected>UTC</option>", "<option>Asia/Tokyo</option>", 'value="2026-01-31"', 'value="14:30"', 'value="9.90"',
+    'href="/prefs?colors=Red&amp;colors=Blue&amp;page=1"']) and t.count("<option") > 400, t)
+to = [feat("GET", "/prefs/again" + q)[2].getheader("location") for q in ("?colors=Red&colors=Blue", "")]
+check("a list in a redirect", to[0] == "/prefs?colors=Red&colors=Blue" and " checked" not in feat("GET", to[1])[1], to)
+prefs = {"tags": ["a", "b"], "day": "2026-07-01", "time": "14:30", "zone": "Europe/Paris", "amount": "0.50"}
+def save(**k): return feat("POST", "/prefs", {**prefs, **k})
+s, t, _ = save(colors=["Red", "Blue"], sizes=["1", "9"], ids=[1, 2], days=["2026-01-01"], kind="Big", all="on")
+check("every kind of form field", s == 200 and json.loads(t) == {"colors": ["Red", "Blue"], "tags": ["a", "b"], "sizes": [1, 9], "ids": [1, 2], "days": ["2026-01-01"], "at": 1782909000,
+    "time": "14:30", "zone": "Europe/Paris", "amount": "0.50", "all": True, "kind": "Big"}, (s, t))
+s, t, _ = save(day="2026-03-08", time="02:30", zone="US/Eastern")
+check("an hour that clocks skip, in a zone with an old name", json.loads(t)["at"] == 1772955000 and json.loads(t)["zone"] == "America/New_York" and json.loads(t)["colors"] == [], t)
+for field, value, why in [("tags", [], "tags needs at least 1 value."), ("tags", ["", " "], "tags needs at least 1 value."), ("tags", ["a"] * 4, "tags can have at most 3 values."), ("colors", ["Red", "red"], "colors[1] is not one of the choices."),
+        ("sizes", [0], "sizes[0] must be at least 1."), ("ids", [-1], "ids[0] must be an id."), ("days", ["x"], "days[0] must be a date"), ("time", "24:00", "time must be a time"), ("zone", "", "zone must be a time zone"),
+        ("amount", "0.49", "amount must be at least 0.50."), ("amount", "100.01", "amount must be at most 100"), ("amount", "1e1", "amount must be a number"), ("kind", "x", "kind is not one of the choices.")]:
+    s, t, _ = save(**{field: value})
+    check(f"refused: {field} {value}", s == 400 and why in t, (s, t))
+for field, value in [("amount", ["1", "2"]), ("kind", ["Big", "Big"]), ("all", ["on", "on"])]:
+    s, t, _ = save(**{field: value})
+    check(f"refused: {field} twice", s == 400 and f"{field} is given twice." in t, (s, t))
+
 with concurrent.futures.ThreadPoolExecutor(32) as ex:
     done = list(ex.map(lambda _: feat("POST", f"/bump/{one['id']}", {})[0], range(400)))
 size = json.loads(feat("GET", f"/items/{one['id']}")[1])["size"]

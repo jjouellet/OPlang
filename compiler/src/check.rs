@@ -1,14 +1,17 @@
 //! Checks a program and writes the Rust for it, in one pass. The Rust is only
 //! used if there were no problems.
 
+use crate::parse;
 use crate::sql;
 use crate::syntax::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
 pub(crate) const EFFECTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
-const BUILT_IN: [&str; 14] =
-    ["Int", "Float", "Bool", "Text", "Email", "Time", "Date", "Url", "Html", "Reply", "Secret", "Password", "SignedIn", "Id"];
+const BUILT_IN: [&str; 18] = [
+    "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Url", "Html", "Reply", "Secret",
+    "Password", "SignedIn", "Id", "Map",
+];
 const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
 
 #[derive(Clone)]
@@ -32,6 +35,8 @@ pub(crate) struct Gen<'p> {
     pub queries: Vec<String>,
     /// Types that `db.group` fills from the database.
     pub grouped: HashSet<String>,
+    /// Types that are read from JSON, and whether that is for a column.
+    readable: BTreeSet<(String, bool)>,
     scopes: Vec<Vec<Var>>,
     /// Effects used by the function being checked, and where first.
     used: BTreeMap<&'static str, Span>,
@@ -53,7 +58,11 @@ pub fn show(t: &Ty) -> String {
     match t {
         Ty::Id(n) => format!("Id<{n}>"),
         Ty::Row(n) | Ty::Enum(n) => n.clone(),
+        Ty::Decimal(n) => format!("Decimal<{n}>"),
+        Ty::List(t) if **t == Ty::Never => "an empty list".into(),
         Ty::List(t) => format!("[{}]", show(t)),
+        Ty::Map(k, _) if **k == Ty::Never => "an empty lookup table".into(),
+        Ty::Map(k, v) => format!("Map<{}, {}>", show(k), show(v)),
         Ty::Opt(t) if **t == Ty::Never => "none".into(),
         Ty::Opt(t) => format!("{}?", show(t)),
         Ty::Input(_) => "the request input".into(),
@@ -62,23 +71,106 @@ pub fn show(t: &Ty) -> String {
     }
 }
 
-fn rust(t: &Ty) -> String {
+pub(crate) fn rust(t: &Ty) -> String {
     match t {
         Ty::Int | Ty::Id(_) => "i64".into(),
         Ty::Float => "f64".into(),
+        Ty::Decimal(n) => format!("Decimal<{n}>"),
         Ty::Bool => "bool".into(),
         Ty::Text | Ty::Email => "&'a str".into(),
-        Ty::Time => "Time".into(),
-        Ty::Date => "Date".into(),
+        Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone => format!("{t:?}"),
         Ty::Url | Ty::Html | Ty::Reply | Ty::Secret | Ty::Password => format!("{t:?}<'a>"),
         Ty::Row(n) => format!("T_{n}<'a>"),
         Ty::SignedIn => "T_User<'a>".into(),
         Ty::Enum(n) => format!("E_{n}"),
         Ty::Input(i) => format!("In{i}<'a>"),
         Ty::List(t) => format!("&'a [{}]", rust(t)),
+        Ty::Map(k, v) => format!("Map<'a, {}, {}>", rust(k), rust(v)),
         Ty::Opt(t) => format!("Option<{}>", rust(t)),
         Ty::Unit | Ty::Never | Ty::Err => "()".into(),
     }
+}
+
+/// The type without its `?`.
+pub(crate) fn bare(t: &Ty) -> &Ty {
+    if let Ty::Opt(t) = t { t } else { t }
+}
+/// Types that a column or a form field can hold in one piece.
+fn plain(t: &Ty) -> bool {
+    use Ty::*;
+    matches!(t, Int | Float | Decimal(_) | Bool | Text | Email | Date | TimeOfDay | Zone | Id(_) | Enum(_) | Err)
+}
+/// Whether part of the type is still open, as in `none` or `[]`.
+fn unclear(t: &Ty) -> bool {
+    match t {
+        Ty::Never => true,
+        Ty::Opt(t) | Ty::List(t) => unclear(t),
+        Ty::Map(k, v) => unclear(k) || unclear(v),
+        _ => false,
+    }
+}
+/// How many decimals a number written in code has, if `e` is one.
+pub(crate) fn written(e: &Expr) -> Option<u32> {
+    match &e.k {
+        E::Int(_) => Some(0),
+        E::Float(n) => Some(n.split_once('.').map_or(0, |p| p.1.len() as u32)),
+        E::Neg(e) => written(e),
+        _ => None,
+    }
+}
+/// Whether `e` only calculates with numbers written in code.
+fn constant(e: &Expr) -> bool {
+    match &e.k {
+        E::Neg(x) => constant(x),
+        E::Bin(Op::Add | Op::Sub | Op::Mul, a, b) => constant(a) && constant(b),
+        _ => written(e).is_some(),
+    }
+}
+/// The type for two values that stand in the same place. They may differ in how
+/// many decimals they have, in being optional, and in what is not clear yet.
+/// `fit` refuses any other difference.
+fn common(a: &Ty, b: &Ty) -> Ty {
+    let t = match (bare(a), bare(b)) {
+        (Ty::Err, _) | (_, Ty::Err) => return Ty::Err,
+        (Ty::Decimal(n), Ty::Decimal(m)) => Ty::Decimal(*n.max(m)),
+        (Ty::Email, Ty::Text) => Ty::Text,
+        (t, u) if unclear(t) && *u != Ty::Never => u.clone(),
+        (t, _) => t.clone(),
+    };
+    if [a, b].iter().any(|t| matches!(t, Ty::Opt(_))) { opt(t) } else { t }
+}
+/// Most decimals a Decimal can end up with after multiplying.
+const MOST_PLACES: u32 = 2 * MAX_PLACES;
+/// What arithmetic on two numbers gives. A Decimal keeps every digit, and an
+/// Int is exact too, so it can be a factor.
+pub(crate) fn result(op: Op, a: &Ty, b: &Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => Some(a.clone()),
+        (Ty::Decimal(n), Ty::Decimal(m)) if matches!(op, Op::Add | Op::Sub) => Some(Ty::Decimal(*n.max(m))),
+        (Ty::Decimal(n), Ty::Decimal(m)) if op == Op::Mul && n + m <= MOST_PLACES => Some(Ty::Decimal(n + m)),
+        (Ty::Decimal(n), Ty::Int) | (Ty::Int, Ty::Decimal(n)) if op == Op::Mul => Some(Ty::Decimal(*n)),
+        _ => None,
+    }
+}
+
+/// A value that the compiler reads itself, as Rust and as SQL.
+pub(crate) struct Fixed {
+    pub ty: Ty,
+    pub rust: String,
+    pub sql: String,
+}
+/// Reads `date("2026-01-31")`, `time_of_day("14:30")` or `zone("Europe/Paris")`.
+/// Fails with the name, if it is that of a time zone we do not have.
+pub(crate) fn fixed<'e>(what: &str, args: &'e [Expr]) -> Result<Fixed, Option<(&'e str, Span)>> {
+    let [Expr { k: E::Str(parts), s }] = args else { return Err(None) };
+    let [Part::Lit(text)] = &parts[..] else { return Err(None) };
+    let (ty, rust) = match what {
+        "date" => (Ty::Date, format!("Date({})", parse::date(text).ok_or(None)?)),
+        "time_of_day" => (Ty::TimeOfDay, format!("TimeOfDay::seconds({})", parse::time_of_day(text).ok_or(None)?)),
+        _ if parse::zones().any(|z| z == (text, text)) => (Ty::Zone, format!("const {{ Zone::known({text:?}) }}")),
+        _ => return Err(Some((text, *s))),
+    };
+    Ok(Fixed { ty, rust, sql: format!("'{}'", text.trim()) })
 }
 
 /// "BlogPost" to "blog_post".
@@ -163,6 +255,11 @@ impl<'p> Gen<'p> {
     fn check_type(&mut self, t: &Ty, s: Span) {
         match t {
             Ty::List(t) => self.check_type(t, s),
+            Ty::Map(k, v) => {
+                self.check_type(k, s);
+                self.check_type(v, s);
+                self.key(k, s);
+            }
             Ty::Opt(t) => {
                 if let Ty::Opt(_) = **t {
                     self.err("OP101", "A type can only be optional once.", s);
@@ -182,51 +279,179 @@ impl<'p> Gen<'p> {
         }
     }
 
-    fn columns(&mut self, cols: &[Column], kind: &str) {
+    /// Refuses what cannot be a key of a lookup table.
+    fn key(&mut self, t: &Ty, s: Span) {
+        let (code, help) = match bare(t) {
+            Ty::Float => ("OP105", "A Float is not exact. Use an Int or a Decimal."),
+            t if plain(t) || matches!(t, Ty::Time | Ty::Never) => return,
+            Ty::Secret | Ty::Password => ("OP302", "Secrets cannot be compared."),
+            _ => ("OP105", "Use one of its fields, like `.id`."),
+        };
+        self.err(code, format!("{} cannot be the key of a lookup table.", show(t)), s).help = Some(help.into());
+    }
+
+    fn columns(&mut self, cols: &'p [Column], kind: &str) {
+        let table = kind == "table";
         let mut seen = HashSet::new();
         for c in cols {
             if !seen.insert(&c.name) {
                 self.err("OP102", format!("`{}` is declared twice.", c.name), c.s);
             }
             self.check_type(&c.ty, c.s);
-            let base = if let Ty::Opt(t) = &c.ty { &**t } else { &c.ty };
-            let plain = matches!(base, Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Date | Ty::Id(_) | Ty::Enum(_) | Ty::Err);
-            let ok = match kind {
-                "table" => plain || matches!(base, Ty::Time | Ty::Password),
-                "type" => !matches!(base, Ty::Secret | Ty::Password | Ty::Reply | Ty::SignedIn),
-                _ => plain || *base == Ty::Secret,
+            let base = bare(&c.ty);
+            let (list, item) = if let Ty::List(t) = base { (true, &**t) } else { (false, base) };
+            let single = matches!(kind, "form" | "query");
+            let ok = match item {
+                Ty::Row(n) => kind == "type" || self.table(n).is_none_or(|t| !t.stored && !single),
+                _ if kind == "type" => !matches!(base, Ty::Secret | Ty::Password | Ty::Reply | Ty::SignedIn),
+                Ty::Id(_) if list => !table,
+                Ty::Bool if list => !single,
+                Ty::Time => !single,
+                Ty::Password => table && !list,
+                Ty::Secret => !table && !list,
+                t => plain(t),
             };
             if !ok {
+                let help = match item {
+                    Ty::Secret if table => "Store `password: Password` and fill it with `password.hash(...)`.",
+                    Ty::Id(_) => "The database cannot look after ids in a list. Make a table with a row for each link, like `table NoteTag { note: Id<Note> cascade tag: Id<Tag> cascade unique .note, .tag }`.",
+                    Ty::Bool => "A box that is not ticked is not sent. Use a Bool for each box, or a list of what is ticked, like `[Text max 20] max 9`.",
+                    Ty::Time => "Ask for a Date and a TimeOfDay, and join them: `form.day.at(form.time, zone)`.",
+                    Ty::Row(n) if self.is_table(n) => "Use the id of the row, or declare a `type`.",
+                    Ty::Row(_) => "A form sends single values. Nested data needs `body { ... }`, which takes JSON.",
+                    Ty::Url => "Keep it as Text, and use `url.parse(text)` where you make the link.",
+                    Ty::Map(..) => "Use a list of a `type` that has the key and the value.",
+                    Ty::Opt(_) => "Leave out the values that are missing.",
+                    _ => "",
+                };
                 let d = self.err("OP103", format!("A {kind} field cannot be {}.", show(&c.ty)), c.s);
-                if *base == Ty::Secret && kind == "table" {
-                    d.help = Some("Store `password: Password` and fill it with `password.hash(...)`.".into());
-                }
+                d.help = Some(help.into()).filter(|h: &String| !h.is_empty());
+            } else if list && c.ty != *base && (table || single) {
+                self.err("OP103", "A list here cannot be optional.", c.s).help = Some("Leave out the `?`. An empty list means that there is nothing.".into());
             }
-            if kind == "table" && (c.name == "id" || c.name.starts_with("op_")) {
+            if table && (c.name == "id" || c.name.starts_with("op_")) {
                 let why = if c.name == "id" { "Every table already has `id`." } else { "Names starting with `op_` are reserved." };
                 self.err("OP102", why, c.s);
             }
-            if (c.max.is_some() || c.min.is_some()) && !matches!(base, Ty::Text | Ty::Int | Ty::Secret) {
-                self.err("OP103", "`min` and `max` work on Text, Int and Secret.", c.s);
-            }
-            if kind != "table" && (c.unique || c.cascade || c.default.is_some()) {
-                self.err("OP103", "`unique`, `cascade` and defaults only work in a table.", c.s);
+            self.limits(&c.limits, base, c.s);
+            self.limits(&c.items, item, c.s);
+            if !table && (c.unique || c.cascade || c.default.is_some()) {
+                let d = self.err("OP103", "`unique`, `cascade` and defaults only work in a table.", c.s);
+                if c.default.is_some() {
+                    d.help = Some("Make the field optional, and write `?? 1` where it is used.".into());
+                }
+            } else if c.unique && (list || sql::is_json(base)) {
+                self.err("OP103", format!("{} cannot be `unique`.", show(&c.ty)), c.s);
             }
             if c.cascade && !matches!(base, Ty::Id(_)) {
                 self.err("OP103", "`cascade` only works on an Id.", c.s);
             }
-            if !["table", "type"].contains(&kind) && *base == Ty::Text && c.max.is_none() {
-                let end = self.src[c.s.1..].find([',', '\n', '}']).map_or(c.s.1, |n| c.s.1 + n);
-                let end = c.s.1 + self.src[c.s.1..end].trim_end().len();
-                let d = self.err("OP306", format!("`{}` accepts text of any length.", c.name), c.s);
-                d.help = Some("Add a limit, for example `max 200`.".into());
-                d.edit = Some(((end, end), " max 200".into()));
+            match item {
+                Ty::Row(n) if ok && kind != "type" => self.reads(n, table),
+                _ => {}
+            }
+            if !["table", "type"].contains(&kind) {
+                self.sized(c);
+            }
+            if table && ok && sql::check(self.p, c).is_none() {
+                self.err("OP103", format!("{} is too large for a column.", show(&c.ty)), c.s).help = Some("Put part of it in a table of its own.".into());
             }
             if let Some(e) = &c.default {
+                let size = match &e.k {
+                    E::Str(parts) => Some(parts.iter().map(|p| if let Part::Lit(l) = p { l.chars().count() as i128 } else { 0 }).sum()),
+                    E::List(l) => Some(l.len() as i128),
+                    _ => sql::default(self.p, base, e).and_then(|n| parse::decimal(&n, MAX_PLACES).ok()),
+                };
+                let one = if let E::Str(_) | E::List(_) = e.k { 0 } else { MAX_PLACES };
+                let limit = |n: &Option<String>| n.as_ref().and_then(|n| parse::decimal(n, one).ok());
                 if sql::default(self.p, base, e).is_none() {
                     let what = show(base);
-                    self.err("OP103", format!("This default does not fit {what}. Use a literal, `now` for Time or `today` for Date."), e.s);
+                    self.err("OP103", format!("This default does not fit {what}. Use a literal, `[]` for a list, `now` for Time or `today` for Date."), e.s);
+                } else if size.is_some_and(|n| limit(&c.limits.min).is_some_and(|min| n < min) || limit(&c.limits.max).is_some_and(|max| n > max)) {
+                    self.err("OP103", "This default is outside the limits of its own column.", e.s);
                 }
+            }
+        }
+    }
+
+    /// Checks that `min` and `max` make sense for the type.
+    fn limits(&mut self, l: &Limits, t: &Ty, s: Span) {
+        for n in l.min.iter().chain(&l.max) {
+            let what = match t {
+                Ty::Text | Ty::Secret if n.parse::<i64>().is_ok_and(|n| n >= 0) => continue,
+                Ty::Text | Ty::Secret => "a number of characters",
+                Ty::List(_) if n.parse::<i64>().is_ok_and(|n| n >= 0) => continue,
+                Ty::List(_) => "a number of values",
+                Ty::Int if n.parse::<i64>().is_ok() => continue,
+                Ty::Int => "a whole number",
+                Ty::Decimal(places) if parse::decimal(n, *places).is_ok() => continue,
+                Ty::Decimal(_) => "a number with no more decimals than the type",
+                Ty::Float | Ty::Err => continue,
+                _ => {
+                    self.err("OP103", format!("`min` and `max` do not work on {}, only on numbers, Text, Secret and lists.", show(t)), s);
+                    return;
+                }
+            };
+            self.err("OP103", format!("A limit on {} is {what}.", show(t)), s);
+            return;
+        }
+        let n = |n: &Option<String>| n.as_ref().and_then(|n| parse::decimal(n, MAX_PLACES).ok());
+        if matches!((n(&l.min), n(&l.max)), (Some(a), Some(b)) if a > b) {
+            self.err("OP103", "`min` is larger than `max`, so nothing fits.", s);
+        }
+    }
+
+    /// What comes from outside needs a limit on its size.
+    fn sized(&mut self, c: &Column) {
+        let rest = &self.src[c.s.1..];
+        let end = rest.find([',', '\n', '}']).unwrap_or(rest.len());
+        let end = c.s.1 + rest[..end].split("//").next().unwrap_or("").trim_end().len();
+        let (list, item, size) = match bare(&c.ty) {
+            Ty::List(t) => (true, &**t, &c.items),
+            t => (false, t, &c.limits),
+        };
+        if list && c.limits.max.is_none() {
+            let d = self.err("OP306", format!("`{}` accepts a list of any length.", c.name), c.s);
+            d.help = Some("Add a limit, for example `max 100`.".into());
+            d.edit = Some(((end, end), " max 100".into()));
+        }
+        if *item == Ty::Text && size.max.is_none() {
+            let at = if list { rest.find(']').map_or(end, |n| c.s.1 + n) } else { end };
+            let d = self.err("OP306", format!("`{}` accepts text of any length.", c.name), c.s);
+            d.help = Some(format!("Add a limit, for example `{}`.", if list { "[Text max 200]" } else { "max 200" }));
+            d.edit = Some(((at, at), " max 200".into()));
+        }
+    }
+
+    /// Checks that a type can be read from JSON: from a request, or from a column.
+    fn reads(&mut self, name: &str, column: bool) {
+        let Some(t) = self.table(name) else { return };
+        if !self.readable.insert((name.into(), column)) {
+            return;
+        }
+        for c in &t.cols {
+            let base = bare(&c.ty);
+            let item = if let Ty::List(t) = base { &**t } else { base };
+            let ok = match item {
+                Ty::Id(_) => !column,
+                Ty::Row(n) => self.table(n).is_none_or(|t| !t.stored),
+                Ty::Time => true,
+                t => plain(t),
+            };
+            if !ok {
+                let from = if column { "kept in a column" } else { "read from a request" };
+                self.err("OP103", format!("{name} is {from} as JSON, so its field `{}` cannot be {}.", c.name, show(&c.ty)), c.s).help = Some(match item {
+                    Ty::Id(_) => "The database cannot look after ids inside JSON. Use a table with a row for each.".into(),
+                    Ty::Row(_) => "Use a `type` with the fields it needs.".into(),
+                    _ => "Use a type that a table column can have.".into(),
+                });
+            }
+            if !column {
+                self.sized(c);
+            }
+            match item {
+                Ty::Row(n) if ok => self.reads(n, column),
+                _ => {}
             }
         }
     }
@@ -234,7 +459,7 @@ impl<'p> Gen<'p> {
     /// Whether `t` contains the type `root`, at any depth.
     fn holds(&self, t: &Ty, root: &str, seen: &mut HashSet<String>) -> bool {
         match t {
-            Ty::List(t) | Ty::Opt(t) => self.holds(t, root, seen),
+            Ty::List(t) | Ty::Opt(t) | Ty::Map(_, t) => self.holds(t, root, seen),
             Ty::Row(n) => {
                 n == root || (seen.insert(n.clone()) && self.table(n).is_some_and(|t| t.cols.iter().any(|c| self.holds(&c.ty, root, seen))))
             }
@@ -274,8 +499,21 @@ impl<'p> Gen<'p> {
                     self.err("OP103", format!("{} contains itself.", t.name), c.s).help = Some("Use a flat list, with an id that points to the parent.".into());
                 }
             }
-            for (n, s, _) in t.indexes.iter().chain(&t.uniques).flatten() {
-                self.column(t, n, *s);
+            for line in &t.indexes {
+                for (n, s, desc) in line {
+                    let ty = self.column(t, n, *s);
+                    if sql::is_json(&ty) {
+                        self.err("OP103", format!("Queries cannot look inside `.{n}`, so an index on it has no use."), *s);
+                    } else if matches!(ty, Ty::List(_)) && (line.len() > 1 || *desc) {
+                        self.err("OP103", format!("`.{n}` is a list, which needs an index of its own."), *s).help = Some(format!("Write `index .{n}` on a line of its own."));
+                    }
+                }
+            }
+            for (n, s, _) in t.uniques.iter().flatten() {
+                let ty = self.column(t, n, *s);
+                if matches!(ty, Ty::List(_)) || sql::is_json(&ty) {
+                    self.err("OP103", format!("{} cannot be `unique`.", show(&ty)), *s);
+                }
             }
             for u in &t.uniques {
                 let again = u.iter().enumerate().find(|(i, c)| c.0 == "id" || u[..*i].iter().any(|b| b.0 == c.0));
@@ -298,7 +536,7 @@ impl<'p> Gen<'p> {
         }
         let mut fns = HashSet::new();
         for f in &p.funcs {
-            let builtin = ["page", "redirect", "json", "not_found", "forbidden", "bad_request", "range"].contains(&f.name.as_str());
+            let builtin = ["page", "redirect", "json", "not_found", "forbidden", "bad_request", "range", "date", "time_of_day", "zone"].contains(&f.name.as_str());
             if !fns.insert(&f.name) || builtin {
                 self.err("OP102", format!("`{}` already exists.", f.name), f.s);
             }
@@ -435,39 +673,73 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// The item type and Rust iterator for a loop source.
-    fn iter(&mut self, e: &'p Expr) -> Typed {
-        if let E::Call(c, a) = &e.k {
-            if matches!(&c.k, E::Name(n) if n == "range") {
-                return match self.args("range", &[Ty::Int, Ty::Int], a, e.s) {
-                    Some(a) => (Ty::Int, format!("({}..{})", a[0], a[1])),
-                    None => (Ty::Int, String::new()),
-                };
-            }
+    /// What each turn of a loop gives, and the Rust iterator that gives it.
+    fn iter(&mut self, l: &'p Loop) -> (Vec<Ty>, String) {
+        let over = &l.over;
+        let range = match &over.k {
+            E::Call(c, a) if matches!(&c.k, E::Name(n) if n == "range") => Some(a),
+            _ => None,
+        };
+        let (each, code) = if let Some(a) = range {
+            let a = self.args("range", &[Ty::Int, Ty::Int], a, over.s).unwrap_or(vec![String::new(); 2]);
+            (vec![Ty::Int], format!("({}..{})", a[0], a[1]))
+        } else {
+            let (t, c) = self.expr(over, None);
+            self.clear(&t, over.s);
+            let each = match t {
+                Ty::List(t) => vec![*t],
+                Ty::Map(k, v) => vec![*k, *v],
+                t => {
+                    if t != Ty::Err {
+                        self.err("OP105", format!("A loop needs a list or a lookup table, this is {}.", show(&t)), over.s);
+                    }
+                    vec![Ty::Err; l.names.len()]
+                }
+            };
+            (each, format!("({c}).iter().copied()"))
+        };
+        if each.len() == l.names.len() {
+            return (each, code);
         }
-        match self.expr(e, None) {
-            (Ty::List(t), c) => (*t, format!("({c}).iter().copied()")),
-            (Ty::Err, _) => (Ty::Err, String::new()),
-            (t, _) => {
-                self.err("OP105", format!("A loop needs a list, this is {}.", show(&t)), e.s);
-                (Ty::Err, String::new())
-            }
+        if each.len() == 1 {
+            self.err("OP105", "A list gives one value in each turn.", l.names[1].1).help = Some("To count along, use `for i in range(0, list.len())` and `list.get(i)`.".into());
+        } else {
+            self.err("OP105", "A lookup table gives two values in each turn.", l.names[0].1).help = Some("Write `for key, value in table`, or loop over `table.keys()` or `table.values()`.".into());
         }
+        (vec![Ty::Err; l.names.len()], code)
     }
-    fn looped<X>(&mut self, var: &str, vs: Span, t: Ty, f: impl FnOnce(&mut Self) -> X) -> (String, X) {
+    /// Checks `f` with the names of the loop in scope. Also gives the pattern
+    /// for them.
+    fn looped<X>(&mut self, l: &'p Loop, each: Vec<Ty>, f: impl FnOnce(&mut Self) -> X) -> (String, X) {
         self.loops += 1;
         let r = self.scoped(|g| {
-            let v = g.declare(var, vs, t, false);
-            (v, f(g))
+            let names: Vec<_> = l.names.iter().zip(each).map(|((n, s), t)| g.declare(n, *s, t, false)).collect();
+            let names = if let [n] = &names[..] { n.clone() } else { format!("({})", names.join(", ")) };
+            (names, f(g))
         });
         self.loops -= 1;
         r
+    }
+    /// The same for loops inside each other. Gives the Rust that opens them.
+    fn nested<X>(&mut self, all: &'p [Loop], f: impl FnOnce(&mut Self) -> X) -> (String, X) {
+        let Some((l, rest)) = all.split_first() else { return (String::new(), f(self)) };
+        let (each, it) = self.iter(l);
+        let (names, (inner, x)) = self.looped(l, each, |g| g.nested(rest, f));
+        (format!("for {names} in {it} {{ cx.tick(); {inner}"), x)
+    }
+    /// Refuses a value whose type nothing around it settles.
+    fn clear(&mut self, t: &Ty, s: Span) -> bool {
+        let ok = !unclear(t);
+        if !ok {
+            self.err("OP105", "The type is not clear from this value.", s).help = Some("Give it a name with a type first, for example `let x: [Int] = []`.".into());
+        }
+        ok
     }
 
     fn stmt(&mut self, s: &'p Stmt) -> String {
         match s {
             Stmt::Let { name, s, ty, e, var } => {
-                let (t, c) = match ty {
+                let (mut t, c) = match ty {
                     Some(t) => {
                         let t = self.resolve(t, *s);
                         let c = self.want(e, &t);
@@ -477,9 +749,14 @@ impl<'p> Gen<'p> {
                 };
                 if t == Ty::Unit {
                     self.err("OP105", "This does not produce a value.", e.s);
-                } else if t == opt(Ty::Never) || t == list(Ty::Never) {
-                    self.err("OP105", "The type is not clear from this value.", e.s).help =
-                        Some(format!("Add one, for example `let {name}: Text? = none`."));
+                } else if unclear(&t) {
+                    let like = match t {
+                        Ty::List(_) => "[Int] = []",
+                        Ty::Map(..) => "Map<Text, Int> = {}",
+                        _ => "Text? = none",
+                    };
+                    self.err("OP105", "The type is not clear from this value.", e.s).help = Some(format!("Add one, for example `let {name}: {like}`."));
+                    t = Ty::Err;
                 }
                 let (r, v) = (rust(&t), self.declare(name, *s, t, *var));
                 format!("let {}{v}: {r} = {c};\n", if *var { "mut " } else { "" })
@@ -502,9 +779,9 @@ impl<'p> Gen<'p> {
                 let n = self.block(no);
                 format!("{c} {{\n{y}}} else {{\n{n}}}\n")
             }
-            Stmt::For { var, vs, over, body } => {
-                let (t, it) = self.iter(over);
-                let (v, b) = self.looped(var, *vs, t, |g| g.block(body));
+            Stmt::For(l, body) => {
+                let (each, it) = self.iter(l);
+                let (v, b) = self.looped(l, each, |g| g.block(body));
                 format!("for {v} in {it} {{ cx.tick();\n{b}}}\n")
             }
             Stmt::Return(s, e) => {
@@ -560,6 +837,18 @@ impl<'p> Gen<'p> {
             d.edit = Some((s, "none".into()));
             return;
         }
+        let kind = if let Some(e) = self.p.enums.iter().find(|e| e.0 == n) {
+            Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", e.2.first().map_or("Name", |v| &v.0))))
+        } else {
+            self.table(n).map(|t| match t.stored {
+                true => ("a table", format!("Load its rows, for example with `db.all({n} ... limit 100)`.")),
+                false => ("a type", format!("Make one with `{n} {{ ... }}`.")),
+            })
+        };
+        if let Some((what, help)) = kind {
+            self.err("OP101", format!("`{n}` is {what}, not a value."), s).help = Some(help);
+            return;
+        }
         let known: Vec<_> = self.scopes.iter().flatten().map(|v| v.name.clone()).collect();
         self.unknown("OP101", "name", n, s, &known);
     }
@@ -568,12 +857,33 @@ impl<'p> Gen<'p> {
         let (got, c) = self.expr(e, Some(t));
         self.fit(got, c, t, e.s)
     }
-    fn fit(&mut self, got: Ty, c: String, t: &Ty, s: Span) -> String {
+    /// Whether a value of the type `got` can stand where `t` is expected.
+    fn fits(&mut self, got: &Ty, t: &Ty) -> bool {
+        self.quiet(|g| {
+            let n = g.diags.len();
+            g.fit(got.clone(), String::new(), t, (0, 0));
+            g.diags.len() == n
+        })
+    }
+    /// The type for several values that belong together. If they only agree with
+    /// each other, and not with `want`, it is up to the place they are in.
+    fn whole(&mut self, all: &[&Ty], want: Option<&Ty>) -> Ty {
+        let own = all.iter().fold(Ty::Never, |t, u| common(&t, u));
+        match want {
+            Some(w) if all.iter().all(|t| self.fits(t, w)) || !all.iter().all(|t| self.fits(t, &own)) => w.clone(),
+            _ => own,
+        }
+    }
+    pub fn fit(&mut self, got: Ty, c: String, t: &Ty, s: Span) -> String {
         match (&got, t) {
             (a, b) if a == b => c,
             (Ty::Err, _) | (_, Ty::Err) => c,
             (Ty::Opt(n), Ty::Opt(_)) if **n == Ty::Never => c,
-            (Ty::List(n), Ty::List(_)) if **n == Ty::Never => c,
+            (Ty::Opt(n), Ty::Opt(t)) if common(n, t) == **t => format!("({c}).map(|v| {})", self.fit((**n).clone(), "v".into(), t, s)),
+            // Rust has to know what `[]` is a list of.
+            (Ty::List(n), Ty::List(_)) if **n == Ty::Never => format!("({c} as {})", rust(t)),
+            (Ty::Map(k, _), Ty::Map(..)) if **k == Ty::Never => c,
+            (Ty::Decimal(n), Ty::Decimal(m)) if n < m => format!("({c}).to::<{m}>()"),
             (Ty::Email, Ty::Text) => c,
             (Ty::SignedIn, Ty::Row(u)) if u == "User" => c,
             (g, Ty::Opt(t)) if !matches!(g, Ty::Opt(_)) => format!("Some({})", self.fit(got, c, t, s)),
@@ -583,11 +893,19 @@ impl<'p> Gen<'p> {
                     (Ty::Opt(g), t) if **g == *t => Some("Use `if let`, `?` or `?? default` to handle `none`.".into()),
                     (Ty::Secret, _) => Some("A Secret can only go to `password.hash` or `auth.login`.".into()),
                     (Ty::Text, Ty::Html) => Some("Put the text in an element, like `<p>{text}</p>`.".into()),
+                    (Ty::Text, Ty::Email) => Some("Declare it as `Email` where it comes in, like `form { email: Email }`. Then it is checked, and in lower case.".into()),
                     (Ty::Text, Ty::Url) => Some("Use `url.parse(text)`, which returns `Url?`.".into()),
                     (Ty::Html, Ty::Reply) => Some("Use `page(title, html)`.".into()),
                     (Ty::Row(u), Ty::SignedIn) if u == "User" => Some("Only the user from the route's `access` line is SignedIn.".into()),
-                    (Ty::Int, Ty::Float) => Some("Use `.to_float()`.".into()),
-                    (Ty::Int | Ty::Float | Ty::Id(_), Ty::Text) => Some("Put it in a string: `\"{value}\"`.".into()),
+                    (Ty::Int | Ty::Decimal(_), Ty::Float) => Some("Use `.to_float()`.".into()),
+                    (Ty::Decimal(_), Ty::Decimal(n)) => Some(format!("Say that it may be rounded: `.round({n})`.")),
+                    (Ty::Int | Ty::Float, Ty::Decimal(n)) => Some(format!("Use `.to_decimal({n})`.")),
+                    (Ty::Decimal(0), Ty::Int) => Some("Use `.to_int()`.".into()),
+                    (Ty::Decimal(_), Ty::Int) => Some("Round it first: `.round(0).to_int()`.".into()),
+                    (Ty::Text, Ty::Date) => Some("Use `date(\"2026-01-31\")` for a fixed day, or `text.to_date()`, which returns `Date?`.".into()),
+                    (Ty::Text, Ty::TimeOfDay) => Some("Use `time_of_day(\"14:30\")` for a fixed time, or `text.to_time_of_day()`, which returns `TimeOfDay?`.".into()),
+                    (Ty::Text, Ty::Zone) => Some("Use `zone(\"Europe/Paris\")`, or let people choose: `time.zones()` has all of them.".into()),
+                    (g, Ty::Text) if plain(g) => Some("Put it in a string: `\"{value}\"`.".into()),
                     _ => None,
                 };
                 c
@@ -627,24 +945,27 @@ impl<'p> Gen<'p> {
     fn printable(&mut self, t: &Ty, s: Span, place: &str) -> bool {
         let (code, help) = match t {
             Ty::Err => return true,
-            Ty::Text | Ty::Email | Ty::Int | Ty::Float | Ty::Date | Ty::Id(_) | Ty::Enum(_) => return true,
+            Ty::Bool => ("OP105", "Use `if` to choose what to show."),
+            t if plain(t) => return true,
             Ty::Secret | Ty::Password => ("OP302", "Secrets can never be shown, logged or sent."),
             Ty::Opt(_) => ("OP105", "Give it a default with `?? \"\"`, or use `if let`."),
-            Ty::Time => ("OP105", "Use `.date()` or `.iso()`."),
-            Ty::Bool => ("OP105", "Use `if` to choose what to show."),
+            Ty::Time => ("OP105", "Use `.date_in(zone)` and `.time_in(zone)`, or `.date()` and `.iso()` for UTC."),
             Ty::Url => ("OP105", "A Url goes in an attribute, like `href={link}`."),
             Ty::List(_) => ("OP105", "Use `for`, or `.join(\", \")` on a list of text."),
+            Ty::Map(..) => ("OP105", "Use `for key, value in table`, or `table.get(key)`."),
             _ => ("OP105", "Show one of its fields instead."),
         };
         self.err(code, format!("{} cannot be written into {place}.", show(t)), s).help = Some(help.into());
         false
     }
 
+    /// The type of an expression, and Rust for it. `want` is what its place asks
+    /// for. That decides what kind of number `5` is, but `fit` has to check it.
     pub fn expr(&mut self, e: &'p Expr, want: Option<&Ty>) -> Typed {
         let none = |_: &mut Self| (Ty::Err, String::new());
+        let want = want.filter(|w| !unclear(w) && **w != Ty::Err);
         match &e.k {
-            E::Int(n) => (Ty::Int, format!("{n}i64")),
-            E::Float(n) => (Ty::Float, format!("{n:?}f64")),
+            E::Int(_) | E::Float(_) => self.number(e, want),
             E::Bool(b) => (Ty::Bool, b.to_string()),
             E::None => (opt(Ty::Never), "None".into()),
             E::Str(parts) => (Ty::Text, self.text(parts)),
@@ -663,6 +984,9 @@ impl<'p> Gen<'p> {
             E::Call(c, a) => self.call(c, a, e.s),
             E::Try(x) => {
                 let (t, c) = self.expr(x, None);
+                if !self.clear(&t, x.s) {
+                    return none(self);
+                }
                 let Ty::Opt(t) = t else {
                     if t != Ty::Err {
                         self.err("OP105", format!("`?` needs an optional, this is {}.", show(&t)), x.s);
@@ -681,57 +1005,26 @@ impl<'p> Gen<'p> {
                 (*t, format!("(match {c} {{ Some(v) => v, None => {bail} }})"))
             }
             E::Neg(x) => {
-                let (t, c) = self.expr(x, None);
-                if !matches!(t, Ty::Int | Ty::Float | Ty::Err) {
+                let (t, c) = self.expr(x, want);
+                if !matches!(t, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Err) {
                     self.err("OP105", format!("Cannot negate {}.", show(&t)), e.s);
                 }
                 (t, format!("(-{c})"))
             }
             E::Not(x) => (Ty::Bool, format!("(!{})", self.want(x, &Ty::Bool))),
-            E::Bin(op, a, b) => self.bin(*op, a, b, e.s),
+            E::Bin(op, a, b) => self.bin(*op, a, b, want, e.s),
             E::Rec(n, fields) => self.record(n, fields, e.s),
-            E::List(xs) => {
-                let item = match want {
-                    Some(Ty::List(t)) => Some((**t).clone()),
-                    _ => None,
-                };
-                let Some((first, rest)) = xs.split_first() else { return (list(Ty::Never), "&[]".into()) };
-                let (t, c) = match item {
-                    Some(t) => {
-                        let c = self.want(first, &t);
-                        (t, c)
-                    }
-                    None => self.expr(first, None),
-                };
-                let mut all = vec![c];
-                all.extend(rest.iter().map(|x| self.want(x, &t)));
-                (list(t), format!("(&*cx.arena.alloc_slice_copy(&[{}]))", all.join(", ")))
+            E::List(all) => {
+                let item = if let Some(Ty::List(t)) = want.map(bare) { Some(&**t) } else { None };
+                let (t, codes) = self.alike(&all.iter().collect::<Vec<_>>(), item);
+                let code = if all.is_empty() { "&[]".into() } else { format!("(&*cx.arena.alloc_slice_copy(&[{}]))", codes.join(", ")) };
+                (list(if all.is_empty() { Ty::Never } else { t }), code)
             }
-            E::Comp { body, var, vs, over, cond, order } => {
-                let (t, it) = self.iter(over);
-                let l = self.tmp();
-                let (v, (c, keys, (t, b))) = self.looped(var, *vs, t, |g| {
-                    let c = cond.as_ref().map(|c| g.want(c, &Ty::Bool));
-                    let keys: Vec<_> = order.iter().map(|(k, _)| g.sort_key(k)).collect();
-                    (c, keys, g.expr(body, None))
-                });
-                let sorted = !order.is_empty();
-                let push = if sorted { format!("{l}.push((({},), {b}));", keys.join(", ")) } else { format!("{l}.push({b});") };
-                let push = c.map(|c| format!("if {c} {{ {push} }}")).unwrap_or(push);
-                let end = if sorted {
-                    let by: Vec<_> = order.iter().enumerate().map(|(i, (_, desc))| {
-                        let (a, b) = if *desc { ("b", "a") } else { ("a", "b") };
-                        format!("{a}.{i}.order(&{b}.{i})")
-                    }).collect();
-                    format!("rt::ordered(cx, {l}, |a, b| {})", by.join(".then_with(|| ") + &")".repeat(by.len() - 1))
-                } else {
-                    format!("&*{l}.into_bump_slice()")
-                };
-                (list(t), format!("{{ let mut {l} = cx.list(); for {v} in {it} {{ cx.tick(); {push} }} {end} }}"))
-            }
+            E::Map(all) => self.map(all, want),
+            E::Comp(c) => self.comp(c, want),
             E::If(c, y, n) => {
-                let (c, (t, y)) = self.cond(c, |g| g.expr(y, want));
-                let ((t, y), n) = self.same((t, y), n, want);
+                let (c, first) = self.cond(c, |g| g.expr(y, want));
+                let ((t, y), n) = self.same(y, first, n, want);
                 (t, format!("({c} {{ {y} }} else {{ {n} }})"))
             }
             E::Match(on, arms) => self.matches(on, arms, want, e.s),
@@ -746,40 +1039,158 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// A value to sort by, after `order` in a list.
-    fn sort_key(&mut self, e: &'p Expr) -> String {
-        let (t, c) = self.expr(e, None);
-        let base = if let Ty::Opt(t) = &t { &**t } else { &t };
-        match base {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Time | Ty::Date | Ty::Id(_) | Ty::Err => {}
-            Ty::Secret | Ty::Password => _ = self.err("OP302", "Secrets cannot be compared.", e.s),
-            _ => {
-                let d = self.err("OP105", format!("{} has no order to sort by.", show(&t)), e.s);
-                if let Ty::Enum(_) = base {
-                    d.help = Some("Give each choice a number: `match x { A.One => 1, else => 2 }`.".into());
+    /// A number written in code. Where a Decimal is expected, it is one.
+    fn number(&mut self, e: &Expr, want: Option<&Ty>) -> Typed {
+        let text = match &e.k {
+            E::Int(n) => n.to_string(),
+            E::Float(n) => n.clone(),
+            _ => unreachable!(),
+        };
+        match (want.map(bare), &e.k) {
+            (Some(Ty::Decimal(places)), _) => match parse::decimal(&text, *places) {
+                Ok(n) => (Ty::Decimal(*places), format!("Decimal::<{places}>({n})")),
+                Err(why) => {
+                    self.err("OP105", format!("This number {why}."), e.s);
+                    (Ty::Err, String::new())
+                }
+            },
+            (_, E::Int(_)) => (Ty::Int, format!("{text}i64")),
+            _ => (Ty::Float, format!("{text}f64")),
+        }
+    }
+
+    /// Checks expressions that must all have the same type. If nothing outside
+    /// decides which, they do so together: `[0, price]` is about prices.
+    fn alike(&mut self, all: &[&'p Expr], want: Option<&Ty>) -> (Ty, Vec<String>) {
+        let mut t = want.cloned().unwrap_or(Ty::Never);
+        let mut found = vec![(Ty::Err, String::new()); all.len()];
+        // Numbers last, because what stands beside them says which kind they are.
+        let (numbers, others): (Vec<_>, Vec<_>) = (0..all.len()).partition(|n| written(all[*n]).is_some());
+        for n in others.into_iter().chain(numbers) {
+            found[n] = self.expr(all[n], Some(&t));
+            if want.is_none() {
+                t = common(&t, &found[n].0);
+            }
+        }
+        if want.is_some() && !all.is_empty() {
+            t = self.whole(&found.iter().map(|f| &f.0).collect::<Vec<_>>(), want);
+        }
+        let codes = all.iter().zip(found).map(|(e, (u, c))| self.fit(u, c, &t, e.s)).collect();
+        (t, codes)
+    }
+
+    /// A lookup table written out.
+    fn map(&mut self, all: &'p [(Expr, Expr)], want: Option<&Ty>) -> Typed {
+        if all.is_empty() {
+            return (Ty::Map(Box::new(Ty::Never), Box::new(Ty::Never)), "rt::map(cx, &[])".into());
+        }
+        let (k, v) = if let Some(Ty::Map(k, v)) = want.map(bare) { (Some(&**k), Some(&**v)) } else { (None, None) };
+        for (k, _) in all {
+            if let E::Name(n) = &k.k {
+                if self.find(n).is_none() {
+                    self.err("OP101", format!("There is no name `{n}`."), k.s).help =
+                        Some(format!("Put a key that is text in quotes: `{{\"{n}\": ...}}`. For fields with names, declare a `type`."));
+                    return (Ty::Err, String::new());
                 }
             }
         }
-        c
-    }
-
-    /// Makes a second branch agree with the first.
-    fn same(&mut self, (t, a): Typed, b: &'p Expr, want: Option<&Ty>) -> (Typed, String) {
-        let (u, bc) = self.expr(b, want);
-        if t == opt(Ty::Never) || t == Ty::Err {
-            // `none` first: the other branch decides.
-            let whole = if matches!(u, Ty::Opt(_) | Ty::Err) { u.clone() } else { opt(u.clone()) };
-            let bc = self.fit(u, bc, &whole, b.s);
-            return ((whole, a), bc);
-        }
-        if let (Some(w @ Ty::Opt(_)), false) = (want, matches!(t, Ty::Opt(_))) {
-            if matches!(u, Ty::Opt(_)) {
-                let a = self.fit(t, a, w, b.s);
-                return ((w.clone(), a), bc);
+        let (kt, keys) = self.alike(&all.iter().map(|x| &x.0).collect::<Vec<_>>(), k);
+        self.key(&kt, all[0].0.s);
+        let mut seen = HashSet::new();
+        for (k, _) in all {
+            let fixed = match &k.k {
+                E::Int(n) => Some(n.to_string()),
+                E::Str(p) => match p.as_slice() {
+                    [] => Some(String::new()),
+                    [Part::Lit(t)] => Some(t.clone()),
+                    _ => None,
+                },
+                E::Field(b, v, _) if matches!(&b.k, E::Name(n) if self.p.enums.iter().any(|e| e.0 == *n)) => Some(v.clone()),
+                _ => None,
+            };
+            if fixed.is_some_and(|f| !seen.insert(f)) {
+                self.err("OP102", "This key is in the table twice.", k.s);
             }
         }
-        let bc = self.fit(u, bc, &t, b.s);
-        ((t, a), bc)
+        let n = self.diags.len();
+        let (vt, values) = self.alike(&all.iter().map(|x| &x.1).collect::<Vec<_>>(), v);
+        for d in self.diags[n..].iter_mut().filter(|d| d.code == "OP105" && d.help.is_none()) {
+            d.help = Some("All values in a lookup table have the same type. For fields of different types, declare a `type`.".into());
+        }
+        let items: Vec<_> = keys.iter().zip(values).map(|(k, v)| format!("({k}, {v})")).collect();
+        (Ty::Map(Box::new(kt), Box::new(vt)), format!("rt::map(cx, &*cx.arena.alloc_slice_copy(&[{}]))", items.join(", ")))
+    }
+
+    /// A list or a lookup table made in a loop.
+    fn comp(&mut self, c: &'p Comp, want: Option<&Ty>) -> Typed {
+        let (kw, vw) = match (want.map(bare), &c.key, &c.group) {
+            (Some(Ty::List(t)), None, None) => (None, Some(&**t)),
+            (Some(Ty::Map(k, v)), Some(_), _) => (Some(&**k), Some(&**v)),
+            (Some(Ty::Map(k, v)), None, Some(_)) => (Some(&**k), if let Ty::List(t) = &**v { Some(&**t) } else { None }),
+            _ => (None, None),
+        };
+        let one = |g: &mut Self, e: &'p Expr, want: Option<&Ty>| {
+            let (t, c) = g.expr(e, want);
+            let whole = g.whole(&[&t], want);
+            (whole.clone(), g.fit(t, c, &whole, e.s))
+        };
+        let (open, (cond, by, key, (t, value))) = self.nested(&c.turns, |g| {
+            let cond = c.cond.as_ref().map(|c| g.want(c, &Ty::Bool));
+            let by: Vec<_> = c.order.iter().map(|k| g.sort_key(&k.0)).collect();
+            let key = c.key.as_ref().or(c.group.as_ref()).map(|k| {
+                let (t, code) = one(g, k, kw);
+                g.key(&t, k.s);
+                (t, code)
+            });
+            (cond, by, key, one(g, &c.value, vw))
+        });
+        let l = self.tmp();
+        let item = key.as_ref().map_or(value.clone(), |k| format!("({}, {value})", k.1));
+        let push = if by.is_empty() { format!("{l}.push({item});") } else { format!("{l}.push((({},), {item}));", by.join(", ")) };
+        let push = cond.map(|c| format!("if {c} {{ {push} }}")).unwrap_or(push);
+        let all = if by.is_empty() {
+            format!("&*{l}.into_bump_slice()")
+        } else {
+            let by: Vec<_> = c.order.iter().enumerate().map(|(i, (_, desc))| {
+                let (a, b) = if *desc { ("b", "a") } else { ("a", "b") };
+                format!("{a}.{i}.order(&{b}.{i})")
+            }).collect();
+            format!("rt::ordered(cx, {l}, |a, b| {})", by.join(".then_with(|| ") + &")".repeat(by.len() - 1))
+        };
+        let (t, all) = match key {
+            None => (list(t), all),
+            Some((k, _)) if c.group.is_some() => (Ty::Map(Box::new(k), Box::new(list(t))), format!("rt::grouped(cx, {all})")),
+            Some((k, _)) => (Ty::Map(Box::new(k), Box::new(t)), format!("rt::map(cx, {all})")),
+        };
+        (t, format!("{{ let mut {l} = cx.list(); {open}{push} {}{all} }}", "} ".repeat(c.turns.len())))
+    }
+
+    /// A value to sort by, after `order` in a list.
+    fn sort_key(&mut self, e: &'p Expr) -> String {
+        let (t, c) = self.expr(e, None);
+        if let Ty::Enum(_) = bare(&t) {
+            self.err("OP105", format!("{} has no order to sort by.", show(&t)), e.s).help = Some("Give each choice a number: `match x { A.One => 1, else => 2 }`.".into());
+        }
+        self.sortable(&t, e.s);
+        c
+    }
+    pub fn sortable(&mut self, t: &Ty, s: Span) {
+        match bare(t) {
+            Ty::Secret | Ty::Password => _ = self.err("OP302", "Secrets cannot be compared.", s),
+            t if plain(t) || *t == Ty::Time => {}
+            _ => _ = self.err("OP105", format!("{} has no order to sort by.", show(t)), s),
+        }
+    }
+
+    /// Checks the second branch, and makes both agree.
+    fn same(&mut self, first: &'p Expr, (t, a): Typed, b: &'p Expr, want: Option<&Ty>) -> (Typed, String) {
+        let number = want.is_none() && written(first).is_some();
+        let (u, bc) = self.expr(b, want.or((!number).then_some(&t)));
+        // The second branch can show that a number in the first is a Decimal.
+        let (t, a) = if number { self.expr(first, Some(&u)) } else { (t, a) };
+        let whole = self.whole(&[&t, &u], want);
+        let (a, bc) = (self.fit(t, a, &whole, first.s), self.fit(u, bc, &whole, b.s));
+        ((whole, a), bc)
     }
     /// Runs a check again without repeating its messages.
     pub fn quiet<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
@@ -799,9 +1210,9 @@ impl<'p> Gen<'p> {
         };
         let all = &self.p.enums.iter().find(|e| e.0 == *name).unwrap().2;
         let mut left: Vec<&str> = all.iter().map(|v| v.0.as_str()).collect();
-        let mut out: Option<Ty> = None;
+        let (out, codes) = self.alike(&arms.iter().map(|a| &a.2).collect::<Vec<_>>(), want);
         let mut code = format!("(match {c} {{ ");
-        for (pat, ps, e) in arms {
+        for ((pat, ps, _), c) in arms.iter().zip(codes) {
             match pat {
                 None => {
                     left.clear();
@@ -816,29 +1227,12 @@ impl<'p> Gen<'p> {
                     _ = write!(code, "E_{en}::V_{v} => ");
                 }
             }
-            let c = match &out {
-                Some(t) => {
-                    let t = t.clone();
-                    self.want(e, &t)
-                }
-                None => {
-                    let (t, c) = match want {
-                        Some(w) if *w != Ty::Err => {
-                            let c = self.want(e, w);
-                            (w.clone(), c)
-                        }
-                        _ => self.expr(e, None),
-                    };
-                    out = Some(t);
-                    c
-                }
-            };
             _ = write!(code, "{c}, ");
         }
         if !left.is_empty() {
             self.err("OP108", format!("This `match` does not cover {}.", left.join(", ")), s);
         }
-        (out.unwrap_or(Ty::Err), code + "})")
+        (out, code + "})")
     }
 
     fn record(&mut self, n: &str, fields: &'p [(String, Span, Expr)], s: Span) -> Typed {
@@ -852,7 +1246,8 @@ impl<'p> Gen<'p> {
                 Some(format!("Use `db.insert({n} {{ ... }})`."));
             return (Ty::Err, String::new());
         }
-        let mut code = format!("T_{n} {{ _p: PhantomData, ");
+        // Rust needs the parentheses after `match` and `if`.
+        let mut code = format!("(T_{n} {{ _p: PhantomData, ");
         self.known_fields(t, fields);
         for c in &t.cols {
             match fields.iter().find(|f| f.0 == c.name) {
@@ -861,7 +1256,7 @@ impl<'p> Gen<'p> {
                 None => _ = self.err("OP109", format!("`{}` is missing.", c.name), s),
             }
         }
-        (Ty::Row(n.into()), code + "}")
+        (Ty::Row(n.into()), code + "})")
     }
     pub fn known_fields(&mut self, t: &'p Table, fields: &'p [(String, Span, Expr)]) {
         let mut seen = HashSet::new();
@@ -900,8 +1295,10 @@ impl<'p> Gen<'p> {
             Ty::Err => return (Ty::Err, c),
             _ => {
                 let d = self.err("OP105", format!("{} has no field `{n}`.", show(&t)), s);
-                if let Ty::Opt(_) = t {
-                    d.help = Some("It may be `none`. Use `if let` or `?` first.".into());
+                match t {
+                    Ty::Opt(_) => d.help = Some("It may be `none`. Use `if let` or `?` first.".into()),
+                    Ty::Map(..) => d.help = Some(format!("Look up a key with `.get(\"{n}\")`.")),
+                    _ => {}
                 }
                 return (Ty::Err, c);
             }
@@ -920,7 +1317,7 @@ impl<'p> Gen<'p> {
         (Ty::Err, c)
     }
 
-    fn bin(&mut self, op: Op, a: &'p Expr, b: &'p Expr, s: Span) -> Typed {
+    fn bin(&mut self, op: Op, a: &'p Expr, b: &'p Expr, want: Option<&Ty>, s: Span) -> Typed {
         if let Op::And | Op::Or = op {
             let (x, y) = (self.want(a, &Ty::Bool), self.want(b, &Ty::Bool));
             return (Ty::Bool, format!("({x} {} {y})", if op == Op::And { "&&" } else { "||" }));
@@ -929,8 +1326,11 @@ impl<'p> Gen<'p> {
             let (x, y) = (self.want(a, &Ty::Text), self.want(b, &Ty::Text));
             return (Ty::Bool, format!("({x}).contains({y})"));
         }
-        let (t, x) = self.expr(a, None);
         if op == Op::Else {
+            let (t, x) = self.expr(a, None);
+            if !self.clear(&t, a.s) {
+                return (Ty::Err, x);
+            }
             let Ty::Opt(t) = t else {
                 if t != Ty::Err {
                     self.err("OP105", format!("`??` needs an optional on the left, this is {}.", show(&t)), a.s);
@@ -941,30 +1341,36 @@ impl<'p> Gen<'p> {
             return (*t, format!("(match {x} {{ Some(v) => v, None => {y} }})"));
         }
         if op == Op::In {
-            let y = self.want(b, &list(t.clone()));
-            self.comparable(&t, a.s);
-            return (Ty::Bool, format!("({y}).contains(&({x}))"));
+            return self.within(a, b);
+        }
+        if let (Op::Eq | Op::Ne, Some(x)) = (op, if let E::None = b.k { Some(a) } else if let E::None = a.k { Some(b) } else { None }) {
+            let (t, c) = self.expr(x, None);
+            if self.clear(&t, x.s) && !matches!(t, Ty::Opt(_) | Ty::Err) {
+                self.err("OP105", format!("This is {}, which is never `none`.", show(&t)), s);
+            }
+            return (Ty::Bool, format!("({c}).is_{}()", if op == Op::Eq { "none" } else { "some" }));
         }
         let math = matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem);
-        let y = self.want(b, &t);
-        if t == Ty::Err {
-            return (if math { Ty::Err } else { Ty::Bool }, x);
-        }
+        // What to expect of one side, if `t` is the other side or the result.
+        let hint = |e: &Expr, t: &Ty| match (t, written(e)) {
+            // A number beside a Decimal is one too, with the decimals it shows.
+            (Ty::Decimal(_), Some(n)) => Some(Ty::Decimal(n)),
+            // In a product each side has its own decimals.
+            _ if op == Op::Mul && !constant(e) => None,
+            _ => Some(t.clone()),
+        };
+        let given = want.map(bare).filter(|w| math && matches!(w, Ty::Decimal(_)));
+        // `count * 1.5` can be a Decimal, if that is what is asked for.
+        let beside = |t: &Ty| given.filter(|_| op == Op::Mul).unwrap_or(t).clone();
+        let ((t, x), (u, y)) = if constant(a) && !constant(b) {
+            let right = self.expr(b, given.and_then(|w| hint(b, w)).as_ref());
+            (self.expr(a, hint(a, &beside(&right.0)).as_ref()), right)
+        } else {
+            let left = self.expr(a, given.and_then(|w| hint(a, w)).as_ref());
+            let right = self.expr(b, hint(b, &beside(&left.0)).as_ref());
+            (left, right)
+        };
         let order = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
-        if math && !matches!(t, Ty::Int | Ty::Float) {
-            let d = self.err("OP105", format!("Cannot do arithmetic on {}.", show(&t)), s);
-            if t == Ty::Text {
-                d.help = Some("Join text with a string: `\"{a}{b}\"`.".into());
-            } else if let Ty::List(_) = t {
-                d.help = Some("Join lists with `a.concat(b)`.".into());
-            } else if matches!(t, Ty::Time | Ty::Date) {
-                d.help = Some("Use `.plus_days(n)`, or `a.days_until(b)` on dates and `a.seconds_until(b)` on times.".into());
-            }
-        } else if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::Text) {
-            self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
-        } else if !math && !order {
-            self.comparable(&t, s);
-        }
         let o = match op {
             Op::Eq => "==",
             Op::Ne => "!=",
@@ -978,17 +1384,134 @@ impl<'p> Gen<'p> {
             Op::Div => "/",
             _ => "%",
         };
+        match (&t, &u) {
+            (Ty::Opt(_), _) | (_, Ty::Opt(_)) => {}
+            (Ty::Decimal(_), _) | (_, Ty::Decimal(_)) => return self.decimals(op, o, (t, x), (u, y), s),
+            _ => {}
+        }
+        // Either of the two may be the one that can be `none`, or an empty list.
+        let (t, x) = if math || order {
+            (t, x)
+        } else {
+            let all = common(&t, &u);
+            if !self.comparable(&all, s) || !self.clear(&all, s) {
+                return (Ty::Bool, x);
+            }
+            let x = self.fit(t, x, &all, a.s);
+            (all, x)
+        };
+        if math && !matches!(t, Ty::Int | Ty::Float | Ty::Err) {
+            let d = self.err("OP105", format!("Cannot do arithmetic on {}.", show(&t)), s);
+            if t == Ty::Text {
+                d.help = Some("Join text with a string: `\"{a}{b}\"`.".into());
+            } else if let Ty::List(_) = t {
+                d.help = Some("Join lists with `a.concat(b)`.".into());
+            } else if matches!(t, Ty::Time | Ty::Date) {
+                d.help = Some("Use `.plus_days(n)`, or `a.days_until(b)` on dates and `a.seconds_until(b)` on times.".into());
+            } else if t == Ty::TimeOfDay {
+                d.help = Some("Use `.plus_minutes(n)` or `a.minutes_until(b)`.".into());
+            } else if let Ty::Opt(_) = t {
+                d.help = Some("It may be `none`. Use `if let`, `?` or `?? default` first.".into());
+            }
+            return (Ty::Err, x);
+        }
+        let y = self.fit(u, y, &t, b.s);
+        if t == Ty::Err {
+            return (if math { Ty::Err } else { Ty::Bool }, x);
+        }
+        if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text) {
+            self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
+        }
         (if math { t } else { Ty::Bool }, format!("({x} {o} {y})"))
     }
-    fn comparable(&mut self, t: &Ty, s: Span) {
-        let base = if let Ty::Opt(t) = t { t } else { t };
-        match base {
-            Ty::Secret | Ty::Password => {
-                self.err("OP302", "Secrets cannot be compared.", s).help = Some("Use `auth.login(email, password)`.".into());
+
+    /// Calculates with at least one Decimal, or compares it.
+    fn decimals(&mut self, op: Op, o: &str, (t, x): Typed, (u, y): Typed, s: Span) -> Typed {
+        let math = matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem);
+        let to = |t: &Ty, c: String, n: u32| if *t == Ty::Decimal(n) { c } else { format!("({c}).to::<{n}>()") };
+        // Comparing needs the same as adding: both with the same decimals.
+        match result(if math { op } else { Op::Add }, &t, &u) {
+            Some(r @ Ty::Decimal(n)) if op == Op::Mul => {
+                let whole = |t: &Ty, c: String| if *t == Ty::Int { format!("rt::int_to_decimal::<0>({c})") } else { c };
+                let m = if let Ty::Decimal(m) = u { m } else { 0 };
+                (r, format!("({}).times::<{m}, {n}>({})", whole(&t, x), whole(&u, y)))
             }
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Time | Ty::Date | Ty::Enum(_) | Ty::Never | Ty::Err => {}
-            _ => _ = self.err("OP105", format!("{} cannot be compared.", show(t)), s),
+            Some(r @ Ty::Decimal(n)) => (if math { r } else { Ty::Bool }, format!("({} {o} {})", to(&t, x, n), to(&u, y, n))),
+            _ => {
+                self.no_math(op, &t, &u, s);
+                (if math { Ty::Err } else { Ty::Bool }, String::new())
+            }
         }
+    }
+    /// Says why `a op b` does not work when one of them is a Decimal.
+    pub fn no_math(&mut self, op: Op, a: &Ty, b: &Ty, s: Span) {
+        let (msg, help) = match (op, a, b) {
+            (_, Ty::Err, _) | (_, _, Ty::Err) => return,
+            (Op::Div, ..) => ("A Decimal cannot be divided with `/`, because the result may never end.".into(), "Say how many decimals to keep: `a.divide(b, 2)`.".into()),
+            (Op::Rem, ..) => ("`%` does not work on a Decimal.".into(), "Turn it into a whole number first, like cents: `(price * 100).round(0).to_int()`.".into()),
+            (Op::Mul, Ty::Decimal(n), Ty::Decimal(m)) => (format!("The result would have {} decimals, and {MOST_PLACES} is the most.", n + m), "Round one side first, like `.round(4)`.".into()),
+            (_, Ty::Decimal(n), t) | (_, t, Ty::Decimal(n)) => {
+                (format!("Cannot combine {} with {}.", show(a), show(b)), if matches!(t, Ty::Int | Ty::Float) { format!("Make both a Decimal, with `.to_decimal({n})`.") } else { String::new() })
+            }
+            _ => return,
+        };
+        self.err("OP105", msg, s).help = Some(help).filter(|h| !h.is_empty());
+    }
+    /// What keeps two values of this type from being compared, if anything.
+    fn no_equal(&self, t: &Ty) -> Option<Ty> {
+        self.part(t, &mut HashSet::new(), &|t| match t {
+            Ty::Secret | Ty::Password | Ty::Html | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit => Some(t.clone()),
+            _ => None,
+        })
+    }
+    fn comparable(&mut self, t: &Ty, s: Span) -> bool {
+        let Some(why) = self.no_equal(t) else { return true };
+        let secret = matches!(why, Ty::Secret | Ty::Password);
+        let (msg, help) = if why != *bare(t) {
+            (format!("{} cannot be compared, because it contains {}.", show(t), show(&why)), "Compare one of its fields, like `a.id == b.id`.")
+        } else if secret {
+            ("Secrets cannot be compared.".into(), "Use `auth.login(email, password)`.")
+        } else {
+            (format!("{} cannot be compared.", show(t)), "")
+        };
+        self.err(if secret { "OP302" } else { "OP105" }, msg, s).help = Some(help.into()).filter(|h: &String| !h.is_empty());
+        false
+    }
+    /// The first thing that `find` gives for a type or for anything in it.
+    fn part(&self, t: &Ty, seen: &mut HashSet<String>, find: &dyn Fn(&Ty) -> Option<Ty>) -> Option<Ty> {
+        find(t).or_else(|| match t {
+            Ty::List(t) | Ty::Opt(t) => self.part(t, seen, find),
+            Ty::Map(k, v) => self.part(k, seen, find).or_else(|| self.part(v, seen, find)),
+            Ty::SignedIn => self.part(&Ty::Row("User".into()), seen, find),
+            Ty::Row(n) if seen.insert(n.clone()) => self.table(n)?.cols.iter().find_map(|c| self.part(&c.ty, seen, find)),
+            _ => None,
+        })
+    }
+    /// `x in list` and `key in table`.
+    fn within(&mut self, a: &'p Expr, b: &'p Expr) -> Typed {
+        // What is searched says which kind of number `5` is, so that goes first.
+        let left = written(a).is_none().then(|| self.expr(a, None));
+        let hint = left.as_ref().map(|l| list(if l.0 == Ty::Email { Ty::Text } else { l.0.clone() }));
+        let (u, y) = self.expr(b, hint.as_ref());
+        let (of, table) = match &u {
+            _ if !self.clear(&u, b.s) => return (Ty::Bool, y),
+            Ty::Map(k, _) => (&**k, true),
+            Ty::List(t) => (&**t, false),
+            Ty::Err => (&u, false),
+            _ => {
+                self.err("OP105", format!("`in` needs a list or a lookup table on its right, this is {}.", show(&u)), b.s);
+                return (Ty::Bool, y);
+            }
+        };
+        let x = match left {
+            Some((t, x)) => self.fit(t, x, of, a.s),
+            None => self.want(a, of),
+        };
+        if table {
+            return (Ty::Bool, format!("({y}).has({x})"));
+        }
+        self.comparable(of, a.s);
+        (Ty::Bool, format!("({y}).contains(&({x}))"))
     }
 
     fn call(&mut self, c: &'p Expr, a: &'p [Expr], s: Span) -> Typed {
@@ -999,6 +1522,14 @@ impl<'p> Gen<'p> {
                 if let E::Name(ns) = &b.k {
                     if NAMESPACES.contains(&ns.as_str()) {
                         return self.namespace(ns, m, a, s);
+                    }
+                    if let Some(e) = self.p.enums.iter().find(|e| e.0 == *ns) {
+                        if m != "all" || !a.is_empty() {
+                            self.err("OP101", format!("The only function of an enum is `{ns}.all()`."), s).help = Some("It gives a list of all choices.".into());
+                            a.iter().for_each(|e| drop(self.expr(e, None)));
+                        }
+                        let all: String = e.2.iter().map(|v| format!("E_{ns}::V_{}, ", v.0)).collect();
+                        return (list(Ty::Enum(ns.clone())), format!("(&[{all}] as &'a [E_{ns}])"));
                     }
                 }
                 return self.method(b, m, *ms, a, s);
@@ -1034,6 +1565,7 @@ impl<'p> Gen<'p> {
                     return bad;
                 };
                 let (t, v) = self.expr(x, None);
+                self.clear(&t, x.s);
                 if let Some(why) = self.no_json(&t) {
                     let code = if matches!(why, Ty::Secret | Ty::Password) { "OP302" } else { "OP105" };
                     self.err(code, format!("{} cannot be sent as JSON because it contains {}.", show(&t), show(&why)), x.s).help =
@@ -1051,9 +1583,38 @@ impl<'p> Gen<'p> {
                 flush(&o, &mut c, &mut lit);
                 return (Ty::Reply, format!("{{ let mut {o} = cx.buf(); {c} Reply::Redirect({o}.into_bump_str()) }}"));
             }
+            "date" | "time_of_day" | "zone" => {
+                return match fixed(n, a) {
+                    Ok(f) => (f.ty, f.rust),
+                    Err(Some((name, s))) => {
+                        let known: Vec<_> = parse::zones().map(|z| z.0.to_string()).collect();
+                        match parse::zones().find(|z| z.0 == name) {
+                            Some((_, now)) => {
+                                let d = self.err("OP105", format!("`{name}` is an old name."), s);
+                                d.help = Some(format!("Write `{now}`."));
+                                d.edit = Some((s, format!("\"{now}\"")));
+                            }
+                            None => {
+                                self.unknown("OP105", "time zone", name, s, &known);
+                                self.diags.last_mut().unwrap().edit.iter_mut().for_each(|e| e.1 = format!("\"{}\"", e.1));
+                            }
+                        }
+                        bad
+                    }
+                    Err(None) => {
+                        let like = match n.as_str() {
+                            "date" => "a day that exists, like `date(\"2026-01-31\")`",
+                            "zone" => "a name, like `zone(\"Europe/Paris\")`",
+                            _ => "a time, like `time_of_day(\"14:30\")`",
+                        };
+                        self.err("OP105", format!("`{n}` takes {like}."), s).help = Some(format!("For text from somewhere else, use `text.to_{n}()`, which may be `none`."));
+                        bad
+                    }
+                };
+            }
             _ => {
                 let known: Vec<_> = self.p.funcs.iter().map(|f| f.name.clone())
-                    .chain(["page", "json", "redirect", "not_found", "forbidden", "bad_request"].map(String::from)).collect();
+                    .chain(["page", "json", "redirect", "not_found", "forbidden", "bad_request", "date", "time_of_day", "zone"].map(String::from)).collect();
                 self.unknown("OP101", "function", n, c.s, &known);
                 a.iter().for_each(|e| drop(self.expr(e, None)));
                 return bad;
@@ -1071,30 +1632,26 @@ impl<'p> Gen<'p> {
 
     /// The part of a type that has no JSON form, if any.
     fn no_json(&self, t: &Ty) -> Option<Ty> {
-        self.no_json_in(t, &mut HashSet::new())
-    }
-    fn no_json_in(&self, t: &Ty, seen: &mut HashSet<String>) -> Option<Ty> {
-        match t {
-            Ty::List(t) | Ty::Opt(t) => self.no_json_in(t, seen),
-            Ty::Row(n) if !seen.insert(n.clone()) => None,
-            Ty::Row(n) => self.table(n).and_then(|t| t.cols.iter().find_map(|c| self.no_json_in(&c.ty, seen))),
-            Ty::SignedIn => Some(Ty::Password),
+        self.part(t, &mut HashSet::new(), &|t| match t {
+            // The key of a JSON object is always there.
+            Ty::Map(k, _) if matches!(**k, Ty::Opt(_)) => Some((**k).clone()),
             Ty::Secret | Ty::Password | Ty::Html | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
             _ => None,
-        }
+        })
     }
 
     fn namespace(&mut self, ns: &str, m: &str, a: &'p [Expr], s: Span) -> Typed {
         let (sig, effect, ret, code): (&[Ty], _, _, _) = match (ns, m) {
             ("url", "parse") => (&[Ty::Text], None, opt(Ty::Url), "rt::parse_url({0})"),
             ("time", "now") => (&[], Some("clock"), Ty::Time, "rt::now()"),
+            ("time", "zones") => (&[], None, list(Ty::Zone), "rt::zones(cx)"),
             ("random", "token") => (&[], Some("random"), Ty::Text, "cx.random_token()"),
             ("log", "info") => (&[Ty::Text], Some("log"), Ty::Unit, "cx.log({0})"),
             ("password", "hash") => (&[Ty::Secret], Some("auth"), Ty::Password, "cx.hash_password({0}).await?"),
             ("auth", "login") => (&[Ty::Email, Ty::Secret], Some("auth"), Ty::Bool, "login"),
             ("auth", "logout") => (&[], Some("auth"), Ty::Unit, "logout"),
             _ => {
-                let known = ["url.parse", "time.now", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
+                let known = ["url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
                 self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
                 return (Ty::Err, String::new());
             }
@@ -1130,6 +1687,13 @@ impl<'p> Gen<'p> {
 
     fn method(&mut self, b: &'p Expr, m: &str, ms: Span, a: &'p [Expr], s: Span) -> Typed {
         let (t, c) = self.expr(b, None);
+        if !self.clear(&t, b.s) {
+            a.iter().for_each(|e| drop(self.expr(e, None)));
+            return (Ty::Err, String::new());
+        }
+        if let Some(r) = self.places(&t, &c, m, a, s) {
+            return r;
+        }
         use Ty::*;
         // (name, argument types, result, Rust with {s} for the value)
         type M = (&'static str, Vec<Ty>, Ty, &'static str);
@@ -1148,9 +1712,12 @@ impl<'p> Gen<'p> {
                 ("split", vec![Text], list(Text), "rt::split(cx, {s}, {0})"),
                 ("to_int", vec![], opt(Int), "{s}.trim().parse::<i64>().ok()"),
                 ("to_date", vec![], opt(Date), "rt::parse_date({s})"),
+                ("to_time_of_day", vec![], opt(TimeOfDay), "rt::parse_time_of_day({s})"),
+                ("to_zone", vec![], opt(Zone), "rt::parse_zone({s})"),
             ],
             Int => vec![
                 ("to_float", vec![], Float, "({s} as f64)"),
+                ("with_commas", vec![], Text, "rt::with_commas(cx, {s})"),
                 ("min", vec![Int], Int, "({s}).min({0})"),
                 ("max", vec![Int], Int, "({s}).max({0})"),
             ],
@@ -1159,8 +1726,23 @@ impl<'p> Gen<'p> {
                 ("min", vec![Float], Float, "({s}).min({0})"),
                 ("max", vec![Float], Float, "({s}).max({0})"),
             ],
+            Decimal(n) => {
+                let mut v: Vec<M> = vec![
+                    ("to_float", vec![], Float, "{s}.to_float()"),
+                    ("with_commas", vec![], Text, "rt::with_commas(cx, {s})"),
+                    ("min", vec![t.clone()], t.clone(), "{s}.min({0})"),
+                    ("max", vec![t.clone()], t.clone(), "{s}.max({0})"),
+                ];
+                if *n == 0 {
+                    v.push(("to_int", vec![], Int, "{s}.to_int()"));
+                }
+                v
+            }
             Time => vec![
                 ("date", vec![], Date, "{s}.date()"),
+                ("date_in", vec![Zone], Date, "{s}.date_in({0})"),
+                ("time", vec![], TimeOfDay, "{s}.time()"),
+                ("time_in", vec![Zone], TimeOfDay, "{s}.time_in({0})"),
                 ("hour", vec![], Int, "{s}.hour()"),
                 ("minute", vec![], Int, "{s}.minute()"),
                 ("seconds_until", vec![Time], Int, "{s}.seconds_until({0})"),
@@ -1173,10 +1755,20 @@ impl<'p> Gen<'p> {
                 ("month", vec![], Int, "{s}.civil().1"),
                 ("day", vec![], Int, "{s}.civil().2"),
                 ("weekday", vec![], Int, "{s}.weekday()"),
+                ("month_name", vec![], Text, "{s}.month_name()"),
+                ("weekday_name", vec![], Text, "{s}.weekday_name()"),
+                ("at", vec![TimeOfDay, Zone], Time, "{s}.at({0}, {1})"),
                 ("plus_days", vec![Int], Date, "{s}.plus_days({0})"),
                 ("plus_months", vec![Int], Date, "{s}.plus_months({0})"),
                 ("days_until", vec![Date], Int, "{s}.days_until({0})"),
                 ("start", vec![], Time, "{s}.start()"),
+            ],
+            TimeOfDay => vec![
+                ("hour", vec![], Int, "{s}.hour()"),
+                ("minute", vec![], Int, "{s}.minute()"),
+                ("am_pm", vec![], Text, "{s}.am_pm(cx)"),
+                ("plus_minutes", vec![Int], TimeOfDay, "{s}.plus_minutes({0})"),
+                ("minutes_until", vec![TimeOfDay], Int, "{s}.minutes_until({0})"),
             ],
             List(i) => {
                 let mut v: Vec<M> = vec![
@@ -1188,32 +1780,56 @@ impl<'p> Gen<'p> {
                     ("take", vec![Int], t.clone(), "rt::take({s}, {0})"),
                     ("concat", vec![t.clone()], t.clone(), "rt::concat(cx, {s}, {0})"),
                 ];
-                if matches!(**i, Int | Float) {
-                    let code = if **i == Int { "{s}.iter().fold(0i64, |a, b| a + b)" } else { "{s}.iter().fold(0f64, |a, b| a + b)" };
-                    v.push(("sum", vec![], (**i).clone(), code));
+                if matches!(**i, Int | Float | Decimal(_)) {
+                    v.push(("sum", vec![], (**i).clone(), "rt::sum({s})"));
                 }
-                if matches!(**i, Int | Float | Time | Date | Text) {
+                if matches!(**i, Int | Float | Decimal(_) | Time | Date | TimeOfDay | Text) {
                     v.push(("min", vec![], opt((**i).clone()), "rt::lowest({s})"));
                     v.push(("max", vec![], opt((**i).clone()), "rt::highest({s})"));
                 }
                 if **i == Text {
                     v.push(("join", vec![Text], Text, "rt::join(cx, {s}, {0})"));
                 }
+                if self.no_equal(i).is_none() {
+                    v.push(("has_any", vec![t.clone()], Bool, "rt::has_any(cx, {s}, {0})"));
+                    v.push(("has_all", vec![t.clone()], Bool, "rt::has_all(cx, {s}, {0})"));
+                }
                 v
+            }
+            Map(k, v) => {
+                // A key that is missing and a value of `none` both give `none`.
+                let (got, code) = if let Opt(_) = **v { ((**v).clone(), "{s}.get({0}).flatten()") } else { (opt((**v).clone()), "{s}.get({0})") };
+                vec![
+                    ("get", vec![(**k).clone()], got, code),
+                    ("len", vec![], Int, "({s}.len() as i64)"),
+                    ("is_empty", vec![], Bool, "{s}.is_empty()"),
+                    ("keys", vec![], list((**k).clone()), "{s}.keys(cx)"),
+                    ("values", vec![], list((**v).clone()), "{s}.values(cx)"),
+                ]
             }
             Opt(_) => vec![("is_some", vec![], Bool, "{s}.is_some()"), ("is_none", vec![], Bool, "{s}.is_none()")],
             _ => vec![],
         };
         let Some((_, sig, ret, code)) = all.iter().find(|x| x.0 == m) else {
             if t != Err {
-                let known: Vec<_> = all.iter().map(|x| x.0.to_string()).collect();
+                let more: &[&str] = match t {
+                    Int | Float | Text => &["to_decimal"],
+                    Decimal(_) => &["round", "divide"],
+                    _ => &[],
+                };
+                let known: Vec<_> = all.iter().map(|x| x.0).chain(more.iter().copied()).map(String::from).collect();
                 if let Opt(_) = t {
                     self.err("OP105", format!("{} may be `none`, so it has no `{m}`.", show(&t)), ms).help = Some("Use `if let`, `?` or `??` first.".into());
                 } else if matches!((&t, m), (List(_), "sort" | "sort_by" | "sorted" | "order" | "reverse")) {
                     self.err("OP101", format!("There is no method on lists `{m}`."), ms).help =
                         Some("Build a sorted list: `[x for x in list order x.name, x.id desc]`.".into());
-                } else if m == "contains" {
-                    self.err("OP105", "`contains` is an operator.", ms).help = Some("Write `a contains b`, or `item in list`.".into());
+                } else if matches!((&t, m), (List(_), "group" | "group_by")) {
+                    self.err("OP101", format!("There is no method on lists `{m}`."), ms).help =
+                        Some("Build a lookup table of lists: `[x for x in list group x.kind]`.".into());
+                } else if matches!((&t, m), (Decimal(_), "to_int")) {
+                    self.err("OP105", format!("{} is not a whole number.", show(&t)), ms).help = Some("Round it first: `.round(0).to_int()`.".into());
+                } else if m == "contains" || matches!((&t, m), (Map(..), "has" | "has_key" | "contains_key")) {
+                    self.err("OP105", "This is an operator.", ms).help = Some("Write `a contains b` for text, or `x in list` and `key in table`.".into());
                 } else {
                     self.unknown("OP101", &format!("method on {}", show(&t)), m, ms, &known);
                 }
@@ -1237,6 +1853,51 @@ impl<'p> Gen<'p> {
         (ret.clone(), out + rest)
     }
 
+    /// The methods that need to know how many decimals to give, because that is
+    /// part of the type they return.
+    fn places(&mut self, t: &Ty, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
+        let bad = Some((Ty::Err, String::new()));
+        let (by, n) = match (t, m, a) {
+            (Ty::Int | Ty::Float | Ty::Text, "to_decimal", [n]) | (Ty::Decimal(_), "round", [n]) => (None, n),
+            (Ty::Decimal(_), "divide", [by, n]) => (Some(by), n),
+            (Ty::Float, "round", [_]) => {
+                self.err("OP105", "`round` on a Float gives a whole number.", s).help = Some("To keep decimals, use `.to_decimal(2)`.".into());
+                return bad;
+            }
+            (Ty::Int | Ty::Float | Ty::Text, "to_decimal", _) | (Ty::Decimal(_), "round" | "divide", _) => {
+                let like = if m == "divide" { "divide(b, 2)".into() } else { format!("{m}(2)") };
+                self.err("OP105", format!("`{m}` needs to know how many decimals to give."), s).help = Some(format!("Write it like `.{like}`."));
+                return bad;
+            }
+            _ => return None,
+        };
+        let places = match n.k {
+            E::Int(n) => u32::try_from(n).ok().filter(|n| *n <= MAX_PLACES),
+            _ => None,
+        };
+        let by = by.map(|b| (self.expr(b, constant(b).then(|| Ty::Decimal(written(b).unwrap_or(0))).as_ref()), b.s));
+        let Some(n) = places else {
+            self.err("OP105", format!("The number of decimals is written in place, from 0 to {MAX_PLACES}."), n.s);
+            return bad;
+        };
+        let code = match (t, by) {
+            (Ty::Decimal(_), Some(((by, code), s))) => match by {
+                Ty::Decimal(m) => format!("({c}).divide::<{m}, {n}>({code})"),
+                Ty::Int => format!("({c}).divide::<0, {n}>(rt::int_to_decimal({code}))"),
+                Ty::Err => String::new(),
+                by => {
+                    self.err("OP105", format!("Expected a Decimal or an Int, found {}.", show(&by)), s);
+                    return bad;
+                }
+            },
+            (Ty::Decimal(_), None) => format!("({c}).round::<{n}>()"),
+            (Ty::Text, _) => return Some((opt(Ty::Decimal(n)), format!("rt::parse_decimal::<{n}>({c})"))),
+            (Ty::Int, _) => format!("rt::int_to_decimal::<{n}>({c})"),
+            _ => format!("rt::float_to_decimal::<{n}>({c})"),
+        };
+        Some((Ty::Decimal(n), code))
+    }
+
     // ---- HTML ---------------------------------------------------------------
 
     fn nodes(&mut self, nodes: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
@@ -1252,10 +1913,10 @@ impl<'p> Gen<'p> {
                         _ = writeln!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}");
                     }
                 }
-                Node::For { var, vs, over, kids } => {
-                    let (t, it) = self.iter(over);
+                Node::For(l, kids) => {
+                    let (each, it) = self.iter(l);
                     flush(o, c, lit);
-                    let (v, body) = self.looped(var, *vs, t, |g| g.inner(kids, o));
+                    let (v, body) = self.looped(l, each, |g| g.inner(kids, o));
                     _ = write!(c, "for {v} in {it} {{ cx.tick();\n{body}}}\n");
                 }
                 Node::If { cond, yes, no } => {
@@ -1401,6 +2062,10 @@ impl<'p> Gen<'p> {
         // Split the path into segments, remembering the type of each value.
         let mut segs: Vec<(String, Vec<Ty>)> = vec![Default::default()];
         let mut in_path = local;
+        // Names after `?` that get a list.
+        let mut lists = vec![];
+        // What was written since the last value.
+        let mut before = "";
         for p in parts {
             match p {
                 Part::Lit(l) => {
@@ -1416,9 +2081,29 @@ impl<'p> Gen<'p> {
                         self.err("OP504", "An address can only contain plain characters without spaces.", s);
                     }
                     lit.push_str(&if place == "redirect" { l.clone() } else { escape(l) });
+                    before = l;
                 }
                 Part::Ex(e) => {
                     let (t, v) = self.expr(e, None);
+                    // The name of the parameter that this is the value of, like `&tag=`.
+                    let name = before.rfind(['?', '&']).map(|n| &before[n + 1..]).filter(|n| !in_path && n.len() > 1 && n.find('=') == Some(n.len() - 1));
+                    before = "";
+                    if let Ty::List(i) = &t {
+                        let Some(name) = name else {
+                            self.err("OP504", "A list in an address needs a name for its values.", e.s).help = Some("Write it like `/items?tag={tags}`, which becomes `tag=a&tag=b`.".into());
+                            if in_path {
+                                segs.last_mut().unwrap().1.push(Ty::Err);
+                            }
+                            continue;
+                        };
+                        lists.push(&name[..name.len() - 1]);
+                        if self.clear(&t, e.s) && self.printable(i, e.s, "an address") {
+                            flush(o, c, lit);
+                            let and = if place == "redirect" { "&" } else { "&amp;" };
+                            _ = writeln!(c, "rt::put_all(&mut {o}, {v}, {:?});", format!("{and}{name}"));
+                        }
+                        continue;
+                    }
                     if self.printable(&t, e.s, "an address") {
                         flush(o, c, lit);
                         _ = writeln!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}");
@@ -1437,12 +2122,39 @@ impl<'p> Gen<'p> {
         if segs.len() == 1 && segs[0].0.is_empty() && segs[0].1.is_empty() {
             segs.clear();
         }
-        let ok = self.p.routes.iter().any(|r| r.method == method && goes_to(r, &segs));
-        if !ok {
+        // Fixed segments win over parameters, as they do in the server.
+        if let Some(r) = self.p.routes.iter().filter(|r| r.method == method && goes_to(r, &segs)).min_by_key(|r| params(r)) {
+            self.after(r, parts, &lists, place, s);
+        } else {
             let path = self.src.get(s.0..s.1).unwrap_or("").trim_matches('"').to_string();
             let known: Vec<_> = self.p.routes.iter().filter(|r| r.method == method).map(|r| r.path.clone()).collect();
             let shown = if path.starts_with('/') { format!("`{method} {path}`") } else { format!("{method} route for this {place}") };
             self.err("OP503", format!("No route matches: {shown}."), s).help = Some(format!("{method} routes: {}.", known.join(", ")));
+        }
+    }
+
+    /// Compares the names after `?` in an address with what the route takes.
+    fn after(&mut self, r: &Route, parts: &[Part], lists: &[&str], place: &str, s: Span) {
+        let address: String = parts.iter().map(|p| if let Part::Lit(l) = p { l } else { "\0" }).collect();
+        let query = address.split('#').next().unwrap_or("").split_once('?').map_or("", |q| q.1);
+        let names: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split('=').next().unwrap_or(p)).collect();
+        let fields = r.input.as_ref().filter(|i| i.0 == "query").map_or(&[][..], |i| &i.2);
+        let route = format!("`{} {}`", r.method, r.path);
+        for (i, n) in names.iter().enumerate().filter(|(_, n)| !n.contains('\0')) {
+            let Some(f) = fields.iter().find(|f| f.name == *n) else {
+                let known: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
+                self.unknown("OP506", &format!("query field on {route}"), n, s, &known);
+                // The place is that of the whole address.
+                self.diags.last_mut().unwrap().edit = None;
+                continue;
+            };
+            if !matches!(f.ty, Ty::List(_)) && (lists.contains(n) || names[..i].contains(n)) {
+                self.err("OP506", format!("This address can have several values for `{n}`, but {route} takes one."), s);
+            }
+        }
+        // A form with this address adds its inputs to it.
+        for f in fields.iter().filter(|f| place != "action" && needed(f) && !names.iter().any(|n| *n == f.name || n.contains('\0'))) {
+            self.err("OP506", format!("This address has no `{}`, which {route} requires.", f.name), s);
         }
     }
 
@@ -1474,25 +2186,38 @@ impl<'p> Gen<'p> {
             self.err("OP506", "This route expects JSON, which a form cannot send.", s).help = Some("Use `form { ... }` in the route.".into());
             return;
         }
-        let (mut names, mut open) = (vec![], false);
-        inputs(kids, &mut names, &mut open);
-        for (n, ns, ty) in &names {
-            match fields.iter().find(|f| f.name == *n) {
-                None => {
-                    let known: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
-                    self.unknown("OP506", &format!("field on `{method} {}`", route.path), n, *ns, &known);
+        let mut open = false;
+        let found = inputs(kids, &mut open);
+        for i in &found {
+            let n = i.name;
+            let Some(f) = fields.iter().find(|f| f.name == n) else {
+                let known: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
+                self.unknown("OP506", &format!("field on `{method} {}`", route.path), n, i.s, &known);
+                continue;
+            };
+            let base = bare(&f.ty);
+            if *base == Ty::Secret && i.kind != "password" {
+                self.err("OP302", format!("`{n}` is a Secret, so its input needs `type=\"password\"`."), i.s);
+            }
+            let item = if let Ty::List(t) = base { bare(t) } else { base };
+            if i.kind == "number" && !i.step && matches!(item, Ty::Float | Ty::Decimal(1..)) {
+                let step = if let Ty::Decimal(places) = item { format!("0.{:0>1$}", 1, *places as usize) } else { "any".into() };
+                self.err("OP506", "Without a `step`, browsers only accept whole numbers here.", i.s).help = Some(format!("Add `step=\"{step}\"`."));
+            }
+            if let Ty::List(_) = base {
+                if i.kind == "checkbox" && !i.value {
+                    self.err("OP506", "Without a `value`, a ticked box only sends `on`.", i.s).help = Some("Say what it stands for, like `value={color}`.".into());
                 }
-                Some(f) => {
-                    let secret = matches!(&f.ty, Ty::Secret) || f.ty == opt(Ty::Secret);
-                    if secret && *ty != "password" {
-                        self.err("OP302", format!("`{n}` is a Secret, so its input needs `type=\"password\"`."), *ns);
-                    }
-                }
+            } else if i.several {
+                self.err("OP506", format!("This form can send several values for `{n}`, but `{method} {}` takes one.", route.path), i.s).help =
+                    Some(match base {
+                        Ty::Bool => "Use one checkbox and no hidden input. A box that is not ticked counts as false.".into(),
+                        t => format!("To take them all, declare a list: `{n}: [{}] max 20`.", show(t)),
+                    });
             }
         }
         for f in fields {
-            let optional = matches!(f.ty, Ty::Opt(_) | Ty::Bool);
-            if !open && !optional && !names.iter().any(|n| n.0 == f.name) {
+            if !open && needed(f) && !found.iter().any(|i| i.name == f.name) {
                 self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.name, route.path), s);
             }
         }
@@ -1524,21 +2249,67 @@ fn goes_to(r: &Route, segs: &[(String, Vec<Ty>)]) -> bool {
         })
 }
 
-/// Named inputs in a form: (name, where, type). `open` means some of the form
-/// comes from elsewhere, so a missing input cannot be proven.
-fn inputs<'p>(nodes: &'p [Node], out: &mut Vec<(&'p str, Span, &'p str)>, open: &mut bool) {
+/// Whether a form or an address is refused without this field.
+fn needed(f: &Column) -> bool {
+    match &f.ty {
+        Ty::Opt(_) | Ty::Bool => false,
+        Ty::List(_) => f.limits.min.as_ref().is_some_and(|n| n != "0"),
+        _ => true,
+    }
+}
+
+/// A name for which a form sends something.
+struct Input<'p> {
+    name: &'p str,
+    s: Span,
+    kind: &'p str,
+    /// Whether it says what value it sends.
+    value: bool,
+    /// Whether it says which numbers it takes.
+    step: bool,
+    /// Whether the form can send more than one value with this name.
+    several: bool,
+    /// One of many is sent, like with radio buttons.
+    choice: bool,
+}
+/// The named inputs in a form, each name once for every place it comes up in.
+/// `open` means some of the form comes from elsewhere, so a missing input
+/// cannot be proven.
+fn inputs<'p>(nodes: &'p [Node], open: &mut bool) -> Vec<Input<'p>> {
+    let mut out: Vec<Input> = vec![];
+    // Adds what comes after or inside of what is already there.
+    let add = |out: &mut Vec<Input<'p>>, more: Vec<Input<'p>>| {
+        for mut new in more {
+            for old in out.iter_mut().filter(|old| old.name == new.name && !(old.choice && new.choice)) {
+                (old.several, new.several) = (true, true);
+            }
+            out.push(new);
+        }
+    };
     for n in nodes {
         match n {
             Node::Text(_) => {}
             Node::Ex(e) => *open |= !matches!(e.k, E::Str(_) | E::Int(_) | E::Field(..)),
-            Node::For { kids, .. } => inputs(kids, out, open),
+            Node::For(_, kids) => {
+                let mut all = inputs(kids, open);
+                all.iter_mut().for_each(|i| i.several |= !i.choice);
+                add(&mut out, all);
+            }
             Node::If { yes, no, .. } => {
-                inputs(yes, out, open);
-                inputs(no, out, open);
+                // Only one of the two is there.
+                let mut all = inputs(yes, open);
+                all.extend(inputs(no, open));
+                let old = out.len();
+                for new in all {
+                    let twice = out[..old].iter().any(|i| i.name == new.name && !(i.choice && new.choice));
+                    out[..old].iter_mut().filter(|i| i.name == new.name).for_each(|i| i.several |= twice);
+                    out.push(Input { several: new.several || twice, ..new });
+                }
             }
             Node::Elem { name, attrs, kids, .. } => {
-                let get = |k: &str| {
-                    attrs.iter().find(|a| a.0 == k).map(|a| match &a.2 {
+                let get = |k: &str| attrs.iter().find(|a| a.0 == k);
+                let text = |k: &str| {
+                    get(k).map(|a| match &a.2 {
                         Attr::Str(p) => match p.as_slice() {
                             [Part::Lit(s)] => (Some(s.as_str()), a.1),
                             _ => (None, a.1),
@@ -1547,16 +2318,30 @@ fn inputs<'p>(nodes: &'p [Node], out: &mut Vec<(&'p str, Span, &'p str)>, open: 
                     })
                 };
                 if ["input", "textarea", "select", "button"].contains(&name.as_str()) {
-                    match get("name") {
-                        Some((Some(n), s)) => out.push((n, s, get("type").and_then(|t| t.0).unwrap_or("text"))),
+                    let kind = text("type").and_then(|t| t.0).unwrap_or("text");
+                    match text("name") {
+                        Some((Some(n), s)) => {
+                            let new = Input {
+                                name: n,
+                                s,
+                                kind,
+                                value: get("value").is_some(),
+                                step: get("step").is_some(),
+                                several: name == "select" && get("multiple").is_some(),
+                                choice: name == "button" || (name == "input" && ["radio", "submit", "image"].contains(&kind)),
+                            };
+                            add(&mut out, vec![new]);
+                        }
                         Some((None, _)) => *open = true,
                         None => {}
                     }
                 }
-                inputs(kids, out, open);
+                let inner = inputs(kids, open);
+                add(&mut out, inner);
             }
         }
     }
+    out
 }
 
 fn awaits(u: &Uses) -> bool {
@@ -1570,6 +2355,10 @@ fn settle(t: &mut Ty, enums: &HashSet<String>) {
     match t {
         Ty::Row(n) if enums.contains(n) => *t = Ty::Enum(n.clone()),
         Ty::List(t) | Ty::Opt(t) => settle(t, enums),
+        Ty::Map(k, v) => {
+            settle(k, enums);
+            settle(v, enums);
+        }
         _ => {}
     }
 }
@@ -1583,7 +2372,7 @@ fn settle_all(p: &mut Program) {
                     stmts(y, e);
                     stmts(n, e);
                 }
-                Stmt::For { body, .. } => stmts(body, e),
+                Stmt::For(_, body) => stmts(body, e),
                 _ => {}
             }
         }
@@ -1600,31 +2389,101 @@ fn settle_all(p: &mut Program) {
     }
 }
 
-/// Reads one input field from the request.
-fn read_field(c: &Column) -> String {
-    let n = &c.name;
-    let (min, max) = (c.min, c.max);
-    let one = |t: &Ty, v: &str| match t {
-        Ty::Text => format!("rt::in_text({v}, {n:?}, {}, {})?", min.unwrap_or(0), max.unwrap_or(200)),
-        Ty::Secret => format!("rt::in_secret({v}, {n:?}, {}, {})?", min.unwrap_or(0), max.unwrap_or(200)),
-        Ty::Int => format!("rt::in_int({v}, {n:?}, {}, {})?", min.unwrap_or(-i64::MAX), max.unwrap_or(i64::MAX)),
-        Ty::Id(_) => format!("rt::in_int({v}, {n:?}, 1, i64::MAX)?"),
-        Ty::Float => format!("rt::in_float({v}, {n:?})?"),
-        Ty::Email => format!("rt::in_email(cx, {v}, {n:?})?"),
-        Ty::Date => format!("rt::in_date({v}, {n:?})?"),
-        Ty::Enum(e) => format!("rt::in_enum(E_{e}::parse({v}), {n:?})?"),
-        _ => format!("rt::in_bool(Some({v}))"),
-    };
-    let raw = format!("rt::field(input, {n:?})");
-    match &c.ty {
-        Ty::Bool => format!("rt::in_bool({raw})"),
-        Ty::Opt(t) => format!("match rt::filled({raw}) {{ None => None, Some(v) => Some({}) }}", one(t, "v")),
-        t => one(t, &format!("rt::need({raw}, {n:?})?")),
+/// The function that reads one value from text.
+fn from_text(t: &Ty) -> String {
+    match t {
+        Ty::Text => "rt::in_text".into(),
+        Ty::Secret => "rt::in_secret".into(),
+        Ty::Int => "rt::in_int".into(),
+        Ty::Id(_) => "rt::in_id".into(),
+        Ty::Float => "rt::in_float".into(),
+        Ty::Decimal(n) => format!("rt::in_decimal::<{n}>"),
+        Ty::Email => "|s| rt::in_email(cx.arena, s)".into(),
+        Ty::Date => "rt::in_date".into(),
+        Ty::TimeOfDay => "rt::in_time_of_day".into(),
+        Ty::Zone => "rt::in_zone".into(),
+        Ty::Enum(e) => format!("rt::in_choice::<E_{e}>"),
+        _ => "|s| Ok(rt::in_bool(s))".into(),
     }
 }
+/// Rust that reads one field of a form or an address.
+fn from_form(c: &Column) -> String {
+    let n = &c.name;
+    match &c.ty {
+        Ty::Bool => format!("rt::ticked(input, {n:?})?"),
+        Ty::List(t) => format!("rt::several(cx.arena, input, {n:?}, {})?", from_text(t)),
+        Ty::Opt(t) => format!("rt::maybe(input, {n:?}, {})?", from_text(t)),
+        t => format!("rt::need(input, {n:?}, {})?", from_text(t)),
+    }
+}
+/// The function that reads one value from JSON.
+pub(crate) fn from_json(t: &Ty, l: &Limits) -> String {
+    match t {
+        Ty::Opt(t) => from_json(t, l),
+        Ty::List(t) => format!("|j| j.list({}, {})", l.max.as_deref().unwrap_or("i64::MAX"), from_json(t, &Limits::default())),
+        Ty::Row(n) => format!("T_{n}::read"),
+        Ty::Bool => "Json::bool".into(),
+        Ty::Int => "Json::int".into(),
+        Ty::Id(_) => "Json::id".into(),
+        Ty::Time => "Json::time".into(),
+        Ty::Email => "Json::email".into(),
+        Ty::Float => "|j| rt::in_float(j.number()?)".into(),
+        Ty::Decimal(n) => format!("|j| rt::in_decimal::<{n}>(j.number_or_text()?)"),
+        t => format!("|j| {}(j.text()?)", from_text(t)),
+    }
+}
+/// Rust that reads a whole record from JSON.
+fn reader(name: &str, cols: &[Column]) -> String {
+    let places: String = cols.iter().map(|c| format!("let mut c_{} = None; ", c.name)).collect();
+    let arms: String = cols.iter().map(|c| format!("{0:?} => j.member(&mut c_{0}, {0:?}, {1}), ", c.name, from_json(&c.ty, &c.limits))).collect();
+    let fields: String = cols.iter().map(|c| match c.ty {
+        Ty::Opt(_) => format!("c_{0}: c_{0}.flatten(), ", c.name),
+        _ => format!("c_{0}: rt::given({0:?}, c_{0})?, ", c.name),
+    }).collect();
+    format!("impl<'a> {name}<'a> {{\nfn read(j: &mut Json<'a>) -> Result<Self, Bad> {{ {places}j.object(|j, n| match n {{ {arms}_ => j.skip() }})?; Ok(Self {{ _p: PhantomData, {fields}}}) }}\n}}\n")
+}
 
-fn structure(name: &str, cols: &[Column], id: bool) -> String {
-    let mut s = format!("#[derive(Clone, Copy)]\npub struct {name}<'a> {{ _p: PhantomData<&'a ()>, ");
+/// Rust that checks the limits of the value `v`. `None` if it has none.
+pub(crate) fn limit(t: &Ty, l: &Limits, items: &Limits, v: &str) -> Option<String> {
+    let any = l.min.is_some() || l.max.is_some();
+    let size = |most: &str| format!("{v}, {}, {}", l.min.as_deref().unwrap_or("0"), l.max.as_deref().unwrap_or(most));
+    let range = |n: &dyn Fn(&str) -> String| {
+        let one = |l: &Option<String>| l.as_ref().map_or("None".into(), |l| format!("Some({})", n(l)));
+        format!("rt::check_range({v}, {}, {})", one(&l.min), one(&l.max))
+    };
+    match t {
+        Ty::Opt(t) => limit(t, l, items, "v").map(|c| format!("{v}.map_or(Ok(()), |v| {c})")),
+        Ty::List(t) => {
+            let count = any.then(|| format!("rt::check_count({})", size("i64::MAX")));
+            let each = limit(t, items, &Limits::default(), "v").map(|c| format!("rt::check_each({v}, |v| {c})"));
+            match (count, each) {
+                (Some(a), Some(b)) => Some(format!("{a}.and_then(|_| {b})")),
+                (a, b) => a.or(b),
+            }
+        }
+        Ty::Row(_) => Some(format!("{v}.check()")),
+        Ty::Secret => Some(format!("rt::check_secret({})", size("200"))),
+        _ if !any => None,
+        Ty::Text => Some(format!("rt::check_len({})", size("i64::MAX"))),
+        Ty::Int => Some(range(&|n| format!("{n}i64"))),
+        Ty::Float => Some(range(&|n| format!("{n}f64"))),
+        Ty::Decimal(places) => Some(range(&|n| format!("Decimal::<{places}>({})", parse::decimal(n, *places).unwrap_or(0)))),
+        _ => None,
+    }
+}
+/// Rust that checks all limits of a record.
+fn checker(name: &str, cols: &[Column]) -> String {
+    let all: String = cols.iter().filter_map(|c| {
+        let l = limit(&c.ty, &c.limits, &c.items, &format!("self.c_{}", c.name))?;
+        Some(format!("rt::at({:?}, {l})?; ", c.name))
+    }).collect();
+    format!("impl {name}<'_> {{ fn check(&self) -> Result<(), Bad> {{ {all}Ok(()) }} }}\n")
+}
+
+/// `id` adds one, and `equal` says whether two of these can be compared.
+fn structure(name: &str, cols: &[Column], id: bool, equal: bool) -> String {
+    let derive = if equal { ", PartialEq" } else { "" };
+    let mut s = format!("#[derive(Clone, Copy{derive})]\npub struct {name}<'a> {{ _p: PhantomData<&'a ()>, ");
     if id {
         s.push_str("c_id: i64, ");
     }
@@ -1643,6 +2502,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
         diags: vec![],
         queries: vec![],
         grouped: HashSet::new(),
+        readable: BTreeSet::new(),
         scopes: vec![],
         used: BTreeMap::new(),
         loops: 0,
@@ -1658,12 +2518,14 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
         let names: Vec<_> = vs.iter().map(|v| v.0.as_str()).collect();
         let arms: String = names.iter().map(|v| format!("E_{n}::V_{v} => {v:?}, ")).collect();
         let back: String = names.iter().map(|v| format!("{v:?} => Some(E_{n}::V_{v}), ")).collect();
-        _ = write!(out, "#[derive(Clone, Copy, PartialEq)]\npub enum E_{n} {{ {} }}\nimpl E_{n} {{\nfn name(self) -> &'static str {{ match self {{ {arms}}} }}\nfn parse(s: &str) -> Option<Self> {{ match s {{ {back}_ => None }} }}\n}}\nimpl Put for E_{n} {{ fn text(&self, o: &mut Buf) {{ o.push_str(self.name()) }} }}\nimpl ToJson for E_{n} {{ fn json(&self, o: &mut Buf) {{ self.name().json(o) }} }}\n", names.iter().map(|v| format!("V_{v}")).collect::<Vec<_>>().join(", "));
+        let all: String = names.iter().map(|v| format!("V_{v}, ")).collect();
+        _ = write!(out, "#[derive(Clone, Copy, PartialEq)]\npub enum E_{n} {{ {all}}}\nimpl Choice for E_{n} {{\nfn name(self) -> &'static str {{ match self {{ {arms}}} }}\nfn parse(s: &str) -> Option<Self> {{ match s {{ {back}_ => None }} }}\n}}\n");
     }
     for t in &p.tables {
-        out.push_str(&structure(&format!("T_{}", t.name), &t.cols, t.stored));
+        let equal = g.no_equal(&Ty::Row(t.name.clone())).is_none();
+        out.push_str(&structure(&format!("T_{}", t.name), &t.cols, t.stored, equal));
         if t.stored {
-            let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(&c.ty, i + 1))).collect();
+            let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(c, i + 1))).collect();
             _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, c_id: r.get(0), {reads}}} }}\n}}\n", t.name);
         }
         if g.no_json(&Ty::Row(t.name.clone())).is_none() {
@@ -1727,8 +2589,13 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
         _ = writeln!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};");
     }
     for t in p.tables.iter().filter(|t| g.grouped.contains(&t.name)) {
-        let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(&c.ty, i))).collect();
+        let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(c, i))).collect();
         _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, {reads}}} }}\n}}\n", t.name);
+    }
+    let readable: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).collect();
+    for t in p.tables.iter().filter(|t| readable.contains(&t.name)) {
+        let name = format!("T_{}", t.name);
+        out.push_str(&(reader(&name, &t.cols) + &checker(&name, &t.cols)));
     }
     out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
     g.diags.sort_by_key(|d| d.span);
@@ -1793,23 +2660,25 @@ impl<'p> Gen<'p> {
                     Some("GET routes take `query`, others take `form` or `body`.".into());
             }
             for c in cols {
-                if kind == "query" && (c.ty == Ty::Secret || c.ty == opt(Ty::Secret)) {
+                if kind == "query" && *bare(&c.ty) == Ty::Secret {
                     self.err("OP302", "A Secret in the address would end up in logs and history.", c.s).help = Some("Use a POST form.".into());
                 }
             }
-            out.push_str(&structure(&format!("In{i}"), cols, false));
-            let read = match kind.as_str() {
-                "form" => "form",
-                "query" => "query",
-                _ => "json_body",
+            let name = format!("In{i}");
+            out.push_str(&(structure(&name, cols, false, false) + &checker(&name, cols)));
+            let read = if kind == "body" {
+                out.push_str(&reader(&name, cols));
+                format!("cx.json_body({name}::read)?")
+            } else {
+                let fields: String = cols.iter().map(|c| format!("c_{}: {}, ", c.name, from_form(c))).collect();
+                format!("{{ let input = cx.{kind}()?; {name} {{ _p: PhantomData, {fields}}} }}")
             };
             let v = format!("v_{kind}");
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
             self.scopes[0].push(Var { name: kind.clone(), ty: Ty::Input(i), code: v.clone(), var: false });
-            let fields: String = cols.iter().map(|c| format!("c_{}: {}, ", c.name, read_field(c))).collect();
-            _ = writeln!(body, "let {v} = {{ let input = cx.{read}()?; In{i} {{ _p: PhantomData, {fields}}} }};");
+            _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         body.push_str(&self.block(&r.body));
         if !Self::returns(&r.body) {

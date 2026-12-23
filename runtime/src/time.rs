@@ -1,0 +1,303 @@
+//! Moments, days, times of day, and time zones.
+use crate::{parse, percent, Buf, Ctx, Put};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::sync::LazyLock;
+
+const SECOND: i64 = 1_000_000;
+const DAY: i64 = 86_400 * SECOND;
+
+/// Microseconds since 1970-01-01 UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Time(pub i64);
+
+pub fn now() -> Time {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    Time(d.map(|d| d.as_micros() as i64).unwrap_or(0))
+}
+
+impl Time {
+    pub fn plus_seconds(self, n: i64) -> Time {
+        Time(self.0 + n * SECOND)
+    }
+    pub fn plus_days(self, n: i64) -> Time {
+        self.plus_seconds(n * 86_400)
+    }
+    pub fn date(self) -> Date {
+        Date(self.0.div_euclid(DAY))
+    }
+    pub fn hour(self) -> i64 {
+        self.time().hour()
+    }
+    pub fn minute(self) -> i64 {
+        self.time().minute()
+    }
+    pub fn time(self) -> TimeOfDay {
+        TimeOfDay(self.0.rem_euclid(DAY))
+    }
+    pub fn seconds_until(self, t: Time) -> i64 {
+        (t.0 - self.0) / SECOND
+    }
+    pub fn iso<'a>(self, cx: &Ctx<'a>) -> &'a str {
+        let s = self.0.rem_euclid(DAY) / SECOND;
+        let mut o = cx.buf();
+        self.date().text(&mut o);
+        let _ = write!(o, "T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60);
+        o.into_bump_str()
+    }
+    pub fn date_in(self, z: Zone) -> Date {
+        Time(self.0 + z.ahead(self.0)).date()
+    }
+    pub fn time_in(self, z: Zone) -> TimeOfDay {
+        Time(self.0 + z.ahead(self.0)).time()
+    }
+}
+
+/// A calendar day, as days since 1970-01-01.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Date(pub i64);
+
+const MONTHS: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+impl Date {
+    pub fn civil(self) -> (i64, i64, i64) {
+        parse::civil(self.0)
+    }
+    /// Monday is 1, Sunday is 7.
+    pub fn weekday(self) -> i64 {
+        (self.0 + 3).rem_euclid(7) + 1
+    }
+    pub fn month_name(self) -> &'static str {
+        MONTHS[self.civil().1 as usize - 1]
+    }
+    pub fn weekday_name(self) -> &'static str {
+        WEEKDAYS[self.weekday() as usize - 1]
+    }
+    pub fn plus_days(self, n: i64) -> Date {
+        Date(self.0 + n)
+    }
+    /// The same day of another month, or its last day if it is shorter.
+    pub fn plus_months(self, n: i64) -> Date {
+        let (y, m, d) = self.civil();
+        let months = y * 12 + m - 1 + n;
+        let (y, m) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        Date((parse::days(y, m, 1) + d - 1).min(parse::days(ny, nm, 1) - 1))
+    }
+    pub fn days_until(self, d: Date) -> i64 {
+        d.0 - self.0
+    }
+    /// Midnight UTC at the start of the day.
+    pub fn start(self) -> Time {
+        Time(self.0 * DAY)
+    }
+    /// The moment when clocks in `z` show this day and time.
+    pub fn at(self, t: TimeOfDay, z: Zone) -> Time {
+        let clock = self.start().0 + t.0;
+        // No zone is a whole day away from UTC, so these are on both sides of
+        // any change of the clocks that matters here.
+        let (before, after) = (z.ahead(clock - DAY), z.ahead(clock + DAY));
+        // When clocks go back, a time comes twice, and the first one counts.
+        // When they go forward, one is skipped: 02:30 becomes 03:30.
+        let real = [before, after].into_iter().map(|a| clock - a).filter(|t| t + z.ahead(*t) == clock);
+        Time(real.min().unwrap_or(clock - before))
+    }
+}
+
+pub fn parse_date(s: &str) -> Option<Date> {
+    parse::date(s).map(Date)
+}
+
+/// What a clock shows, as microseconds since midnight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TimeOfDay(pub i64);
+
+impl TimeOfDay {
+    pub const fn seconds(n: i64) -> TimeOfDay {
+        TimeOfDay(n * SECOND)
+    }
+    pub fn hour(self) -> i64 {
+        self.0 / (3600 * SECOND)
+    }
+    pub fn minute(self) -> i64 {
+        self.0 / (60 * SECOND) % 60
+    }
+    /// After midnight it starts again at 00:00.
+    pub fn plus_minutes(self, n: i64) -> TimeOfDay {
+        TimeOfDay((self.0 + n % 1440 * 60 * SECOND).rem_euclid(DAY))
+    }
+    pub fn minutes_until(self, t: TimeOfDay) -> i64 {
+        (t.0 - self.0) / (60 * SECOND)
+    }
+    pub fn am_pm<'a>(self, cx: &Ctx<'a>) -> &'a str {
+        let (h, mut o) = (self.hour(), cx.buf());
+        let _ = write!(o, "{}:{:02} {}", (h + 11) % 12 + 1, self.minute(), if h % 24 < 12 { "AM" } else { "PM" });
+        o.into_bump_str()
+    }
+}
+
+pub fn parse_time_of_day(s: &str) -> Option<TimeOfDay> {
+    parse::time_of_day(s).map(TimeOfDay::seconds)
+}
+
+/// A time zone, with every change of its clocks, past and planned.
+#[derive(Clone, Copy)]
+pub struct Zone {
+    name: &'static str,
+    rules: &'static tz::TimeZoneRef<'static>,
+}
+
+impl Zone {
+    /// A zone that the compiler has checked.
+    pub const fn known(name: &'static str) -> Zone {
+        match tzdb_data::find_tz(name.as_bytes()) {
+            Some(rules) => Zone { name, rules },
+            None => panic!("unknown time zone"),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+    /// How far its clocks are ahead of UTC at a moment, in microseconds.
+    fn ahead(self, at: i64) -> i64 {
+        let now = self.rules.find_local_time_type(at.div_euclid(SECOND)).expect("no rules for this moment");
+        i64::from(now.ut_offset()) * SECOND
+    }
+}
+impl PartialEq for Zone {
+    fn eq(&self, o: &Zone) -> bool {
+        self.name == o.name
+    }
+}
+impl Eq for Zone {}
+impl PartialOrd for Zone {
+    fn partial_cmp(&self, o: &Zone) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Zone {
+    fn cmp(&self, o: &Zone) -> Ordering {
+        self.name.cmp(o.name)
+    }
+}
+
+/// Old names lead to the zone of today, because not every database knows them.
+pub fn parse_zone(s: &str) -> Option<Zone> {
+    static ALL: LazyLock<HashMap<&str, Zone>> = LazyLock::new(|| parse::zones().map(|(n, to)| (n, Zone::known(to))).collect());
+    ALL.get(s.trim()).copied()
+}
+
+/// The zones to choose from.
+pub fn zones<'a>(cx: &Ctx<'a>) -> &'a [Zone] {
+    let mut l = cx.list();
+    l.extend(parse::ZONES.lines().take_while(|n| !n.is_empty()).filter_map(parse_zone));
+    l.into_bump_slice()
+}
+
+impl Put for Date {
+    fn text(&self, o: &mut Buf) {
+        let (y, m, d) = self.civil();
+        let _ = write!(o, "{y:04}-{m:02}-{d:02}");
+    }
+}
+/// `14:30`. The seconds only show if there are any.
+impl Put for TimeOfDay {
+    fn text(&self, o: &mut Buf) {
+        let _ = write!(o, "{:02}:{:02}", self.hour(), self.minute());
+        match self.0 / SECOND % 60 {
+            0 => {}
+            s => _ = write!(o, ":{s:02}"),
+        }
+    }
+}
+impl Put for Zone {
+    fn text(&self, o: &mut Buf) {
+        o.push_str(self.name)
+    }
+    fn url(&self, o: &mut Buf) {
+        percent(o, self.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_zone_is_known() {
+        for (name, to) in parse::zones() {
+            assert_eq!(parse_zone(name).map(Zone::name), Some(to));
+            assert!(parse_zone(to).is_some_and(|z| z.name() == to), "{to}");
+            // The library knows the old name too, and has the same rules for it.
+            for day in (0..parse::days(2045, 1, 1)).step_by(91) {
+                assert_eq!(Zone::known(name).ahead(day * DAY), Zone::known(to).ahead(day * DAY), "{name} {day}");
+            }
+        }
+        // Names without a place, like EST, ignore daylight saving time.
+        let all = tzdb_data::TZ_NAMES.iter().filter(|n| n.contains('/') || **n == "UTC").count();
+        assert_eq!(all, parse::zones().count(), "zones.txt does not match the library");
+        for n in ["EST", "GMT", "Factory", "", "Europe", "Europe/Nowhere", "europe/paris", "Asia/Calcutta Asia/Kolkata", "../etc/passwd"] {
+            assert!(parse_zone(n).is_none(), "{n}");
+        }
+    }
+
+    #[test]
+    fn clocks_change() {
+        let ny = Zone::known("America/New_York");
+        let at = |d: &str, t: &str, z: Zone| parse_date(d).unwrap().at(parse_time_of_day(t).unwrap(), z);
+        let utc = |d: &str, t: &str| at(d, t, Zone::known("UTC"));
+        for (day, clock, moment) in [
+            ("2026-01-15", "12:00", "17:00"),
+            ("2026-07-15", "12:00", "16:00"),
+            // Skipped, so it moves along: 03:30 summer time.
+            ("2026-03-08", "02:30", "07:30"),
+            ("2026-03-08", "03:00", "07:00"),
+            // Comes twice. The first is still summer time.
+            ("2026-11-01", "01:30", "05:30"),
+            ("2026-11-01", "02:00", "07:00"),
+        ] {
+            assert!(at(day, clock, ny) == utc(day, moment), "{day} {clock}");
+        }
+        // Samoa skipped a whole day.
+        let apia = at("2011-12-30", "12:00", Zone::known("Pacific/Apia"));
+        assert_eq!((apia.date_in(Zone::known("Pacific/Apia")), apia.date()), (parse_date("2011-12-31").unwrap(), parse_date("2011-12-30").unwrap()));
+        let kathmandu = utc("2026-12-31", "20:00").date_in(Zone::known("Asia/Kathmandu"));
+        assert_eq!(kathmandu, parse_date("2027-01-01").unwrap());
+        assert!(utc("2026-12-31", "20:00").time_in(Zone::known("Asia/Kathmandu")) == parse_time_of_day("01:45").unwrap());
+    }
+
+    /// The first and the last days that a program can read, and all others.
+    #[test]
+    fn clocks_work_in_every_year() {
+        for (_, name) in parse::zones() {
+            let z = Zone::known(name);
+            for day in [(1, 1, 1), (1, 1, 2), (1582, 10, 15), (1850, 6, 15), (9999, 12, 30), (9999, 12, 31)].map(|(y, m, d)| Date(parse::days(y, m, d))) {
+                for clock in [0, 12 * 3600 * SECOND, DAY - 1].map(TimeOfDay) {
+                    let t = day.at(clock, z);
+                    assert_eq!((t.date_in(z), t.time_in(z)), (day, clock), "{name}");
+                }
+            }
+            for far in [i64::MIN, i64::MAX] {
+                assert!(z.ahead(far).abs() < DAY, "{name}");
+            }
+        }
+    }
+
+    /// There and back again, for every zone, at every hour around its changes.
+    #[test]
+    fn clocks_agree_both_ways() {
+        for (_, name) in parse::zones() {
+            let z = Zone::known(name);
+            for day in (parse::days(1965, 1, 1)..parse::days(2045, 1, 1)).step_by(29) {
+                let t = Time(day * DAY + day % 24 * 3600 * SECOND);
+                let back = t.date_in(z).at(t.time_in(z), z);
+                // Only a time that comes twice can lead to an earlier moment.
+                let same = back.0 + z.ahead(back.0) == t.0 + z.ahead(t.0);
+                assert!(back == t || back < t && same, "{name} {day}");
+            }
+        }
+    }
+}

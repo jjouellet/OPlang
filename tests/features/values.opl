@@ -1,0 +1,194 @@
+// Times and zones, exact numbers, lookup tables, lists and nested JSON.
+// Driven by tests/live.py, like the rest of this folder.
+
+// ---- days, times and zones ----
+fn moment(day: Text, clock: Text, z: Zone) -> Text? {
+  let t = day.to_date()?.at(clock.to_time_of_day()?, z)
+  return "{t.iso()} {t.date_in(z)} {t.time_in(z)}"
+}
+fn hours(z: Zone) -> Int {
+  let noon = time_of_day("12:00")
+  return date("2026-07-01").at(noon, z).seconds_until(date("2026-07-01").at(noon, zone("UTC"))) / 3600
+}
+fn long(d: Date) -> Text { return "{d.weekday_name()}, {d.day()} {d.month_name()} {d.year()}" }
+fn read_time(t: Text) -> Text { return if let x = t.to_time_of_day() { "{x}" } else { "-" } }
+test "zones" {
+  assert hours(zone("UTC")) == 0 and hours(zone("Europe/Paris")) == 2 and hours(zone("America/New_York")) == -4
+  assert moment("2026-01-15", "12:00", zone("America/New_York")) == "2026-01-15T17:00:00Z 2026-01-15 12:00"
+  assert moment("2026-12-31", "23:30:15", zone("Asia/Kolkata")) == "2026-12-31T18:00:15Z 2026-12-31 23:30:15"
+  assert moment("2026-03-08", "02:30", zone("America/New_York")) == "2026-03-08T07:30:00Z 2026-03-08 03:30"
+  assert moment("2026-11-01", "01:30", zone("America/New_York")) == "2026-11-01T05:30:00Z 2026-11-01 01:30"
+  assert date("2026-12-31").at(time_of_day("20:00"), zone("UTC")).date_in(zone("Asia/Kathmandu")) == date("2027-01-01")
+  assert "Asia/Calcutta".to_zone() == zone("Asia/Kolkata") and "Mars/Base".to_zone() == none and "{zone("Asia/Tokyo")}" == "Asia/Tokyo"
+  assert time.zones().len() > 400 and zone("America/Argentina/Buenos_Aires") in time.zones() and not (zone("Etc/GMT+5") in time.zones())
+}
+test "days and times of day" {
+  assert long(date("2026-12-23")) == "Wednesday, 23 December 2026" and long(date("2024-02-29")) == "Thursday, 29 February 2024"
+  assert read_time("09:05") == "09:05" and read_time("23:59:59") == "23:59:59" and read_time("24:00") == "-" and read_time("9:05") == "-"
+  assert time_of_day("23:30").plus_minutes(45) == time_of_day("00:15") and time_of_day("00:15").plus_minutes(-30) == time_of_day("23:45")
+  assert time_of_day("09:00").minutes_until(time_of_day("17:30")) == 510 and time_of_day("09:00") < time_of_day("09:00:01")
+  assert time_of_day("00:05").am_pm() == "12:05 AM" and time_of_day("12:00").am_pm() == "12:00 PM" and time_of_day("13:07").am_pm() == "1:07 PM"
+  assert time_of_day("14:30:59").hour() == 14 and time_of_day("14:30:59").minute() == 30
+  assert date("2026-01-31") < date("2026-02-01") and date("1969-07-20").year() == 1969
+}
+
+// ---- exact numbers ----
+fn price(t: Text) -> Decimal<2> { return t.to_decimal(2) ?? 0 }
+fn vat(net: Decimal<2>, rate: Decimal<4>) -> Decimal<2> { return (net * rate).round(2) }
+fn total(t: Map<Text, Decimal<2>>) -> Decimal<2> {
+  var sum: Decimal<2> = 0
+  for name, amount in t { sum = sum + amount }
+  return sum
+}
+test "exact numbers" {
+  assert "{price("19.99") * 3}" == "59.97" and price("0.10") + price("0.20") == 0.30
+  assert "{vat(19.99, 0.21)}" == "4.20" and vat(100, 0.055) == 5.50
+  assert price("1.005") == 0 and "1.5".to_decimal(0) == none and price("-3.5") == -3.5
+  assert price("10").divide(3, 2) == 3.33 and price("20").divide(3, 2) == 6.67 and price("1").divide(8, 4) == 0.125
+  assert price("10").divide(price("2.5"), 0) == 4 and price("10").divide([1, 2].len(), 1) == 5
+  assert "{price("5") - 0.001}" == "4.999" and 2 * price("1.25") == 2.5 and price("1.25") < 1.251 and 1.249 < price("1.25")
+  assert price("2.5").round(0).to_int() == 3 and price("-2.5").round(0).to_int() == -3 and (price("1.10") * 100).round(0).to_int() == 110
+  assert price("7").to_float() == 7.0 and 12.to_decimal(2) == 12 and 0.125.to_decimal(2) == 0.13
+  assert "{price("1234567.5").with_commas()} {1234567.with_commas()} {(-123).with_commas()} {price("-1234.5").with_commas()}" == "1,234,567.50 1,234,567 -123 -1,234.50"
+  assert [price("1.10"), 2, 0.4].sum() == 3.5 and [0, price("9.99")].max() == 9.99 and price("5") in [1, 5] and 1 in [price("3"), 1]
+  assert price("3").min(2) == 2 and price("3").max(4.5) == 4.5 and -price("3") == -3 and price("3") != 4
+  assert (if price("3") > 2 { 0 } else { price("3") }) == 0 and (match Kind.Big { Kind.Small => 1, else => price("2") }) == 2
+  assert total({"a": 1.5, "b": 2}) == 3.5 and total({}) == 0
+}
+
+// ---- lookup tables ----
+type Member { name: Text team: Text? age: Int }
+fn members() -> [Member] {
+  return [Member { name: "ann", team: "red", age: 30 }, Member { name: "bob", team: "blue", age: 25 }, Member { name: "cy", age: 41 }, Member { name: "di", team: "red", age: 19 }]
+}
+fn ages() -> Map<Text, Int> { return {m.name: m.age for m in members()} }
+fn teams() -> Map<Text?, [Text]> { return [m.name for m in members() order m.age group m.team] }
+fn nicknames() -> Map<Int, Text?> { return {1: none, 2: "x"} }
+fn pairs(t: Map<Text, Int>) -> Text { return ["{k}={v}" for k, v in t].join(" ") }
+type Mark { kind: Kind more: [Int] }
+test "comparing whole values" {
+  assert members().first() == members().take(1).last() and members().take(2) != members() and members().get(9) != members().get(0)
+  assert teams() == {none: ["cy"], "blue": ["bob"], "red": ["di", "ann"]} and teams() != {"red": ["di", "ann"]} and ages() != {} and ages() != {"ann": 31}
+  assert (match (Mark { kind: Kind.Small, more: [] }).kind { Kind.Small => "s", Kind.Big => "b" }) == "s" and [n for n in (Mark { kind: Kind.Big, more: [4] }).more] == [4]
+  assert (if (Mark { kind: Kind.Big, more: [] }).kind == Kind.Big { 1 } else { 0 }) == 1 and (if ages().is_empty() { none } else { members().first() }) == members().first()
+  assert {"a": 1, "b": 2} == {"b": 2, "a": 1} and {"a": 1} != {"b": 1} and {"a": 1} != {"a": 2} and {1: {"x": [1]}} == {1: {"x": [1]}} and nicknames() == {2: "x", 1: none}
+  assert [[1.5], []] == [[1.5], []] and [1, 2] != [2, 1] and [] != ["a"] and Member { name: "bob", team: "blue", age: 25 } in members()
+}
+test "lookup tables" {
+  assert ages().get("bob") == 25 and ages().get("eve") == none and "cy" in ages() and not ("eve" in ages())
+  assert pairs(ages()) == "ann=30 bob=25 cy=41 di=19" and ages().len() == 4 and ages().keys().join("") == "annbobcydi" and ages().values().sum() == 115
+  assert (teams().get("red") ?? []).join(",") == "di,ann" and (teams().get(none) ?? []).join(",") == "cy" and teams().get("green") == none
+  assert [t ?? "-" for t in teams().keys()].join(" ") == "red blue -" and not teams().is_empty()
+  assert pairs({"b": 1, "a": 2}) == "b=1 a=2" and pairs({}) == "" and pairs({"x{n % 2}": n for n in [1, 2, 3]}) == "x1=3 x0=2"
+  assert {Kind.Small: "s", Kind.Big: "b"}.get(Kind.Big) == "b" and {date("2026-01-31"): 1}.get(date("2026-01-31")) == 1
+  assert nicknames().get(1) == none and nicknames().get(2) == "x" and nicknames().get(3) == none and 1 in nicknames() and not (3 in nicknames())
+  assert pairs({k: v * 2 for k, v in ages() if v > 25}) == "ann=60 cy=82" and [n for n in [5, 3, 5] group n % 2].get(1).is_some()
+}
+route GET "/tables" access public {
+  return json({"ages": ages(), "one": {"\"<b>": 1}, "none": {}})
+}
+route GET "/tables/page" access public {
+  return page("Tables", <ul>{for name, age in ages() { <li>{name} is {age}</li> }}</ul>)
+}
+
+// ---- lists and JSON, in forms, requests and columns ----
+enum Color { Red, Green, Blue }
+type Line { sku: Text max 20 amount: Int min 1 max 99 price: Decimal<2> min 0 note: Text? max 30 gift: Bool colors: [Color] max 3 }
+type Address { street: Text max 60 zip: Text? max 10 since: Date? open: TimeOfDay? zone: Zone? at: Time? weight: Float? email: Email? }
+table Order {
+  code: Text max 20 unique
+  lines: [Line] min 1 max 50
+  address: Address?
+  tags: [Text min 1 max 10] max 5 = []
+  colors: [Color] max 3 = []
+  sizes: [Int min 1 max 9] max 4 = []
+  prices: [Decimal<2>] max 4 = []
+  days: [Date] max 4 = []
+  total: Decimal<2> min 0 max 99_999.99 = 0
+  rate: Decimal<4>?
+  open: TimeOfDay = time_of_day("09:00")
+  zone: Zone = zone("Europe/Paris")
+  due: Date = date("2026-12-31")
+  at: Time = now
+  index .tags
+  index .total desc
+}
+fn worth(lines: [Line]) -> Decimal<2> { return [l.price * l.amount for l in lines].sum() }
+route POST "/orders" access public
+  body { code: Text max 20, lines: [Line] min 1 max 50, address: Address?, tags: [Text max 12] max 6, colors: [Color]? max 3, at: Time?, rate: Decimal<4>? } uses db.write, clock {
+  if let o = db.insert(Order {
+    code: body.code, lines: body.lines, address: body.address, tags: body.tags, colors: body.colors ?? [],
+    total: worth(body.lines), at: body.at ?? time.now(), rate: body.rate
+  }) { return json(o) }
+  return bad_request("taken")
+}
+route GET "/orders/with" access public query { any: [Color] max 3, all: [Color] max 3, tags: [Text max 10] max 3 } uses db.read {
+  return json([
+    db.count(Order where .colors.has_any(query.any)), db.count(Order where .colors.has_all(query.all)), db.count(Order where not .tags.has_any(query.tags)),
+    db.count(Order where .prices.has_any([1.5, 7]) and .days.has_all([date("2026-01-31")]) and .sizes.has_all([9, 5])), db.count(Order where .tags.has_any(.tags))
+  ])
+}
+route GET "/orders/skus" access public uses db.read {
+  return json({sku: all.len() for sku, all in [l for o in db.all(Order limit 100) for l in o.lines group l.sku]})
+}
+test "several lists in one" {
+  assert [n for l in [[1, 2], [], [3]] for n in l] == [1, 2, 3] and [n for l in [[1, 2], [3]] for n in l if n != 2 order n desc] == [3, 1]
+  assert {"{a}{b}": a * b for a in range(1, 3) for b in range(1, a + 1)} == {"11": 1, "21": 2, "22": 4}
+  assert [c for m in members() for c in Color.all() if m.age > 40] == Color.all()
+}
+test "some and all" {
+  assert ["a", "b"].has_any(["c", "b"]) and not ["a", "b"].has_any(["c"]) and not ["a"].has_any([]) and Color.all().has_any([Color.Blue])
+  assert ["a", "b"].has_all(["b", "a", "a"]) and not ["a", "b"].has_all(["b", "c"]) and ["a"].has_all([]) and members().has_all(members().take(2))
+}
+route GET "/orders/{id: Id<Order>}" access public uses db.read { return json(db.one(Order where .id == id)?) }
+route GET "/orders" access public query { tag: [Text max 10] max 3, above: Decimal<4>?, color: Color? } uses db.read {
+  var found = db.all(Order where .total > query.above ?? -1 order .total, .id limit 100)
+  for t in query.tag { found = [o for o in found if t in o.tags] }
+  if let c = query.color { found = [o for o in found if c in o.colors] }
+  return json([o.code for o in found])
+}
+route GET "/orders/tagged/{tag: Text}" access public uses db.read {
+  return json([db.count(Order where tag in .tags), db.count(Order where not (tag in .tags)), db.count(Order where Color.Red in .colors), db.count(Order where 5 in .sizes and 1.5 in .prices and date("2026-01-31") in .days)])
+}
+route POST "/orders/{id: Id<Order>}" access public form { sizes: [Int max 20] max 9, prices: [Decimal<2>] max 9, days: [Date] max 9, tags: [Text max 20] max 9, up: Decimal<2>? } uses db.write {
+  if form.sizes.is_empty() { return json(db.update(Order where .id == id set .total = (.total * 1.055 + (form.up ?? 0)).round(2), .address = none, .rate = none)) }
+  return json(db.update(Order where .id == id set .sizes = form.sizes, .prices = form.prices, .days = form.days, .tags = form.tags))
+}
+type PerDay2 { day: Date orders: Int total: Decimal<2> best: Decimal<2> each: Float }
+type Sums { sum: Decimal<2> with_rate: Decimal<6> min: Decimal<2>? open: TimeOfDay? avg: Float? late: Int }
+route GET "/orders/days" access public query { zone: Zone } uses db.read {
+  return json(db.group(Order into PerDay2 { day: .at.date_in(query.zone), orders: count(), total: sum(.total), best: max(.total), each: avg(.total) } order .day limit 100))
+}
+route GET "/orders/sums" access public query { zone: Zone, day: Date } uses db.read {
+  return json(Sums {
+    sum: db.sum(Order .total),
+    with_rate: db.sum(Order .total * .total.round(4)).round(6),
+    min: db.min(Order .total where -.total <= -0.001),
+    open: db.max(Order .open),
+    avg: db.avg(Order .total),
+    late: db.count(Order where .at.date_in(query.zone) == query.day and .open == time_of_day("09:00") and .zone == zone("Europe/Paris"))
+  })
+}
+
+type Prefs { colors: [Color] tags: [Text] sizes: [Int] ids: [Id<Order>] days: [Date] at: Time time: TimeOfDay zone: Zone amount: Decimal<2> all: Bool kind: Kind? }
+route GET "/prefs" access public query { colors: [Color] max 3, page: Int? } {
+  return page("Prefs", <form method="post" action="/prefs">
+    {for c in Color.all() { <label><input type="checkbox" name="colors" value={c} checked={c in query.colors}/>{c}</label> }}
+    <select name="tags" multiple><option>a</option><option>b</option></select>
+    <input type="date" name="day" value={date("2026-01-31")}/> <input type="time" name="time" value={time_of_day("14:30")}/>
+    <select name="zone">{for z in time.zones() { <option selected={z == zone("UTC")}>{z}</option> }}</select>
+    {for k in [Kind.Small, Kind.Big] { <input type="radio" name="kind" value={k}/> }}
+    <input name="amount" type="number" step="0.01" value={price("9.90")}/> <input type="checkbox" name="all"/>
+    <a href="/prefs?colors={query.colors}&page=1">same</a> <button>Save</button>
+  </form>)
+}
+route GET "/prefs/again" access public query { colors: [Color] max 3 } { return redirect("/prefs?colors={query.colors}") }
+route POST "/prefs" access public form {
+  colors: [Color] max 3, tags: [Text max 10] min 1 max 3, sizes: [Int min 1 max 9] max 4, ids: [Id<Order>] max 3, days: [Date] max 2
+  day: Date, time: TimeOfDay, zone: Zone, amount: Decimal<2> min 0.5 max 100, all: Bool, kind: Kind?
+} {
+  return json(Prefs {
+    colors: form.colors, tags: form.tags, sizes: form.sizes, ids: form.ids, days: form.days, at: form.day.at(form.time, form.zone),
+    time: form.time, zone: form.zone, amount: form.amount, all: form.all, kind: form.kind
+  })
+}

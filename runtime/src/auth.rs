@@ -1,6 +1,6 @@
 //! Passwords and sessions.
 use crate::limits::{share, Shares};
-use crate::{Ctx, FromRow, Password, Query, Secret, Stop};
+use crate::{Bump, Col, Ctx, FromRow, Password, Query, Secret, Stop};
 use argon2::password_hash::{Output, ParamsString, PasswordHash, SaltString};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use sha2::{Digest, Sha256};
@@ -235,12 +235,16 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Password columns are read and written through these two.
-pub fn col_password<'a>(arena: &'a bumpalo::Bump, r: &tokio_postgres::Row, i: usize) -> Password<'a> {
-    Password(crate::col_text(arena, r, i))
-}
-pub fn password_param<'a>(p: Password<'a>) -> &'a str {
-    p.0
+/// The only way in and out for a hash: a column.
+impl<'a> Col<'a> for Password<'a> {
+    type Raw<'r> = &'r str;
+    type Out = &'a str;
+    fn read(arena: &'a Bump, raw: &str) -> Self {
+        Password(arena.alloc_str(raw))
+    }
+    fn write(self, _: &'a Bump) -> &'a str {
+        self.0
+    }
 }
 impl<'a> Ctx<'a> {
     /// 32 hex characters that cannot be guessed.

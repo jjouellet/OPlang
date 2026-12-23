@@ -40,6 +40,10 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | Errors | Returned values that must be handled. No exceptions, no null | AI tends to hide exceptions |
 | Side effects | Declared in every function signature | Shows exactly what code can touch |
 | Database | Postgres first. Queries are checked against the schema at compile time | Bad queries fail before they ship |
+| Input | Forms, addresses and JSON are read into declared types. A wrong kind, a missing or repeated field, or too much of anything is refused before the route runs | Nobody has to remember to check |
+| Stored lists and JSON | Have a declared type too. The database gets a rule made from that type, and keeps out what the program could not read, whoever writes it | One bad row would break every page that lists it |
+| Money | `Decimal<2>` is exact, and how many decimals it has is part of the type. Rounding is always written out, and dividing says how many decimals to keep | Floats lose cents, and hidden rounding is where sums go wrong |
+| Time | A moment has no zone. Showing it, or reading a day and a time, always names one. The rules of all zones are built into the program | "Which day is it?" has no answer without a zone, and the answer must not depend on the server |
 | Web pages | Server-rendered HTML first, browser interactivity second | Fast, and a smaller first version |
 | Compiler errors | Structured data with a suggested fix | Fewer AI retries |
 | Learning it | One instruction file kept in step with the compiler | Models have no training data for it |
@@ -62,7 +66,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | An AI agent overreaching | Effects are declared on every function and route, and `oplang explain` lists them. Blocking a change that adds one is not built yet |
 | Memory bugs | No unsafe code in the language |
 
-**Known gaps:** the connection to Postgres is not encrypted, so keep the database on the same machine or a private network. The server speaks plain HTTP and needs a proxy for HTTPS. `OP_PROXIES` has to say so, or the login limit sees every visitor as one address, and an attacker could briefly lock someone out. Passwords are not wiped from memory after use. `migrate` builds indexes in one go, and nobody can save to a table while that takes. Ownership is only known for tables marked `owned by`: a table that points at an owned one, like comments on a private note, is not checked by itself. A read that shares a connection with one that turns slow within the same 20 ms still waits for it. Nobody outside the project has reviewed any of this.
+**Known gaps:** the connection to Postgres is not encrypted, so keep the database on the same machine or a private network. The server speaks plain HTTP and needs a proxy for HTTPS. `OP_PROXIES` has to say so, or the login limit sees every visitor as one address, and an attacker could briefly lock someone out. Passwords are not wiped from memory after use. The rules for time zones are as old as the build, so an app has to be built again when a country changes its clocks. `migrate` builds indexes in one go, and nobody can save to a table while that takes. Ownership is only known for tables marked `owned by`: a table that points at an owned one, like comments on a private note, is not checked by itself. A read that shares a connection with one that turns slow within the same 20 ms still waits for it. Nobody outside the project has reviewed any of this.
 
 **Not covered:** wrong business rules, stolen passwords, bugs in the operating system, Rust or Postgres, and mistakes in our own compiler. No language can promise "secure against everything."
 

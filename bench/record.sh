@@ -6,7 +6,7 @@
 #        bench/record.sh check    says whether it is out of date
 set -eu
 cd "$(dirname "$0")/.."
-sources=$(cat runtime/Cargo.toml runtime/src/*.rs compiler/app.lock Dockerfile | sha256sum | cut -c1-32)
+sources=$(cat runtime/Cargo.toml runtime/src/* compiler/app.lock Dockerfile | sha256sum | cut -c1-32)
 if [ "${1:-}" = check ]; then
   [ "$(sed -n 2p compiler/app.profdata.txt)" = "$sources" ] ||
     echo "Reminder: the speed recording is out of date. Everything works, but run bench/record.sh before a release."

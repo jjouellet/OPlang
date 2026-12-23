@@ -23,6 +23,10 @@ pub enum Ty {
     Email,
     Time,
     Date,
+    TimeOfDay,
+    Zone,
+    /// An exact number, with how many decimals it has.
+    Decimal(u32),
     Url,
     Html,
     Reply,
@@ -37,6 +41,7 @@ pub enum Ty {
     /// The `form`, `query` or `body` of route number N.
     Input(usize),
     List(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
     Opt(Box<Ty>),
     Unit,
     /// Inside `Opt`, the type of `none` before anything narrows it.
@@ -67,7 +72,8 @@ pub enum Op {
 #[derive(Debug, Clone)]
 pub enum E {
     Int(i64),
-    Float(f64),
+    /// The digits as written, because a Decimal needs them exactly.
+    Float(String),
     Bool(bool),
     None,
     Str(Vec<Part>),
@@ -82,11 +88,31 @@ pub enum E {
     Not(Box<Expr>),
     Rec(String, Vec<(String, Span, Expr)>),
     List(Vec<Expr>),
-    Comp { body: Box<Expr>, var: String, vs: Span, over: Box<Expr>, cond: Option<Box<Expr>>, order: Vec<(Expr, bool)> },
+    /// `{key: value, ...}`
+    Map(Vec<(Expr, Expr)>),
+    Comp(Box<Comp>),
     If(Box<Cond>, Box<Expr>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
     Html(Vec<Node>),
     Db(String, Box<Query>),
+}
+/// `x in list`, or `key, value in table`.
+#[derive(Debug, Clone)]
+pub struct Loop {
+    pub names: Vec<(String, Span)>,
+    pub over: Expr,
+}
+/// `[value for x in list if cond order a, b desc group key]`, which makes a
+/// list, or a table of lists if it is grouped. Or `{key: value for x in list}`.
+/// With more than one `for`, each runs inside the one before it.
+#[derive(Debug, Clone)]
+pub struct Comp {
+    pub key: Option<Expr>,
+    pub value: Expr,
+    pub turns: Vec<Loop>,
+    pub cond: Option<Expr>,
+    pub order: Vec<(Expr, bool)>,
+    pub group: Option<Expr>,
 }
 /// The enum and its choice, or `None` for `else`. Then where it is, and its value.
 pub type Arm = (Option<(String, String)>, Span, Expr);
@@ -118,7 +144,7 @@ pub enum Node {
     Text(String),
     Elem { name: String, s: Span, attrs: Vec<(String, Span, Attr)>, kids: Vec<Node> },
     Ex(Expr),
-    For { var: String, vs: Span, over: Expr, kids: Vec<Node> },
+    For(Loop, Vec<Node>),
     If { cond: Cond, yes: Vec<Node>, no: Vec<Node> },
 }
 #[derive(Debug, Clone)]
@@ -126,18 +152,26 @@ pub enum Stmt {
     Let { name: String, s: Span, ty: Option<Ty>, e: Expr, var: bool },
     Set(String, Span, Expr),
     If(Cond, Vec<Stmt>, Vec<Stmt>),
-    For { var: String, vs: Span, over: Expr, body: Vec<Stmt> },
+    For(Loop, Vec<Stmt>),
     Return(Span, Option<Expr>),
     Ex(Expr),
 }
 
+/// `min` and `max`, as written. For text they are about its length, for a list
+/// about how many there are.
+#[derive(Debug, Clone, Default)]
+pub struct Limits {
+    pub min: Option<String>,
+    pub max: Option<String>,
+}
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
     pub s: Span,
     pub ty: Ty,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
+    pub limits: Limits,
+    /// For each item of a list: `[Text max 30]`.
+    pub items: Limits,
     pub unique: bool,
     pub cascade: bool,
     pub default: Option<Expr>,
@@ -218,7 +252,7 @@ pub struct Program {
 enum T {
     Id(String),
     Int(i64),
-    Float(f64),
+    Float(String),
     /// An opening quote. The parser reads the rest.
     Quote,
     Sym(&'static str),
@@ -233,6 +267,10 @@ const RESERVED: [&str; 21] = [
 const VOID: [&str; 6] = ["br", "hr", "img", "input", "col", "wbr"];
 const MAX_DEPTH: usize = 100;
 const MAX_CHAIN: usize = 500;
+/// In one `[x for a in b for x in a]`.
+const MAX_LOOPS: usize = 5;
+/// Most decimals a Decimal can be declared with. Multiplying may double them.
+pub const MAX_PLACES: u32 = 12;
 
 pub struct Parser<'s> {
     src: &'s str,
@@ -304,7 +342,7 @@ impl<'s> Parser<'s> {
                 }
                 let digits = r[..n].replace('_', "");
                 let tok = match float {
-                    true => digits.parse().ok().filter(|v: &f64| v.is_finite()).map(T::Float),
+                    true => digits.parse().ok().filter(|v: &f64| v.is_finite()).map(|_| T::Float(digits)),
                     false => digits.parse().ok().map(T::Int),
                 };
                 let tok = tok.unwrap_or_else(|| {
@@ -541,19 +579,19 @@ impl<'s> Parser<'s> {
                 continue;
             }
             self.expect(":")?;
-            let ty = self.ty()?;
-            let mut c = Column { name, s, ty, min: None, max: None, unique: false, cascade: false, default: None };
+            let mut items = Limits::default();
+            let ty = self.ty_with(Some(&mut items))?;
+            let mut c = Column { name, s, ty, limits: Limits::default(), items, unique: false, cascade: false, default: None };
             loop {
                 // `min: Int` and `unique .a, .b` are the next line, not about this field.
                 let after = self.src[self.pos..].trim_start();
                 if after.starts_with(':') || self.is("unique") && after.starts_with('.') {
                     break;
                 }
-                if self.eat("max") {
-                    c.max = Some(self.int()?);
-                } else if self.eat("min") {
-                    c.min = Some(self.int()?);
-                } else if self.eat("unique") {
+                if self.limit(&mut c.limits)? {
+                    continue;
+                }
+                if self.eat("unique") {
                     c.unique = true;
                 } else if self.eat("cascade") {
                     c.cascade = true;
@@ -584,21 +622,40 @@ impl<'s> Parser<'s> {
             }
         }
     }
-    fn int(&mut self) -> P<i64> {
-        let neg = self.eat("-");
-        match self.tok {
-            T::Int(n) => {
-                self.next();
-                Ok(if neg { -n } else { n })
-            }
-            _ => self.fail("Expected a whole number."),
-        }
+    /// One `min` or `max`. False if there is none here.
+    fn limit(&mut self, to: &mut Limits) -> P<bool> {
+        let place = if self.eat("max") {
+            &mut to.max
+        } else if self.eat("min") {
+            &mut to.min
+        } else {
+            return Ok(false);
+        };
+        *place = Some(self.number()?);
+        Ok(true)
+    }
+    fn number(&mut self) -> P<String> {
+        let sign = if self.eat("-") { "-" } else { "" };
+        let n = match &self.tok {
+            T::Int(n) => format!("{sign}{n}"),
+            T::Float(n) => format!("{sign}{n}"),
+            _ => return self.fail("Expected a number."),
+        };
+        self.next();
+        Ok(n)
     }
 
     fn ty(&mut self) -> P<Ty> {
+        self.ty_with(None)
+    }
+    /// A type. A field can also limit the items of a list.
+    fn ty_with(&mut self, items: Option<&mut Limits>) -> P<Ty> {
         self.deeper(|p| {
             let mut t = if p.eat("[") {
                 let t = p.ty()?;
+                if let Some(items) = items {
+                    while p.limit(items)? {}
+                }
                 p.expect("]")?;
                 Ty::List(Box::new(t))
             } else {
@@ -611,6 +668,8 @@ impl<'s> Parser<'s> {
                     "Email" => Ty::Email,
                     "Time" => Ty::Time,
                     "Date" => Ty::Date,
+                    "TimeOfDay" => Ty::TimeOfDay,
+                    "Zone" => Ty::Zone,
                     "Url" => Ty::Url,
                     "Html" => Ty::Html,
                     "Reply" => Ty::Reply,
@@ -620,18 +679,49 @@ impl<'s> Parser<'s> {
                     "Id" => {
                         p.expect("<")?;
                         let (n, _) = p.cased(true, "a table name")?;
-                        p.expect(">")?;
+                        p.close()?;
                         Ty::Id(n)
+                    }
+                    "Decimal" if !p.is("<") => {
+                        p.diag("OP101", "Say how many decimals it has, like `Decimal<2>`.", s, None, Some((s, "Decimal<2>")));
+                        Ty::Err
+                    }
+                    "Decimal" => {
+                        p.next();
+                        let at = p.at;
+                        let n = p.number()?;
+                        p.close()?;
+                        n.parse().ok().filter(|n| *n <= MAX_PLACES).map(Ty::Decimal).unwrap_or_else(|| {
+                            p.diag("OP101", format!("A Decimal has 0 to {MAX_PLACES} decimals."), at, None, None);
+                            Ty::Err
+                        })
+                    }
+                    "Map" => {
+                        p.expect("<")?;
+                        let k = p.ty()?;
+                        p.expect(",")?;
+                        let v = p.ty()?;
+                        p.close()?;
+                        Ty::Map(Box::new(k), Box::new(v))
                     }
                     _ => {
                         let known = [("String", "Text"), ("string", "Text"), ("str", "Text"), ("int", "Int"), ("number", "Int"),
                             ("i64", "Int"), ("bool", "Bool"), ("boolean", "Bool"), ("Boolean", "Bool"), ("float", "Float"),
-                            ("DateTime", "Time"), ("Page", "Reply"), ("Response", "Reply")];
-                        if let Some((_, to)) = known.iter().find(|k| k.0 == n) {
-                            p.diag("OP101", format!("There is no type `{n}`. Use `{to}`."), s, None, Some((s, to)));
-                            Ty::Err
-                        } else {
+                            ("DateTime", "Time"), ("LocalTime", "TimeOfDay"), ("TimeZone", "Zone"), ("Timezone", "Zone"),
+                            ("Money", "Decimal<2>"), ("Currency", "Decimal<2>"), ("decimal", "Decimal<2>"), ("Numeric", "Decimal<2>"),
+                            ("Page", "Reply"), ("Response", "Reply")];
+                        let other = known.iter().find(|k| k.0 == n);
+                        let json = ["Json", "JSON", "Object", "Any"].contains(&n.as_str());
+                        if other.is_none() && !json || p.declares(&n) {
                             Ty::Row(n)
+                        } else {
+                            if let Some((_, to)) = other {
+                                p.diag("OP101", format!("There is no type `{n}`. Use `{to}`."), s, None, Some((s, to)));
+                            } else {
+                                let help = "Declare a `type` with the fields it has, and use that. A column can hold it too.";
+                                p.diag("OP101", format!("There is no type `{n}`."), s, Some(help), None);
+                            }
+                            Ty::Err
                         }
                     }
                 }
@@ -641,6 +731,22 @@ impl<'s> Parser<'s> {
             }
             Ok(t)
         })
+    }
+
+    /// The `>` after a type. In `Decimal<2>= 1` it is half of a `>=`.
+    fn close(&mut self) -> P<()> {
+        if !self.is(">=") {
+            return self.expect(">");
+        }
+        self.tok = T::Sym("=");
+        self.at.0 += 1;
+        self.prev = self.at.0;
+        Ok(())
+    }
+    /// Whether the program has a type of its own with this name.
+    fn declares(&self, name: &str) -> bool {
+        let words = || self.src.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+        words().zip(words().skip(1)).any(|(a, b)| b == name && ["table", "type", "enum"].contains(&a))
     }
 
     fn uses(&mut self) -> P<Uses> {
@@ -813,10 +919,7 @@ impl<'s> Parser<'s> {
             return self.if_stmt();
         }
         if self.eat("for") {
-            let (var, vs) = self.cased(false, "a name")?;
-            self.expect("in")?;
-            let over = self.expr()?;
-            return Ok(Stmt::For { var, vs, over, body: self.body()?.0 });
+            return Ok(Stmt::For(self.turns()?, self.body()?.0));
         }
         if self.eat("return") {
             let e = if self.is("}") { None } else { Some(self.expr()?) };
@@ -834,6 +937,15 @@ impl<'s> Parser<'s> {
             return self.fail("Only a `var` can be assigned. Values themselves never change.");
         }
         Ok(Stmt::Ex(e))
+    }
+    /// What comes after `for`.
+    fn turns(&mut self) -> P<Loop> {
+        let mut names = vec![self.cased(false, "a name")?];
+        if self.eat(",") {
+            names.push(self.cased(false, "a name")?);
+        }
+        self.expect("in")?;
+        Ok(Loop { names, over: self.expr()? })
     }
     fn if_stmt(&mut self) -> P<Stmt> {
         self.deeper(|p| {
@@ -918,7 +1030,12 @@ impl<'s> Parser<'s> {
                 let args = self.list_until(")")?;
                 e = Expr { s: (at, self.prev), k: E::Call(Box::new(e), args) };
             } else if same_line && self.is("[") {
-                return self.fail("OPlang has no `[i]`. Use `.get(i)`, which returns an optional.");
+                let line = self.src[self.at.0..].lines().next().unwrap_or("");
+                let after = line.split_once(']').map_or("", |l| l.1.trim_start());
+                return self.fail(match after.starts_with('=') && !after.starts_with("==") {
+                    true => "OPlang has no `[i] = x`. Build a list or a lookup table in one go, like `{x.id: x.name for x in list}`.",
+                    false => "OPlang has no `[i]`. Use `.get(i)`, which returns an optional.",
+                });
             } else {
                 return Ok(e);
             }
@@ -981,27 +1098,7 @@ impl<'s> Parser<'s> {
                 } else {
                     let first = self.expr()?;
                     if self.eat("for") {
-                        let (var, vs) = self.cased(false, "a name")?;
-                        self.expect("in")?;
-                        let over = Box::new(self.expr()?);
-                        let cond = if self.eat("if") { Some(Box::new(self.expr()?)) } else { None };
-                        let mut order = vec![];
-                        if self.eat("order") {
-                            self.eat("by");
-                            loop {
-                                let key = self.expr()?;
-                                let desc = self.eat("desc");
-                                if !desc {
-                                    self.eat("asc");
-                                }
-                                order.push((key, desc));
-                                if !self.eat(",") {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect("]")?;
-                        E::Comp { body: Box::new(first), var, vs, over, cond, order }
+                        self.comp(None, first, "]")?
                     } else {
                         let mut all = vec![first];
                         if !self.eat("]") {
@@ -1009,6 +1106,30 @@ impl<'s> Parser<'s> {
                             all.extend(self.list_until("]")?);
                         }
                         E::List(all)
+                    }
+                }
+            }
+            T::Sym("{") => {
+                self.next();
+                let mut all = vec![];
+                loop {
+                    if self.eat("}") {
+                        break E::Map(all);
+                    }
+                    let key = self.expr()?;
+                    if !self.eat(":") {
+                        let (found, at) = (self.found(), self.at);
+                        let help = "Braces make a lookup table here, like `{\"a\": 1}`. A value needs no braces, and in text a brace is written `\\{`.";
+                        self.diag("OP001", format!("Expected `:`, found {found}."), at, Some(help), None);
+                        return Err(());
+                    }
+                    let value = self.expr()?;
+                    if all.is_empty() && self.eat("for") {
+                        break self.comp(Some(key), value, "}")?;
+                    }
+                    all.push((key, value));
+                    if !self.is("}") {
+                        self.expect(",")?;
                     }
                 }
             }
@@ -1075,6 +1196,41 @@ impl<'s> Parser<'s> {
         };
         Ok(Expr { s: (at.0, self.prev), k })
     }
+    /// The rest of a list or table that is made in place, after `for`.
+    fn comp(&mut self, key: Option<Expr>, value: Expr, close: &str) -> P<E> {
+        let mut turns = vec![self.turns()?];
+        while self.eat("for") {
+            if turns.len() == MAX_LOOPS {
+                return self.fail("These are too many loops for one list. Build part of it first.");
+            }
+            turns.push(self.turns()?);
+        }
+        let cond = if self.eat("if") { Some(self.expr()?) } else { None };
+        if self.is("for") {
+            return self.fail("An `if` comes after the last `for`.");
+        }
+        let (mut order, mut group) = (vec![], None);
+        if key.is_none() && self.eat("order") {
+            self.eat("by");
+            loop {
+                let by = self.expr()?;
+                let desc = self.eat("desc");
+                if !desc {
+                    self.eat("asc");
+                }
+                order.push((by, desc));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        if key.is_none() && self.eat("group") {
+            self.eat("by");
+            group = Some(self.expr()?);
+        }
+        self.expect(close)?;
+        Ok(E::Comp(Box::new(Comp { key, value, turns, cond, order, group })))
+    }
     fn braced(&mut self) -> P<Expr> {
         self.expect("{")?;
         let e = self.expr()?;
@@ -1091,7 +1247,7 @@ impl<'s> Parser<'s> {
         if self.eat("any_owner") {
             q.any_owner = Some(at);
         }
-        if self.is(".") {
+        if self.is(".") || self.is("(") || self.is("-") || matches!(self.tok, T::Int(_) | T::Float(_)) {
             q.of = Some(self.expr()?);
         } else if self.eat("into") {
             q.into = Some(self.cased(true, "a type name")?);
@@ -1273,10 +1429,7 @@ impl<'s> Parser<'s> {
     /// `for`, `if` or a value, inside braces in HTML.
     fn node(&mut self) -> P<Node> {
         if self.eat("for") {
-            let (var, vs) = self.cased(false, "a name")?;
-            self.expect("in")?;
-            let over = self.expr()?;
-            return Ok(Node::For { var, vs, over, kids: self.nodes()? });
+            return Ok(Node::For(self.turns()?, self.nodes()?));
         }
         if self.eat("if") {
             let cond = self.cond()?;
@@ -1298,6 +1451,19 @@ impl<'s> Parser<'s> {
                 self.pos = self.at.0;
                 out.extend(self.element()?);
                 self.next();
+            } else if self.is("{") {
+                let start = self.at.0;
+                self.next();
+                let from = self.at.0;
+                let node = self.node()?;
+                let inside = &self.src[from..self.prev];
+                self.expect("}")?;
+                let s = (start, self.prev);
+                // A value would run into what comes after it: `n <b>`, `a -b`.
+                let alone = !matches!(node, Node::Ex(_)) || self.is("}");
+                let (help, group) = ("To put a value next to something else, group them: `<>{n} <b>x</b></>`.", format!("<>{{{inside}}}</>"));
+                self.diag("OP002", "Directly inside a block, `if`, `for` and values take no braces.", s, (!alone).then_some(help), Some((s, if alone { inside } else { &group })));
+                out.push(node);
             } else {
                 out.push(self.node()?);
             }

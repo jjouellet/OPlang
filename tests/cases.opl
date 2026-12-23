@@ -306,3 +306,438 @@ fn f() -> Text { return "a\é" }
 route GET "/x/{ id: Id<Tag> }" access public { return not_found() }
 //# OP001 a path parameter that is only part of a segment
 route GET "/x/a{id: Id<Tag>}" access public { return not_found() }
+
+//# ok times of day, time zones and names
+table Shop { zone: Zone = zone("Europe/Paris") opens: TimeOfDay = time_of_day("09:00") closed: Date? since: Date = date("2020-01-01") }
+route GET "/x" access public query { day: Date, at: TimeOfDay, zone: Zone? } uses db.read, clock {
+  let here = query.zone ?? zone("UTC")
+  let t = query.day.at(query.at, here)
+  let today = time.now().date_in(here)
+  let open = db.all(Shop where .opens <= query.at and .zone == here and .since < date("2026-01-01") limit 9)
+  if query.at > time_of_day("12:00") and today != query.day { return json([s.zone for s in open order s.zone, s.opens desc]) }
+  return page("x", <p title={query.at}>{t.time_in(here)} {t.time().am_pm()} {today.month_name()} {today.weekday_name()} {here}
+    <select name="z">{for z in time.zones() { <option selected={z == here}>{z}</option> }}</select></p>)
+}
+//# OP105 a day that does not exist
+fn f() -> Date { return date("2026-02-30") }
+//# OP105 a fixed date that is not written in place
+fn f(t: Text) -> Date { return date(t) }
+//# OP105 a time zone that does not exist
+fn f() -> Zone { return zone("Europe/Pari") }
+//# OP105 an old name of a time zone
+fn f() -> Zone { return zone("US/Eastern") }
+//# OP105 a time of day that does not exist
+fn f() -> TimeOfDay { return time_of_day("24:00") }
+//# OP105 text is not a time zone
+fn f(d: Date, t: TimeOfDay) -> Time { return d.at(t, "Europe/Paris") }
+//# OP105 times of day cannot be subtracted
+fn f(a: TimeOfDay, b: TimeOfDay) -> Int { return b - a }
+//# OP105 time zones have no order
+fn f(a: Zone, b: Zone) -> Bool { return a < b }
+//# OP103 a moment in a form
+route POST "/x" access public form { at: Time } { return not_found() }
+//# OP102 a function named like a built-in one
+fn date(t: Text) -> Text { return t }
+//# OP105 a moment shown without saying where
+fn f(t: Time) -> Text { return "{t}" }
+//# OP103 a default that is not a day
+table Bill { due: Date = date("2026-02-30") }
+
+//# ok several choices for one field
+route GET "/x" access public query { status: [Status] max 2, tag: [Text max 9] max 5 } {
+  let all = [Status.Open, Status.Done]
+  return page("x", <form method="get" action="/x">
+    {for s in all { <input type="checkbox" name="status" value={s} checked={s in query.status}/> }}
+    <select name="tag" multiple><option>a</option></select><a href="/x?status={query.status}&tag={query.tag}&tag=b">again</a></form>)
+}
+//# ok radio buttons, buttons, and one input or the other
+route POST "/x" access public form { status: Status, size: Int, go: Text max 9, on: Bool } { return redirect("/login") }
+fn f(a: Bool) -> Html { return <form method="post" action="/x">
+  <input type="radio" name="status" value="Open"/><input type="radio" name="status" value="Done"/>
+  {if a { <input name="size" type="number"/> } else { <select name="size"><option>1</option></select> }}
+  <input type="checkbox" name="on"/><button name="go" value="a">a</button><button name="go" value="b">b</button></form> }
+//# OP306 a list without a limit
+route POST "/x" access public form { ids: [Int] } { return not_found() }
+//# OP306 a list of texts without a limit
+route POST "/x" access public form { tags: [Text] max 5 } { return not_found() }
+//# OP103 a list in a form that may be missing
+route POST "/x" access public form { ids: [Int]? max 5 } { return not_found() }
+//# OP103 several boxes that are ticked or not
+route POST "/x" access public form { on: [Bool] max 5 } { return not_found() }
+//# OP103 nested data in a form
+route POST "/x" access public form { cards: [Card] max 5 } { return not_found() }
+//# OP506 several values for a field that takes one
+route POST "/x" access public form { status: Status } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x">{for s in [Status.Open, Status.Done] { <input type="checkbox" name="status" value={s}/> }}</form> }
+//# OP506 a list to choose several from, for a field that takes one
+route POST "/x" access public form { status: Status } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><select name="status" multiple><option>Open</option></select></form> }
+//# OP506 a hidden input next to a checkbox
+route POST "/x" access public form { on: Bool } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><input type="hidden" name="on" value="0"/><input type="checkbox" name="on"/></form> }
+//# OP506 a box that does not say what it stands for
+route POST "/x" access public form { status: [Status] max 2 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><input type="checkbox" name="status"/></form> }
+//# OP506 a form without an input for a list that needs a value
+route POST "/x" access public form { status: [Status] min 1 max 2 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><button>go</button></form> }
+//# ok a form without an input for a list
+route POST "/x" access public form { status: [Status] max 2 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><button>go</button></form> }
+//# OP504 a list in the path of an address
+fn f(t: [Text]) -> Html { return <a href="/notes/{t}">a</a> }
+//# OP504 a list in an address without a name
+route GET "/x" access public query { q: Text? max 9 } { return not_found() }
+fn f(t: [Text]) -> Html { return <a href="/x?{t}">a</a> }
+
+//# ok nested JSON
+type Part { sku: Text max 9 amount: Int min 1 max 99 status: Status? tags: [Text max 9] max 3 }
+type Box { parts: [Part] min 1 max 50 card: Lid? on: Bool at: Time? }
+type Lid { title: Text max 9 }
+route POST "/x" access public body { box: Box, more: [Box]? max 2, ids: [Id<Tag>] max 9, email: Email, pin: Secret } { return json([p.sku for p in body.box.parts if p.amount > 1]) }
+//# OP306 text without a limit inside nested JSON
+route POST "/x" access public body { card: Card } { return not_found() }
+//# OP306 a list without a limit inside nested JSON
+type Box { ids: [Int] }
+route POST "/x" access public body { box: Box } { return not_found() }
+//# OP103 a row of a table as JSON
+route POST "/x" access public body { tag: Tag } { return not_found() }
+//# OP103 a row of a table inside nested JSON
+type Box { tag: Tag }
+route POST "/x" access public body { box: Box } { return not_found() }
+//# OP103 a lookup table inside nested JSON
+type Box { ages: Map<Text, Int> }
+route POST "/x" access public body { box: Box } { return not_found() }
+//# OP103 a password hash in a type
+type Box { p: Password }
+//# OP105 a nested field used as if it were there
+type Lid { title: Text max 9 }
+type Box { lid: Lid? }
+route POST "/x" access public body { box: Box } { return json(body.box.lid.title) }
+
+//# ok money
+table Sale { price: Decimal<2> min 0 max 9_999.99 rate: Decimal<4> = 0.21 count: Int = 1 paid: Decimal<2>? }
+fn vat(price: Decimal<2>, rate: Decimal<4>) -> Decimal<2> { return (price * (1 + rate)).round(2) }
+fn f(a: Decimal<2>, n: Int, t: Text, x: Float) -> Decimal<4> {
+  let b: Decimal<4> = a
+  let c = if n > 2 { 0 } else { a }
+  let d = [a, 1, 2.5].sum() + (t.to_decimal(2) ?? 0) + n.to_decimal(2) - x.to_decimal(2)
+  let e: Decimal<2> = 1.5 * n
+  if a > 0.005 and c != 1 or a in [1, 2.5] or -a < 3 { return b.max(1) + a.divide(3, 2) + a.divide(1.21, 2) + a.divide(1 + 0.21, 3) }
+  return (a * b * 0.1).round(4) + d + e + (match Status.Open { Status.Open => 0, else => a })
+}
+route POST "/x" access public form { price: Decimal<2> min 0.01 max 100 } uses db.read, db.write {
+  db.update(Sale where .price > 0.001 and .rate == .price and .price * .count >= form.price set .price = (.price * (1 + .rate) + 0.5).round(2), .paid = form.price)
+  let sum = db.sum(Sale .price * .rate * .count where .price in [1, 2.5]) + db.sum(Sale .paid)
+  return page("x", <p title={sum}>{sum} {sum.with_commas()} {vat(form.price, 0.21)} {form.price.round(0).to_int() + 1} {db.avg(Sale .price) ?? 0.0}</p>)
+}
+//# OP105 an exact number next to an inexact one
+fn f(a: Decimal<2>, b: Float) -> Decimal<2> { return a + b }
+//# OP105 an exact number plus a whole one
+fn f(a: Decimal<2>, n: Int) -> Decimal<2> { return a + n }
+//# OP105 dividing money without saying how to round
+fn f(a: Decimal<2>) -> Decimal<2> { return a / 3 }
+//# OP105 rounding without saying so
+fn f(a: Decimal<2>, rate: Decimal<4>) -> Decimal<2> { return a * rate }
+//# OP105 more decimals than the type has
+fn f() -> Decimal<2> { return 1.005 }
+//# OP105 a whole number where money is expected
+fn f(n: Int) -> Decimal<2> { return n }
+//# OP105 the number of decimals has to be fixed
+fn f(a: Decimal<4>, n: Int) -> Decimal<2> { return a.round(n) }
+//# OP105 rounding without a number of decimals
+fn f(a: Decimal<4>) -> Decimal<2> { return a.round() }
+//# OP105 rounding a Float to cents
+fn f(a: Float) -> Float { return a.round(2) }
+//# OP101 Decimal without its decimals
+fn f(a: Decimal) -> Int { return 1 }
+//# OP101 too many decimals
+fn f(a: Decimal<13>) -> Int { return 1 }
+//# OP103 a limit with too many decimals
+table Sale { price: Decimal<2> max 9.999 }
+//# OP103 limits that nothing fits
+table Sale { price: Decimal<2> min 5 max 1 }
+//# OP105 an update that would round
+table Sale { price: Decimal<2> }
+route POST "/x" access public uses db.write { return json(db.update(Sale where true set .price = .price * 1.055)) }
+//# OP105 dividing money in a query
+table Sale { price: Decimal<2> }
+route POST "/x" access public uses db.write { return json(db.update(Sale where true set .price = .price / 2)) }
+//# OP105 money compared with a Float in a query
+table Sale { price: Decimal<2> }
+route GET "/x" access public query { max: Float } uses db.read { return json(db.count(Sale where .price < query.max)) }
+
+//# ok lookup tables
+fn f(n: [Note]) -> Map<Text, Int> {
+  let by_id = {x.id: x for x in n}
+  let by_tag = [x for x in n if x.views > 1 order x.title group x.tag]
+  var names: Map<Status, Text> = {}
+  names = {Status.Open: "open", Status.Done: "done"}
+  for id, x in by_id { if id in by_id and by_id.get(id).is_some() { return {x.title: x.views, "b": 2} } }
+  return {t ?? "none": list.len() for t, list in by_tag if t in by_tag}
+}
+fn g(m: Map<Text, Int>) -> Html { return <ul title="{m.len()} {m.keys().join(", ")} {m.values().sum()}">{for k, v in m { <li>{k} {v} {m.get(k) ?? 0}</li> }}</ul> }
+route GET "/x" access public { return json({"a": [1], "b": []}) }
+//# OP105 an empty lookup table of nothing in particular
+fn f() -> Int { let a = {} return a.len() }
+//# OP105 a key that is not exact
+fn f(a: [Float]) -> Int { return {x: 1 for x in a}.len() }
+//# OP105 a key that is a whole row
+fn f(a: [Note]) -> Int { return {x: 1 for x in a}.len() }
+//# OP302 a secret as a key
+route POST "/x" access public form { p: Secret } { return json({form.p: 1}.len()) }
+//# OP102 the same key twice
+fn f() -> Int { return {"a": 1, "b": 2, "a": 3}.len() }
+//# OP101 a key without quotes
+fn f() -> Int { return {name: 1}.len() }
+//# OP105 values of different types
+fn f() -> Int { return {"a": 1, "b": "c"}.len() }
+//# OP105 a lookup table gives a key and a value
+fn f(m: Map<Text, Int>) -> Int { for k in m { return 1 } return 2 }
+//# OP105 a list gives one value
+fn f(m: [Int]) -> Int { for i, x in m { return 1 } return 2 }
+//# OP105 a value that may be missing
+fn f(m: Map<Text, Int>) -> Int { return m.get("a") + 1 }
+//# OP105 a lookup table has no fields
+fn f(m: Map<Text, Int>) -> Int { return m.name }
+//# OP105 a key of another type
+fn f(m: Map<Id<Note>, Int>, id: Id<Tag>) -> Bool { return id in m }
+//# OP103 a lookup table in a column
+table Shop { ages: Map<Text, Int> }
+//# OP302 sending passwords in a lookup table
+route GET "/x" access public uses db.read { return json({u.id: u for u in db.all(User any_owner limit 5)}) }
+//# OP101 lists have no method for grouping
+fn f(n: [Note]) -> Int { return n.group_by().len() }
+
+//# ok lists and JSON in columns
+type Part { sku: Text max 9 price: Decimal<2> status: Status? at: Date? }
+table Box { tags: [Text max 20] max 9 = [] states: [Status] = [] main: Text? parts: [Part] max 50 lid: Part? sizes: [Int min 1] = [] index .tags index .main desc }
+route POST "/x" access public body { parts: [Part] max 50, tag: Text max 20 } uses db.write {
+  let b = db.insert(Box { parts: body.parts, tags: [body.tag], lid: body.parts.first() })
+  db.update(Box where .id == b.id and body.tag in .tags and not (Status.Open in .states) and .main in .tags and .lid == none set .tags = b.tags.concat(["x"]), .lid = none, .sizes = [])
+  return json([p.price for p in b.parts].sum())
+}
+//# OP105 comparing a whole list in a query
+table Box { tags: [Text] }
+route GET "/x" access public uses db.read { return json(db.count(Box where .tags == ["a"])) }
+//# OP105 looking inside JSON in a query
+table Box { cards: [Card] }
+route GET "/x" access public query { t: Text max 9 } uses db.read { return json(db.count(Box where query.t in .cards)) }
+//# OP105 looking for the wrong type in a list
+table Box { tags: [Text] }
+route GET "/x" access public uses db.read { return json(db.count(Box where 5 in .tags)) }
+//# OP105 sorting by a list
+table Box { tags: [Text] }
+route GET "/x" access public uses db.read { return json(db.all(Box order .tags limit 5).len()) }
+//# OP103 ids in a list
+table Box { notes: [Id<Note>] }
+//# OP103 ids inside JSON
+type Link { note: Id<Note> }
+table Box { links: [Link] }
+//# OP103 rows of a table in a column
+table Box { tags: [Tag] }
+//# OP103 a list that may be missing
+table Box { tags: [Text]? }
+//# OP103 a unique list
+table Box { tags: [Text] unique }
+//# OP103 an index on a list and something else
+table Box { tags: [Text] a: Int index .tags, .a }
+//# OP103 an index on JSON
+table Box { card: Card index .card }
+//# OP103 a list with a limit that is no number of values
+table Box { tags: [Text] max 1.5 }
+//# OP103 a limit on something without a size
+table Box { on: Bool max 5 }
+//# OP103 a default outside the limits of its column
+table Shop { size: Int min 1 max 5 = 9 }
+//# OP103 an empty text where one is needed
+table Shop { name: Text min 1 max 5 = "" }
+//# OP103 an empty list where values are needed
+table Shop { tags: [Text] min 1 = [] }
+//# ok defaults on the edge of their limits
+table Shop { size: Int min 1 max 5 = 5 name: Text max 5 = "äöüß1" low: Decimal<2> min -0.50 = -0.5 rate: Float max 1.5 = 1.5 tags: [Text] min 0 = [] }
+//# OP506 a number input that refuses cents
+route POST "/x" access public form { price: Decimal<2> } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><input type="number" name="price"/></form> }
+//# OP506 a number input that refuses fractions
+route POST "/x" access public form { rates: [Float] max 5 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><input type="number" name="rates"/></form> }
+//# ok number inputs
+route POST "/x" access public form { price: Decimal<2>, count: Int, all: Decimal<0>, rate: Float } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/x"><input type="number" name="price" step="0.01"/><input type="number" name="count"/><input type="number" name="all"/><input name="rate"/></form> }
+//# ok comparing with something that may be missing, on either side
+fn f(a: Status, b: Status?, c: Decimal<2>?, d: Decimal<4>) -> Bool { return a == b or b == a or b != b or c == 1 or 1 != c or c == d or d == c }
+//# OP001 setting a key of a lookup table
+fn f(m: Map<Text, Int>) -> Int { m["x"] = 1 return 1 }
+//# OP105 comparing what may be missing by size
+fn f(a: Int, b: Int?) -> Bool { return a < b }
+//# OP105 comparing different kinds
+fn f(a: Int, b: Text?) -> Bool { return a == b }
+//# OP105 an empty list whose type nothing settles
+route GET "/x" access public { return json([]) }
+//# OP105 a sort key without an order
+fn f(n: [Note]) -> Int { return [x for x in n order x].len() }
+//# OP105 a rest of a division of money
+fn f(a: Decimal<2>) -> Decimal<2> { return a % 2 }
+//# OP105 more decimals than a product can hold
+fn f(a: Decimal<12>, b: Decimal<12>) -> Decimal<12> { return (a * b * a).round(12) }
+//# OP103 a list of lists in a column
+table Grid { cells: [[Int]] }
+//# ok lists, records and lookup tables can be compared
+type Line { name: Text price: Decimal<2> tags: [Text] }
+fn lines() -> [Line] { return [Line { name: "a", price: 1.50, tags: ["x"] }] }
+fn maybe(yes: Bool) -> [Text]? { return if yes { ["a"] } else { none } }
+fn numbers() -> Map<Text, Int> { return {"a": 1} }
+test "same" {
+  assert lines() == [Line { name: "a", price: 1.5, tags: ["x"] }]
+  assert lines() != []
+  assert [] != lines()
+  assert lines().first() != none
+  assert lines().first() == lines().last()
+  assert maybe(true) == ["a"]
+  assert ["a"] == maybe(true)
+  assert maybe(false) != []
+  assert [1, 2] == [1, 2]
+  assert [[1], []] == [[1], []]
+  assert [0.5, 1.0] != [0.25, 1.0]
+  assert numbers() == {"a": 1}
+  assert {"a": 1} == numbers()
+  assert numbers() != {}
+  assert {} != numbers()
+  assert "a" in ["a"]
+  assert lines().first() ?? Line { name: "b", price: 0, tags: [] } in lines()
+  assert [1] in [[1], [2]]
+}
+//# ok rows can be compared
+route GET "/x" access public uses db.read {
+  let all = db.all(Note any_owner limit 5)
+  return json([a.title for a in all for b in all if a == b])
+}
+//# OP302 a record with a secret in it
+route GET "/x" access signed_in(user) uses db.read { return json(db.one(User where .id == user.id) == none and user == user) }
+//# OP302 a list of records with a secret in it
+fn same(a: [User], b: [User]) -> Bool { return a == b }
+//# OP105 Html
+fn same(a: Html, b: Html) -> Bool { return a == b }
+//# OP105 records with Html
+type Part { title: Text body: Html }
+fn same(a: Part, b: Part) -> Bool { return a == b }
+//# OP105 lists of different things
+fn same(a: [Int], b: [Text]) -> Bool { return a == b }
+//# OP105 two empty lists
+fn same() -> Bool { return [] == [] }
+//# ok several loops in one list
+type Order { lines: [Text] }
+fn every(all: [Order]) -> [Text] { return [l for o in all for l in o.lines] }
+fn some(all: [Order]) -> [Text] { return [l.lower() for o in all for l in o.lines if l != "" order l desc] }
+fn counts(all: [Order]) -> Map<Text, [Int]> { return [1 for o in all for l in o.lines group l] }
+fn seen(all: [Order]) -> Map<Text, Bool> { return {l: true for o in all for l in o.lines} }
+fn grid() -> [Int] { return [a * b for a in range(0, 3) for b in range(0, a)] }
+fn deep(t: Map<Text, [[Int]]>) -> [Text] { return ["{k}{n}" for k, v in t for l in v for n in l] }
+test "all of them" {
+  assert every([Order { lines: ["a", "b"] }, Order { lines: [] }, Order { lines: ["c"] }]) == ["a", "b", "c"]
+  assert some([Order { lines: ["B", ""] }, Order { lines: ["C"] }]) == ["c", "b"]
+  assert counts([Order { lines: ["a"] }, Order { lines: ["b", "a"] }]) == {"a": [1, 1], "b": [1]}
+  assert seen([Order { lines: ["a", "a"] }]).keys() == ["a"]
+  assert grid() == [0, 0, 2]
+  assert deep({"a": [[1, 2], []], "b": [[3]]}) == ["a1", "a2", "b3"]
+}
+//# OP001 if before the last for
+fn every(all: [[Int]]) -> [Int] { return [n for l in all if l.len() > 1 for n in l] }
+//# OP001 too many loops
+fn every(a: [Int]) -> [Int] { return [1 for a1 in a for a2 in a for a3 in a for a4 in a for a5 in a for a6 in a] }
+//# OP402 a query in the second loop
+route GET "/x" access public uses db.read { return json([n.title for i in range(0, 3) for n in db.all(Note any_owner limit 5)]) }
+//# OP102 the same name in both loops
+fn every(all: [[Int]]) -> [Int] { return [n for n in all for n in n] }
+//# ok all choices of an enum
+enum Color { Red, Green }
+fn all() -> [Color] { return Color.all() }
+fn form(chosen: [Color]) -> Html { return <p>{for c in Color.all() { <input type="checkbox" name="c" value={c} checked={c in chosen}/> }}</p> }
+fn pick(a: Bool, l: [Color]) -> [Color] { return if a { Color.all() } else { l } }
+fn other(a: Bool, l: [Color]) -> [Color] { return if a { l } else { Color.all() } }
+test "colors" {
+  assert all() == [Color.Red, Color.Green]
+  assert Color.all().len() == 2
+  assert pick(true, []) == other(false, [])
+}
+//# OP101 another function of an enum
+enum Color { Red, Green }
+fn all() -> [Color] { return Color.values() }
+//# OP101 an enum as a value
+enum Color { Red, Green }
+fn all() -> [Color] { return [c for c in Color] }
+//# OP101 a table as a value
+fn all() -> Int { return Note.len() }
+//# ok looking for several values
+enum Color { Red, Green }
+table Item { name: Text colors: [Color] prices: [Decimal<2>] days: [Date] other: [Color] at: Time = now index .colors }
+type Part { name: Text }
+fn any(a: [Text], b: [Text]) -> Bool { return a.has_any(b) or a.has_all(["x"]) or [Part { name: "a" }].has_any([]) }
+route GET "/x" access public query { with: [Color] max 9, without: [Color] max 9 } uses db.read {
+  let n = db.count(Item where .colors.has_all(query.with) and not .colors.has_any(query.without) and .prices.has_any([1, 2.5]) and .days.has_any([date("2026-01-31")]))
+  return json(n + db.count(Item where .colors.has_any(.other) or .colors.has_any(Color.all()) or .colors.has_any([Color.Red])))
+}
+test "some and all" {
+  assert ["a", "b"].has_any(["c", "b"])
+  assert not ["a", "b"].has_any(["c"])
+  assert not ["a", "b"].has_any([])
+  assert ["a", "b"].has_all(["b", "a", "a"])
+  assert not ["a", "b"].has_all(["b", "c"])
+  assert ["a"].has_all([])
+}
+//# OP105 looking for values of another kind
+enum Color { Red, Green }
+table Item { colors: [Color] }
+route GET "/x" access public uses db.read { return json(db.count(Item where .colors.has_any(["Red"]))) }
+//# OP105 has_any on text
+route GET "/x" access public uses db.read { return json(db.count(Note any_owner where .title.has_any(["Red"]))) }
+//# OP105 has_any on JSON
+type Line { sku: Text }
+table Item { lines: [Line] }
+route GET "/x" access public uses db.read { return json(db.count(Item where .lines.has_any([]))) }
+//# OP002 braces around an if in a block
+fn list(all: [Int]) -> Html { return <ul>{for n in all { <li>{n}</li> {if n > 1 { <li>big</li> }} }}</ul> }
+//# OP002 braces around a loop and a value in a block
+fn list(all: [Int], more: Bool) -> Html { return <ul>{if more { {for n in all { {n} }} }}</ul> }
+//# ok addresses with names that the route takes
+route GET "/find" access public query { q: Text max 9, page: Int?, tag: [Text max 9] max 3 } { return json(query.q) }
+fn links(tags: [Text], n: Int) -> Html { return <p>
+  <a href="/find?q=a">a</a> <a href="/find?q={n}&page={n}#top">b</a> <a href="/find?q=a&tag={tags}&tag=b">c</a> <a href="/login">d</a> <a href="/login?">e</a>
+</p> }
+route POST "/go" access public { return redirect("/find?q=x&tag=y&tag=z") }
+//# OP506 a name that the route does not take
+route GET "/find" access public query { q: Text? max 9 } { return json(query.q) }
+fn links() -> Html { return <a href="/find?query=a">a</a> }
+//# OP506 a name for a route without a query
+fn links() -> Html { return <a href="/login?q=a">a</a> }
+//# OP506 a redirect with a wrong name
+route GET "/find" access public query { q: Text? max 9 } { return json(query.q) }
+route POST "/go" access public { return redirect("/find?p=x") }
+//# OP506 a name that has to be there
+route GET "/find" access public query { q: Text max 9 } { return json(query.q) }
+fn links() -> Html { return <a href="/find">a</a> }
+//# OP506 a list for one value
+route GET "/find" access public query { q: Text max 9 } { return json(query.q) }
+fn links(tags: [Text]) -> Html { return <a href="/find?q={tags}">a</a> }
+//# OP506 one value given twice
+route GET "/find" access public query { q: Text max 9 } { return json(query.q) }
+fn links() -> Html { return <a href="/find?q=a&q=b">a</a> }
+//# ok values that may be none or of several kinds, in a comparison
+fn may_be_none(n: Int, b: Bool, all: [Int], t: Map<Text, Int>, s: Status) -> Bool {
+  return n == (if b { all.first() } else { none }) and n != (match s { Status.Open => t.get("a"), else => all.last() }) and all.first() in [n, none]
+}
+fn tables(w: Text, a: Map<Text, Int>, b: Map<Text, Int>, c: Bool) -> Bool { return w in (if c { a } else { b }) }
+fn exact(price: Decimal<2>, rate: Decimal<4>, c: Bool) -> Bool { return price < (if c { rate } else { 1.5 }) and rate in [1.5, 0.0625] }
+//# OP105 an if of another kind in a comparison
+fn f(n: Int, b: Bool) -> Bool { return n == (if b { "a" } else { "b" }) }
+//# ok adding up calculations of every form
+table Item { n: Int price: Decimal<2> }
+route GET "/x" access public uses db.read {
+  return json(db.sum(Item (.n + 1) * 2) + db.sum(Item -.n) + db.sum(Item 2 * -(-.n) where .n > -1 and -.n < .n) + db.sum(Item (.price * 1.055).round(2)).round(0).to_int())
+}
+//# OP105 a minus in front of a column of text
+route GET "/x" access public uses db.read { return json(db.count(Note any_owner where -.title == 1)) }
+//# OP105 a minus in front of a column that may be none
+table Item { n: Int? }
+route GET "/x" access public uses db.read { return json(db.sum(Item -.n)) }

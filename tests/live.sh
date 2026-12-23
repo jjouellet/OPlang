@@ -47,13 +47,26 @@ expect "nothing to do" "$(ask rules "select string_agg(oid::text, ',' order by o
 ask rules "do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where indexname like 'op_uq%' limit 1); end \$\$"
 expect "missing index" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'is missing')" 1
 /tmp/t19202 migrate >/dev/null
+# Exact numbers may have fewer digits in the database, but not other decimals.
+fits() { expect "$1" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."; }
+ask rules 'alter table "order" alter total type numeric(10,2)'
+fits "fewer digits"
+ask rules 'alter table "order" alter total type numeric(10,3), alter rate set not null'
+expect "columns that differ" "$(/tmp/t19202 migrate 2>&1 | grep -c 'order.total is numeric(10,3), but the program needs numeric(38,2), order.rate can be empty in the program, but not in the database. `migrate` never')" 1
+ask rules 'alter table "order" alter total type numeric(10,2), alter rate drop not null'
+# JSON from an older version of a program, which the new one could not read.
+ask rules "do \$\$ begin execute (select 'alter table \"order\" drop constraint ' || conname from pg_constraint where conname like 'op_ck%order_lines'); end \$\$"
+ask rules "insert into \"order\" (code, lines) values ('old', '[{\"sku\": \"a\"}]')"
+expect "JSON that does not fit" "$(/tmp/t19202 migrate 2>&1 | grep -c 'violated by some row')" 1
+ask rules "update \"order\" set lines = '[{\"sku\": \"a\", \"amount\": 1, \"price\": 1.5, \"gift\": true, \"colors\": []}]'"
+fits "JSON that fits"
 # A required column that the program does not know, in a table that it adds rows to.
 ask rules "alter table pair add column old text not null"
-expect "only where it adds rows" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."
+fits "only where it adds rows"
 ask rules "alter table vote add column old text not null"
 expect "unknown required column" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'without "old"')" 1
 ask rules "create function fill() returns trigger language plpgsql as 'begin new.old := 1; return new; end'; create trigger fill before insert on vote for each row execute function fill()"
-expect "a trigger fills it in" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."
+fits "a trigger fills it in"
 # Options in the address are kept: here, a schema of its own.
 ask rules "create schema apart"
 export DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3Dapart"

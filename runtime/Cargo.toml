@@ -15,8 +15,12 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 itoa = "1"
 rlimit = "0.12"
-serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "signal", "macros"] }
 tokio-postgres = "0.7"
+tz-rs = { version = "0.7", default-features = false }
+tzdb_data = { version = "0.2", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"

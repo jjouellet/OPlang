@@ -1,6 +1,9 @@
 //! The `oplang` command.
 mod check;
 mod explain;
+/// Shared with the runtime, so both read dates and numbers the same way.
+#[path = "../../runtime/src/parse.rs"]
+mod parse;
 mod sql;
 mod syntax;
 mod walk;
@@ -25,14 +28,21 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 7] = [
+const RUNTIME: [(&str, &str); 14] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
+    ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
+    ("src/input.rs", include_str!("../../runtime/src/input.rs")),
+    ("src/json.rs", include_str!("../../runtime/src/json.rs")),
     ("src/limits.rs", include_str!("../../runtime/src/limits.rs")),
+    ("src/map.rs", include_str!("../../runtime/src/map.rs")),
+    ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
+    ("src/time.rs", include_str!("../../runtime/src/time.rs")),
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
+    ("src/zones.txt", parse::ZONES),
 ];
 const LOCK: &str = include_str!("../app.lock");
 /// How often each part of the runtime ran in two example apps. Release builds
@@ -509,6 +519,23 @@ mod tests {
         assert_eq!(fs::metadata(dir.join("b.opl")).unwrap().ino(), untouched);
         assert!(fs::symlink_metadata(dir.join("c.opl")).unwrap().is_symlink());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Braces that a block does not need, next to all kinds of neighbours.
+    #[test]
+    fn fixes_braces() {
+        let dir = std::env::temp_dir().join(format!("oplang-braces-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let of = |nodes: &str| format!("fn f(all: [Int], on: Bool) -> Html {{ return <ul>{{if on {{ {nodes} }}}}</ul> }}\n");
+        fs::write(dir.join("a.opl"), of("{for n in all { {n} {-n} <b>{n}</b> {if on { {n} }} {n} }}")).unwrap();
+        for _ in 0..5 {
+            let s = load(&dir).unwrap();
+            s.fix(&analyze(&s).2).unwrap();
+        }
+        let s = load(&dir).unwrap();
+        assert_eq!(s.text.trim(), of("for n in all { <>{n}</> <>{-n}</> <b>{n}</b> if on { n } n }").trim());
+        assert_eq!(analyze(&s).2.len(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -10,7 +10,7 @@ struct Note<'a> {
 }
 impl<'a> FromRow<'a> for Note<'a> {
     fn from_row(a: &'a Bump, r: &DbRow) -> Self {
-        Note { id: r.get(0), title: col_text(a, r, 1), body: col_text(a, r, 2) }
+        Note { id: r.get(0), title: col(a, r, 1), body: col(a, r, 2) }
     }
 }
 

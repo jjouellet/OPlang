@@ -14,7 +14,7 @@ def check(name, ok, detail=""):
 def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=None, timeout=40):
     h, body = dict(headers), raw
     if form is not None:
-        body = U.urlencode(form); h.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        body = U.urlencode(form, doseq=True); h.setdefault("Content-Type", "application/x-www-form-urlencoded")
     if js is not None:
         body = json.dumps(js); h.setdefault("Content-Type", "application/json")
     if cookie:

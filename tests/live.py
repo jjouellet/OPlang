@@ -1,35 +1,11 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import concurrent.futures, glob, http.client, json, re, socket, subprocess, sys, time, urllib.parse as U
+import concurrent.futures, glob, json, re, socket, subprocess, sys, time, urllib.parse as U
+from client import ask, check, finish, psql, token
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
-bad, count = [], 0
-
-def check(name, ok, detail=""):
-    global count
-    count += 1
-    if not ok:
-        bad.append(name)
-        print("FAIL", name, str(detail)[:300])
-
-def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=None):
-    h, body = dict(headers), raw
-    if form is not None:
-        body = U.urlencode(form); h.setdefault("Content-Type", "application/x-www-form-urlencoded")
-    if js is not None:
-        body = json.dumps(js); h.setdefault("Content-Type", "application/json")
-    if cookie:
-        h["Cookie"] = "__Host-session=" + cookie
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=40)
-    c.request(method, path, body, h)
-    r = c.getresponse()
-    text = r.read().decode("utf-8", "replace")
-    c.close()
-    return r.status, text, r
-
 def notes(*a, **k): return ask(NOTES, *a, **k)
 def feat(*a, **k): return ask(FEATURES, *a, **k)
-def sql(q, port=NOTES): return subprocess.run(["psql", "-d", f"t{port}", "-qtAX", "-c", q], capture_output=True, text=True).stdout.strip()
-def token(r): return (r.getheader("set-cookie") or "").split("=", 1)[-1].split(";")[0]
+def sql(q, port=NOTES): return psql(f"t{port}", q)
 
 def join(name, email):
     s, t, r = notes("POST", "/register", {"name": name, "email": email, "password": "correct horse"})
@@ -68,6 +44,8 @@ check("content shown escaped", "&lt;script&gt;" in notes("GET", own, cookie=ann)
 csp = r.getheader("content-security-policy") or ""
 check("security headers", "default-src 'none'" in csp and "frame-ancestors 'none'" in csp and r.getheader("x-content-type-options") == "nosniff")
 check("private pages not cached", "no-store" in (r.getheader("cache-control") or ""))
+hsts = lambda host: notes("GET", "/login", headers={"Host": host})[2].getheader("strict-transport-security")
+check("browsers stay on HTTPS, except on localhost", hsts("notes.example") == "max-age=2592000" and hsts(f"localhost:{NOTES}") is None, hsts("notes.example"))
 
 # ---- SQL injection ----
 for q in ["' OR 1=1 --", "'; DROP TABLE note; --", "%", "_", "\\", "$1"]:
@@ -156,6 +134,10 @@ check("hanging up does not pile up memory", memory() < 400, f"{memory()} MB")
 sql("insert into op_session select sha256(i::text::bytea), 1, now() - interval '1 day' from generate_series(1, 5) i")
 join("Cleo", "cleo@example.com")
 check("expired sessions are removed", sql("select count(*) from op_session where expires < now()") == "0")
+sql("insert into op_session select sha256(('s' || i)::bytea), id, now() + i * interval '1 minute' from \"user\", generate_series(1, 150) i where email = 'cleo@example.com'")
+notes("POST", "/login", {"email": "cleo@example.com", "password": "correct horse"})
+kept = sql("select count(*) || ' ' || count(*) filter (where s.expires > now() + interval '29 days') || ' ' || round(extract(epoch from min(s.expires) - now()) / 60) from op_session s join \"user\" u on u.id = s.user_id where email = 'cleo@example.com'")
+check("the oldest sessions of an account make room", kept == "100 2 53", kept)
 check("signing out ends the session", notes("POST", "/logout", {}, bob)[0] == 303 and notes("GET", "/", cookie=bob)[0] == 303)
 
 # ---- runtime ----
@@ -246,11 +228,12 @@ with concurrent.futures.ThreadPoolExecutor(32) as ex:
     done = list(ex.map(lambda _: feat("POST", f"/bump/{one['id']}", {})[0], range(400)))
 size = json.loads(feat("GET", f"/items/{one['id']}")[1])["size"]
 check("no lost updates", done.count(200) == size == 400, (done.count(200), size))
-sql("select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and backend_type = 'client backend'")
+OURS = "from pg_stat_activity where datname like 't19___' and pid <> pg_backend_pid()"  # limits.py runs at the same time
+sql(f"select pg_terminate_backend(pid) {OURS}")
 time.sleep(0.3)
 check("recovers from lost connections", [feat("GET", "/items/all")[0] for _ in range(20)][-1] == 200)
 check("writes recover too", [feat("POST", f"/bump/{one['id']}", {})[0] for _ in range(20)][-1] == 200)
-check("no transactions left open", sql("select count(*) from pg_stat_activity where state like 'idle in transaction%'") == "0")
+check("no transactions left open", sql(f"select count(*) {OURS} and state like 'idle in transaction%'") == "0")
 
 # ---- the tracker, written by another AI from GUIDE.md ----
 def track(*a, **k): return ask(TRACKER, *a, **k)
@@ -302,5 +285,4 @@ check("first page of a search", links(t) == 10 and len(more) == 1, t)
 check("next page of a search", more and links(blog("GET", more[0].replace("&amp;", "&"))[1]) == 2, more)
 check("blog api", len(json.loads(blog("GET", "/api/posts")[1])) == 12)
 
-print(f"{count - len(bad)} of {count} live checks passed")
-sys.exit(bool(bad))
+finish("live checks")

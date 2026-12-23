@@ -6,6 +6,8 @@ mod syntax;
 mod walk;
 
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use syntax::{Diag, Program};
@@ -23,11 +25,12 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 6] = [
+const RUNTIME: [(&str, &str); 7] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
+    ("src/limits.rs", include_str!("../../runtime/src/limits.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
 ];
@@ -62,11 +65,15 @@ overflow-checks = true
 
 /// Fixes that cannot change what a program is allowed to do or what it means.
 const MECHANICAL: [&str; 3] = ["OP002", "OP203", "OP301"];
+/// How many problems are written out at once. The rest would only be noise.
+const SHOWN: usize = 200;
 
 struct Source {
     text: String,
     /// (path, where it starts in `text`)
     files: Vec<(PathBuf, usize)>,
+    /// Where each line of `text` starts.
+    lines: Vec<usize>,
     root: PathBuf,
 }
 
@@ -99,14 +106,14 @@ fn load(path: &Path) -> Result<Source, String> {
     if paths.is_empty() {
         return Err(format!("no .opl files in {}", path.display()));
     }
-    let mut s = Source { text: String::new(), files: vec![], root };
+    let (mut text, mut files) = (String::new(), vec![]);
     for p in paths {
         let t = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        s.files.push((p, s.text.len()));
-        s.text.push_str(&t);
-        s.text.push('\n');
+        files.push((p, text.len()));
+        text.push_str(&t);
+        text.push('\n');
     }
-    Ok(s)
+    Ok(Source::new(text, files, root))
 }
 
 fn analyze(s: &Source) -> (Program, String, Vec<Diag>) {
@@ -123,27 +130,30 @@ fn analyze(s: &Source) -> (Program, String, Vec<Diag>) {
 }
 
 impl Source {
+    fn new(text: String, files: Vec<(PathBuf, usize)>, root: PathBuf) -> Self {
+        let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(n, _)| n + 1)).collect();
+        Source { text, files, lines, root }
+    }
     /// (file, line, column), counting from 1.
     fn place(&self, at: usize) -> (&Path, usize, usize) {
-        let i = self.files.iter().rposition(|f| f.1 <= at).unwrap_or(0);
-        let before = &self.text[self.files[i].1..at.min(self.text.len())];
-        let line = before.matches('\n').count() + 1;
-        (&self.files[i].0, line, before.chars().rev().take_while(|c| *c != '\n').count() + 1)
+        let at = self.text.floor_char_boundary(at);
+        let (path, start) = &self.files[self.files.partition_point(|f| f.1 <= at).max(1) - 1];
+        let line = self.lines.partition_point(|l| *l <= at);
+        let above = self.lines.partition_point(|l| l < start);
+        (path, line - above, self.text[self.lines[line - 1]..at].chars().count() + 1)
     }
     fn line(&self, at: usize) -> String {
         let (f, l, _) = self.place(at);
         format!("{}:{l}", f.display())
     }
-    fn show(&self, d: &Diag) {
+    fn show(&self, d: &Diag) -> String {
         let (f, l, c) = self.place(d.span.0);
-        eprintln!("{}:{l}:{c}: {}: {}", f.display(), d.code, d.msg);
-        let start = self.text[..d.span.0].rfind('\n').map_or(0, |n| n + 1);
+        let (from, to) = (self.text.floor_char_boundary(d.span.0), self.text.ceil_char_boundary(d.span.1));
+        let start = self.text[..from].rfind('\n').map_or(0, |n| n + 1);
         let line = self.text[start..].lines().next().unwrap_or("");
-        let width = self.text[d.span.0..d.span.1].lines().next().map_or(1, |s| s.chars().count().max(1));
-        eprintln!("    {line}\n    {}{}", " ".repeat(c - 1), "^".repeat(width));
-        if let Some(h) = &d.help {
-            eprintln!("    help: {h}");
-        }
+        let width = self.text[from..to].lines().next().map_or(1, |s| s.chars().count().max(1));
+        let help = d.help.as_ref().map_or(String::new(), |h| format!("\n    help: {h}"));
+        format!("{}:{l}:{c}: {}: {}\n    {line}\n    {}{}{help}", f.display(), d.code, d.msg, " ".repeat(c - 1), "^".repeat(width))
     }
     fn json(&self, diags: &[Diag]) -> String {
         let q = |s: &str| {
@@ -163,7 +173,7 @@ impl Source {
             let (_, l, c) = self.place(n);
             format!("{{\"line\":{l},\"column\":{c}}}")
         };
-        let items: Vec<_> = diags.iter().map(|d| {
+        let items: Vec<_> = diags.iter().take(SHOWN).map(|d| {
             let mut o = format!("{{\"code\":{},\"message\":{},\"file\":{},\"start\":{},\"end\":{}",
                 q(d.code), q(&d.msg), q(&self.place(d.span.0).0.display().to_string()), at(d.span.0), at(d.span.1));
             if let Some(h) = &d.help {
@@ -174,46 +184,57 @@ impl Source {
             }
             o + "}"
         }).collect();
-        format!("{{\"ok\":{},\"problems\":[{}]}}", diags.is_empty(), items.join(","))
+        let more = diags.len() - items.len();
+        let more = if more > 0 { format!(",\"not_shown\":{more}") } else { String::new() };
+        format!("{{\"ok\":{},\"problems\":[{}]{more}}}", diags.is_empty(), items.join(","))
     }
     /// Applies mechanical fixes to the files. Returns how many.
     fn fix(&self, diags: &[Diag]) -> Result<usize, String> {
-        let mut edits: Vec<_> = diags.iter().filter(|d| MECHANICAL.contains(&d.code)).filter_map(|d| d.edit.clone()).collect();
+        let mut edits: Vec<_> = diags.iter().filter(|d| MECHANICAL.contains(&d.code)).filter_map(|d| d.edit.as_ref()).collect();
         edits.sort();
         edits.dedup();
-        let mut text = self.text.clone();
-        let (mut last, mut n) = (usize::MAX, 0);
-        let mut files: Vec<String> = vec![];
-        for (s, t) in edits.iter().rev() {
-            if s.1 <= last {
-                text.replace_range(s.0..s.1, t);
-                last = s.0;
-                n += 1;
-            }
-        }
-        // Work out each file's new range from how much changed before it.
-        let moved = |at: usize| {
-            let mut limit = usize::MAX;
-            let mut d = 0isize;
-            for (s, t) in edits.iter().rev() {
-                if s.1 <= limit {
-                    limit = s.0;
-                    if s.0 < at {
-                        d += t.len() as isize - (s.1 - s.0) as isize;
-                    }
+        let mut edits = edits.into_iter().peekable();
+        let mut n = 0;
+        for (i, (path, start)) in self.files.iter().enumerate() {
+            // `load` put a line break after each file.
+            let end = self.files.get(i + 1).map_or(self.text.len(), |f| f.1) - 1;
+            let (mut new, mut at) = (String::new(), *start);
+            while let Some((s, t)) = edits.next_if(|e| e.0.1 <= end) {
+                // Of two edits to the same place, the second waits for the next round.
+                if s.0 >= at {
+                    new += &self.text[at..s.0];
+                    new += t;
+                    at = s.1;
+                    n += 1;
                 }
             }
-            (at as isize + d) as usize
-        };
-        for i in 0..self.files.len() {
-            let end = self.files.get(i + 1).map_or(self.text.len(), |f| f.1);
-            files.push(text[moved(self.files[i].1)..moved(end) - 1].to_string());
-        }
-        for ((p, _), t) in self.files.iter().zip(files) {
-            fs::write(p, t).map_err(|e| format!("{}: {e}", p.display()))?;
+            if at > *start || !new.is_empty() {
+                replace(path, &(new + &self.text[at..end])).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
         }
         Ok(n)
     }
+}
+
+/// Swaps a file's content in one step, so that a full disk or a crash cannot
+/// leave half of someone's program.
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    let path = fs::canonicalize(path)?;
+    let old = fs::metadata(&path)?;
+    // Names that start with a dot are not part of the program.
+    let new = path.with_file_name(format!(".{}.new", path.file_name().unwrap_or_default().display()));
+    // Still there if an earlier run was stopped halfway.
+    _ = fs::remove_file(&new);
+    let write = || {
+        let mut f = fs::File::create_new(&new)?;
+        f.write_all(text.as_bytes())?;
+        f.set_permissions(old.permissions())?;
+        // Only root can give a file to someone else, and only root needs to.
+        _ = std::os::unix::fs::fchown(&f, Some(old.uid()), Some(old.gid()));
+        f.sync_all()?;
+        fs::rename(&new, &path)
+    };
+    write().inspect_err(|_| _ = fs::remove_file(&new))
 }
 
 /// The compiler setting that uses the recording, if it fits this Rust version.
@@ -275,9 +296,19 @@ fn build(s: &Source, rust: &str, release: bool) -> Result<PathBuf, String> {
     let out = c.output().map_err(|e| format!("cannot run cargo: {e}"))?;
     if !out.status.success() {
         let log = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("the generated Rust did not build. This is a bug in oplang, not in your program.\n{log}"));
+        let why = match our_fault(&log) {
+            true => "the generated Rust did not build. This is a bug in oplang, not in your program.",
+            false => "cargo could not finish. The reason is below, and is not in your program.",
+        };
+        return Err(format!("{why}\n{log}"));
     }
     Ok(target.join(if release { "release/app" } else { "debug/app" }))
+}
+
+/// Whether Rust found an error in code from us. Otherwise something else went
+/// wrong, such as a full disk or no way to download the libraries.
+fn our_fault(log: &str) -> bool {
+    log.split("\n\n").any(|m| m.starts_with("error") && (m.contains("--> src/") || m.contains("--> rt/src/")))
 }
 
 fn run() -> Result<bool, String> {
@@ -320,11 +351,12 @@ fn run() -> Result<bool, String> {
     if json {
         println!("{}", s.json(&diags));
     } else {
-        diags.iter().for_each(|d| s.show(d));
+        diags.iter().take(SHOWN).for_each(|d| eprintln!("{}", s.show(d)));
     }
     if !diags.is_empty() {
         if !json {
-            eprintln!("{} problem{}", diags.len(), if diags.len() == 1 { "" } else { "s" });
+            let more = if diags.len() > SHOWN { format!(", {SHOWN} of them shown") } else { String::new() };
+            eprintln!("{} problem{}{more}", diags.len(), if diags.len() == 1 { "" } else { "s" });
         }
         return Ok(false);
     }
@@ -384,8 +416,7 @@ mod tests {
         for case in rest.split("//# ") {
             let (title, code) = case.split_once('\n').unwrap();
             let want: BTreeSet<&str> = title.split(' ').take_while(|w| w.starts_with("OP")).collect();
-            let s = Source { text: format!("{shared}\n{code}"), files: vec![("case".into(), 0)], root: ".".into() };
-            let diags = analyze(&s).2;
+            let diags = problems(format!("{shared}\n{code}"));
             let got: BTreeSet<&str> = diags.iter().map(|d| d.code).collect();
             if got != want {
                 let all: Vec<_> = diags.iter().map(|d| format!("    {}: {}", d.code, d.msg)).collect();
@@ -395,9 +426,17 @@ mod tests {
         assert!(wrong.is_empty(), "\n{} cases are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// Finds the problems, and writes them out in both ways.
+    fn problems(text: String) -> Vec<Diag> {
+        let s = Source::new(text, vec![("case".into(), 0)], ".".into());
+        let all = analyze(&s).2;
+        s.json(&all);
+        all.iter().take(SHOWN).for_each(|d| assert!(s.show(d).contains(&d.msg)));
+        all.iter().for_each(|d| assert!(d.span.0 <= d.span.1 && s.text.get(d.span.0..d.span.1).is_some(), "bad span in {d:?}"));
+        all
+    }
     fn codes(text: String) -> Vec<String> {
-        let s = Source { text, files: vec![("guide".into(), 0)], root: ".".into() };
-        analyze(&s).2.iter().map(|d| format!("{}: {}", d.code, d.msg)).collect()
+        problems(text).iter().map(|d| format!("{}: {}", d.code, d.msg)).collect()
     }
 
     /// The guide is what AIs learn from, so what it says has to be true.
@@ -429,6 +468,57 @@ mod tests {
         assert!(rows > 20);
     }
 
+    #[test]
+    fn large_numbers() {
+        let float = |n: String| codes(format!("table Big {{ size: Float = {n}.5 }}\nfn f() -> Float {{ return {n}.5 }}"));
+        assert_eq!(float("9".repeat(308)), Vec::<String>::new());
+        assert_eq!(float("9".repeat(400)), ["OP001: This number is too large."; 2]);
+    }
+
+    /// What a program is told when there are more problems than anyone reads.
+    #[test]
+    fn many_problems() {
+        let s = Source::new("é;\n".repeat(50_000), vec![("a".into(), 0)], ".".into());
+        let all = analyze(&s).2;
+        assert_eq!(all.len(), 100_000);
+        let json = s.json(&all);
+        assert!(json.matches("\"code\"").count() == SHOWN && json.ends_with("],\"not_shown\":99800}"));
+        assert_eq!(s.place(all[99_999].span.0), (Path::new("a"), 50_000, 2));
+    }
+
+    #[test]
+    fn fixes_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oplang-fix-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let put = |n: &str, t: &str| fs::write(dir.join(n), t).unwrap();
+        put("a.opl", "// é\nfn a() -> Bool { let x = true; return x && !x; }\n");
+        put("b.opl", "fn b() -> Int { return 1 }");
+        put("c.txt", ";fn c() -> Int { return 1 };");
+        put(".a.opl.new", "left behind");
+        fs::set_permissions(dir.join("a.opl"), fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("c.txt", dir.join("c.opl")).unwrap();
+        let untouched = fs::metadata(dir.join("b.opl")).unwrap().ino();
+
+        let s = load(&dir).unwrap();
+        assert_eq!(s.fix(&analyze(&s).2), Ok(6));
+        let s = load(&dir).unwrap();
+        assert_eq!(s.text, "// é\nfn a() -> Bool { let x = true return x and not x }\n\nfn b() -> Int { return 1 }\nfn c() -> Int { return 1 }\n");
+        assert_eq!(analyze(&s).2.len(), 0);
+        assert_eq!(fs::metadata(dir.join("a.opl")).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(dir.join("b.opl")).unwrap().ino(), untouched);
+        assert!(fs::symlink_metadata(dir.join("c.opl")).unwrap().is_symlink());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn says_whose_fault_it_is() {
+        assert!(our_fault("warning: x\n\nerror[E0425]: cannot find value `a` in this scope\n   --> src/main.rs:9:5\n    |\n\nerror: could not compile `app` (bin \"app\") due to 1 previous error\n"));
+        assert!(!our_fault("error: failed to download `itoa v1.0.15`\n\nCaused by:\n  unable to get packages from source\n"));
+        assert!(!our_fault("error: could not compile `app` (bin \"app\")\n\nCaused by:\n  process didn't exit successfully: `rustc src/main.rs` (signal: 9, SIGKILL: kill)\n"));
+    }
+
     /// Broken input must produce messages, never a crash.
     #[test]
     fn damaged_source() {
@@ -436,16 +526,14 @@ mod tests {
     }
     fn damaged() {
         let src = [include_str!("../../examples/notes/notes.opl"), include_str!("../../examples/notes/views.opl")].concat();
-        let run = |text: String| {
-            let s = Source { text, files: vec![("x".into(), 0)], root: ".".into() };
-            let d = analyze(&s).2;
-            s.json(&d);
-            d.iter().for_each(|d| assert!(d.span.0 <= d.span.1 && s.text.get(d.span.0..d.span.1).is_some(), "bad span in {d:?}"));
-        };
+        let run = |text: String| _ = problems(text);
         let cuts: Vec<usize> = src.char_indices().map(|c| c.0).collect();
-        for w in cuts.windows(2).step_by(3) {
+        for (i, w) in cuts.windows(2).enumerate().step_by(3) {
             run(src[..w[0]].to_string());
             run(format!("{}{}", &src[..w[0]], &src[w[1]..]));
+            // Two, three and four bytes long, a space, and an escape.
+            let extra = ["\u{e9}", "\u{6f22}", "\u{1d4b3}", "\u{a0}", "\\\u{e9}"][i / 3 % 5];
+            run(format!("{}{extra}{}", &src[..w[0]], &src[w[0]..]));
         }
         run("fn f() -> Int { return ".to_string() + &"(".repeat(100_000));
         run("<".repeat(10_000));

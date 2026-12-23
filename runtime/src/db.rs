@@ -1,5 +1,6 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
+use crate::limits::Held;
 use crate::{Buf, Ctx, Date, List, Stop, Time};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
@@ -119,6 +120,8 @@ pub struct Pool {
     retry: Cell<Instant>,
     idle: RefCell<Vec<Rc<Conn>>>,
     writers: Arc<Semaphore>,
+    /// Taken by requests that keep a writer while they wait for something else.
+    pub(crate) patience: Semaphore,
 }
 
 pub struct Tx {
@@ -139,6 +142,7 @@ impl Pool {
             retry: Cell::new(Instant::now()),
             idle: RefCell::new(Vec::new()),
             writers: Arc::new(Semaphore::new(writers)),
+            patience: Semaphore::new(writers / 2),
         })
     }
 
@@ -245,8 +249,13 @@ impl From<tokio_postgres::Error> for Stop {
     fn from(e: tokio_postgres::Error) -> Stop {
         match e.code().map(|c| c.code()) {
             Some("23505" | "40001" | "40P01") => Stop::Conflict,
-            Some("23514" | "23502" | "22003") => Stop::Invalid("A value is not allowed.".into()),
+            Some("23514" | "22003") => Stop::Invalid("A value is not allowed.".into()),
             Some("23503") => Stop::Invalid("This refers to something that does not exist or is still in use.".into()),
+            // Too many connections, or it is just starting.
+            Some("53300" | "57P03") => {
+                eprintln!("[busy] database: {}", e.as_db_error().map_or("", |d| d.message()).escape_debug());
+                Stop::Busy
+            }
             _ => {
                 // The error's detail can quote row values, so leave it out of the log.
                 let what = match e.as_db_error() {
@@ -310,11 +319,16 @@ impl<'a> Ctx<'a> {
 async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
     let s = c.conn.statement(q).await?;
     let mut rows = std::pin::pin!(c.conn.client.query_raw(&s, p.iter().copied()).await?);
-    let (mut out, mut size) = (Vec::new(), 0);
+    // What each row takes besides its data.
+    let more = 128 + 24 * s.columns().len();
+    let (mut out, mut size, mut held) = (Vec::new(), 0, Held::default());
     while let Some(r) = rows.try_next().await? {
-        size += r.raw_size_bytes();
+        size += r.raw_size_bytes() + more;
         if size > MAX_ROWS_SIZE {
             return Err(Stop::Internal("a query returned more than 64 MB".into()));
+        }
+        if !held.set(size) {
+            return Err(Stop::Busy);
         }
         out.push(r);
     }
@@ -397,6 +411,8 @@ pub struct Table {
     /// Column lists, as SQL.
     pub indexes: &'static [&'static str],
     pub uniques: &'static [&'static str],
+    /// Whether the program adds rows.
+    pub inserts: bool,
 }
 
 /// An index or constraint the program needs. The name contains a hash of the
@@ -446,14 +462,26 @@ fn rules(tables: &[Table]) -> Vec<Rule> {
     out
 }
 
-/// Our indexes and constraints that exist: (table, name, is a constraint).
+/// Our indexes and constraints that exist: (table, name, is a constraint). The
+/// whole pattern has to fit, because other people's names can start with `op_`.
 const EXISTING: &str = "SELECT t.relname::text, k.conname::text, true FROM pg_constraint k \
      JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
-     WHERE n.nspname = current_schema() AND k.contype IN ('c', 'f') AND left(k.conname, 3) = 'op_' \
+     WHERE n.nspname = current_schema() AND k.contype IN ('c', 'f') AND k.conname ~ '^op_(ck|fk)_[0-9a-f]{16}_' \
      UNION ALL SELECT t.relname::text, i.relname::text, false FROM pg_index x \
      JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid \
      JOIN pg_namespace n ON n.oid = t.relnamespace \
-     WHERE n.nspname = current_schema() AND NOT x.indisprimary AND left(i.relname, 3) = 'op_'";
+     WHERE n.nspname = current_schema() AND NOT x.indisprimary AND i.relname ~ '^op_(uq|ix)_[0-9a-f]{16}_'";
+
+const COLUMNS: &str = "SELECT table_name::text, column_name::text, data_type::text, is_nullable = 'YES' \
+     FROM information_schema.columns WHERE table_schema = current_schema()";
+
+/// Columns that whoever adds a row has to fill in: (table, column). A trigger
+/// may do that, so tables with one that runs before inserts are left out.
+const REQUIRED: &str = "SELECT t.relname::text, a.attname::text FROM pg_attribute a \
+     JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_type y ON y.oid = a.atttypid \
+     WHERE n.nspname = current_schema() AND t.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped \
+     AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND y.typdefault IS NULL \
+     AND NOT EXISTS (SELECT FROM pg_trigger g WHERE g.tgrelid = t.oid AND NOT g.tgisinternal AND (g.tgtype & 7) = 7)";
 
 pub async fn connect(config: &Config) -> Result<Client, String> {
     let (client, connection) = config.connect(NoTls).await.map_err(|e| format!("cannot reach the database: {e}"))?;
@@ -463,8 +491,17 @@ pub async fn connect(config: &Config) -> Result<Client, String> {
     Ok(client)
 }
 
+/// How many connections the database gives this program, over all its servers.
+pub(crate) async fn allowed(client: &Client) -> Option<usize> {
+    let sql = "SELECT least(current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int \
+               - coalesce(current_setting('reserved_connections', true)::int, 0), nullif(r.rolconnlimit, -1), nullif(d.datconnlimit, -1)) \
+               FROM pg_roles r, pg_database d WHERE r.rolname = session_user AND d.datname = current_database()";
+    client.query_one(sql, &[]).await.ok()?.try_get::<_, i32>(0).ok()?.try_into().ok()
+}
+
 fn refused(e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
+        Some(d) if d.code().code() == "55P03" => "migration refused: other programs kept a table busy. Nothing was changed. Try again.".into(),
         Some(d) => format!("migration refused: {}", d.message()),
         None => e.to_string(),
     }
@@ -475,24 +512,28 @@ fn refused(e: tokio_postgres::Error) -> String {
 pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String> {
     use std::fmt::Write;
     let tx = client.transaction().await.map_err(refused)?;
-    // Two servers starting at once take turns.
-    tx.batch_execute("SELECT pg_advisory_xact_lock(7310577101)").await.map_err(refused)?;
+    // Two servers starting at once take turns. After that, do not wait long for
+    // a table: everyone else who wants to use it has to wait behind us.
+    tx.batch_execute("SELECT pg_advisory_xact_lock(7310577101); SET LOCAL lock_timeout = '5s'").await.map_err(refused)?;
+    let found = tx.query(COLUMNS, &[]).await.map_err(refused)?;
+    let exists = |t: &Table, c: &Column| found.iter().any(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name);
     let mut sql = String::new();
     for t in tables {
         let _ = writeln!(sql, "CREATE TABLE IF NOT EXISTS \"{}\" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);", t.name);
     }
     for t in tables {
-        for c in t.columns {
+        // Even asking for a column that exists would lock the table.
+        for c in t.columns.iter().filter(|c| !exists(t, c)) {
             let null = if c.null { "" } else { " NOT NULL" };
             let default = c.default.map(|d| format!(" DEFAULT {d}")).unwrap_or_default();
-            let _ = writeln!(sql, "ALTER TABLE \"{}\" ADD COLUMN IF NOT EXISTS \"{}\" {}{null}{default};", t.name, c.name, c.sql);
+            let _ = writeln!(sql, "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}{null}{default};", t.name, c.name, c.sql);
         }
     }
-    if tables.iter().any(|t| t.name == "user") {
+    if tables.iter().any(|t| t.name == "user") && !found.iter().any(|r| r.get::<_, &str>(0) == "op_session") {
         sql.push_str(
-            "CREATE TABLE IF NOT EXISTS op_session (token bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES \"user\"(id) ON DELETE CASCADE, expires timestamptz NOT NULL);\n\
-             CREATE INDEX IF NOT EXISTS op_session_user_ix ON op_session (user_id);\n\
-             CREATE INDEX IF NOT EXISTS op_session_expires_ix ON op_session (expires);\n",
+            "CREATE TABLE op_session (token bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES \"user\"(id) ON DELETE CASCADE, expires timestamptz NOT NULL);\n\
+             CREATE INDEX op_session_user_ix ON op_session (user_id);\n\
+             CREATE INDEX op_session_expires_ix ON op_session (expires);\n",
         );
     }
     tx.batch_execute(&sql).await.map_err(refused)?;
@@ -521,9 +562,7 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
 /// Compares the real database with the program, so a mismatch stops the server
 /// at startup instead of failing on someone's request.
 pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
-    let sql = "SELECT table_name::text, column_name::text, data_type::text, is_nullable = 'YES' \
-               FROM information_schema.columns WHERE table_schema = current_schema()";
-    let rows = client.query(sql, &[]).await.map_err(|e| e.to_string())?;
+    let rows = client.query(COLUMNS, &[]).await.map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
     for t in tables {
         for c in t.columns {
@@ -545,10 +584,19 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
             problems.push(format!("{} on {} is missing", r.name, r.table));
         }
     }
-    if problems.is_empty() {
-        return Ok(());
+    if !problems.is_empty() {
+        return Err(format!("the database does not match the program: {}. Run the `migrate` command.", problems.join(", ")));
     }
-    Err(format!("the database does not match the program: {}. Run the `migrate` command.", problems.join(", ")))
+    // For example a column that an older version of the program had.
+    for r in client.query(REQUIRED, &[]).await.map_err(|e| e.to_string())? {
+        let (table, column): (&str, &str) = (r.get(0), r.get(1));
+        if tables.iter().any(|t| t.inserts && t.name == table && t.columns.iter().all(|c| c.name != column)) {
+            return Err(format!(
+                "the program adds rows to \"{table}\" without \"{column}\", but the database requires it. Give that column a default, drop it, or let it be empty: ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" DROP NOT NULL"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn text<'a>(cx: &Ctx<'a>, f: impl FnOnce(&mut Buf<'a>)) -> &'a str {

@@ -7,3 +7,7 @@ publish = false
 
 [profile.dev]
 debug = 0
+
+[profile.release]
+# A wrong position must stop the compiler, not point somewhere else.
+overflow-checks = true

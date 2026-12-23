@@ -1,27 +1,50 @@
 //! Passwords and sessions.
+use crate::limits::{share, Shares};
 use crate::{Ctx, FromRow, Password, Query, Secret, Stop};
 use argon2::password_hash::{Output, ParamsString, PasswordHash, SaltString};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const COOKIE: &str = "__Host-session";
 const SESSION_DAYS: i64 = 30;
 
-/// Hashing is slow and memory-hungry on purpose, so cap how much runs at once.
-static HASHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+/// Hashing is slow and memory-hungry on purpose, so cap how much runs at once:
+/// half of the processors and an eighth of the memory.
+static SLOTS: LazyLock<usize> = LazyLock::new(|| {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-    Arc::new(Semaphore::new(n.div_ceil(2)))
+    n.div_ceil(2).min(share(8) / (Params::DEFAULT_M_COST as usize * 1024)).max(1)
 });
+static HASHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(*SLOTS)));
 /// Working memory (19 MB each), reused. Never more than there are slots.
 static MEMORY: Mutex<Vec<Vec<Block>>> = Mutex::new(Vec::new());
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Stop> {
-    let slot = HASHING.clone().acquire_owned().await.map_err(|_| Stop::Busy)?;
+/// How many may wait for each slot: a few seconds of hashing. Beyond that it is
+/// better to say so at once than to let everyone wait.
+const LINE: usize = 100;
+/// Who is waiting.
+static WAITING: LazyLock<Mutex<Shares>> = LazyLock::new(Default::default);
+
+/// A place in the line. Hanging up also gives it back.
+struct Place(IpAddr);
+impl Place {
+    fn take(who: IpAddr) -> Option<Place> {
+        lock(&WAITING).enter(who, LINE * *SLOTS).then(|| Place(who))
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        lock(&WAITING).leave(self.0);
+    }
+}
+
+/// Runs a hash on a thread of its own.
+async fn blocking<T: Send + 'static>(slot: OwnedSemaphorePermit, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Stop> {
     let work = move || {
         // The slot belongs to the work, not the request: if the client hangs
         // up, the hash still runs to its end and has to be counted until then.
@@ -95,13 +118,15 @@ static TRIES: LazyLock<Mutex<Tries>> =
     LazyLock::new(|| Mutex::new(Tries { seen: HashMap::new(), cleaned: Instant::now() }));
 static TRY_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
-/// Counts a try before it runs, so parallel tries cannot slip past the limit.
+/// Counts a try just before it runs, so parallel tries cannot slip past the
+/// limit, and only real work adds an entry.
 fn may_try(who: u64) -> bool {
     let now = Instant::now();
     let mut t = lock(&TRIES);
     if t.seen.len() > 10_000 && now - t.cleaned > Duration::from_secs(10) {
         t.cleaned = now;
         t.seen.retain(|_, (_, since)| now - *since < TRY_WINDOW);
+        t.seen.shrink_to_fit();
     }
     let e = t.seen.entry(who).or_insert((0, now));
     if now - e.1 >= TRY_WINDOW {
@@ -109,6 +134,13 @@ fn may_try(who: u64) -> bool {
     }
     e.0 += u32::from(e.0 < MAX_TRIES + 1);
     e.0 <= MAX_TRIES
+}
+/// Whether the next try would be refused, without counting it.
+fn used_up(who: u64) -> bool {
+    lock(&TRIES).seen.get(&who).is_some_and(|(n, since)| *n >= MAX_TRIES && since.elapsed() < TRY_WINDOW)
+}
+fn too_many() -> Stop {
+    Stop::Invalid("Too many attempts. Try again in a few minutes.".into())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -134,23 +166,51 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Waits until it is this request's turn to hash.
+    async fn turn(&self) -> Result<OwnedSemaphorePermit, Stop> {
+        if let Ok(slot) = HASHING.clone().try_acquire_owned() {
+            return Ok(slot);
+        }
+        // A request with an open transaction keeps a connection from everyone
+        // who wants to save something, so few of those may wait here.
+        let open = self.tx.borrow().is_some();
+        let patience = open.then(|| self.pool.patience.try_acquire());
+        if matches!(patience, Some(Err(_))) {
+            return Err(Stop::Busy);
+        }
+        let _place = Place::take(self.req.visitor()).ok_or(Stop::Busy)?;
+        HASHING.clone().acquire_owned().await.map_err(|_| Stop::Busy)
+    }
+
     pub async fn hash_password(&self, s: Secret<'_>) -> Result<Password<'a>, Stop> {
-        let s = s.0.to_owned();
-        let h = blocking(move || hash(&s)).await?.ok_or_else(|| Stop::Internal("hashing failed".into()))?;
-        Ok(Password(self.arena.alloc_str(&h)))
+        let (slot, given) = (self.turn().await?, s.0.to_owned());
+        let h = blocking(slot, move || hash(&given)).await?.ok_or_else(|| Stop::Internal("hashing failed".into()))?;
+        let password = Password(self.arena.alloc_str(&h));
+        *self.made.borrow_mut() = Some((s.0.to_owned(), h));
+        Ok(password)
     }
 
     /// Starts a session if the password is right. `find` returns (id, hash).
     pub async fn login(&self, find: &Query, start: &Query, email: &str, s: Secret<'_>) -> Result<bool, Stop> {
-        let who = TRY_KEY.hash_one((self.req.ip, email));
-        if !may_try(who) {
-            return Err(Stop::Invalid("Too many attempts. Try again in a few minutes.".into()));
+        let who = TRY_KEY.hash_one((self.req.visitor(), email));
+        let made = self.made.borrow().clone().filter(|(password, _)| password == s.0);
+        if made.is_none() && used_up(who) {
+            return Err(too_many());
         }
         let rows = self.lookup(find, &[&email]).await?;
         let user: Option<i64> = rows.first().map(|r| r.get(0));
         let stored: Option<String> = rows.first().map(|r| r.get(1));
-        let given = s.0.to_owned();
-        let good = blocking(move || matches(&given, stored.as_deref().unwrap_or(&DUMMY)) == Some(true)).await?;
+        // Someone who just signed up or changed their password: this request
+        // made the stored hash itself, from the same password.
+        let good = if made.is_some_and(|(_, hash)| stored.as_ref() == Some(&hash)) {
+            true
+        } else {
+            let (slot, given) = (self.turn().await?, s.0.to_owned());
+            if !may_try(who) {
+                return Err(too_many());
+            }
+            blocking(slot, move || matches(&given, stored.as_deref().unwrap_or(&DUMMY)) == Some(true)).await?
+        };
         let Some(user) = user.filter(|_| good) else { return Ok(false) };
         lock(&TRIES).seen.remove(&who);
         // Only the hash is stored, so a leaked database does not leak sessions.

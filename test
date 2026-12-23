@@ -6,10 +6,14 @@ docker build -q --target dev -t oplang-dev . >/dev/null
 trap 'docker rm -f oplang-test-db >/dev/null 2>&1' EXIT
 docker rm -f oplang-test-db >/dev/null 2>&1 || true
 docker run -d --name oplang-test-db --network host --cpus 2 -m 1g -e POSTGRES_PASSWORD=test \
-  postgres:17-alpine -p 55438 -c listen_addresses=127.0.0.1 >/dev/null
+  postgres:17-alpine -p 55438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
 docker run --rm --init --network host --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev bash -c '
-  (cd compiler && CARGO_TARGET_DIR=/t/c cargo test --quiet --locked &&
-    cd ../bench/hand && CARGO_TARGET_DIR=/t/hand cargo check --quiet --locked) & unit=$!
+  unit() { # folder, build folder: its own tests, and no warnings
+    cd $1 && export CARGO_TARGET_DIR=/t/$2 && cargo test --quiet --locked && cargo clippy --quiet --locked --all-targets -- -D warnings
+  }
+  (unit compiler c) & a=$!
+  (unit runtime rt) & b=$!
+  (unit bench/hand hand) & c=$!
   CARGO_TARGET_DIR=/t/live tests/live.sh; live=$?
-  wait $unit && exit $live'
+  wait $a && wait $b && wait $c && exit $live'
 bench/record.sh check

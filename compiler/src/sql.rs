@@ -85,7 +85,7 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
 pub fn schema(p: &Program) -> String {
     let mut out = String::new();
     for t in p.tables.iter().filter(|t| t.stored) {
-        _ = write!(out, "Table {{ name: {:?}, columns: &[\n", table_name(&t.name));
+        _ = writeln!(out, "Table {{ name: {:?}, columns: &[", table_name(&t.name));
         for c in &t.cols {
             let base = if let Ty::Opt(t) = &c.ty { t } else { &c.ty };
             let q = format!("\"{}\"", c.name);
@@ -103,13 +103,22 @@ pub fn schema(p: &Program) -> String {
                 _ => "None".into(),
             };
             let def = c.default.as_ref().and_then(|e| default(p, base, e));
-            _ = write!(out, "Column {{ name: {:?}, sql: {:?}, null: {}, unique: {}, default: {def:?}, check: {check:?}, refs: {refs} }},\n",
+            _ = writeln!(out, "Column {{ name: {:?}, sql: {:?}, null: {}, unique: {}, default: {def:?}, check: {check:?}, refs: {refs} }},",
                 c.name, pg(&c.ty), matches!(c.ty, Ty::Opt(_)), c.unique);
         }
-        let lines = |all: &[Index]| all.iter().map(|i| sorted(i)).collect::<Vec<_>>();
-        _ = write!(out, "], indexes: &{:?}, uniques: &{:?} }},\n", lines(&t.indexes), lines(&t.uniques));
+        let lines = |all: &[Index]| all.iter().map(sorted).collect::<Vec<_>>();
+        _ = writeln!(out, "], indexes: &{:?}, uniques: &{:?}, inserts: {} }},", lines(&t.indexes), lines(&t.uniques), inserts(p, &t.name));
     }
     out
+}
+
+/// Whether the program adds rows to this table.
+fn inserts(p: &Program, table: &str) -> bool {
+    let mut found = false;
+    for s in p.routes.iter().flat_map(|r| &r.body).chain(p.funcs.iter().flat_map(|f| &f.body)) {
+        crate::walk::stmt(s, &mut |e| found |= matches!(&e.k, E::Db(op, q) if op == "insert" && q.table == table));
+    }
+    found
 }
 
 /// Columns as SQL, for an index or ORDER BY.

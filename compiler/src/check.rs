@@ -789,7 +789,7 @@ impl<'p> Gen<'p> {
         r
     }
 
-    fn matches(&mut self, on: &'p Expr, arms: &'p [(Option<(String, String)>, Span, Expr)], want: Option<&Ty>, s: Span) -> Typed {
+    fn matches(&mut self, on: &'p Expr, arms: &'p [Arm], want: Option<&Ty>, s: Span) -> Typed {
         let (t, c) = self.expr(on, None);
         let Ty::Enum(name) = &t else {
             if t != Ty::Err {
@@ -1107,7 +1107,10 @@ impl<'p> Gen<'p> {
             "login" => {
                 self.needs_user(s);
                 let find = self.query("SELECT id, \"password\" FROM \"user\" WHERE \"email\" = $1::text".into());
-                let start = self.query("WITH old AS (DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE expires < now() LIMIT 100 FOR UPDATE SKIP LOCKED)) INSERT INTO op_session (token, user_id, expires) VALUES ($1, $2, $3)".into());
+                // Also removes expired sessions, and this account's oldest beyond 100.
+                let gone = |which: &str| format!("DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE {which} FOR UPDATE SKIP LOCKED)");
+                let (old, many) = (gone("expires < now() LIMIT 100"), gone("user_id = $2 ORDER BY expires DESC OFFSET 99"));
+                let start = self.query(format!("WITH old AS ({old}), many AS ({many}) INSERT INTO op_session (token, user_id, expires) VALUES ($1, $2, $3)"));
                 format!("cx.login(&Q{find}, &Q{start}, {}, {}).await?", a[0], a[1])
             }
             "logout" => {
@@ -1244,9 +1247,9 @@ impl<'p> Gen<'p> {
                     let (t, v) = self.expr(e, None);
                     flush(o, c, lit);
                     if t == Ty::Html {
-                        _ = write!(c, "{{ let t = {v}; {o}.push_str(t.0); }}\n");
+                        _ = writeln!(c, "{{ let t = {v}; {o}.push_str(t.0); }}");
                     } else if self.printable(&t, e.s, "a page") {
-                        _ = write!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}\n");
+                        _ = writeln!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}");
                     }
                 }
                 Node::For { var, vs, over, kids } => {
@@ -1322,7 +1325,7 @@ impl<'p> Gen<'p> {
                     Attr::Ex(e) => {
                         let v = self.want(e, &Ty::Url);
                         flush(o, c, lit);
-                        _ = write!(c, "{{ let t = {v}; rt::put_url(&mut {o}, t); }}\n");
+                        _ = writeln!(c, "{{ let t = {v}; rt::put_url(&mut {o}, t); }}");
                     }
                     Attr::Flag => _ = self.err("OP504", format!("`{n}` needs an address."), *ns),
                 }
@@ -1345,11 +1348,11 @@ impl<'p> Gen<'p> {
                     let (t, v) = self.expr(e, None);
                     if t == Ty::Bool {
                         flush(o, c, lit);
-                        _ = write!(c, "if {v} {{ {o}.push_str(\" {n}\"); }}\n");
+                        _ = writeln!(c, "if {v} {{ {o}.push_str(\" {n}\"); }}");
                     } else if self.printable(&t, e.s, "an attribute") {
                         _ = write!(lit, " {n}=\"");
                         flush(o, c, lit);
-                        _ = write!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}\n");
+                        _ = writeln!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}");
                         lit.push('"');
                     }
                 }
@@ -1372,7 +1375,7 @@ impl<'p> Gen<'p> {
         let (t, v) = self.expr(e, None);
         if self.printable(&t, e.s, "an attribute") {
             flush(o, c, lit);
-            _ = write!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}\n");
+            _ = writeln!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}");
         }
     }
 
@@ -1418,7 +1421,7 @@ impl<'p> Gen<'p> {
                     let (t, v) = self.expr(e, None);
                     if self.printable(&t, e.s, "an address") {
                         flush(o, c, lit);
-                        _ = write!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}\n");
+                        _ = writeln!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}");
                     }
                     if in_path {
                         segs.last_mut().unwrap().1.push(t);
@@ -1500,7 +1503,7 @@ const VOID_TAGS: [&str; 6] = ["br", "hr", "img", "input", "col", "wbr"];
 
 fn flush(o: &str, c: &mut String, lit: &mut String) {
     if !lit.is_empty() {
-        _ = write!(c, "{o}.push_str({lit:?});\n");
+        _ = writeln!(c, "{o}.push_str({lit:?});");
         lit.clear();
     }
 }
@@ -1671,7 +1674,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
                 _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o); ", format!("{lead}\"{n}\":"));
             }
             let open = if body.is_empty() { "o.push('{'); " } else { "" };
-            _ = write!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf) {{ {open}{body}o.push('}}'); }} }}\n", t.name);
+            _ = writeln!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf) {{ {open}{body}o.push('}}'); }} }}", t.name);
         }
     }
 
@@ -1710,7 +1713,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
         for e in asserts {
             let c = g.want(e, &Ty::Bool);
             let shown = src[e.s.0..e.s.1].split_whitespace().collect::<Vec<_>>().join(" ");
-            _ = write!(b, "if !({c}) {{ return Err(String::from({:?})); }}\n", format!("{}: {shown}", place(e.s.0)));
+            _ = writeln!(b, "if !({c}) {{ return Err(String::from({:?})); }}", format!("{}: {shown}", place(e.s.0)));
         }
         for (e, s) in std::mem::take(&mut g.used) {
             g.err("OP204", format!("Tests cannot use `{e}`. Test functions that only compute."), s);
@@ -1721,7 +1724,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
     out.push_str("] }\n}\n");
     out.push_str(&bodies);
     for (i, q) in g.queries.iter().enumerate() {
-        _ = write!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};\n");
+        _ = writeln!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};");
     }
     for t in p.tables.iter().filter(|t| g.grouped.contains(&t.name)) {
         let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(&c.ty, i))).collect();
@@ -1767,19 +1770,19 @@ impl<'p> Gen<'p> {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, opt(Ty::SignedIn), false);
                 let q = self.session();
-                _ = write!(body, "let {v}: Option<T_User<'a>> = cx.session(&Q{q}).await?;\n");
+                _ = writeln!(body, "let {v}: Option<T_User<'a>> = cx.session(&Q{q}).await?;");
             }
             Some(Access::SignedIn(n, s, when)) => {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, Ty::SignedIn, false);
                 let q = self.session();
-                _ = write!(body, "let {v}: T_User<'a> = cx.session(&Q{q}).await?.ok_or(Stop::SignIn)?;\n");
+                _ = writeln!(body, "let {v}: T_User<'a> = cx.session(&Q{q}).await?.ok_or(Stop::SignIn)?;");
                 if let Some(e) = when {
                     let c = self.want(e, &Ty::Bool);
                     for (e, s) in std::mem::take(&mut self.used) {
                         self.err("OP204", format!("An access rule cannot use `{e}`."), s);
                     }
-                    _ = write!(body, "if !({c}) {{ return Err(Stop::Forbidden); }}\n");
+                    _ = writeln!(body, "if !({c}) {{ return Err(Stop::Forbidden); }}");
                 }
             }
         }
@@ -1806,7 +1809,7 @@ impl<'p> Gen<'p> {
             }
             self.scopes[0].push(Var { name: kind.clone(), ty: Ty::Input(i), code: v.clone(), var: false });
             let fields: String = cols.iter().map(|c| format!("c_{}: {}, ", c.name, read_field(c))).collect();
-            _ = write!(body, "let {v} = {{ let input = cx.{read}()?; In{i} {{ _p: PhantomData, {fields}}} }};\n");
+            _ = writeln!(body, "let {v} = {{ let input = cx.{read}()?; In{i} {{ _p: PhantomData, {fields}}} }};");
         }
         body.push_str(&self.block(&r.body));
         if !Self::returns(&r.body) {
@@ -1867,7 +1870,7 @@ impl<'p> Gen<'p> {
                     }
                 }
             }
-            _ = write!(out, "(&Method::{}, [{}]) => {{ {parse}r_{i}(cx{args}).await }}\n", r.method, pat.join(", "));
+            _ = writeln!(out, "(&Method::{}, [{}]) => {{ {parse}r_{i}(cx{args}).await }}", r.method, pat.join(", "));
         }
         out.push_str("_ => Err(Stop::NotFound),\n}\n}\n");
     }

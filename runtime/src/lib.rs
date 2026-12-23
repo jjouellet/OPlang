@@ -6,6 +6,7 @@
 
 mod auth;
 mod db;
+mod limits;
 mod server;
 mod value;
 
@@ -19,9 +20,9 @@ pub use server::*;
 pub use tokio_postgres::Row as DbRow;
 pub use value::*;
 
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Everything one request can reach. Generated code only gets at it through
 /// methods, and the compiler decides which of those a function may call.
@@ -32,11 +33,18 @@ pub struct Ctx<'a> {
     pub(crate) tx: RefCell<Option<Tx>>,
     pub(crate) cookie: RefCell<Option<String>>,
     pub(crate) private: Cell<bool>,
+    /// The last password this request hashed, and the hash.
+    pub(crate) made: RefCell<Option<(String, String)>>,
     budget: Cell<u64>,
+    /// When the loop that is running now was first looked at.
+    looping: Cell<Option<Instant>>,
 }
 
 /// Loop iterations one request may run before it is stopped.
 const LOOP_BUDGET: u64 = 100_000_000;
+/// How long loops may run without a pause. Until then, everyone else on the
+/// same thread has to wait.
+const LOOP_TIME: Duration = Duration::from_secs(5);
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(arena: &'a Bump, req: &'a Req, pool: &'a Rc<Pool>) -> Self {
@@ -47,7 +55,9 @@ impl<'a> Ctx<'a> {
             tx: RefCell::new(None),
             cookie: RefCell::new(None),
             private: Cell::new(false),
+            made: RefCell::new(None),
             budget: Cell::new(LOOP_BUDGET),
+            looping: Cell::new(None),
         }
     }
 
@@ -62,11 +72,27 @@ impl<'a> Ctx<'a> {
     /// Called once per loop iteration, so no request can spin forever.
     #[inline]
     pub fn tick(&self) {
-        let left = self.budget.get();
+        let left = self.budget.get().wrapping_sub(1);
+        self.budget.set(left);
+        // Looking at the clock costs more than most turns do.
+        if left.is_multiple_of(256) {
+            self.look(left);
+        }
+    }
+    #[cold]
+    fn look(&self, left: u64) {
         if left == 0 {
             panic!("loop budget exceeded");
         }
-        self.budget.set(left - 1);
+        let start = self.looping.get().unwrap_or_else(Instant::now);
+        if start.elapsed() > LOOP_TIME {
+            panic!("a loop ran for more than {LOOP_TIME:?}");
+        }
+        self.looping.set(Some(start));
+    }
+    /// The request had to wait for something, so others got their turn.
+    pub(crate) fn paused(&self) {
+        self.looping.set(None);
     }
 
     pub fn method(&self) -> &'a Method {

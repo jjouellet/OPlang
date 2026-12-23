@@ -92,6 +92,13 @@ route GET "/spin" access public query { n: Int } {
   for a in range(0, query.n) { for b in range(0, query.n) { t = (t + a * b) % 1000 } }
   return json(t)
 }
+// Few turns for a loop, but each is a lot of work.
+route GET "/scan" access public query { n: Int } {
+  let text = ["0123456789" for i in range(0, 100_000)].join("")
+  var t = 0
+  for i in range(0, query.n) { if text contains "{i}x" { t = t + 1 } }
+  return json(t)
+}
 route GET "/memory" access public query { n: Int max 1_000_000_000 } {
   let big = ["{i} some text to fill memory" for i in range(0, query.n)]
   return json(big.len())

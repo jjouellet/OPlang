@@ -32,7 +32,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Reading request headers and setting cookies
 
 ## 4. Deploy
-- [ ] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy. Running it again updates the site. Test it on a throwaway server in Docker. Can move up if something should go online sooner.
+- [ ] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy (with `OP_PROXIES=1`). Running it again updates the site. Test it on a throwaway server in Docker. Can move up if something should go online sooner.
 
 ## 5. Bigger apps
 - [ ] Browser interactivity
@@ -44,7 +44,8 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Databases other than Postgres, and encrypted database connections
 - [ ] Sign-in with Google and others, two-factor codes, API keys
 - [ ] Check ownership through links between tables, like comments on a private note
-- [ ] The visitor's real address behind a proxy, for the login limit
+- [x] The visitor's real address behind a proxy, for the login limit
+- [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of the one transaction that `migrate` is now)
 - [ ] Caching
 
 ## 6. Tools
@@ -61,4 +62,4 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Choose a license
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
 - [ ] A security review by someone outside the project
-- [ ] Regular scans for known security holes: `cargo audit` on `compiler/app.lock`, `runtime/Cargo.lock` and `bench/*/Cargo.lock`, `npm audit` in `bench/node`, and the Docker images (Rust and Postgres), which have never been scanned
+- [ ] Regular scans for known security holes: `cargo audit` on `compiler/app.lock`, `runtime/Cargo.lock` and `bench/*/Cargo.lock`, `npm audit` in `bench/node`, and the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand

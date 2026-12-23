@@ -8,6 +8,8 @@ build() { cp -r examples/$1 /tmp/$1; OP_RECORDING=/tmp/rec CARGO_TARGET_DIR=/t/r
 build tracker & a=$!
 build blog & b=$!
 wait $a; wait $b
+# The build tools were recorded too, if they had to run.
+rm -rf /tmp/rec
 start() { # app, port
   base=http://127.0.0.1:$2 jar=/tmp/$1.jar
   psql -qc "create database $1"

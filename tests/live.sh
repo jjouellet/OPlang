@@ -36,15 +36,24 @@ expect "port in use" "$(PORT=19202 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'c
 psql -qc "create database rules"
 export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/rules
 /tmp/t19202 migrate >/dev/null
-ask rules "alter table item add constraint op_old check (size < 5); create index mine on item (size)"
+old=op_ck_0123456789abcdef_item_size
+ask rules "alter table item add constraint $old check (size < 5); alter table item add constraint op_old check (size < 6); create index mine on item (size)"
 /tmp/t19202 migrate >/dev/null
-expect "old rule" "$(ask rules "select count(*) from pg_constraint where conname = 'op_old'")" 0
+expect "old rule" "$(ask rules "select string_agg(conname, ',') from pg_constraint where conname in ('$old', 'op_old')")" op_old
 expect "index of someone else" "$(ask rules "select count(*) from pg_indexes where indexname = 'mine'")" 1
 before=$(ask rules "select string_agg(oid::text, ',' order by oid) from pg_constraint")
 /tmp/t19202 migrate >/dev/null
 expect "nothing to do" "$(ask rules "select string_agg(oid::text, ',' order by oid) from pg_constraint")" "$before"
 ask rules "do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where indexname like 'op_uq%' limit 1); end \$\$"
 expect "missing index" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'is missing')" 1
+/tmp/t19202 migrate >/dev/null
+# A required column that the program does not know, in a table that it adds rows to.
+ask rules "alter table pair add column old text not null"
+expect "only where it adds rows" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."
+ask rules "alter table vote add column old text not null"
+expect "unknown required column" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'without "old"')" 1
+ask rules "create function fill() returns trigger language plpgsql as 'begin new.old := 1; return new; end'; create trigger fill before insert on vote for each row execute function fill()"
+expect "a trigger fills it in" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."
 # Options in the address are kept: here, a schema of its own.
 ask rules "create schema apart"
 export DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3Dapart"
@@ -52,4 +61,9 @@ export DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3Dapart"
 PORT=19209 OP_THREADS=1 /tmp/t19202 serve >/dev/null 2>&1 & s=$!
 sleep 0.7; curl -s -XPOST -H 'content-type: application/json' -d '{"name":"x"}' http://127.0.0.1:19209/items >/dev/null; kill $s
 expect "own schema" "$(ask rules "select count(*) from apart.item")/$(ask rules "select count(*) from public.item")" 1/0
-python3 tests/live.py 19201 19202 19203 19204 || { cat /tmp/t*.log | tail -20; exit 1; }
+ln -s /tmp/t19201 /tmp/notes; ln -s /tmp/t19202 /tmp/features
+python3 tests/limits.py /tmp/notes /tmp/features & limits=$!
+failed=0
+python3 tests/live.py 19201 19202 19203 19204 || { failed=1; tail -n 5 /tmp/t19*.log; }
+wait $limits || { failed=1; tail -n 5 /tmp/limits*.log; }
+exit $failed

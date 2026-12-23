@@ -84,11 +84,12 @@ pub enum E {
     List(Vec<Expr>),
     Comp { body: Box<Expr>, var: String, vs: Span, over: Box<Expr>, cond: Option<Box<Expr>>, order: Vec<(Expr, bool)> },
     If(Box<Cond>, Box<Expr>, Box<Expr>),
-    /// Arms are (enum, variant, span, value). `None` is `else`.
-    Match(Box<Expr>, Vec<(Option<(String, String)>, Span, Expr)>),
+    Match(Box<Expr>, Vec<Arm>),
     Html(Vec<Node>),
     Db(String, Box<Query>),
 }
+/// The enum and its choice, or `None` for `else`. Then where it is, and its value.
+pub type Arm = (Option<(String, String)>, Span, Expr);
 #[derive(Debug, Clone)]
 pub struct Query {
     pub table: String,
@@ -201,10 +202,12 @@ impl Table {
         !self.uniques.is_empty() || self.cols.iter().any(|c| c.unique)
     }
 }
+/// The name of an enum, where it is, and its choices.
+pub type Enum = (String, Span, Vec<(String, Span)>);
 #[derive(Debug, Default)]
 pub struct Program {
     pub tables: Vec<Table>,
-    pub enums: Vec<(String, Span, Vec<(String, Span)>)>,
+    pub enums: Vec<Enum>,
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Expr>)>,
@@ -261,9 +264,13 @@ impl<'s> Parser<'s> {
         Err(())
     }
 
-    /// Reads the next token.
+    /// Moves on to the next token.
     fn next(&mut self) {
         self.prev = self.at.1;
+        while !self.token() {}
+    }
+    /// Reads one token. False if there was only a character that cannot start one.
+    fn token(&mut self) -> bool {
         loop {
             let r = self.rest();
             let t = r.trim_start();
@@ -296,15 +303,15 @@ impl<'s> Parser<'s> {
                     n += 1 + f.find(|c: char| !c.is_ascii_digit() && c != '_').unwrap_or(f.len());
                 }
                 let digits = r[..n].replace('_', "");
-                if float {
-                    (T::Float(digits.parse().unwrap_or(0.0)), n)
-                } else {
-                    let v = digits.parse().unwrap_or_else(|_| {
-                        self.diag("OP001", "This number is too large.", (start, start + n), None, None);
-                        0
-                    });
-                    (T::Int(v), n)
-                }
+                let tok = match float {
+                    true => digits.parse().ok().filter(|v: &f64| v.is_finite()).map(T::Float),
+                    false => digits.parse().ok().map(T::Int),
+                };
+                let tok = tok.unwrap_or_else(|| {
+                    self.diag("OP001", "This number is too large.", (start, start + n), None, None);
+                    T::Int(0)
+                });
+                (tok, n)
             }
             Some(c) => {
                 const SYMS: [&str; 28] = [
@@ -335,13 +342,14 @@ impl<'s> Parser<'s> {
                     let help = (c == '\'').then_some("Text uses double quotes.");
                     self.diag("OP001", format!("Unexpected character `{c}`."), sp, help, None);
                     self.pos += c.len_utf8();
-                    return self.next();
+                    return false;
                 }
             }
         };
         self.pos = start + n;
         self.tok = tok;
         self.at = (start, start + n);
+        true
     }
 
     fn is(&self, s: &str) -> bool {
@@ -528,7 +536,7 @@ impl<'s> Parser<'s> {
                 match &mut lines {
                     Some((all, _)) if name == "index" => all.push(i),
                     Some((_, all)) => all.push(i),
-                    None => self.diag("OP001", &format!("Only a table can have an `{name}` line."), s, None, None),
+                    None => self.diag("OP001", format!("Only a table can have an `{name}` line."), s, None, None),
                 }
                 continue;
             }
@@ -693,9 +701,10 @@ impl<'s> Parser<'s> {
                     }
                 }
                 '{' => {
+                    let before = &self.src[..self.pos - 1];
                     self.next();
                     let (n, ps) = self.cased(false, "a parameter name")?;
-                    if !cur.is_empty() || !self.src[..ps.0 - 1].ends_with('/') {
+                    if !cur.is_empty() || !before.ends_with('/') {
                         self.diag("OP001", "A path parameter must be a whole segment, like \"/notes/{id: Int}\".", ps, None, None);
                     }
                     self.expect(":")?;
@@ -1136,6 +1145,7 @@ impl<'s> Parser<'s> {
             match c {
                 '"' => break,
                 '\\' => {
+                    let at = self.pos - 1;
                     let n = self.rest().chars().next();
                     self.pos += n.map_or(0, char::len_utf8);
                     match n {
@@ -1143,7 +1153,7 @@ impl<'s> Parser<'s> {
                         Some('t') => lit.push('\t'),
                         Some(c @ ('"' | '\\' | '{' | '}')) => lit.push(c),
                         _ => {
-                            let s = (self.pos - 1, self.pos);
+                            let s = (at, self.pos);
                             self.diag("OP001", "Unknown escape. Use \\n, \\t, \\\", \\\\, \\{ or \\}.", s, None, None);
                         }
                     }
@@ -1179,7 +1189,7 @@ impl<'s> Parser<'s> {
         &r[..n]
     }
     fn raw_fail<X>(&mut self, at: usize, msg: impl Into<String>) -> P<X> {
-        self.at = (at, (at + 1).min(self.src.len()));
+        self.at = (at, at + self.src[at..].chars().next().map_or(0, char::len_utf8));
         self.fail(msg)
     }
 

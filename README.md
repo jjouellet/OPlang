@@ -36,6 +36,16 @@ bench/run.sh                      # the speed test
 bench/record.sh                   # remakes the speed recording, before a release
 ```
 
+The program that `build` makes is all a server needs, next to Postgres. Run it with `migrate`, then with `serve`. It takes its settings from the environment:
+
+| Setting | |
+| --- | --- |
+| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name` |
+| `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080` |
+| `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
+| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows |
+| `OP_MEMORY_MB` | How much memory to count on. Normally all there is, or the limit of the container |
+
 To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplang check --json`. In a chat app, attach that one file to the project. Coding agents find it through [AGENTS.md](AGENTS.md). What comes next is in [TODO.md](TODO.md).
 
 ## What does not compile
@@ -51,16 +61,16 @@ To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplan
 
 ## Speed
 
-Requests per second on 2 laptop cores, 64 connections. Median of 3 runs.
+Requests per second on one laptop core (two hardware threads), 64 connections. Median of 5 runs, in random order.
 
 | | No database | One row | 50 rows |
 | --- | --- | --- | --- |
-| **OPlang** | **141,449** | **88,202** | **22,390** |
-| OPlang without its speed recording | 116,114 | 77,825 | 21,628 |
-| The same design, hand-written in Rust | 119,986 | 75,494 | 21,789 |
-| Rust: Axum, tuned database access | 92,049 | 51,079 | 17,684 |
-| Rust: Axum + sqlx, as usually written | 99,086 | 24,838 | 11,650 |
-| Node: Fastify + pg | 25,250 | 11,626 | 3,631 |
+| **OPlang** | **162,352** | **89,927** | **22,332** |
+| OPlang without its speed recording | 135,217 | 79,789 | 21,912 |
+| The same design, hand-written in Rust | 134,582 | 79,981 | 21,869 |
+| Rust: Axum, tuned database access | 115,463 | 55,883 | 18,894 |
+| Rust: Axum + sqlx, as usually written | 114,311 | 25,859 | 11,665 |
+| Node: Fastify + pg | 31,287 | 12,483 | 3,681 |
 
 The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build`. It was made from two example apps, not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
 

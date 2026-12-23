@@ -88,7 +88,7 @@ for i in range(0, 10) { ... }  // 0 to 9
 return value
 ```
 
-- Values never change. Only a `var` can be assigned, and only as a whole. There is no `while` and no recursion.
+- Values never change. Only a `var` can be assigned, and only as a whole. There is no `while` and no recursion. A request whose loops run for 5 seconds is stopped.
 - Names cannot be reused while the first is still in scope.
 - A value that is not used is an error.
 
@@ -233,7 +233,7 @@ Written in place, like JSX. `<>...</>` groups elements.
 
 ## Accounts
 
-Signing in needs `table User` with `email: Email unique` and `password: Password`. People who are not signed in are sent to `/login` if that route exists.
+Signing in needs `table User` with `email: Email unique` and `password: Password`. People who are not signed in are sent to `/login` if that route exists. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes.
 
 ```
 route GET "/login" access public {

@@ -9,4 +9,4 @@
 
 Never add `any_owner`, make a route `public`, or widen `uses` only to silence an error. If the app needs it, tell the person why.
 
-**Changing OPlang itself:** design in `SPEC.md`, compiler in `compiler/`, web server and database code in `runtime/`. Only Docker is needed. `./test` runs everything and must pass. A new rule needs a case in `tests/cases.opl`, new runtime behavior a check in `tests/live.py`, and a language change goes in `GUIDE.md` too, including its grammar. When `./test` says the speed recording is out of date, that is fine until a release. Then run `bench/record.sh`.
+**Changing OPlang itself:** design in `SPEC.md`, compiler in `compiler/`, web server and database code in `runtime/`. Only Docker is needed. `./test` runs everything and must pass. A new rule needs a case in `tests/cases.opl`, new runtime behavior a check in `tests/live.py` (or `tests/limits.py`, when it needs a server of its own), and a language change goes in `GUIDE.md` too, including its grammar. When `./test` says the speed recording is out of date, that is fine until a release. Then run `bench/record.sh`.

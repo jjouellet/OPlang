@@ -52,14 +52,17 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | Missing permission checks | Every route must declare access |
 | Reading or changing other people's data | Queries on owned tables, and on `User`, must limit themselves to the signed-in user, or say `any_owner` |
 | Forged requests from other sites | Refused by the server. GET routes cannot change anything |
-| Runaway requests | No recursion or `while`, plus limits on loops, memory, rows, time and body size. The time limit cannot interrupt a long calculation, only the loop limit can |
-| Slow or vanishing clients | Clients that stop reading are dropped. Password hashing is capped even when the client hangs up |
+| Runaway requests | No recursion or `while`, plus limits on loops, memory, rows, time and body size. A loop is stopped after 100 million turns, or after 5 seconds without a pause |
+| Slow or vanishing clients | Clients that take their answer too slowly are dropped, sooner when memory runs short. Password hashing is capped even when the client hangs up |
+| One visitor, or a crowd, taking everything | Connections, waiting answers and uploads, pages being made, and password hashing each get a fixed share of the memory. One address gets at most a quarter of the connections and of the line for hashing. A request that does not fit is told "busy" at once |
+| Guessing passwords | 10 tries per address and account in 5 minutes. An account has at most 100 sessions |
+| Trouble during updates | A server that is told to stop finishes what it is doing. A new one refuses to start when the database does not fit the program. `migrate` never waits long for a table, because that would hold up everyone else |
 | Leaked secrets | `Secret` values cannot be logged, rendered or serialized |
 | Poisoned packages | There are no packages yet. When there are: no install scripts, and no access unless granted |
 | An AI agent overreaching | Effects are declared on every function and route, and `oplang explain` lists them. Blocking a change that adds one is not built yet |
 | Memory bugs | No unsafe code in the language |
 
-**Known gaps:** the connection to Postgres is not encrypted, so keep the database on the same machine or a private network. The server speaks plain HTTP and needs a proxy for HTTPS. Behind a proxy, the login limit sees every visitor as one address, so an attacker could briefly lock someone out. Ownership is only known for tables marked `owned by`: a table that points at an owned one, like comments on a private note, is not checked by itself. A read that shares a connection with one that turns slow within the same 20 ms still waits for it. Nobody outside the project has reviewed any of this.
+**Known gaps:** the connection to Postgres is not encrypted, so keep the database on the same machine or a private network. The server speaks plain HTTP and needs a proxy for HTTPS. `OP_PROXIES` has to say so, or the login limit sees every visitor as one address, and an attacker could briefly lock someone out. Passwords are not wiped from memory after use. `migrate` builds indexes in one go, and nobody can save to a table while that takes. Ownership is only known for tables marked `owned by`: a table that points at an owned one, like comments on a private note, is not checked by itself. A read that shares a connection with one that turns slow within the same 20 ms still waits for it. Nobody outside the project has reviewed any of this.
 
 **Not covered:** wrong business rules, stolen passwords, bugs in the operating system, Rust or Postgres, and mistakes in our own compiler. No language can promise "secure against everything."
 

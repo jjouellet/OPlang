@@ -1,10 +1,11 @@
 #!/bin/bash
-# Speed test. Servers share 2 cores, Postgres and wrk get their own.
+# Speed test. Servers share processors 0 and 1, Postgres and wrk get others.
+# On most laptops those two are threads of one core (see `lscpu -e`).
 # Usage: bench/run.sh            compares everything
 #        bench/run.sh name ...   only: oplang oplang-plain hand axum axum-tuned node
 set -eu
 cd "$(dirname "$0")/.."
-ROUNDS=${ROUNDS:-3} SECS=${SECS:-2} CONNS=${CONNS:-64}
+ROUNDS=${ROUNDS:-5} SECS=${SECS:-2} CONNS=${CONNS:-64}
 export DATABASE_URL=postgres://postgres:bench@127.0.0.1:55439/postgres
 [ $# -gt 0 ] || set -- oplang oplang-plain hand axum axum-tuned node
 declare -A bin=([oplang]=/t/bench-oplang/release/app [oplang-plain]=/t/bench-plain/release/app [hand]=/t/hand/release/hand [axum]=/t/axum/release/typical [axum-tuned]=/t/axum/release/tuned)
@@ -46,7 +47,8 @@ urls=(/hello/World /notes/5000 /list)
 for nm in "${names[@]}"; do for u in "${urls[@]}"; do
   in_dev opbench-dev curl -sf "http://127.0.0.1:${nm#*:}$u" -o /dev/null || { echo "$nm $u is not answering"; exit 1; }
 done; done
-for r in $(seq "$ROUNDS"); do for u in "${urls[@]}"; do for nm in "${names[@]}"; do
+# In random order, because the first one can have an advantage.
+for r in $(seq "$ROUNDS"); do for u in "${urls[@]}"; do for nm in $(shuf -e "${names[@]}"); do
   in_dev opbench-dev taskset -c 2,3 wrk -t2 -c"$CONNS" -d"${SECS}s" --latency "http://127.0.0.1:${nm#*:}$u" |
     awk -v n="${nm%%:*}" -v u="$u" '/99%/{p=$2} /Requests\/sec/{q=$2} /Non-2xx|Socket errors/{e=" ERRORS"} END{print n, u, q, p e}'
 done; done; done | tee /dev/stderr 2>/dev/null | python3 -c "

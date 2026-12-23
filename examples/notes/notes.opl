@@ -1,0 +1,110 @@
+route GET "/"
+  access signed_in(user)
+  query { q: Text? max 100 }
+  uses db.read
+{
+  let search = query.q ?? ""
+  let mine = db.all(Note
+    where .owner == user.id and (.title contains search or .body contains search)
+    order .created desc, .id desc limit 50)
+  let shares = db.all(Share any_owner where .with == user.id limit 200)
+  let ids = [s.note for s in shares]
+  let shared = db.all(Note any_owner where .id in ids order .id desc limit 50)
+  return layout("Home", <>
+    <h1>Hello, {user.name}</h1>
+    <form method="get" action="/">
+      <input name="q" value={search} placeholder="Search" aria-label="Search"/>
+    </form>
+    <p><a href="/notes/new">New note</a></p>
+    {note_list(mine)}
+    {if not shared.is_empty() {
+      <h2>Shared with you</h2>
+      note_list(shared)
+    }}
+  </>)
+}
+
+route GET "/notes/new" access signed_in(user) {
+  return layout("New note",
+    <form method="post" action="/notes">
+      <label>Title <input name="title" required/></label>
+      <label>Text <textarea name="body" rows="8"></textarea></label>
+      <label>Color
+        <select name="color">
+          <option value="Plain">Plain</option>
+          <option value="Yellow">Yellow</option>
+          <option value="Blue">Blue</option>
+        </select>
+      </label>
+      <button>Save</button>
+    </form>)
+}
+
+route POST "/notes"
+  access signed_in(user)
+  form { title: Text min 1 max 200, body: Text max 10_000, color: Color }
+  uses db.write
+{
+  let note = db.insert(Note { owner: user.id, title: form.title, body: form.body, color: form.color })
+  return redirect("/notes/{note.id}")
+}
+
+// The note, if this person wrote it or it was shared with them.
+fn readable(user: SignedIn, id: Id<Note>) -> Note? uses db.read {
+  if let own = db.one(Note where .id == id and .owner == user.id) {
+    return own
+  }
+  db.one(Share any_owner where .note == id and .with == user.id)?
+  return db.one(Note any_owner where .id == id)
+}
+
+route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
+  let note = readable(user, id)?
+  let own = note.owner == user.id
+  return layout(note.title, <article class={color_name(note.color)}>
+    <h1>{note.title}</h1>
+    {for line in note.body.split("\n") { <p>{line}</p> }}
+    {if own {
+      <form method="post" action="/notes/{id}/share">
+        <label>Share with <input name="email" type="email" required/></label>
+        <button>Share</button>
+      </form>
+      <form method="post" action="/notes/{id}/delete"><button>Delete</button></form>
+    }}
+  </article>)
+}
+
+route POST "/notes/{id: Id<Note>}/share"
+  access signed_in(user)
+  form { email: Email }
+  uses db.read, db.write
+{
+  let note = db.one(Note where .id == id and .owner == user.id)?
+  if let other = db.one(User where .email == form.email) {
+    db.insert(Share { owner: user.id, note: note.id, with: other.id })
+    return redirect("/notes/{note.id}")
+  }
+  return bad_request("Nobody here uses that email.")
+}
+
+route POST "/notes/{id: Id<Note>}/delete" access signed_in(user) uses db.write {
+  let gone = db.delete(Note where .id == id and .owner == user.id)
+  if gone == 0 {
+    return not_found()
+  }
+  return redirect("/")
+}
+
+route GET "/api/notes" access signed_in(user) uses db.read {
+  let notes = db.all(Note where .owner == user.id order .id desc limit 100)
+  return json([NoteSummary { id: n.id, title: n.title, excerpt: excerpt(n.body, 80) } for n in notes])
+}
+
+route POST "/api/notes"
+  access signed_in(user)
+  body { title: Text min 1 max 200, body: Text max 10_000 }
+  uses db.write
+{
+  let note = db.insert(Note { owner: user.id, title: body.title, body: body.body })
+  return json(NoteSummary { id: note.id, title: note.title, excerpt: excerpt(note.body, 80) })
+}

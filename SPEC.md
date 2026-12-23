@@ -1,0 +1,94 @@
+# OPlang: spec v0
+
+A programming language and web framework, built as one thing, for AI to write.
+Status: a first version works. The language itself is described in [GUIDE.md](GUIDE.md); this file records why it is the way it is.
+
+## Rules that settle arguments
+
+1. **The compiler is the reviewer.** No human reads the code, so anything we care about must be checked by the compiler, not left to convention.
+2. **Secure by default.** If security and speed conflict, security wins, and we look for a way to do the check at compile time so it costs nothing at runtime.
+3. **One way to do each thing.** Fewer choices means fewer AI mistakes and retries.
+4. **Familiar syntax, strict meaning.** Models already know braces, functions and types. The new part is what the compiler refuses.
+
+## What it looks like
+
+```
+table Note owned by owner {
+  owner: Id<User> cascade
+  title: Text max 200
+  body: Text max 10_000
+}
+
+route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
+  let note = db.one(Note where .id == id and .owner == user.id)?
+  return page(note.title, <article><h1>{note.title}</h1><p>{note.body}</p></article>)
+}
+```
+
+- Leaving out `access` is a compile error. Public routes must say `public`.
+- Leaving out `.owner == user.id` is a compile error, because notes belong to someone.
+- Writing to the database here is a compile error, because the route only declares `db.read`, and because it is a GET.
+- `note.body` is escaped automatically. Text cannot become HTML by accident.
+
+## Design decisions
+
+| Area | Decision | Why |
+| --- | --- | --- |
+| Output | Compiles to Rust, then to one native binary | Mature optimizer, and a second memory safety check on what we generate |
+| Memory | No garbage collector. Each request gets its own memory block, freed all at once. Values never change, so all generated Rust types are plain copies and ownership never comes up | Speed without making the AI manage lifetimes |
+| Shared state | Only through explicit, typed stores | No data races |
+| Errors | Returned values that must be handled. No exceptions, no null | AI tends to hide exceptions |
+| Side effects | Declared in every function signature | Shows exactly what code can touch |
+| Database | Postgres first. Queries are checked against the schema at compile time | Bad queries fail before they ship |
+| Web pages | Server-rendered HTML first, browser interactivity second | Fast, and a smaller first version |
+| Compiler errors | Structured data with a suggested fix | Fewer AI retries |
+| Learning it | One instruction file kept in step with the compiler | Models have no training data for it |
+
+## Security
+
+| Threat | Defense |
+| --- | --- |
+| SQL injection, cross-site scripting | Queries and HTML are their own types. Raw text cannot become either |
+| Missing permission checks | Every route must declare access |
+| Reading other people's data | Queries on owned tables must limit themselves to the signed-in user, or say `any_owner` |
+| Forged requests from other sites | Refused by the server. GET routes cannot change anything |
+| Runaway requests | No recursion or `while`, plus limits on loops, memory, time and body size |
+| Leaked secrets | `Secret` values cannot be logged, rendered or serialized |
+| Poisoned packages | There are no packages yet. When there are: no install scripts, and no access unless granted |
+| An AI agent overreaching | Effects are declared on every function and route, and `oplang explain` lists them. Blocking a change that adds one is not built yet |
+| Memory bugs | No unsafe code in the language |
+
+**Known gaps:** the connection to Postgres is not encrypted, so keep the database on the same machine or a private network. The server speaks plain HTTP and needs a proxy for HTTPS. Behind a proxy, the login limit sees every visitor as one address, so an attacker could briefly lock someone out. Nobody outside the project has reviewed any of this.
+
+**Not covered:** wrong business rules, stolen passwords, bugs in the operating system, Rust or Postgres, and mistakes in our own compiler. No language can promise "secure against everything."
+
+## Left out of v0
+
+Mobile and desktop apps, databases other than Postgres, a public package registry, and calling arbitrary Rust libraries.
+
+## Build order
+
+1. **Speed proof.** Done, see `bench/`.
+2. **Compiler.** Done, see `compiler/`.
+3. **Web layer.** Done, see `runtime/`.
+4. **The test** below. Not done.
+5. **Later.** Browser interactivity, file uploads, calling other services, packages.
+
+## The test
+
+AI builds the same app several times in OPlang, TypeScript and Rust: a multi-user notes app with login, search, sharing and file upload. Same models, same prompt, same hidden tests.
+
+| Measure | Target |
+| --- | --- |
+| Works | Hidden-test pass rate at least equal to TypeScript |
+| Security | Fewer holes than both, using the same attack suite |
+| Speed | Within 10% of the hand-written Rust version (met, see the README) |
+| AI cost | Fewer total tokens than Rust |
+
+If it misses on security or speed, the design changes before we add features.
+
+## Open questions
+
+- License.
+- How browser interactivity works: generated JavaScript, WebAssembly or both.
+- How long-lived connections fit the per-request memory model.

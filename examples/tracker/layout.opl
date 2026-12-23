@@ -1,0 +1,30 @@
+style """
+body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2127 }
+nav { display: flex; gap: 1rem; align-items: center; padding: .7rem 1rem; background: #1d2127 }
+nav a { color: #fff; text-decoration: none }
+nav form { margin: 0 0 0 auto }
+main { max-width: 46rem; margin: 1.5rem auto; padding: 0 1rem }
+input, textarea, select { display: block; width: 100%; box-sizing: border-box; margin: .3rem 0 .8rem; padding: .4rem }
+input[type=checkbox] { display: inline; width: auto }
+.items { list-style: none; padding: 0 }
+.items li { background: #fff; border: 1px solid #dde0e5; border-radius: 6px; padding: .7rem; margin-bottom: .5rem }
+.meta { color: #6a717d; font-size: .9rem }
+.text { white-space: pre-wrap }
+"""
+
+// Public routes have no user, so the menu cannot depend on who is signed in.
+fn layout(title: Text, body: Html) -> Reply {
+  return page(title, <>
+    <nav>
+      <a href="/">Projects</a>
+      <a href="/mine">My projects</a>
+      <a href="/login">Sign in</a>
+      <a href="/register">Register</a>
+      <form method="post" action="/logout"><button>Sign out</button></form>
+    </nav>
+    <main>
+      <h1>{title}</h1>
+      {body}
+    </main>
+  </>)
+}

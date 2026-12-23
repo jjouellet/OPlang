@@ -1,0 +1,112 @@
+route GET "/" access public uses db.read {
+  let projects = db.all(Project any_owner where .is_public == true order .created desc, .id desc limit 200)
+  return layout("Public projects", <ul class="items">
+    {for p in projects {
+      <li><a href="/p/{p.slug}">{p.name}</a> <div class="text">{p.description}</div></li>
+    }}
+    {if projects.is_empty() { <li>No public projects yet</li> }}
+  </ul>)
+}
+
+fn find_issues(project: Id<Project>, filter: Status?, word: Text) -> [Issue] uses db.read {
+  let wanted = if let s = filter { [s] } else { all_statuses() }
+  return db.all(Issue
+    where .project == project and .status in wanted and (.title contains word or .body contains word)
+    order .created desc, .id desc limit 200)
+}
+
+route GET "/p/{slug: Text}"
+  access public
+  query { status: Text? max 20, q: Text? max 100 }
+  uses db.read
+{
+  let p = public_project(slug)?
+  let filter = parse_status(query.status ?? "")
+  let word = (query.q ?? "").trim()
+  let issues = find_issues(p.id, filter, word)
+  return layout(p.name, <>
+    <p class="text">{p.description}</p>
+    <form method="get" action="/p/{p.slug}">
+      <label>Status
+        <select name="status">
+          <option value="">Any</option>
+          {for s in all_statuses() {
+            <option value={s} selected={filter == s}>{status_label(s)}</option>
+          }}
+        </select>
+      </label>
+      <label>Search <input name="q" value={word}/></label>
+      <button>Filter</button>
+    </form>
+    <ul class="items">
+      {for i in issues {
+        <li>
+          <a href="/issues/{i.id}">{i.title}</a>
+          <span class="meta">{status_label(i.status)} - {i.created.date()} - comments: {i.comment_count}</span>
+        </li>
+      }}
+      {if issues.is_empty() { <li>No issues found</li> }}
+    </ul>
+    <h2>Open an issue</h2>
+    <form method="post" action="/p/{p.slug}/issues">
+      <label>Title <input name="title" required/></label>
+      <label>Description <textarea name="body"></textarea></label>
+      <button>Open issue</button>
+    </form>
+  </>)
+}
+
+route POST "/p/{slug: Text}/issues"
+  access signed_in(user)
+  form { title: Text min 1 max 200, body: Text max 10_000 }
+  uses db.read, db.write
+{
+  let p = public_project(slug)?
+  let issue = db.insert(Issue { project: p.id, author: user.id, title: form.title, body: form.body })
+  return redirect("/issues/{issue.id}")
+}
+
+fn issue_thread(issue: Issue) -> Html uses db.read {
+  let comments = db.all(Comment where .issue == issue.id order .created, .id limit 500)
+  let users = db.all(User where .id in [c.author for c in comments] limit 500)
+  return <>
+    <p class="meta">{status_label(issue.status)} - opened {issue.created.date()}</p>
+    <p class="text">{issue.body}</p>
+    <h2>Comments</h2>
+    <ul class="items">
+      {for c in comments {
+        <li>
+          <b>{name_of(users, c.author)}</b> <span class="meta">{c.created.date()}</span>
+          <div class="text">{c.body}</div>
+        </li>
+      }}
+      {if comments.is_empty() { <li>No comments yet</li> }}
+    </ul>
+  </>
+}
+
+route GET "/issues/{id: Id<Issue>}" access public uses db.read {
+  let issue = db.one(Issue where .id == id)?
+  let p = public_project_by_id(issue.project)?
+  let thread = issue_thread(issue)
+  return layout(issue.title, <>
+    <p><a href="/p/{p.slug}">{p.name}</a> - <a href="/mine/issues/{issue.id}">Owner: change status</a></p>
+    {thread}
+    <form method="post" action="/issues/{issue.id}/comments">
+      <label>Comment <textarea name="body" required></textarea></label>
+      <button>Add comment</button>
+    </form>
+  </>)
+}
+
+route POST "/issues/{id: Id<Issue>}/comments"
+  access signed_in(user)
+  form { body: Text min 1 max 5_000 }
+  uses db.read, db.write
+{
+  let issue = db.one(Issue where .id == id)?
+  public_project_by_id(issue.project)?
+  db.insert(Comment { issue: issue.id, author: user.id, body: form.body })
+  db.update(Issue where .id == issue.id set .comment_count = .comment_count + 1)
+  return redirect("/issues/{issue.id}")
+}

@@ -1,0 +1,9 @@
+[package]
+name = "oplang"
+version = "0.1.0"
+edition = "2021"
+description = "Compiler for OPlang, a language and web framework for AI to write"
+publish = false
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,33 @@
+enum Status { Open, InProgress, Closed }
+
+table User {
+  email: Email unique
+  password: Password
+  name: Text max 80
+}
+
+table Project owned by owner {
+  owner: Id<User> cascade
+  name: Text max 100
+  slug: Text max 60 unique
+  description: Text max 5_000
+  is_public: Bool = false
+  created: Time = now
+}
+
+table Issue {
+  project: Id<Project> cascade
+  author: Id<User> cascade
+  title: Text max 200
+  body: Text max 10_000
+  status: Status = Status.Open
+  comment_count: Int = 0
+  created: Time = now
+}
+
+table Comment {
+  issue: Id<Issue> cascade
+  author: Id<User> cascade
+  body: Text max 5_000
+  created: Time = now
+}

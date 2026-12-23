@@ -1,0 +1,13 @@
+table Note { title: Text body: Text }
+
+route GET "/hello/{name: Text}" access public { return page("Hello", <h1>Hello {name}</h1>) }
+
+route GET "/notes/{id: Id<Note>}" access public uses db.read {
+  let n = db.one(Note where .id == id)?
+  return page(n.title, <article><h1>{n.title}</h1><p>{n.body}</p></article>)
+}
+
+route GET "/list" access public uses db.read {
+  let notes = db.all(Note order .id desc limit 50)
+  return page("Notes", <ul>{for n in notes { <li><a href="/notes/{n.id}">{n.title}</a><p>{n.body}</p></li> }}</ul>)
+}

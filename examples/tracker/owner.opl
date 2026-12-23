@@ -1,0 +1,105 @@
+route GET "/mine" access signed_in(user) uses db.read {
+  let projects = db.all(Project where .owner == user.id order .created desc, .id desc limit 200)
+  return layout("My projects", <>
+    <ul class="items">
+      {for p in projects {
+        <li>
+          <a href="/mine/{p.id}">{p.name}</a>
+          <span class="meta">{p.slug} - {if p.is_public { "public" } else { "private" }}</span>
+        </li>
+      }}
+      {if projects.is_empty() { <li>No projects yet</li> }}
+    </ul>
+    <h2>New project</h2>
+    <form method="post" action="/mine">
+      <label>Name <input name="name" required/></label>
+      <label>Slug (a-z, 0-9 and hyphens) <input name="slug" required/></label>
+      <label>Description <textarea name="description"></textarea></label>
+      <label><input name="is_public" type="checkbox"/> Public</label>
+      <button>Create</button>
+    </form>
+  </>)
+}
+
+route POST "/mine"
+  access signed_in(user)
+  form { name: Text min 1 max 100, slug: Text min 1 max 60, description: Text max 5_000, is_public: Bool }
+  uses db.write
+{
+  if not is_slug(form.slug) {
+    return bad_request("A slug may only contain lowercase letters, digits and hyphens.")
+  }
+  let created = db.insert(Project {
+    owner: user.id,
+    name: form.name,
+    slug: form.slug,
+    description: form.description,
+    is_public: form.is_public
+  })
+  if let p = created {
+    return redirect("/mine/{p.id}")
+  }
+  return bad_request("That slug is already in use.")
+}
+
+route GET "/mine/{id: Id<Project>}" access signed_in(user) uses db.read {
+  let p = db.one(Project where .id == id and .owner == user.id)?
+  let issues = db.all(Issue where .project == p.id order .created desc, .id desc limit 500)
+  return layout(p.name, <>
+    {if p.is_public { <p><a href="/p/{p.slug}">View public page</a></p> } else { <p class="meta">This project is private.</p> }}
+    <form method="post" action="/mine/{p.id}">
+      <label>Description <textarea name="description">{p.description}</textarea></label>
+      <label><input name="is_public" type="checkbox" checked={p.is_public}/> Public</label>
+      <button>Save</button>
+    </form>
+    <h2>Issues</h2>
+    <ul class="items">
+      {for i in issues {
+        <li><a href="/mine/issues/{i.id}">{i.title}</a> <span class="meta">{status_label(i.status)}</span></li>
+      }}
+      {if issues.is_empty() { <li>No issues yet</li> }}
+    </ul>
+  </>)
+}
+
+route POST "/mine/{id: Id<Project>}"
+  access signed_in(user)
+  form { description: Text max 5_000, is_public: Bool }
+  uses db.write
+{
+  let changed = db.update(Project where .id == id and .owner == user.id set .description = form.description, .is_public = form.is_public)
+  if changed == 0 { return not_found() }
+  return redirect("/mine/{id}")
+}
+
+// The owner's view of an issue: works for private projects too and can set the status.
+route GET "/mine/issues/{id: Id<Issue>}" access signed_in(user) uses db.read {
+  let issue = db.one(Issue where .id == id)?
+  let p = db.one(Project where .id == issue.project and .owner == user.id)?
+  let thread = issue_thread(issue)
+  return layout(issue.title, <>
+    <p><a href="/mine/{p.id}">{p.name}</a></p>
+    <form method="post" action="/issues/{issue.id}/status">
+      <label>Status
+        <select name="status">
+          {for s in all_statuses() {
+            <option value={s} selected={s == issue.status}>{status_label(s)}</option>
+          }}
+        </select>
+      </label>
+      <button>Change status</button>
+    </form>
+    {thread}
+  </>)
+}
+
+route POST "/issues/{id: Id<Issue>}/status"
+  access signed_in(user)
+  form { status: Status }
+  uses db.read, db.write
+{
+  let issue = db.one(Issue where .id == id)?
+  db.one(Project where .id == issue.project and .owner == user.id)?
+  db.update(Issue where .id == issue.id set .status = form.status)
+  return redirect("/mine/issues/{issue.id}")
+}

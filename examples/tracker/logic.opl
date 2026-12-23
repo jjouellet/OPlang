@@ -1,0 +1,39 @@
+fn all_statuses() -> [Status] {
+  return [Status.Open, Status.InProgress, Status.Closed]
+}
+
+fn status_label(s: Status) -> Text {
+  return match s {
+    Status.Open => "Open",
+    Status.InProgress => "In progress",
+    Status.Closed => "Closed"
+  }
+}
+
+// none for "" (the "any status" choice) and for unknown words
+fn parse_status(t: Text) -> Status? {
+  let found = [s for s in all_statuses() if "{s}" == t]
+  return found.first()
+}
+
+// lowercase letters, digits and hyphens only
+fn is_slug(s: Text) -> Bool {
+  var rest = s
+  for c in "a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 -".split(" ") {
+    rest = rest.replace(c, "")
+  }
+  return not s.is_empty() and rest.is_empty()
+}
+
+fn name_of(users: [User], id: Id<User>) -> Text {
+  let names = [u.name for u in users if u.id == id]
+  return names.first() ?? "unknown"
+}
+
+fn public_project(slug: Text) -> Project? uses db.read {
+  return db.one(Project any_owner where .slug == slug and .is_public == true)
+}
+
+fn public_project_by_id(id: Id<Project>) -> Project? uses db.read {
+  return db.one(Project any_owner where .id == id and .is_public == true)
+}

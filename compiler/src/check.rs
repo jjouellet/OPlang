@@ -1,0 +1,1754 @@
+//! Checks a program and writes the Rust for it, in one pass. The Rust is only
+//! used if there were no problems.
+
+use crate::sql;
+use crate::syntax::*;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
+
+pub(crate) const EFFECTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
+const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
+
+#[derive(Clone)]
+struct Var {
+    name: String,
+    ty: Ty,
+    code: String,
+    var: bool,
+}
+#[derive(Clone, PartialEq)]
+enum Ret {
+    Route,
+    Func { ty: Ty, awaits: bool },
+    Pure,
+}
+
+pub(crate) struct Gen<'p> {
+    pub p: &'p Program,
+    src: &'p str,
+    pub diags: Vec<Diag>,
+    pub queries: Vec<String>,
+    scopes: Vec<Vec<Var>>,
+    /// Effects used by the function being checked, and where first.
+    used: BTreeMap<&'static str, Span>,
+    loops: usize,
+    count: usize,
+    ret: Ret,
+}
+
+type Typed = (Ty, String);
+
+pub(crate) fn list(t: Ty) -> Ty {
+    Ty::List(Box::new(t))
+}
+pub(crate) fn opt(t: Ty) -> Ty {
+    Ty::Opt(Box::new(t))
+}
+
+pub fn show(t: &Ty) -> String {
+    match t {
+        Ty::Id(n) => format!("Id<{n}>"),
+        Ty::Row(n) | Ty::Enum(n) => n.clone(),
+        Ty::List(t) => format!("[{}]", show(t)),
+        Ty::Opt(t) if **t == Ty::Never => "none".into(),
+        Ty::Opt(t) => format!("{}?", show(t)),
+        Ty::Input(_) => "the request input".into(),
+        Ty::Unit => "nothing".into(),
+        t => format!("{t:?}"),
+    }
+}
+
+fn rust(t: &Ty) -> String {
+    match t {
+        Ty::Int | Ty::Id(_) => "i64".into(),
+        Ty::Float => "f64".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Text | Ty::Email => "&'a str".into(),
+        Ty::Time => "Time".into(),
+        Ty::Url | Ty::Html | Ty::Reply | Ty::Secret | Ty::Password => format!("{t:?}<'a>"),
+        Ty::Row(n) => format!("T_{n}<'a>"),
+        Ty::SignedIn => "T_User<'a>".into(),
+        Ty::Enum(n) => format!("E_{n}"),
+        Ty::Input(i) => format!("In{i}<'a>"),
+        Ty::List(t) => format!("&'a [{}]", rust(t)),
+        Ty::Opt(t) => format!("Option<{}>", rust(t)),
+        Ty::Unit | Ty::Never | Ty::Err => "()".into(),
+    }
+}
+
+/// "BlogPost" to "blog_post".
+pub(crate) fn table_name(n: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in n.char_indices() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.to_lowercase().chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let next = (diag + usize::from(x != b[j])).min(row[j] + 1).min(row[j + 1] + 1);
+            diag = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+const ELEMENTS: &str = " a abbr address article aside b blockquote br button caption cite code col colgroup dd del details dfn div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small span strong sub summary sup table tbody td textarea tfoot th thead time tr u ul var wbr ";
+const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label ";
+
+impl<'p> Gen<'p> {
+    pub fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) -> &mut Diag {
+        self.diags.push(Diag { code, msg: msg.into(), span, help: None, edit: None });
+        self.diags.last_mut().unwrap()
+    }
+    fn unknown(&mut self, code: &'static str, what: &str, name: &str, span: Span, known: &[String]) {
+        let best = known.iter().map(|k| (distance(name, k), k)).filter(|(d, _)| *d <= 2.min(name.len() / 2 + 1)).min();
+        let best = best.map(|b| b.1.clone());
+        let d = self.err(code, format!("There is no {what} `{name}`."), span);
+        if let Some(b) = best {
+            d.help = Some(format!("Did you mean `{b}`?"));
+            d.edit = Some((span, b));
+        } else if !known.is_empty() && known.len() <= 24 {
+            d.help = Some(format!("Available: {}.", known.join(", ")));
+        }
+    }
+    fn tmp(&mut self) -> String {
+        self.count += 1;
+        format!("t{}", self.count)
+    }
+    pub fn table(&self, n: &str) -> Option<&'p Table> {
+        self.p.tables.iter().find(|t| t.name == n)
+    }
+    fn is_table(&self, n: &str) -> bool {
+        self.table(n).is_some_and(|t| t.stored)
+    }
+    pub fn use_effect(&mut self, e: &'static str, s: Span) {
+        self.used.entry(e).or_insert(s);
+        if e == "db.read" && self.loops > 0 {
+            self.err("OP402", "This runs a database query for every item in a loop.", s).help =
+                Some("Load everything in one query before the loop, for example `where .id in ids`.".into());
+        }
+    }
+    pub fn needs_user(&mut self, s: Span) {
+        let ok = self.table("User").is_some_and(|t| {
+            t.stored
+                && t.cols.iter().any(|c| c.name == "email" && c.ty == Ty::Email && c.unique)
+                && t.cols.iter().any(|c| c.name == "password" && c.ty == Ty::Password)
+        });
+        if !ok {
+            self.err("OP304", "Signing in needs `table User` with `email: Email unique` and `password: Password`.", s);
+        }
+    }
+
+    // ---- declarations -------------------------------------------------------
+
+    fn check_type(&mut self, t: &Ty, s: Span) {
+        match t {
+            Ty::List(t) => self.check_type(t, s),
+            Ty::Opt(t) => {
+                if let Ty::Opt(_) = **t {
+                    self.err("OP101", "A type can only be optional once.", s);
+                }
+                self.check_type(t, s)
+            }
+            Ty::Id(n) if !self.is_table(n) => {
+                let known: Vec<_> = self.p.tables.iter().filter(|t| t.stored).map(|t| t.name.clone()).collect();
+                self.unknown("OP101", "table", n, s, &known)
+            }
+            Ty::Row(n) if self.table(n).is_none() => {
+                let known: Vec<_> = self.p.tables.iter().map(|t| t.name.clone()).chain(self.p.enums.iter().map(|e| e.0.clone())).collect();
+                self.unknown("OP101", "type", n, s, &known)
+            }
+            Ty::SignedIn => self.needs_user(s),
+            _ => {}
+        }
+    }
+
+    fn columns(&mut self, cols: &[Column], kind: &str) {
+        let mut seen = HashSet::new();
+        for c in cols {
+            if !seen.insert(&c.name) {
+                self.err("OP102", format!("`{}` is declared twice.", c.name), c.s);
+            }
+            self.check_type(&c.ty, c.s);
+            let base = if let Ty::Opt(t) = &c.ty { &**t } else { &c.ty };
+            let plain = matches!(base, Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Enum(_) | Ty::Err);
+            let ok = match kind {
+                "table" => plain || matches!(base, Ty::Time | Ty::Password),
+                "type" => !matches!(base, Ty::Secret | Ty::Password | Ty::Reply | Ty::SignedIn),
+                _ => plain || *base == Ty::Secret,
+            };
+            if !ok {
+                let d = self.err("OP103", format!("A {kind} field cannot be {}.", show(&c.ty)), c.s);
+                if *base == Ty::Secret && kind == "table" {
+                    d.help = Some("Store `password: Password` and fill it with `password.hash(...)`.".into());
+                }
+            }
+            if kind == "table" && (c.name == "id" || c.name.starts_with("op_")) {
+                let why = if c.name == "id" { "Every table already has `id`." } else { "Names starting with `op_` are reserved." };
+                self.err("OP102", why, c.s);
+            }
+            if (c.max.is_some() || c.min.is_some()) && !matches!(base, Ty::Text | Ty::Int | Ty::Secret) {
+                self.err("OP103", "`min` and `max` work on Text, Int and Secret.", c.s);
+            }
+            if kind != "table" && (c.unique || c.cascade || c.default.is_some()) {
+                self.err("OP103", "`unique`, `cascade` and defaults only work in a table.", c.s);
+            }
+            if c.cascade && !matches!(base, Ty::Id(_)) {
+                self.err("OP103", "`cascade` only works on an Id.", c.s);
+            }
+            if !["table", "type"].contains(&kind) && *base == Ty::Text && c.max.is_none() {
+                let end = self.src[c.s.1..].find([',', '\n', '}']).map_or(c.s.1, |n| c.s.1 + n);
+                let end = c.s.1 + self.src[c.s.1..end].trim_end().len();
+                let d = self.err("OP306", format!("`{}` accepts text of any length.", c.name), c.s);
+                d.help = Some("Add a limit, for example `max 200`.".into());
+                d.edit = Some(((end, end), " max 200".into()));
+            }
+            if let Some(e) = &c.default {
+                if sql::default(self.p, base, e).is_none() {
+                    let what = show(base);
+                    self.err("OP103", format!("This default does not fit {what}. Use a literal, or `now` for Time."), e.s);
+                }
+            }
+        }
+    }
+
+    fn declarations(&mut self) {
+        let p = self.p;
+        let mut names = HashSet::new();
+        let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.0, e.1)));
+        for (n, s) in types {
+            if !names.insert(n.clone()) {
+                self.err("OP102", format!("`{n}` is declared twice."), s);
+            }
+        }
+        for (_, _, vs) in &p.enums {
+            let mut seen = HashSet::new();
+            for (v, s) in vs {
+                if !seen.insert(v) {
+                    self.err("OP102", format!("`{v}` is listed twice."), *s);
+                }
+            }
+        }
+        for t in &p.tables {
+            self.columns(&t.cols, if t.stored { "table" } else { "type" });
+            if let Some((o, s)) = &t.owner {
+                if !t.cols.iter().any(|c| c.name == *o && c.ty == Ty::Id("User".into())) {
+                    self.err("OP301", format!("`owned by {o}` needs a column `{o}: Id<User>`."), *s);
+                }
+            }
+            if t.stored && table_name(&t.name).starts_with("op_") {
+                self.err("OP102", "Table names starting with `Op` are reserved.", t.s);
+            }
+        }
+        let mut fns = HashSet::new();
+        for f in &p.funcs {
+            let builtin = ["page", "redirect", "json", "not_found", "forbidden", "bad_request", "range"].contains(&f.name.as_str());
+            if !fns.insert(&f.name) || builtin {
+                self.err("OP102", format!("`{}` already exists.", f.name), f.s);
+            }
+            for (_, s, t) in &f.params {
+                self.check_type(t, *s);
+                if *t == Ty::Reply {
+                    self.err("OP103", "A Reply can be returned, not passed in.", *s);
+                }
+            }
+            self.check_type(&f.ret, f.s);
+            self.recursion(f, f, &mut HashSet::new());
+        }
+    }
+
+    /// Recursion is refused, so together with the loop budget every request ends.
+    fn recursion(&mut self, root: &'p Func, f: &'p Func, seen: &mut HashSet<&'p str>) {
+        let mut calls = vec![];
+        for s in &f.body {
+            crate::walk::stmt(s, &mut |e| {
+                if let E::Call(c, _) = &e.k {
+                    if let E::Name(n) = &c.k {
+                        calls.push(n.as_str());
+                    }
+                }
+            });
+        }
+        for n in calls {
+            if n == root.name {
+                self.err("OP104", format!("`{n}` ends up calling itself. Recursion is not supported."), root.s).help =
+                    Some("Use a loop over a list.".into());
+                return;
+            }
+            if seen.insert(n) {
+                if let Some(g) = self.p.funcs.iter().find(|g| g.name == n) {
+                    self.recursion(root, g, seen);
+                }
+            }
+        }
+    }
+
+    // ---- scopes and effects -------------------------------------------------
+
+    fn find(&self, n: &str) -> Option<&Var> {
+        self.scopes.iter().flatten().rev().find(|v| v.name == n)
+    }
+    fn declare(&mut self, name: &str, s: Span, ty: Ty, var: bool) -> String {
+        if self.find(name).is_some() {
+            self.err("OP102", format!("`{name}` already exists here. Pick a different name."), s);
+        }
+        if name == "db" || NAMESPACES.contains(&name) {
+            self.err("OP102", format!("`{name}` is built in. Pick a different name."), s);
+        }
+        let code = format!("v_{name}");
+        self.scopes.last_mut().unwrap().push(Var { name: name.into(), ty, code: code.clone(), var });
+        code
+    }
+    fn scoped<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
+        self.scopes.push(vec![]);
+        let r = f(self);
+        self.scopes.pop();
+        r
+    }
+
+    fn check_effects(&mut self, uses: &Uses, what: &str) {
+        for (n, s) in &uses.names {
+            if !EFFECTS.contains(&n.as_str()) {
+                let known: Vec<_> = EFFECTS.iter().map(|e| e.to_string()).collect();
+                self.unknown("OP201", "effect", n, *s, &known);
+                return;
+            }
+        }
+        let used = std::mem::take(&mut self.used);
+        let has = |e: &str| uses.names.iter().any(|(n, _)| n == e);
+        let missing: Vec<_> = used.iter().filter(|(e, _)| !has(e)).collect();
+        let extra: Vec<_> = uses.names.iter().filter(|(n, _)| !used.contains_key(n.as_str())).collect();
+        if missing.is_empty() && extra.is_empty() {
+            return;
+        }
+        let want = used.keys().copied().collect::<Vec<_>>().join(", ");
+        let edit = match (want.is_empty(), uses.s.0 == uses.s.1) {
+            (true, _) => String::new(),
+            (_, true) => format!("uses {want} "),
+            _ => format!("uses {want}"),
+        };
+        for (e, s) in &missing {
+            let d = self.err("OP202", format!("This uses `{e}`, which {what} does not declare."), **s);
+            d.help = Some(format!("Declare `uses {want}`."));
+            d.edit = Some((uses.s, edit.clone()));
+        }
+        for (e, s) in &extra {
+            let d = self.err("OP203", format!("{what} declares `{e}` but never uses it."), *s);
+            d.help = Some("Declare only what is needed.".into());
+            d.edit = Some((uses.s, edit.clone()));
+        }
+    }
+
+    // ---- statements ---------------------------------------------------------
+
+    fn block(&mut self, b: &'p [Stmt]) -> String {
+        self.scoped(|g| b.iter().map(|s| g.stmt(s)).collect())
+    }
+    fn returns(b: &[Stmt]) -> bool {
+        b.iter().any(|s| match s {
+            Stmt::Return(..) => true,
+            Stmt::If(_, y, n) => Self::returns(y) && Self::returns(n),
+            _ => false,
+        })
+    }
+
+    /// Checks `c`, then runs `yes` with any `if let` name in scope.
+    fn cond<X>(&mut self, c: &'p Cond, yes: impl FnOnce(&mut Self) -> X) -> (String, X) {
+        match c {
+            Cond::If(e) => {
+                let c = self.want(e, &Ty::Bool);
+                let y = self.scoped(yes);
+                (format!("if {c}"), y)
+            }
+            Cond::Let(n, s, e) => {
+                let (t, c) = self.expr(e, None);
+                let inner = match t {
+                    Ty::Opt(t) if *t != Ty::Never => *t,
+                    Ty::Err => Ty::Err,
+                    t => {
+                        self.err("OP105", format!("`if let` needs an optional, this is {}.", show(&t)), e.s);
+                        Ty::Err
+                    }
+                };
+                self.scoped(|g| {
+                    let v = g.declare(n, *s, inner, false);
+                    let y = yes(g);
+                    (format!("if let Some({v}) = {c}"), y)
+                })
+            }
+        }
+    }
+
+    /// The item type and Rust iterator for a loop source.
+    fn iter(&mut self, e: &'p Expr) -> Typed {
+        if let E::Call(c, a) = &e.k {
+            if matches!(&c.k, E::Name(n) if n == "range") {
+                return match self.args("range", &[Ty::Int, Ty::Int], a, e.s) {
+                    Some(a) => (Ty::Int, format!("({}..{})", a[0], a[1])),
+                    None => (Ty::Int, String::new()),
+                };
+            }
+        }
+        match self.expr(e, None) {
+            (Ty::List(t), c) => (*t, format!("({c}).iter().copied()")),
+            (Ty::Err, _) => (Ty::Err, String::new()),
+            (t, _) => {
+                self.err("OP105", format!("A loop needs a list, this is {}.", show(&t)), e.s);
+                (Ty::Err, String::new())
+            }
+        }
+    }
+    fn looped<X>(&mut self, var: &str, vs: Span, t: Ty, f: impl FnOnce(&mut Self) -> X) -> (String, X) {
+        self.loops += 1;
+        let r = self.scoped(|g| {
+            let v = g.declare(var, vs, t, false);
+            (v, f(g))
+        });
+        self.loops -= 1;
+        r
+    }
+
+    fn stmt(&mut self, s: &'p Stmt) -> String {
+        match s {
+            Stmt::Let { name, s, ty, e, var } => {
+                let (t, c) = match ty {
+                    Some(t) => {
+                        let t = self.resolve(t, *s);
+                        let c = self.want(e, &t);
+                        (t, c)
+                    }
+                    None => self.expr(e, None),
+                };
+                if t == Ty::Unit {
+                    self.err("OP105", "This does not produce a value.", e.s);
+                } else if t == opt(Ty::Never) || t == list(Ty::Never) {
+                    self.err("OP105", "The type is not clear from this value.", e.s).help =
+                        Some(format!("Add one, for example `let {name}: Text? = none`."));
+                }
+                let (r, v) = (rust(&t), self.declare(name, *s, t, *var));
+                format!("let {}{v}: {r} = {c};\n", if *var { "mut " } else { "" })
+            }
+            Stmt::Set(n, s, e) => match self.find(n).cloned() {
+                None => {
+                    self.missing_name(n, *s);
+                    String::new()
+                }
+                Some(v) => {
+                    if !v.var {
+                        self.err("OP106", format!("`{n}` cannot change. Declare it with `var` to assign to it."), *s);
+                    }
+                    let c = self.want(e, &v.ty);
+                    format!("{} = {c};\n", v.code)
+                }
+            },
+            Stmt::If(c, yes, no) => {
+                let (c, y) = self.cond(c, |g| g.block(yes));
+                let n = self.block(no);
+                format!("{c} {{\n{y}}} else {{\n{n}}}\n")
+            }
+            Stmt::For { var, vs, over, body } => {
+                let (t, it) = self.iter(over);
+                let (v, b) = self.looped(var, *vs, t, |g| g.block(body));
+                format!("for {v} in {it} {{ cx.tick();\n{b}}}\n")
+            }
+            Stmt::Return(s, e) => {
+                let (want, wrap) = match &self.ret {
+                    Ret::Route => (Ty::Reply, true),
+                    Ret::Func { ty, awaits } => (ty.clone(), *awaits),
+                    Ret::Pure => (Ty::Err, false),
+                };
+                let c = match e {
+                    Some(e) if want == Ty::Unit => {
+                        self.err("OP105", "This function returns nothing.", e.s).help = Some("Add `-> Type` to the function.".into());
+                        String::new()
+                    }
+                    Some(e) => self.want(e, &want),
+                    None => {
+                        if want != Ty::Unit {
+                            self.err("OP105", format!("Return a value of type {}.", show(&want)), *s);
+                        }
+                        "()".into()
+                    }
+                };
+                if wrap { format!("return Ok({c});\n") } else { format!("return {c};\n") }
+            }
+            Stmt::Ex(e) => {
+                let (t, c) = self.expr(e, None);
+                let ignored = match (&e.k, &t) {
+                    // `x?` alone is a guard: stop here if there is nothing.
+                    (_, Ty::Unit | Ty::Err) | (E::Try(_), _) => None,
+                    (E::Db(op, _), Ty::Opt(_)) if op == "insert" => {
+                        Some("This can fail because a unique value is already taken. Handle it with `if let`.")
+                    }
+                    (E::Db(op, _), _) if ["insert", "update", "delete"].contains(&op.as_str()) => None,
+                    _ => Some("This value is not used."),
+                };
+                if let Some(m) = ignored {
+                    self.err("OP107", m, e.s);
+                }
+                format!("let _ = {c};\n")
+            }
+        }
+    }
+
+    // ---- expressions --------------------------------------------------------
+
+    /// Turns a parsed type into a checked one.
+    fn resolve(&mut self, t: &Ty, s: Span) -> Ty {
+        self.check_type(t, s);
+        t.clone()
+    }
+    fn missing_name(&mut self, n: &str, s: Span) {
+        if ["null", "nil", "undefined", "None", "null_"].contains(&n) {
+            let d = self.err("OP101", format!("Write `none`, not `{n}`."), s);
+            d.edit = Some((s, "none".into()));
+            return;
+        }
+        let known: Vec<_> = self.scopes.iter().flatten().map(|v| v.name.clone()).collect();
+        self.unknown("OP101", "name", n, s, &known);
+    }
+
+    pub fn want(&mut self, e: &'p Expr, t: &Ty) -> String {
+        let (got, c) = self.expr(e, Some(t));
+        self.fit(got, c, t, e.s)
+    }
+    fn fit(&mut self, got: Ty, c: String, t: &Ty, s: Span) -> String {
+        match (&got, t) {
+            (a, b) if a == b => c,
+            (Ty::Err, _) | (_, Ty::Err) => c,
+            (Ty::Opt(n), Ty::Opt(_)) if **n == Ty::Never => c,
+            (Ty::List(n), Ty::List(_)) if **n == Ty::Never => c,
+            (Ty::Email, Ty::Text) => c,
+            (Ty::SignedIn, Ty::Row(u)) if u == "User" => c,
+            (g, Ty::Opt(t)) if !matches!(g, Ty::Opt(_)) => format!("Some({})", self.fit(got, c, t, s)),
+            _ => {
+                let d = self.err("OP105", format!("Expected {}, found {}.", show(t), show(&got)), s);
+                d.help = match (&got, t) {
+                    (Ty::Opt(g), t) if **g == *t => Some("Use `if let`, `?` or `?? default` to handle `none`.".into()),
+                    (Ty::Secret, _) => Some("A Secret can only go to `password.hash` or `auth.login`.".into()),
+                    (Ty::Text, Ty::Html) => Some("Put the text in an element, like `<p>{text}</p>`.".into()),
+                    (Ty::Text, Ty::Url) => Some("Use `url.parse(text)`, which returns `Url?`.".into()),
+                    (Ty::Html, Ty::Reply) => Some("Use `page(title, html)`.".into()),
+                    (Ty::Row(u), Ty::SignedIn) if u == "User" => Some("Only the user from the route's `access` line is SignedIn.".into()),
+                    (Ty::Int, Ty::Float) => Some("Use `.to_float()`.".into()),
+                    (Ty::Int | Ty::Float | Ty::Id(_), Ty::Text) => Some("Put it in a string: `\"{value}\"`.".into()),
+                    _ => None,
+                };
+                c
+            }
+        }
+    }
+    fn args(&mut self, name: &str, sig: &[Ty], a: &'p [Expr], s: Span) -> Option<Vec<String>> {
+        if a.len() != sig.len() {
+            let want: Vec<_> = sig.iter().map(show).collect();
+            self.err("OP105", format!("`{name}` takes ({}), found {} values.", want.join(", "), a.len()), s);
+            a.iter().for_each(|e| drop(self.expr(e, None)));
+            return None;
+        }
+        Some(a.iter().zip(sig).map(|(e, t)| self.want(e, t)).collect())
+    }
+
+    fn text(&mut self, parts: &'p [Part]) -> String {
+        match parts {
+            [] => return "\"\"".into(),
+            [Part::Lit(s)] => return format!("{s:?}"),
+            _ => {}
+        }
+        let o = self.tmp();
+        let mut c = format!("{{ let mut {o} = cx.buf();");
+        for p in parts {
+            match p {
+                Part::Lit(s) => _ = write!(c, " {o}.push_str({s:?});"),
+                Part::Ex(e) => {
+                    let (t, v) = self.expr(e, None);
+                    self.printable(&t, e.s, "text");
+                    _ = write!(c, " {{ let t = {v}; Put::text(&t, &mut {o}); }}");
+                }
+            }
+        }
+        c + &format!(" {o}.into_bump_str() }}")
+    }
+    fn printable(&mut self, t: &Ty, s: Span, place: &str) -> bool {
+        let (code, help) = match t {
+            Ty::Err => return true,
+            Ty::Text | Ty::Email | Ty::Int | Ty::Float | Ty::Id(_) | Ty::Enum(_) => return true,
+            Ty::Secret | Ty::Password => ("OP302", "Secrets can never be shown, logged or sent."),
+            Ty::Opt(_) => ("OP105", "Give it a default with `?? \"\"`, or use `if let`."),
+            Ty::Time => ("OP105", "Use `.date()` or `.iso()`."),
+            Ty::Bool => ("OP105", "Use `if` to choose what to show."),
+            Ty::Url => ("OP105", "A Url goes in an attribute, like `href={link}`."),
+            Ty::List(_) => ("OP105", "Use `for`, or `.join(\", \")` on a list of text."),
+            _ => ("OP105", "Show one of its fields instead."),
+        };
+        self.err(code, format!("{} cannot be written into {place}.", show(t)), s).help = Some(help.into());
+        false
+    }
+
+    pub fn expr(&mut self, e: &'p Expr, want: Option<&Ty>) -> Typed {
+        let none = |_: &mut Self| (Ty::Err, String::new());
+        match &e.k {
+            E::Int(n) => (Ty::Int, format!("{n}i64")),
+            E::Float(n) => (Ty::Float, format!("{n:?}f64")),
+            E::Bool(b) => (Ty::Bool, b.to_string()),
+            E::None => (opt(Ty::Never), "None".into()),
+            E::Str(parts) => (Ty::Text, self.text(parts)),
+            E::Name(n) => match self.find(n) {
+                Some(v) => (v.ty.clone(), v.code.clone()),
+                None => {
+                    self.missing_name(n, e.s);
+                    none(self)
+                }
+            },
+            E::Col(n) => {
+                self.err("OP401", format!("`.{n}` only means something inside a database query."), e.s);
+                none(self)
+            }
+            E::Field(b, n, s) => self.field(b, n, *s),
+            E::Call(c, a) => self.call(c, a, e.s),
+            E::Try(x) => {
+                let (t, c) = self.expr(x, None);
+                let Ty::Opt(t) = t else {
+                    if t != Ty::Err {
+                        self.err("OP105", format!("`?` needs an optional, this is {}.", show(&t)), x.s);
+                    }
+                    return none(self);
+                };
+                let bail = match &self.ret {
+                    Ret::Route => "return Err(Stop::NotFound)",
+                    Ret::Func { ty: Ty::Opt(_), awaits: true } => "return Ok(None)",
+                    Ret::Func { ty: Ty::Opt(_), awaits: false } => "return None",
+                    _ => {
+                        self.err("OP105", "`?` works in a route, or in a function that returns an optional.", e.s);
+                        ""
+                    }
+                };
+                (*t, format!("(match {c} {{ Some(v) => v, None => {bail} }})"))
+            }
+            E::Neg(x) => {
+                let (t, c) = self.expr(x, None);
+                if !matches!(t, Ty::Int | Ty::Float | Ty::Err) {
+                    self.err("OP105", format!("Cannot negate {}.", show(&t)), e.s);
+                }
+                (t, format!("(-{c})"))
+            }
+            E::Not(x) => (Ty::Bool, format!("(!{})", self.want(x, &Ty::Bool))),
+            E::Bin(op, a, b) => self.bin(*op, a, b, e.s),
+            E::Rec(n, fields) => self.record(n, fields, e.s),
+            E::List(xs) => {
+                let item = match want {
+                    Some(Ty::List(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let Some((first, rest)) = xs.split_first() else { return (list(Ty::Never), "&[]".into()) };
+                let (t, c) = match item {
+                    Some(t) => {
+                        let c = self.want(first, &t);
+                        (t, c)
+                    }
+                    None => self.expr(first, None),
+                };
+                let mut all = vec![c];
+                all.extend(rest.iter().map(|x| self.want(x, &t)));
+                (list(t), format!("(&*cx.arena.alloc_slice_copy(&[{}]))", all.join(", ")))
+            }
+            E::Comp { body, var, vs, over, cond } => {
+                let (t, it) = self.iter(over);
+                let l = self.tmp();
+                let (v, (c, (t, b))) = self.looped(var, *vs, t, |g| {
+                    let c = cond.as_ref().map(|c| g.want(c, &Ty::Bool));
+                    (c, g.expr(body, None))
+                });
+                let push = format!("{l}.push({b});");
+                let push = c.map(|c| format!("if {c} {{ {push} }}")).unwrap_or(push);
+                (list(t), format!("{{ let mut {l} = cx.list(); for {v} in {it} {{ cx.tick(); {push} }} &*{l}.into_bump_slice() }}"))
+            }
+            E::If(c, y, n) => {
+                let (c, (t, y)) = self.cond(c, |g| g.expr(y, want));
+                let ((t, y), n) = self.same((t, y), n, want);
+                (t, format!("({c} {{ {y} }} else {{ {n} }})"))
+            }
+            E::Match(on, arms) => self.matches(on, arms, want, e.s),
+            E::Html(nodes) => {
+                let o = self.tmp();
+                let (mut c, mut lit) = (String::new(), String::new());
+                self.nodes(nodes, &o, &mut c, &mut lit);
+                flush(&o, &mut c, &mut lit);
+                (Ty::Html, format!("{{ let mut {o} = cx.buf(); {c} Html({o}.into_bump_str()) }}"))
+            }
+            E::Db(op, q) => self.db(op, q, e.s),
+        }
+    }
+
+    /// Makes a second branch agree with the first.
+    fn same(&mut self, (t, a): Typed, b: &'p Expr, want: Option<&Ty>) -> (Typed, String) {
+        let (u, bc) = self.expr(b, want);
+        if t == opt(Ty::Never) || t == Ty::Err {
+            // `none` first: the other branch decides.
+            let whole = if matches!(u, Ty::Opt(_) | Ty::Err) { u.clone() } else { opt(u.clone()) };
+            let bc = self.fit(u, bc, &whole, b.s);
+            return ((whole, a), bc);
+        }
+        if let (Some(w @ Ty::Opt(_)), false) = (want, matches!(t, Ty::Opt(_))) {
+            if matches!(u, Ty::Opt(_)) {
+                let a = self.fit(t, a, w, b.s);
+                return ((w.clone(), a), bc);
+            }
+        }
+        let bc = self.fit(u, bc, &t, b.s);
+        ((t, a), bc)
+    }
+    /// Runs a check again without repeating its messages.
+    pub fn quiet<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
+        let n = self.diags.len();
+        let r = f(self);
+        self.diags.truncate(n);
+        r
+    }
+
+    fn matches(&mut self, on: &'p Expr, arms: &'p [(Option<(String, String)>, Span, Expr)], want: Option<&Ty>, s: Span) -> Typed {
+        let (t, c) = self.expr(on, None);
+        let Ty::Enum(name) = &t else {
+            if t != Ty::Err {
+                self.err("OP105", format!("`match` needs an enum, this is {}.", show(&t)), on.s).help = Some("Use `if` instead.".into());
+            }
+            return (Ty::Err, String::new());
+        };
+        let all = &self.p.enums.iter().find(|e| e.0 == *name).unwrap().2;
+        let mut left: Vec<&str> = all.iter().map(|v| v.0.as_str()).collect();
+        let mut out: Option<Ty> = None;
+        let mut code = format!("(match {c} {{ ");
+        for (pat, ps, e) in arms {
+            match pat {
+                None => {
+                    left.clear();
+                    code.push_str("_ => ");
+                }
+                Some((en, v)) => {
+                    if en != name || !all.iter().any(|a| a.0 == *v) {
+                        let known: Vec<_> = all.iter().map(|a| format!("{name}.{}", a.0)).collect();
+                        self.unknown("OP101", "choice", &format!("{en}.{v}"), *ps, &known);
+                    }
+                    left.retain(|l| l != v);
+                    _ = write!(code, "E_{en}::{v} => ");
+                }
+            }
+            let c = match &out {
+                Some(t) => {
+                    let t = t.clone();
+                    self.want(e, &t)
+                }
+                None => {
+                    let (t, c) = match want {
+                        Some(w) if *w != Ty::Err => {
+                            let c = self.want(e, w);
+                            (w.clone(), c)
+                        }
+                        _ => self.expr(e, None),
+                    };
+                    out = Some(t);
+                    c
+                }
+            };
+            _ = write!(code, "{c}, ");
+        }
+        if !left.is_empty() {
+            self.err("OP108", format!("This `match` does not cover {}.", left.join(", ")), s);
+        }
+        (out.unwrap_or(Ty::Err), code + "})")
+    }
+
+    fn record(&mut self, n: &str, fields: &'p [(String, Span, Expr)], s: Span) -> Typed {
+        let Some(t) = self.table(n) else {
+            let known: Vec<_> = self.p.tables.iter().filter(|t| !t.stored).map(|t| t.name.clone()).collect();
+            self.unknown("OP101", "type", n, s, &known);
+            return (Ty::Err, String::new());
+        };
+        if t.stored {
+            self.err("OP403", format!("A {n} row can only come from the database."), s).help =
+                Some(format!("Use `db.insert({n} {{ ... }})`."));
+            return (Ty::Err, String::new());
+        }
+        let mut code = format!("T_{n} {{ _p: PhantomData, ");
+        self.known_fields(t, fields);
+        for c in &t.cols {
+            match fields.iter().find(|f| f.0 == c.name) {
+                Some((_, _, e)) => _ = write!(code, "c_{}: {}, ", c.name, self.want(e, &c.ty)),
+                None if matches!(c.ty, Ty::Opt(_)) => _ = write!(code, "c_{}: None, ", c.name),
+                None => _ = self.err("OP109", format!("`{}` is missing.", c.name), s),
+            }
+        }
+        (Ty::Row(n.into()), code + "}")
+    }
+    pub fn known_fields(&mut self, t: &'p Table, fields: &'p [(String, Span, Expr)]) {
+        let mut seen = HashSet::new();
+        for (n, s, e) in fields {
+            if !t.cols.iter().any(|c| c.name == *n) {
+                let known: Vec<_> = t.cols.iter().map(|c| c.name.clone()).collect();
+                self.unknown("OP101", &format!("field on {}", t.name), n, *s, &known);
+                self.expr(e, None);
+            } else if !seen.insert(n) {
+                self.err("OP102", format!("`{n}` is set twice."), *s);
+            }
+        }
+    }
+
+    fn field(&mut self, b: &'p Expr, n: &str, s: Span) -> Typed {
+        if let E::Name(en) = &b.k {
+            if let Some(e) = self.p.enums.iter().find(|e| e.0 == *en) {
+                if !e.2.iter().any(|v| v.0 == n) {
+                    let known: Vec<_> = e.2.iter().map(|v| v.0.clone()).collect();
+                    self.unknown("OP101", &format!("choice in {en}"), n, s, &known);
+                }
+                return (Ty::Enum(en.clone()), format!("E_{en}::{n}"));
+            }
+        }
+        let (t, c) = self.expr(b, None);
+        let row = |n: &str| self.table(n).map(|t| (t.stored, &t.cols[..], t.name.clone()));
+        let (id, cols, name) = match &t {
+            Ty::Row(_) | Ty::SignedIn => match row(if let Ty::Row(r) = &t { r } else { "User" }) {
+                Some(r) => r,
+                None => return (Ty::Err, c),
+            },
+            Ty::Input(i) => {
+                let input = self.p.routes[*i].input.as_ref().unwrap();
+                (false, &input.2[..], input.0.clone())
+            }
+            Ty::Err => return (Ty::Err, c),
+            _ => {
+                let d = self.err("OP105", format!("{} has no field `{n}`.", show(&t)), s);
+                if let Ty::Opt(_) = t {
+                    d.help = Some("It may be `none`. Use `if let` or `?` first.".into());
+                }
+                return (Ty::Err, c);
+            }
+        };
+        if id && n == "id" {
+            return (Ty::Id(name), format!("{c}.c_id"));
+        }
+        if let Some(col) = cols.iter().find(|k| k.name == n) {
+            return (col.ty.clone(), format!("{c}.c_{n}"));
+        }
+        let mut known: Vec<_> = cols.iter().map(|c| c.name.clone()).collect();
+        if id {
+            known.push("id".into());
+        }
+        self.unknown("OP101", &format!("field on {name}"), n, s, &known);
+        (Ty::Err, c)
+    }
+
+    fn bin(&mut self, op: Op, a: &'p Expr, b: &'p Expr, s: Span) -> Typed {
+        if let Op::And | Op::Or = op {
+            let (x, y) = (self.want(a, &Ty::Bool), self.want(b, &Ty::Bool));
+            return (Ty::Bool, format!("({x} {} {y})", if op == Op::And { "&&" } else { "||" }));
+        }
+        if op == Op::Contains {
+            let (x, y) = (self.want(a, &Ty::Text), self.want(b, &Ty::Text));
+            return (Ty::Bool, format!("({x}).contains({y})"));
+        }
+        let (t, x) = self.expr(a, None);
+        if op == Op::Else {
+            let Ty::Opt(t) = t else {
+                if t != Ty::Err {
+                    self.err("OP105", format!("`??` needs an optional on the left, this is {}.", show(&t)), a.s);
+                }
+                return (Ty::Err, x);
+            };
+            let y = self.want(b, &t);
+            return (*t, format!("(match {x} {{ Some(v) => v, None => {y} }})"));
+        }
+        if op == Op::In {
+            let y = self.want(b, &list(t.clone()));
+            self.comparable(&t, a.s);
+            return (Ty::Bool, format!("({y}).contains(&({x}))"));
+        }
+        let math = matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem);
+        let y = self.want(b, &t);
+        if t == Ty::Err {
+            return (if math { Ty::Err } else { Ty::Bool }, x);
+        }
+        let order = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
+        if math && !matches!(t, Ty::Int | Ty::Float) {
+            let d = self.err("OP105", format!("Cannot do arithmetic on {}.", show(&t)), s);
+            if t == Ty::Text {
+                d.help = Some("Join text with a string: `\"{a}{b}\"`.".into());
+            }
+        } else if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Text) {
+            self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
+        } else if !math && !order {
+            self.comparable(&t, s);
+        }
+        let o = match op {
+            Op::Eq => "==",
+            Op::Ne => "!=",
+            Op::Lt => "<",
+            Op::Le => "<=",
+            Op::Gt => ">",
+            Op::Ge => ">=",
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            _ => "%",
+        };
+        (if math { t } else { Ty::Bool }, format!("({x} {o} {y})"))
+    }
+    fn comparable(&mut self, t: &Ty, s: Span) {
+        let base = if let Ty::Opt(t) = t { t } else { t };
+        match base {
+            Ty::Secret | Ty::Password => {
+                self.err("OP302", "Secrets cannot be compared.", s).help = Some("Use `auth.login(email, password)`.".into());
+            }
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Time | Ty::Enum(_) | Ty::Never | Ty::Err => {}
+            _ => _ = self.err("OP105", format!("{} cannot be compared.", show(t)), s),
+        }
+    }
+
+    fn call(&mut self, c: &'p Expr, a: &'p [Expr], s: Span) -> Typed {
+        let bad = (Ty::Err, String::new());
+        let n = match &c.k {
+            E::Name(n) => n,
+            E::Field(b, m, ms) => {
+                if let E::Name(ns) = &b.k {
+                    if NAMESPACES.contains(&ns.as_str()) {
+                        return self.namespace(ns, m, a, s);
+                    }
+                }
+                return self.method(b, m, *ms, a, s);
+            }
+            _ => {
+                self.err("OP105", "This cannot be called.", c.s);
+                return bad;
+            }
+        };
+        if let Some(f) = self.p.funcs.iter().find(|f| f.name == *n) {
+            let sig: Vec<Ty> = f.params.iter().map(|p| p.2.clone()).collect();
+            let a = self.args(n, &sig, a, s).unwrap_or_default();
+            for e in EFFECTS {
+                if f.uses.names.iter().any(|u| u.0 == e) {
+                    self.use_effect(e, s);
+                }
+            }
+            let wait = if awaits(&f.uses) { ".await?" } else { "" };
+            let a: String = a.iter().map(|a| format!(", {a}")).collect();
+            return (f.ret.clone(), format!("f_{n}(cx{a}){wait}"));
+        }
+        let sig: &[Ty] = match n.as_str() {
+            "page" => &[Ty::Text, Ty::Html],
+            "bad_request" => &[Ty::Text],
+            "not_found" | "forbidden" => &[],
+            "range" => {
+                self.err("OP105", "`range` only works as the source of a loop.", s);
+                return bad;
+            }
+            "json" => {
+                let [x] = a else {
+                    self.err("OP105", "`json` takes one value.", s);
+                    return bad;
+                };
+                let (t, v) = self.expr(x, None);
+                if let Some(why) = self.no_json(&t) {
+                    let code = if matches!(why, Ty::Secret | Ty::Password) { "OP302" } else { "OP105" };
+                    self.err(code, format!("{} cannot be sent as JSON because it contains {}.", show(&t), show(&why)), x.s).help =
+                        Some("Declare a `type` with only the fields to send.".into());
+                }
+                return (Ty::Reply, format!("rt::json(cx, {v})"));
+            }
+            "redirect" => {
+                let [Expr { k: E::Str(parts), s: ps }] = a else {
+                    self.err("OP307", "`redirect` takes a path written in place, like `redirect(\"/notes/{id}\")`.", s);
+                    return bad;
+                };
+                let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
+                self.link(parts, *ps, "GET", "redirect", &o, &mut c, &mut lit);
+                flush(&o, &mut c, &mut lit);
+                return (Ty::Reply, format!("{{ let mut {o} = cx.buf(); {c} Reply::Redirect({o}.into_bump_str()) }}"));
+            }
+            _ => {
+                let known: Vec<_> = self.p.funcs.iter().map(|f| f.name.clone())
+                    .chain(["page", "json", "redirect", "not_found", "forbidden", "bad_request"].map(String::from)).collect();
+                self.unknown("OP101", "function", n, c.s, &known);
+                a.iter().for_each(|e| drop(self.expr(e, None)));
+                return bad;
+            }
+        };
+        let Some(a) = self.args(n, sig, a, s) else { return bad };
+        let code = match n.as_str() {
+            "page" => format!("rt::page(cx, STYLE_TAG, {}, {})", a[0], a[1]),
+            "bad_request" => format!("Reply::Error(400, {})", a[0]),
+            "not_found" => "Reply::Error(404, \"Not found.\")".into(),
+            _ => "Reply::Error(403, \"You do not have access to this.\")".into(),
+        };
+        (Ty::Reply, code)
+    }
+
+    /// The part of a type that has no JSON form, if any.
+    fn no_json(&self, t: &Ty) -> Option<Ty> {
+        match t {
+            Ty::List(t) | Ty::Opt(t) => self.no_json(t),
+            Ty::Row(n) => self.table(n).and_then(|t| t.cols.iter().find_map(|c| self.no_json(&c.ty))),
+            Ty::SignedIn => Some(Ty::Password),
+            Ty::Secret | Ty::Password | Ty::Html | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    fn namespace(&mut self, ns: &str, m: &str, a: &'p [Expr], s: Span) -> Typed {
+        let (sig, effect, ret, code): (&[Ty], _, _, _) = match (ns, m) {
+            ("url", "parse") => (&[Ty::Text], None, opt(Ty::Url), "rt::parse_url({0})"),
+            ("time", "now") => (&[], Some("clock"), Ty::Time, "rt::now()"),
+            ("random", "token") => (&[], Some("random"), Ty::Text, "cx.random_token()"),
+            ("log", "info") => (&[Ty::Text], Some("log"), Ty::Unit, "cx.log({0})"),
+            ("password", "hash") => (&[Ty::Secret], Some("auth"), Ty::Password, "cx.hash_password({0}).await?"),
+            ("auth", "login") => (&[Ty::Email, Ty::Secret], Some("auth"), Ty::Bool, "login"),
+            ("auth", "logout") => (&[], Some("auth"), Ty::Unit, "logout"),
+            _ => {
+                let known = ["url.parse", "time.now", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
+                self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
+                return (Ty::Err, String::new());
+            }
+        };
+        if let Some(e) = effect {
+            self.use_effect(e, s);
+        }
+        let Some(a) = self.args(&format!("{ns}.{m}"), sig, a, s) else { return (ret, String::new()) };
+        let code = match code {
+            "login" => {
+                self.needs_user(s);
+                let find = self.query("SELECT id, \"password\" FROM \"user\" WHERE \"email\" = $1::text".into());
+                let start = self.query("INSERT INTO op_session (token, user_id, expires) VALUES ($1, $2, $3)".into());
+                format!("cx.login(&Q{find}, &Q{start}, {}, {}).await?", a[0], a[1])
+            }
+            "logout" => {
+                self.needs_user(s);
+                format!("cx.logout(&Q{}).await?", self.query("DELETE FROM op_session WHERE token = $1".into()))
+            }
+            c => a.first().map_or(c.into(), |a| c.replace("{0}", a)),
+        };
+        (ret, code)
+    }
+    pub fn query(&mut self, sql: String) -> usize {
+        self.queries.iter().position(|q| *q == sql).unwrap_or_else(|| {
+            self.queries.push(sql);
+            self.queries.len() - 1
+        })
+    }
+
+    fn method(&mut self, b: &'p Expr, m: &str, ms: Span, a: &'p [Expr], s: Span) -> Typed {
+        let (t, c) = self.expr(b, None);
+        use Ty::*;
+        // (name, argument types, result, Rust with {s} for the value)
+        type M = (&'static str, Vec<Ty>, Ty, &'static str);
+        let all: Vec<M> = match &t {
+            Err => vec![],
+            Text | Email => vec![
+                ("len", vec![], Int, "({s}.chars().count() as i64)"),
+                ("is_empty", vec![], Bool, "{s}.is_empty()"),
+                ("trim", vec![], Text, "{s}.trim()"),
+                ("lower", vec![], Text, "rt::lower(cx, {s})"),
+                ("upper", vec![], Text, "rt::upper(cx, {s})"),
+                ("starts_with", vec![Text], Bool, "{s}.starts_with({0})"),
+                ("ends_with", vec![Text], Bool, "{s}.ends_with({0})"),
+                ("replace", vec![Text, Text], Text, "rt::replace(cx, {s}, {0}, {1})"),
+                ("first", vec![Int], Text, "rt::first_chars({s}, {0})"),
+                ("split", vec![Text], list(Text), "rt::split(cx, {s}, {0})"),
+                ("to_int", vec![], opt(Int), "{s}.trim().parse::<i64>().ok()"),
+            ],
+            Int => vec![
+                ("to_float", vec![], Float, "({s} as f64)"),
+                ("min", vec![Int], Int, "({s}).min({0})"),
+                ("max", vec![Int], Int, "({s}).max({0})"),
+            ],
+            Float => vec![
+                ("round", vec![], Int, "({s}.round() as i64)"),
+                ("min", vec![Float], Float, "({s}).min({0})"),
+                ("max", vec![Float], Float, "({s}).max({0})"),
+            ],
+            Time => vec![
+                ("date", vec![], Text, "{s}.date(cx)"),
+                ("iso", vec![], Text, "{s}.iso(cx)"),
+                ("plus_days", vec![Int], Time, "{s}.plus_days({0})"),
+                ("plus_seconds", vec![Int], Time, "{s}.plus_seconds({0})"),
+            ],
+            List(i) => {
+                let mut v: Vec<M> = vec![
+                    ("len", vec![], Int, "({s}.len() as i64)"),
+                    ("is_empty", vec![], Bool, "{s}.is_empty()"),
+                    ("first", vec![], opt((**i).clone()), "{s}.first().copied()"),
+                    ("last", vec![], opt((**i).clone()), "{s}.last().copied()"),
+                    ("get", vec![Int], opt((**i).clone()), "usize::try_from({0}).ok().and_then(|i| {s}.get(i)).copied()"),
+                    ("take", vec![Int], t.clone(), "rt::take({s}, {0})"),
+                ];
+                if **i == Text {
+                    v.push(("join", vec![Text], Text, "rt::join(cx, {s}, {0})"));
+                }
+                v
+            }
+            Opt(_) => vec![("is_some", vec![], Bool, "{s}.is_some()"), ("is_none", vec![], Bool, "{s}.is_none()")],
+            _ => vec![],
+        };
+        let Some((_, sig, ret, code)) = all.iter().find(|x| x.0 == m) else {
+            if t != Err {
+                let known: Vec<_> = all.iter().map(|x| x.0.to_string()).collect();
+                if let Opt(_) = t {
+                    self.err("OP105", format!("{} may be `none`, so it has no `{m}`.", show(&t)), ms).help = Some("Use `if let`, `?` or `??` first.".into());
+                } else if m == "contains" {
+                    self.err("OP105", "`contains` is an operator.", ms).help = Some("Write `a contains b`, or `item in list`.".into());
+                } else {
+                    self.unknown("OP101", &format!("method on {}", show(&t)), m, ms, &known);
+                }
+            }
+            a.iter().for_each(|e| drop(self.expr(e, None)));
+            return (Err, String::new());
+        };
+        let Some(args) = self.args(m, sig, a, s) else { return (ret.clone(), String::new()) };
+        // One pass over the template, so text inside an argument is never
+        // mistaken for a placeholder.
+        let mut out = String::new();
+        let mut rest = *code;
+        while let Some(i) = rest.find('{') {
+            out.push_str(&rest[..i]);
+            match &rest[i + 1..i + 2] {
+                "s" => _ = write!(out, "({c})"),
+                n => out.push_str(&args[n.parse::<usize>().expect("bad method template")]),
+            }
+            rest = &rest[i + 3..];
+        }
+        (ret.clone(), out + rest)
+    }
+
+    // ---- HTML ---------------------------------------------------------------
+
+    fn nodes(&mut self, nodes: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
+        for n in nodes {
+            match n {
+                Node::Text(t) => lit.push_str(t),
+                Node::Ex(e) => {
+                    let (t, v) = self.expr(e, None);
+                    flush(o, c, lit);
+                    if t == Ty::Html {
+                        _ = write!(c, "{{ let t = {v}; {o}.push_str(t.0); }}\n");
+                    } else if self.printable(&t, e.s, "a page") {
+                        _ = write!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}\n");
+                    }
+                }
+                Node::For { var, vs, over, kids } => {
+                    let (t, it) = self.iter(over);
+                    flush(o, c, lit);
+                    let (v, body) = self.looped(var, *vs, t, |g| g.inner(kids, o));
+                    _ = write!(c, "for {v} in {it} {{ cx.tick();\n{body}}}\n");
+                }
+                Node::If { cond, yes, no } => {
+                    flush(o, c, lit);
+                    let (h, y) = self.cond(cond, |g| g.inner(yes, o));
+                    let n = self.scoped(|g| g.inner(no, o));
+                    _ = write!(c, "{h} {{\n{y}}} else {{\n{n}}}\n");
+                }
+                Node::Elem { name, s, attrs, kids } => self.element(name, *s, attrs, kids, o, c, lit),
+            }
+        }
+    }
+    fn inner(&mut self, nodes: &'p [Node], o: &str) -> String {
+        let (mut c, mut lit) = (String::new(), String::new());
+        self.nodes(nodes, o, &mut c, &mut lit);
+        flush(o, &mut c, &mut lit);
+        c
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn element(&mut self, name: &str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
+        if !ELEMENTS.contains(&format!(" {name} ")) {
+            let help = match name {
+                "script" => "OPlang has no scripts yet. Use links and forms.",
+                "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
+                "html" | "head" | "body" | "title" | "meta" | "link" => "`page(title, body)` writes this for you.",
+                _ => "Check the spelling, or use a `div`.",
+            };
+            self.err("OP501", format!("<{name}> is not allowed."), s).help = Some(help.into());
+        }
+        let fixed = |n: &str| {
+            attrs.iter().find(|a| a.0 == n).and_then(|a| match &a.2 {
+                Attr::Str(p) => match p.as_slice() {
+                    [Part::Lit(s)] => Some(s.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let post = name == "form" && fixed("method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
+        if name == "img" && !attrs.iter().any(|a| a.0 == "alt") {
+            self.err("OP505", "<img> needs `alt`, for people who cannot see it.", s).help = Some("Use `alt=\"\"` if it is only decoration.".into());
+        }
+        lit.push('<');
+        lit.push_str(name);
+        let mut seen = HashSet::new();
+        for (n, ns, v) in attrs {
+            let known = ATTRS.contains(&format!(" {n} ")) || n.starts_with("data-") || n.starts_with("aria-");
+            if !known {
+                let help = if n.starts_with("on") {
+                    "OPlang has no scripts yet. Use links and forms."
+                } else if n == "style" {
+                    "Use `class` and a `style` block."
+                } else {
+                    "Check the spelling, or use a `data-` attribute."
+                };
+                self.err("OP502", format!("The attribute `{n}` is not allowed."), *ns).help = Some(help.into());
+                continue;
+            }
+            if !seen.insert(n) {
+                self.err("OP102", format!("`{n}` is set twice."), *ns);
+            }
+            if ["href", "src", "action", "cite"].contains(&n.as_str()) {
+                _ = write!(lit, " {n}=\"");
+                match v {
+                    Attr::Str(p) => self.link(p, *ns, if post { "POST" } else { "GET" }, n, o, c, lit),
+                    Attr::Ex(e) => {
+                        let v = self.want(e, &Ty::Url);
+                        flush(o, c, lit);
+                        _ = write!(c, "{{ let t = {v}; rt::put_url(&mut {o}, t); }}\n");
+                    }
+                    Attr::Flag => _ = self.err("OP504", format!("`{n}` needs an address."), *ns),
+                }
+                lit.push('"');
+                continue;
+            }
+            match v {
+                Attr::Flag => _ = write!(lit, " {n}"),
+                Attr::Str(parts) => {
+                    _ = write!(lit, " {n}=\"");
+                    for p in parts {
+                        match p {
+                            Part::Lit(t) => lit.push_str(&escape(t)),
+                            Part::Ex(e) => self.attr_value(e, o, c, lit),
+                        }
+                    }
+                    lit.push('"');
+                }
+                Attr::Ex(e) => {
+                    let (t, v) = self.expr(e, None);
+                    if t == Ty::Bool {
+                        flush(o, c, lit);
+                        _ = write!(c, "if {v} {{ {o}.push_str(\" {n}\"); }}\n");
+                    } else if self.printable(&t, e.s, "an attribute") {
+                        _ = write!(lit, " {n}=\"");
+                        flush(o, c, lit);
+                        _ = write!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}\n");
+                        lit.push('"');
+                    }
+                }
+            }
+        }
+        lit.push('>');
+        if name == "form" {
+            self.form(attrs, post, kids, s);
+        }
+        if VOID_TAGS.contains(&name) {
+            if !kids.is_empty() {
+                self.err("OP501", format!("<{name}> cannot contain anything."), s);
+            }
+            return;
+        }
+        self.nodes(kids, o, c, lit);
+        _ = write!(lit, "</{name}>");
+    }
+    fn attr_value(&mut self, e: &'p Expr, o: &str, c: &mut String, lit: &mut String) {
+        let (t, v) = self.expr(e, None);
+        if self.printable(&t, e.s, "an attribute") {
+            flush(o, c, lit);
+            _ = write!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}\n");
+        }
+    }
+
+    /// Writes an address. Values become percent-encoded components, and a path
+    /// has to lead to a route that exists.
+    #[allow(clippy::too_many_arguments)]
+    fn link(&mut self, parts: &'p [Part], s: Span, method: &str, place: &str, o: &str, c: &mut String, lit: &mut String) {
+        let first = match parts.first() {
+            Some(Part::Lit(l)) => l.as_str(),
+            _ => "",
+        };
+        let only = parts.len() == 1;
+        let local = first.starts_with('/') && !first.starts_with("//") && !first.starts_with("/\\");
+        let web = ["https://", "http://"].iter().find_map(|p| first.strip_prefix(p));
+        let outside = web.is_some_and(|h| only || h.contains('/')) || first.starts_with("mailto:");
+        if !(local || (first.starts_with('#') && place == "href") || (outside && ["href", "src", "cite"].contains(&place))) {
+            let d = self.err("OP504", format!("This {place} must start with a fixed path, like \"/notes/{{id}}\"."), s);
+            d.help = Some(match place {
+                "redirect" | "action" => "It cannot leave this site.".into(),
+                _ => "For an address that comes from data, use `if let link = url.parse(text)` and `href={link}`.".to_string(),
+            });
+        }
+        // Split the path into segments, remembering the type of each value.
+        let mut segs: Vec<(String, Vec<Ty>)> = vec![Default::default()];
+        let mut in_path = local;
+        for p in parts {
+            match p {
+                Part::Lit(l) => {
+                    for ch in l.chars() {
+                        in_path &= ch != '?' && ch != '#';
+                        if in_path && ch == '/' {
+                            segs.push(Default::default());
+                        } else if in_path {
+                            segs.last_mut().unwrap().0.push(ch);
+                        }
+                    }
+                    if l.chars().any(|c| c.is_control() || c == ' ' || !c.is_ascii()) {
+                        self.err("OP504", "An address can only contain plain characters without spaces.", s);
+                    }
+                    lit.push_str(&if place == "redirect" { l.clone() } else { escape(l) });
+                }
+                Part::Ex(e) => {
+                    let (t, v) = self.expr(e, None);
+                    if self.printable(&t, e.s, "an address") {
+                        flush(o, c, lit);
+                        _ = write!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}\n");
+                    }
+                    if in_path {
+                        segs.last_mut().unwrap().1.push(t);
+                    }
+                }
+            }
+        }
+        if !local {
+            return;
+        }
+        segs.retain(|s| !s.0.is_empty() || !s.1.is_empty());
+        let ok = self.p.routes.iter().any(|r| r.method == method && goes_to(r, &segs));
+        if !ok {
+            let path = self.src.get(s.0..s.1).unwrap_or("").trim_matches('"').to_string();
+            let known: Vec<_> = self.p.routes.iter().filter(|r| r.method == method).map(|r| r.path.clone()).collect();
+            let shown = if path.starts_with('/') { format!("`{method} {path}`") } else { format!("{method} route for this {place}") };
+            self.err("OP503", format!("No route matches: {shown}."), s).help = Some(format!("{method} routes: {}.", known.join(", ")));
+        }
+    }
+
+    /// Compares a form's inputs with what the route it posts to expects.
+    fn form(&mut self, attrs: &'p [(String, Span, Attr)], post: bool, kids: &'p [Node], s: Span) {
+        let Some((_, _, Attr::Str(parts))) = attrs.iter().find(|a| a.0 == "action") else {
+            self.err("OP503", "A form needs an `action`.", s);
+            return;
+        };
+        let path: String = parts.iter().map(|p| match p {
+            Part::Lit(l) => l.clone(),
+            Part::Ex(_) => "\0".into(),
+        }).collect();
+        let segs: Vec<_> = path.split(['?', '#']).next().unwrap_or("").split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+        let method = if post { "POST" } else { "GET" };
+        let route = self.p.routes.iter().find(|r| {
+            r.method == method
+                && r.segs.len() == segs.len()
+                && r.segs.iter().zip(&segs).all(|(a, b)| match a {
+                    Seg::Lit(l) => l == b,
+                    Seg::Param(..) => true,
+                })
+        });
+        let Some(route) = route else { return };
+        let empty = vec![];
+        let (kind, fields) = route.input.as_ref().map_or(("", &empty), |i| (i.0.as_str(), &i.2));
+        if kind == "body" {
+            self.err("OP506", "This route expects JSON, which a form cannot send.", s).help = Some("Use `form { ... }` in the route.".into());
+            return;
+        }
+        let (mut names, mut open) = (vec![], false);
+        inputs(kids, &mut names, &mut open);
+        for (n, ns, ty) in &names {
+            match fields.iter().find(|f| f.name == *n) {
+                None => {
+                    let known: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
+                    self.unknown("OP506", &format!("field on `{method} {}`", route.path), n, *ns, &known);
+                }
+                Some(f) => {
+                    let secret = matches!(&f.ty, Ty::Secret) || f.ty == opt(Ty::Secret);
+                    if secret && *ty != "password" {
+                        self.err("OP302", format!("`{n}` is a Secret, so its input needs `type=\"password\"`."), *ns);
+                    }
+                }
+            }
+        }
+        for f in fields {
+            let optional = matches!(f.ty, Ty::Opt(_) | Ty::Bool);
+            if !open && !optional && !names.iter().any(|n| n.0 == f.name) {
+                self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.name, route.path), s);
+            }
+        }
+    }
+}
+
+const VOID_TAGS: [&str; 6] = ["br", "hr", "img", "input", "col", "wbr"];
+
+fn flush(o: &str, c: &mut String, lit: &mut String) {
+    if !lit.is_empty() {
+        _ = write!(c, "{o}.push_str({lit:?});\n");
+        lit.clear();
+    }
+}
+
+fn goes_to(r: &Route, segs: &[(String, Vec<Ty>)]) -> bool {
+    r.segs.len() == segs.len()
+        && r.segs.iter().zip(segs).all(|(r, (text, values))| match (r, values.as_slice()) {
+            (Seg::Lit(l), []) => l == text,
+            (Seg::Param(_, _, Ty::Text), _) => true,
+            (Seg::Param(_, _, Ty::Int), []) => text.parse::<i64>().is_ok(),
+            (Seg::Param(_, _, t), [v]) => text.is_empty() && (t == v || *v == Ty::Err),
+            _ => false,
+        })
+}
+
+/// Named inputs in a form: (name, where, type). `open` means some of the form
+/// comes from elsewhere, so a missing input cannot be proven.
+fn inputs<'p>(nodes: &'p [Node], out: &mut Vec<(&'p str, Span, &'p str)>, open: &mut bool) {
+    for n in nodes {
+        match n {
+            Node::Text(_) => {}
+            Node::Ex(e) => *open |= !matches!(e.k, E::Str(_) | E::Int(_) | E::Field(..)),
+            Node::For { kids, .. } => inputs(kids, out, open),
+            Node::If { yes, no, .. } => {
+                inputs(yes, out, open);
+                inputs(no, out, open);
+            }
+            Node::Elem { name, attrs, kids, .. } => {
+                let get = |k: &str| {
+                    attrs.iter().find(|a| a.0 == k).map(|a| match &a.2 {
+                        Attr::Str(p) => match p.as_slice() {
+                            [Part::Lit(s)] => (Some(s.as_str()), a.1),
+                            _ => (None, a.1),
+                        },
+                        _ => (None, a.1),
+                    })
+                };
+                if ["input", "textarea", "select", "button"].contains(&name.as_str()) {
+                    match get("name") {
+                        Some((Some(n), s)) => out.push((n, s, get("type").and_then(|t| t.0).unwrap_or("text"))),
+                        Some((None, _)) => *open = true,
+                        None => {}
+                    }
+                }
+                inputs(kids, out, open);
+            }
+        }
+    }
+}
+
+fn awaits(u: &Uses) -> bool {
+    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth"].contains(&n.as_str()))
+}
+
+// ---- whole program ------------------------------------------------------------
+
+/// Points `Row` at an enum where that is what the name means.
+fn settle(t: &mut Ty, enums: &HashSet<String>) {
+    match t {
+        Ty::Row(n) if enums.contains(n) => *t = Ty::Enum(n.clone()),
+        Ty::List(t) | Ty::Opt(t) => settle(t, enums),
+        _ => {}
+    }
+}
+fn settle_all(p: &mut Program) {
+    let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
+    fn stmts(b: &mut [Stmt], e: &HashSet<String>) {
+        for s in b {
+            match s {
+                Stmt::Let { ty: Some(t), .. } => settle(t, e),
+                Stmt::If(_, y, n) => {
+                    stmts(y, e);
+                    stmts(n, e);
+                }
+                Stmt::For { body, .. } => stmts(body, e),
+                _ => {}
+            }
+        }
+    }
+    p.tables.iter_mut().flat_map(|t| &mut t.cols).for_each(|c| settle(&mut c.ty, &enums));
+    for f in &mut p.funcs {
+        f.params.iter_mut().for_each(|p| settle(&mut p.2, &enums));
+        settle(&mut f.ret, &enums);
+        stmts(&mut f.body, &enums);
+    }
+    for r in &mut p.routes {
+        r.input.iter_mut().flat_map(|i| &mut i.2).for_each(|c| settle(&mut c.ty, &enums));
+        stmts(&mut r.body, &enums);
+    }
+}
+
+/// Reads one input field from the request.
+fn read_field(c: &Column) -> String {
+    let n = &c.name;
+    let (min, max) = (c.min, c.max);
+    let one = |t: &Ty, v: &str| match t {
+        Ty::Text => format!("rt::in_text({v}, {n:?}, {}, {})?", min.unwrap_or(0), max.unwrap_or(200)),
+        Ty::Secret => format!("rt::in_secret({v}, {n:?}, {}, {})?", min.unwrap_or(0), max.unwrap_or(200)),
+        Ty::Int => format!("rt::in_int({v}, {n:?}, {}, {})?", min.unwrap_or(-i64::MAX), max.unwrap_or(i64::MAX)),
+        Ty::Id(_) => format!("rt::in_int({v}, {n:?}, 1, i64::MAX)?"),
+        Ty::Float => format!("rt::in_float({v}, {n:?})?"),
+        Ty::Email => format!("rt::in_email(cx, {v}, {n:?})?"),
+        Ty::Enum(e) => format!("rt::in_enum(E_{e}::parse({v}), {n:?})?"),
+        _ => format!("rt::in_bool(Some({v}))"),
+    };
+    let raw = format!("rt::field(input, {n:?})");
+    match &c.ty {
+        Ty::Bool => format!("rt::in_bool({raw})"),
+        Ty::Opt(t) => format!("match rt::filled({raw}) {{ None => None, Some(v) => Some({}) }}", one(t, "v")),
+        t => one(t, &format!("rt::need({raw}, {n:?})?")),
+    }
+}
+
+fn structure(name: &str, cols: &[Column], id: bool) -> String {
+    let mut s = format!("#[derive(Clone, Copy)]\npub struct {name}<'a> {{ _p: PhantomData<&'a ()>, ");
+    if id {
+        s.push_str("c_id: i64, ");
+    }
+    for c in cols {
+        _ = write!(s, "c_{}: {}, ", c.name, rust(&c.ty));
+    }
+    s + "}\n"
+}
+
+pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (String, Vec<Diag>) {
+    settle_all(p);
+    let p = &*p;
+    let mut g = Gen {
+        p,
+        src,
+        diags: vec![],
+        queries: vec![],
+        scopes: vec![],
+        used: BTreeMap::new(),
+        loops: 0,
+        count: 0,
+        ret: Ret::Pure,
+    };
+    g.declarations();
+    let mut out = String::from(
+        "// Generated by oplang. Edit the .opl source instead.\n#![forbid(unsafe_code)]\n#![allow(warnings)]\nuse rt::*;\nuse std::marker::PhantomData;\n\n",
+    );
+
+    for (n, _, vs) in &p.enums {
+        let names: Vec<_> = vs.iter().map(|v| v.0.as_str()).collect();
+        let arms: String = names.iter().map(|v| format!("E_{n}::{v} => {v:?}, ")).collect();
+        let back: String = names.iter().map(|v| format!("{v:?} => Some(E_{n}::{v}), ")).collect();
+        _ = write!(out, "#[derive(Clone, Copy, PartialEq)]\npub enum E_{n} {{ {} }}\nimpl E_{n} {{\nfn name(self) -> &'static str {{ match self {{ {arms}}} }}\nfn parse(s: &str) -> Option<Self> {{ match s {{ {back}_ => None }} }}\n}}\nimpl Put for E_{n} {{ fn text(&self, o: &mut Buf) {{ o.push_str(self.name()) }} }}\nimpl ToJson for E_{n} {{ fn json(&self, o: &mut Buf) {{ self.name().json(o) }} }}\n", names.join(", "));
+    }
+    for t in &p.tables {
+        out.push_str(&structure(&format!("T_{}", t.name), &t.cols, t.stored));
+        if t.stored {
+            let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(&c.ty, i + 1))).collect();
+            _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, c_id: r.get(0), {reads}}} }}\n}}\n", t.name);
+        }
+        if g.no_json(&Ty::Row(t.name.clone())).is_none() {
+            let id = if t.stored { vec!["id"] } else { vec![] };
+            let mut body = String::new();
+            for (i, n) in id.into_iter().chain(t.cols.iter().map(|c| c.name.as_str())).enumerate() {
+                let lead = if i == 0 { "{" } else { "," };
+                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o); ", format!("{lead}\"{n}\":"));
+            }
+            let open = if body.is_empty() { "o.push('{'); " } else { "" };
+            _ = write!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf) {{ {open}{body}o.push('}}'); }} }}\n", t.name);
+        }
+    }
+
+    for f in &p.funcs {
+        g.ret = Ret::Func { ty: f.ret.clone(), awaits: awaits(&f.uses) };
+        g.scopes = vec![vec![]];
+        let mut params = String::new();
+        for (n, s, t) in &f.params {
+            let v = g.declare(n, *s, t.clone(), false);
+            _ = write!(params, ", {v}: {}", rust(t));
+        }
+        let body = g.block(&f.body);
+        if f.ret != Ty::Unit && !Gen::returns(&f.body) {
+            g.err("OP110", format!("`{}` can end without returning {}.", f.name, show(&f.ret)), f.end);
+        }
+        g.check_effects(&f.uses, &format!("`{}`", f.name));
+        let (kw, ret, tail) = match awaits(&f.uses) {
+            true => ("async fn", format!("Result<{}, Stop>", rust(&f.ret)), "Ok(())"),
+            false => ("fn", rust(&f.ret), ""),
+        };
+        let tail = if f.ret == Ty::Unit { tail } else { "" };
+        _ = write!(out, "{kw} f_{}<'a>(cx: &'a Ctx<'a>{params}) -> {ret} {{\n{body}{tail}}}\n", f.name);
+    }
+
+    for (i, r) in p.routes.iter().enumerate() {
+        g.route(i, r, &mut out);
+    }
+    g.dispatch(&mut out);
+
+    out.push_str("fn tests() -> Vec<(&'static str, fn(&Ctx) -> Result<(), String>)> { vec![");
+    let mut bodies = String::new();
+    for (i, (name, asserts)) in p.tests.iter().enumerate() {
+        g.ret = Ret::Pure;
+        g.scopes = vec![vec![]];
+        let mut b = String::new();
+        for e in asserts {
+            let c = g.want(e, &Ty::Bool);
+            let shown = src[e.s.0..e.s.1].split_whitespace().collect::<Vec<_>>().join(" ");
+            _ = write!(b, "if !({c}) {{ return Err(String::from({:?})); }}\n", format!("{}: {shown}", place(e.s.0)));
+        }
+        for (e, s) in std::mem::take(&mut g.used) {
+            g.err("OP204", format!("Tests cannot use `{e}`. Test functions that only compute."), s);
+        }
+        _ = write!(out, "({name:?}, |cx| test_{i}(cx)), ");
+        _ = write!(bodies, "fn test_{i}<'a>(cx: &'a Ctx<'a>) -> Result<(), String> {{\n{b}Ok(())\n}}\n");
+    }
+    out.push_str("] }\n}\n");
+    out.push_str(&bodies);
+    for (i, q) in g.queries.iter().enumerate() {
+        _ = write!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};\n");
+    }
+    out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
+    g.diags.sort_by_key(|d| d.span);
+    g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
+    (out, g.diags)
+}
+
+impl<'p> Gen<'p> {
+    /// The query that finds the user behind a session.
+    fn session(&mut self) -> usize {
+        let cols = self.table("User").map_or(&[][..], |t| &t.cols);
+        let cols: String = cols.iter().map(|c| format!(", u.\"{}\"", c.name)).collect();
+        self.query(format!("SELECT u.id{cols} FROM op_session s JOIN \"user\" u ON u.id = s.user_id WHERE s.token = $1 AND s.expires > now()"))
+    }
+
+    fn route(&mut self, i: usize, r: &'p Route, out: &mut String) {
+        self.ret = Ret::Route;
+        self.scopes = vec![vec![]];
+        let mut params = String::new();
+        for s in &r.segs {
+            if let Seg::Param(n, s, t) = s {
+                self.check_type(t, *s);
+                if !matches!(t, Ty::Id(_) | Ty::Int | Ty::Text | Ty::Err) {
+                    self.err("OP103", "A path parameter is an Id, Int or Text.", *s);
+                }
+                let v = self.declare(n, *s, t.clone(), false);
+                _ = write!(params, ", {v}: {}", rust(t));
+            }
+        }
+        let what = format!("`{} {}`", r.method, r.path);
+        let mut body = String::new();
+        match &r.access {
+            None => {
+                self.err("OP300", format!("{what} does not say who may use it."), r.s).help =
+                    Some("Add `access public` or `access signed_in(user)`.".into());
+            }
+            Some(Access::Public(None)) => {}
+            Some(Access::Public(Some((n, s)))) => {
+                self.needs_user(*s);
+                let v = self.declare(n, *s, opt(Ty::SignedIn), false);
+                let q = self.session();
+                _ = write!(body, "let {v}: Option<T_User<'a>> = cx.session(&Q{q}).await?;\n");
+            }
+            Some(Access::SignedIn(n, s, when)) => {
+                self.needs_user(*s);
+                let v = self.declare(n, *s, Ty::SignedIn, false);
+                let q = self.session();
+                _ = write!(body, "let {v}: T_User<'a> = cx.session(&Q{q}).await?.ok_or(Stop::SignIn)?;\n");
+                if let Some(e) = when {
+                    let c = self.want(e, &Ty::Bool);
+                    for (e, s) in std::mem::take(&mut self.used) {
+                        self.err("OP204", format!("An access rule cannot use `{e}`."), s);
+                    }
+                    _ = write!(body, "if !({c}) {{ return Err(Stop::Forbidden); }}\n");
+                }
+            }
+        }
+        if let Some((kind, s, cols)) = &r.input {
+            self.columns(cols, kind);
+            if (r.method == "GET") != (kind == "query") {
+                self.err("OP103", format!("`{kind}` does not work on {}.", r.method), *s).help =
+                    Some("GET routes take `query`, others take `form` or `body`.".into());
+            }
+            for c in cols {
+                if kind == "query" && matches!(&c.ty, Ty::Secret) {
+                    self.err("OP302", "A Secret in the address would end up in logs and history.", c.s).help = Some("Use a POST form.".into());
+                }
+            }
+            out.push_str(&structure(&format!("In{i}"), cols, false));
+            let read = match kind.as_str() {
+                "form" => "form",
+                "query" => "query",
+                _ => "json_body",
+            };
+            let v = format!("v_{kind}");
+            if self.find(kind).is_some() {
+                self.err("OP102", format!("`{kind}` already exists here."), *s);
+            }
+            self.scopes[0].push(Var { name: kind.clone(), ty: Ty::Input(i), code: v.clone(), var: false });
+            let fields: String = cols.iter().map(|c| format!("c_{}: {}, ", c.name, read_field(c))).collect();
+            _ = write!(body, "let {v} = {{ let input = cx.{read}()?; In{i} {{ _p: PhantomData, {fields}}} }};\n");
+        }
+        body.push_str(&self.block(&r.body));
+        if !Self::returns(&r.body) {
+            self.err("OP110", format!("{what} can end without a reply."), r.end).help = Some("Return `page(...)`, `redirect(...)` or `json(...)`.".into());
+        }
+        if r.method == "GET" {
+            for e in ["db.write", "auth"] {
+                if let Some(s) = self.used.get(e).copied() {
+                    self.err("OP303", format!("A GET route cannot use `{e}`, because any link could trigger it."), s).help = Some("Use a POST route and a form.".into());
+                }
+            }
+        }
+        self.check_effects(&r.uses, &what);
+        _ = write!(out, "async fn r_{i}<'a>(cx: &'a Ctx<'a>{params}) -> Result<Reply<'a>, Stop> {{\n{body}}}\n");
+    }
+
+    /// The route table, the schema, and the rest of `impl App`.
+    fn dispatch(&mut self, out: &mut String) {
+        let p = self.p;
+        let shape = |r: &Route| -> Vec<String> {
+            r.segs.iter().map(|s| if let Seg::Lit(l) = s { l.clone() } else { "{}".into() }).collect()
+        };
+        let mut seen = HashSet::new();
+        for r in &p.routes {
+            if !seen.insert((r.method.clone(), shape(r))) {
+                self.err("OP305", format!("Another route already handles `{} {}`.", r.method, r.path), r.s);
+            }
+            if r.path.starts_with("/_op") {
+                self.err("OP305", "Paths starting with `/_op` are reserved.", r.s);
+            }
+        }
+        let mut order: Vec<usize> = (0..p.routes.len()).collect();
+        // Fixed segments win over parameters, so /notes/new beats /notes/{id}.
+        order.sort_by_key(|i| p.routes[*i].segs.iter().map(|s| matches!(s, Seg::Param(..))).collect::<Vec<_>>());
+        let tag = match p.style.trim() {
+            "" => String::new(),
+            s => {
+                let h = s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                format!("<link rel=\"stylesheet\" href=\"/_op/style.css?v={h:x}\">")
+            }
+        };
+        let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
+        let login = if login { "Some(\"/login\")" } else { "None" };
+        _ = write!(out, "const STYLE_TAG: &str = {tag:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: &'static str = {:?};\nconst LOGIN: Option<&'static str> = {login};\nconst TABLES: &'static [Table] = &[\n{}];\n", p.style.trim(), sql::schema(p));
+        out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()) {\n");
+        for i in order {
+            let r = &p.routes[i];
+            let (mut pat, mut parse, mut args) = (vec![], String::new(), String::new());
+            for (n, s) in r.segs.iter().enumerate() {
+                match s {
+                    Seg::Lit(l) => pat.push(format!("{l:?}")),
+                    Seg::Param(_, _, t) => {
+                        pat.push(format!("p{n}"));
+                        if *t != Ty::Text {
+                            _ = write!(parse, "let p{n}: i64 = p{n}.parse().map_err(|_| Stop::NotFound)?; ");
+                        }
+                        _ = write!(args, ", p{n}");
+                    }
+                }
+            }
+            _ = write!(out, "(&Method::{}, [{}]) => {{ {parse}r_{i}(cx{args}).await }}\n", r.method, pat.join(", "));
+        }
+        out.push_str("_ => Err(Stop::NotFound),\n}\n}\n");
+    }
+}

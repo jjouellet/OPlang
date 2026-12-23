@@ -1,0 +1,66 @@
+fn layout(title: Text, body: Html) -> Reply {
+  return page("{title} - Notes", <>
+    <header>
+      <a href="/">Notes</a>
+      <form method="post" action="/logout"><button>Sign out</button></form>
+    </header>
+    <main>{body}</main>
+  </>)
+}
+
+fn plain(title: Text, body: Html) -> Reply {
+  return page("{title} - Notes", <main class="narrow"><h1>{title}</h1>{body}</main>)
+}
+
+fn excerpt(text: Text, size: Int) -> Text {
+  if text.len() <= size {
+    return text
+  }
+  return "{text.first(size)}..."
+}
+
+fn color_name(c: Color) -> Text {
+  return match c {
+    Color.Plain => "plain"
+    Color.Yellow => "yellow"
+    Color.Blue => "blue"
+  }
+}
+
+fn note_list(notes: [Note]) -> Html {
+  if notes.is_empty() {
+    return <p>Nothing here yet.</p>
+  }
+  return <ul class="notes">
+    {for n in notes {
+      <li class="note {color_name(n.color)}">
+        <a href="/notes/{n.id}">{n.title}</a>
+        <p>{excerpt(n.body, 80)}</p>
+        <small>{n.created.date()}</small>
+      </li>
+    }}
+  </ul>
+}
+
+style """
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; color: #222 }
+header { display: flex; justify-content: space-between; padding: 1rem 2rem; border-bottom: 1px solid #ddd }
+main { max-width: 44rem; margin: 2rem auto; padding: 0 1rem }
+.narrow { max-width: 22rem }
+label, input, textarea, select { display: block; width: 100%; box-sizing: border-box; margin-bottom: .5rem }
+.notes { list-style: none; padding: 0 }
+.note { padding: 1rem; margin-bottom: 1rem; border: 1px solid #ddd; border-radius: 8px }
+.yellow { background: #fff8d6 }
+.blue { background: #e5f1ff }
+"""
+
+test "excerpt" {
+  assert excerpt("short", 10) == "short"
+  assert excerpt("a longer text", 8) == "a longer..."
+  assert excerpt("héllo wörld", 5) == "héllo..."
+}
+
+test "colors" {
+  assert color_name(Color.Blue) == "blue"
+  assert [color_name(c) for c in [Color.Plain, Color.Yellow] if c != Color.Plain].join(",") == "yellow"
+}

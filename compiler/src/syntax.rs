@@ -1,0 +1,1259 @@
+//! Source text to syntax tree. Strings and HTML are read straight from the
+//! characters, everything else through one token of lookahead.
+
+pub type Span = (usize, usize);
+
+/// A problem, in a form a program can act on.
+#[derive(Debug, Clone)]
+pub struct Diag {
+    pub code: &'static str,
+    pub msg: String,
+    pub span: Span,
+    pub help: Option<String>,
+    /// Replacing this span with this text fixes the problem.
+    pub edit: Option<(Span, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+    Text,
+    Email,
+    Time,
+    Url,
+    Html,
+    Reply,
+    Secret,
+    Password,
+    Id(String),
+    /// A table row or a declared `type`.
+    Row(String),
+    Enum(String),
+    /// The person making the request. Only an `access` line creates one.
+    SignedIn,
+    /// The `form`, `query` or `body` of route number N.
+    Input(usize),
+    List(Box<Ty>),
+    Opt(Box<Ty>),
+    Unit,
+    /// Inside `Opt`, the type of `none` before anything narrows it.
+    Never,
+    /// Already reported. Fits everywhere, to avoid follow-on errors.
+    Err,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub s: Span,
+    pub k: E,
+}
+#[derive(Debug, Clone)]
+pub enum Part {
+    Lit(String),
+    Ex(Expr),
+}
+#[derive(Debug, Clone)]
+pub enum Cond {
+    If(Expr),
+    Let(String, Span, Expr),
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    Or, And, Eq, Ne, Lt, Le, Gt, Ge, In, Contains, Else, Add, Sub, Mul, Div, Rem,
+}
+#[derive(Debug, Clone)]
+pub enum E {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    None,
+    Str(Vec<Part>),
+    Name(String),
+    /// `.title` inside a query.
+    Col(String),
+    Field(Box<Expr>, String, Span),
+    Call(Box<Expr>, Vec<Expr>),
+    Try(Box<Expr>),
+    Bin(Op, Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    Rec(String, Vec<(String, Span, Expr)>),
+    List(Vec<Expr>),
+    Comp { body: Box<Expr>, var: String, vs: Span, over: Box<Expr>, cond: Option<Box<Expr>> },
+    If(Box<Cond>, Box<Expr>, Box<Expr>),
+    /// Arms are (enum, variant, span, value). `None` is `else`.
+    Match(Box<Expr>, Vec<(Option<(String, String)>, Span, Expr)>),
+    Html(Vec<Node>),
+    Db(String, Box<Query>),
+}
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub table: String,
+    pub ts: Span,
+    pub any_owner: Option<Span>,
+    pub filter: Option<Expr>,
+    pub fields: Vec<(String, Span, Expr)>,
+    pub order: Vec<(String, Span, bool)>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+    pub end: usize,
+}
+#[derive(Debug, Clone)]
+pub enum Attr {
+    Flag,
+    Str(Vec<Part>),
+    Ex(Expr),
+}
+#[derive(Debug, Clone)]
+pub enum Node {
+    /// Literal text, already safe to emit.
+    Text(String),
+    Elem { name: String, s: Span, attrs: Vec<(String, Span, Attr)>, kids: Vec<Node> },
+    Ex(Expr),
+    For { var: String, vs: Span, over: Expr, kids: Vec<Node> },
+    If { cond: Cond, yes: Vec<Node>, no: Vec<Node> },
+}
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let { name: String, s: Span, ty: Option<Ty>, e: Expr, var: bool },
+    Set(String, Span, Expr),
+    If(Cond, Vec<Stmt>, Vec<Stmt>),
+    For { var: String, vs: Span, over: Expr, body: Vec<Stmt> },
+    Return(Span, Option<Expr>),
+    Ex(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    pub s: Span,
+    pub ty: Ty,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub unique: bool,
+    pub cascade: bool,
+    pub default: Option<Expr>,
+}
+/// `uses a, b`. The span covers the clause, or is empty where one would go.
+#[derive(Debug, Clone)]
+pub struct Uses {
+    pub names: Vec<(String, Span)>,
+    pub s: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Func {
+    pub name: String,
+    pub s: Span,
+    pub params: Vec<(String, Span, Ty)>,
+    pub ret: Ty,
+    pub uses: Uses,
+    pub body: Vec<Stmt>,
+    pub end: Span,
+}
+#[derive(Debug, Clone)]
+pub enum Seg {
+    Lit(String),
+    Param(String, Span, Ty),
+}
+#[derive(Debug, Clone)]
+pub enum Access {
+    /// The name, if any, is an optional: `none` for people not signed in.
+    Public(Option<(String, Span)>),
+    SignedIn(String, Span, Option<Expr>),
+}
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub method: String,
+    pub path: String,
+    pub segs: Vec<Seg>,
+    pub s: Span,
+    pub access: Option<Access>,
+    /// ("form" | "query" | "body", its fields)
+    pub input: Option<(String, Span, Vec<Column>)>,
+    pub uses: Uses,
+    pub body: Vec<Stmt>,
+    pub end: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub name: String,
+    pub s: Span,
+    pub owner: Option<(String, Span)>,
+    pub cols: Vec<Column>,
+    /// False for a plain `type`.
+    pub stored: bool,
+}
+#[derive(Debug, Default)]
+pub struct Program {
+    pub tables: Vec<Table>,
+    pub enums: Vec<(String, Span, Vec<(String, Span)>)>,
+    pub funcs: Vec<Func>,
+    pub routes: Vec<Route>,
+    pub tests: Vec<(String, Vec<Expr>)>,
+    pub style: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum T {
+    Id(String),
+    Int(i64),
+    Float(f64),
+    /// An opening quote. The parser reads the rest.
+    Quote,
+    Sym(&'static str),
+    End,
+}
+
+const ITEMS: [&str; 7] = ["table", "type", "enum", "fn", "route", "style", "test"];
+const RESERVED: [&str; 21] = [
+    "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
+    "table", "type", "enum", "fn", "route", "where",
+];
+const VOID: [&str; 6] = ["br", "hr", "img", "input", "col", "wbr"];
+const MAX_DEPTH: usize = 100;
+const MAX_CHAIN: usize = 500;
+
+pub struct Parser<'s> {
+    src: &'s str,
+    pos: usize,
+    tok: T,
+    /// Span of `tok`, and the end of the token before it.
+    at: Span,
+    prev: usize,
+    depth: usize,
+    pub diags: Vec<Diag>,
+}
+type P<T> = Result<T, ()>;
+
+impl<'s> Parser<'s> {
+    pub fn new(src: &'s str) -> Self {
+        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, diags: vec![] }
+    }
+
+    fn rest(&self) -> &'s str {
+        &self.src[self.pos..]
+    }
+    fn diag(&mut self, code: &'static str, msg: impl Into<String>, span: Span, help: Option<&str>, edit: Option<(Span, &str)>) {
+        let edit = edit.map(|(s, t)| (s, t.to_string()));
+        self.diags.push(Diag { code, msg: msg.into(), span, help: help.map(Into::into), edit });
+    }
+    fn fail<X>(&mut self, msg: impl Into<String>) -> P<X> {
+        let at = self.at;
+        self.diag("OP001", msg, at, None, None);
+        Err(())
+    }
+
+    /// Reads the next token.
+    fn next(&mut self) {
+        self.prev = self.at.1;
+        loop {
+            let r = self.rest();
+            let t = r.trim_start();
+            self.pos += r.len() - t.len();
+            if t.starts_with("//") {
+                self.pos += t.find('\n').unwrap_or(t.len());
+            } else if t.starts_with(';') {
+                let s = (self.pos, self.pos + 1);
+                self.diag("OP002", "OPlang has no semicolons.", s, Some("Remove it."), Some((s, "")));
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let (r, start) = (self.rest(), self.pos);
+        let len = |f: fn(char) -> bool| r.find(|c| !f(c)).unwrap_or(r.len());
+        let (tok, n) = match r.chars().next() {
+            None => (T::End, 0),
+            Some('"') => (T::Quote, 1),
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let n = len(|c| c.is_ascii_alphanumeric() || c == '_');
+                (T::Id(r[..n].into()), n)
+            }
+            Some(c) if c.is_ascii_digit() => {
+                let mut n = len(|c| c.is_ascii_digit() || c == '_');
+                let mut b = r[n..].chars();
+                let float = b.next() == Some('.') && b.next().is_some_and(|c| c.is_ascii_digit());
+                if float {
+                    let f = &r[n + 1..];
+                    n += 1 + f.find(|c: char| !c.is_ascii_digit() && c != '_').unwrap_or(f.len());
+                }
+                let digits = r[..n].replace('_', "");
+                if float {
+                    (T::Float(digits.parse().unwrap_or(0.0)), n)
+                } else {
+                    let v = digits.parse().unwrap_or_else(|_| {
+                        self.diag("OP001", "This number is too large.", (start, start + n), None, None);
+                        0
+                    });
+                    (T::Int(v), n)
+                }
+            }
+            Some(c) => {
+                const SYMS: [&str; 28] = [
+                    "===", "!==", "&&", "||", "??", "->", "=>", "==", "!=", "<=", ">=", "{", "}", "(", ")", "[", "]", ",",
+                    ":", ".", "=", "<", ">", "?", "+", "-", "*", "/",
+                ];
+                if let Some(s) = SYMS.iter().find(|s| r.starts_with(**s)) {
+                    let (tok, instead) = match *s {
+                        "&&" => (T::Id("and".into()), "and"),
+                        "||" => (T::Id("or".into()), "or"),
+                        "===" => (T::Sym("=="), "=="),
+                        "!==" => (T::Sym("!="), "!="),
+                        s => (T::Sym(s), ""),
+                    };
+                    if !instead.is_empty() {
+                        let sp = (start, start + s.len());
+                        self.diag("OP002", format!("Write `{instead}`, not `{s}`."), sp, None, Some((sp, instead)));
+                    }
+                    (tok, s.len())
+                } else if c == '%' {
+                    (T::Sym("%"), 1)
+                } else if c == '!' {
+                    let sp = (start, start + 1);
+                    self.diag("OP002", "Write `not`, not `!`.", sp, None, Some((sp, "not ")));
+                    (T::Id("not".into()), 1)
+                } else {
+                    let sp = (start, start + c.len_utf8());
+                    let help = (c == '\'').then_some("Text uses double quotes.");
+                    self.diag("OP001", format!("Unexpected character `{c}`."), sp, help, None);
+                    self.pos += c.len_utf8();
+                    return self.next();
+                }
+            }
+        };
+        self.pos = start + n;
+        self.tok = tok;
+        self.at = (start, start + n);
+    }
+
+    fn is(&self, s: &str) -> bool {
+        match &self.tok {
+            T::Id(i) => i == s,
+            T::Sym(y) => *y == s,
+            _ => false,
+        }
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        let y = self.is(s);
+        if y {
+            self.next();
+        }
+        y
+    }
+    fn found(&self) -> String {
+        match &self.tok {
+            T::End => "the end of the file".into(),
+            T::Quote => "text".into(),
+            _ => format!("`{}`", &self.src[self.at.0..self.at.1]),
+        }
+    }
+    fn expect(&mut self, s: &str) -> P<()> {
+        if self.eat(s) {
+            return Ok(());
+        }
+        let f = self.found();
+        self.fail(format!("Expected `{s}`, found {f}."))
+    }
+    /// Checks for `s` without reading past it, to continue with raw characters.
+    fn expect_raw(&mut self, s: &str) -> P<()> {
+        if self.is(s) {
+            self.pos = self.at.1;
+            return Ok(());
+        }
+        let f = self.found();
+        self.fail(format!("Expected `{s}`, found {f}."))
+    }
+    fn ident(&mut self, what: &str) -> P<(String, Span)> {
+        let at = self.at;
+        match self.tok.clone() {
+            T::Id(n) if !RESERVED.contains(&n.as_str()) => {
+                self.next();
+                Ok((n, at))
+            }
+            T::Id(n) => self.fail(format!("`{n}` is a reserved word and cannot be {what}.")),
+            _ => {
+                let f = self.found();
+                self.fail(format!("Expected {what}, found {f}."))
+            }
+        }
+    }
+    fn cased(&mut self, upper: bool, what: &str) -> P<(String, Span)> {
+        let (n, s) = self.ident(what)?;
+        if n.starts_with(|c: char| c.is_ascii_uppercase()) != upper {
+            let how = if upper { "an uppercase" } else { "a lowercase" };
+            self.diag("OP003", format!("{what} must start with {how} letter: `{n}`."), s, None, None);
+        }
+        Ok((n, s))
+    }
+    fn deeper<X>(&mut self, f: impl FnOnce(&mut Self) -> P<X>) -> P<X> {
+        if self.depth >= MAX_DEPTH {
+            return self.fail("This is nested too deeply.");
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+
+    // ---- items --------------------------------------------------------------
+
+    pub fn program(mut self) -> (Program, Vec<Diag>) {
+        let mut p = Program::default();
+        self.next();
+        while self.tok != T::End {
+            if self.item(&mut p).is_err() {
+                // Carry on at the next line that starts an item.
+                self.depth = 0;
+                let from = self.at.0.max(self.prev);
+                let next = self.src[from..].match_indices('\n').map(|(i, _)| from + i + 1).find(|&i| {
+                    ITEMS.iter().any(|k| self.src[i..].strip_prefix(k).is_some_and(|r| r.starts_with([' ', '\n'])))
+                });
+                self.pos = next.unwrap_or(self.src.len());
+                self.next();
+            }
+        }
+        (p, self.diags)
+    }
+
+    fn item(&mut self, p: &mut Program) -> P<()> {
+        let kind = match &self.tok {
+            T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
+            _ => {
+                let f = self.found();
+                return self.fail(format!("Expected table, type, enum, fn, route, style or test, found {f}."));
+            }
+        };
+        self.next();
+        match kind.as_str() {
+            "table" | "type" => {
+                let stored = kind == "table";
+                let (name, s) = self.cased(true, "a type name")?;
+                let mut owner = None;
+                if stored && self.eat("owned") {
+                    self.expect("by")?;
+                    owner = Some(self.cased(false, "a column name")?);
+                }
+                let cols = self.columns()?;
+                p.tables.push(Table { name, s, owner, cols, stored });
+            }
+            "enum" => {
+                let (name, s) = self.cased(true, "a type name")?;
+                self.expect("{")?;
+                let mut v = vec![];
+                while !self.eat("}") {
+                    v.push(self.cased(true, "a choice")?);
+                    self.eat(",");
+                }
+                if v.is_empty() {
+                    self.diag("OP001", "An enum needs at least one choice.", s, None, None);
+                }
+                p.enums.push((name, s, v));
+            }
+            "fn" => {
+                let (name, s) = self.cased(false, "a function name")?;
+                self.expect("(")?;
+                let mut params = vec![];
+                while !self.eat(")") {
+                    let (n, ps) = self.cased(false, "a parameter name")?;
+                    self.expect(":")?;
+                    params.push((n, ps, self.ty()?));
+                    if !self.is(")") {
+                        self.expect(",")?;
+                    }
+                }
+                let ret = if self.eat("->") { self.ty()? } else { Ty::Unit };
+                let uses = self.uses()?;
+                let (body, end) = self.body()?;
+                p.funcs.push(Func { name, s, params, ret, uses, body, end });
+            }
+            "route" => {
+                let r = self.route()?;
+                p.routes.push(r);
+            }
+            "style" => {
+                if self.tok != T::Quote || !self.src[self.at.0..].starts_with("\"\"\"") {
+                    return self.fail("Expected CSS between `\"\"\"` marks.");
+                }
+                let from = self.at.0 + 3;
+                let Some(n) = self.src[from..].find("\"\"\"") else {
+                    return self.fail("This style block has no closing `\"\"\"`.");
+                };
+                p.style.push_str(self.src[from..from + n].trim());
+                p.style.push('\n');
+                self.pos = from + n + 3;
+                self.next();
+            }
+            _ => {
+                let name = self.plain("a test name")?;
+                self.expect("{")?;
+                let mut asserts = vec![];
+                while !self.eat("}") {
+                    self.expect("assert")?;
+                    asserts.push(self.expr()?);
+                }
+                p.tests.push((name, asserts));
+            }
+        }
+        Ok(())
+    }
+
+    fn columns(&mut self) -> P<Vec<Column>> {
+        self.expect("{")?;
+        let mut out = vec![];
+        while !self.eat("}") {
+            let (name, s) = self.cased(false, "a field name")?;
+            self.expect(":")?;
+            let ty = self.ty()?;
+            let mut c = Column { name, s, ty, min: None, max: None, unique: false, cascade: false, default: None };
+            loop {
+                if self.eat("max") {
+                    c.max = Some(self.int()?);
+                } else if self.eat("min") {
+                    c.min = Some(self.int()?);
+                } else if self.eat("unique") {
+                    c.unique = true;
+                } else if self.eat("cascade") {
+                    c.cascade = true;
+                } else if self.eat("=") {
+                    c.default = Some(self.expr()?);
+                } else {
+                    break;
+                }
+            }
+            self.eat(",");
+            out.push(c);
+        }
+        Ok(out)
+    }
+    fn int(&mut self) -> P<i64> {
+        let neg = self.eat("-");
+        match self.tok {
+            T::Int(n) => {
+                self.next();
+                Ok(if neg { -n } else { n })
+            }
+            _ => self.fail("Expected a whole number."),
+        }
+    }
+
+    fn ty(&mut self) -> P<Ty> {
+        self.deeper(|p| {
+            let mut t = if p.eat("[") {
+                let t = p.ty()?;
+                p.expect("]")?;
+                Ty::List(Box::new(t))
+            } else {
+                let (n, s) = p.ident("a type")?;
+                match n.as_str() {
+                    "Int" => Ty::Int,
+                    "Float" => Ty::Float,
+                    "Bool" => Ty::Bool,
+                    "Text" => Ty::Text,
+                    "Email" => Ty::Email,
+                    "Time" => Ty::Time,
+                    "Url" => Ty::Url,
+                    "Html" => Ty::Html,
+                    "Reply" => Ty::Reply,
+                    "Secret" => Ty::Secret,
+                    "Password" => Ty::Password,
+                    "SignedIn" => Ty::SignedIn,
+                    "Id" => {
+                        p.expect("<")?;
+                        let (n, _) = p.cased(true, "a table name")?;
+                        p.expect(">")?;
+                        Ty::Id(n)
+                    }
+                    _ => {
+                        let known = [("String", "Text"), ("string", "Text"), ("str", "Text"), ("int", "Int"), ("number", "Int"),
+                            ("i64", "Int"), ("bool", "Bool"), ("boolean", "Bool"), ("Boolean", "Bool"), ("float", "Float"),
+                            ("DateTime", "Time"), ("Date", "Time"), ("Page", "Reply"), ("Response", "Reply")];
+                        if let Some((_, to)) = known.iter().find(|k| k.0 == n) {
+                            p.diag("OP101", format!("There is no type `{n}`. Use `{to}`."), s, None, Some((s, to)));
+                            Ty::Err
+                        } else {
+                            Ty::Row(n)
+                        }
+                    }
+                }
+            };
+            if p.eat("?") {
+                t = Ty::Opt(Box::new(t));
+            }
+            Ok(t)
+        })
+    }
+
+    fn uses(&mut self) -> P<Uses> {
+        let start = self.at.0;
+        let mut names = vec![];
+        if !self.eat("uses") {
+            return Ok(Uses { names, s: (start, start) });
+        }
+        loop {
+            let from = self.at.0;
+            let (mut n, _) = self.ident("an effect")?;
+            if self.eat(".") {
+                n = format!("{n}.{}", self.ident("an effect")?.0);
+            }
+            names.push((n, (from, self.prev)));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        Ok(Uses { names, s: (start, self.prev) })
+    }
+
+    /// A string with no `{}` in it.
+    fn plain(&mut self, what: &str) -> P<String> {
+        if self.tok != T::Quote {
+            let f = self.found();
+            return self.fail(format!("Expected {what} in quotes, found {f}."));
+        }
+        let parts = self.string()?;
+        self.next();
+        match parts.as_slice() {
+            [] => Ok(String::new()),
+            [Part::Lit(s)] => Ok(s.clone()),
+            _ => self.fail(format!("{what} cannot contain `{{}}`.")),
+        }
+    }
+
+    fn route(&mut self) -> P<Route> {
+        let (method, ms) = self.ident("a method")?;
+        if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
+            self.diag("OP001", format!("Unknown method `{method}`."), ms, Some("Use GET, POST, PUT, PATCH or DELETE."), None);
+        }
+        let s = self.at;
+        if self.tok != T::Quote {
+            return self.fail("Expected a path in quotes, like \"/notes/{id: Id<Note>}\".");
+        }
+        let mut segs = vec![];
+        let mut cur = String::new();
+        loop {
+            let Some(c) = self.rest().chars().next() else { return self.fail("This path has no closing quote.") };
+            self.pos += c.len_utf8();
+            match c {
+                '"' => break,
+                '\n' => return self.fail("This path has no closing quote."),
+                '/' => {
+                    if !cur.is_empty() {
+                        segs.push(Seg::Lit(std::mem::take(&mut cur)));
+                    }
+                }
+                '{' => {
+                    self.next();
+                    let (n, ps) = self.cased(false, "a parameter name")?;
+                    if !cur.is_empty() || !self.src[..ps.0 - 1].ends_with('/') {
+                        self.diag("OP001", "A path parameter must be a whole segment, like \"/notes/{id: Int}\".", ps, None, None);
+                    }
+                    self.expect(":")?;
+                    let t = self.ty()?;
+                    self.expect_raw("}")?;
+                    segs.push(Seg::Param(n, ps, t));
+                }
+                c if c.is_ascii_alphanumeric() || "-_.~".contains(c) => cur.push(c),
+                _ => return self.fail(format!("`{c}` is not allowed in a path.")),
+            }
+        }
+        if !cur.is_empty() {
+            segs.push(Seg::Lit(cur));
+        }
+        let path = self.src[s.0 + 1..self.pos - 1].to_string();
+        let s = (s.0, self.pos);
+        if !path.starts_with('/') {
+            self.diag("OP001", "A path must start with `/`.", s, None, None);
+        }
+        self.next();
+        let (mut access, mut input) = (None, None);
+        let mut uses = Uses { names: vec![], s: (0, 0) };
+        loop {
+            if self.eat("access") {
+                if self.eat("public") {
+                    let mut who = None;
+                    if self.eat("(") {
+                        who = Some(self.cased(false, "a name for the visitor")?);
+                        self.expect(")")?;
+                    }
+                    access = Some(Access::Public(who));
+                } else if self.eat("signed_in") {
+                    self.expect("(")?;
+                    let (n, ns) = self.cased(false, "a name for the user")?;
+                    self.expect(")")?;
+                    let when = if self.eat("when") { Some(self.expr()?) } else { None };
+                    access = Some(Access::SignedIn(n, ns, when));
+                } else {
+                    return self.fail("Expected `public`, `public(visitor)` or `signed_in(user)`.");
+                }
+            } else if self.is("uses") {
+                uses = self.uses()?;
+            } else if self.is("form") || self.is("query") || self.is("body") {
+                let (kind, ks) = self.ident("")?;
+                if input.is_some() {
+                    self.diag("OP001", "A route has one input: form, query or body.", ks, None, None);
+                }
+                input = Some((kind, ks, self.columns()?));
+            } else {
+                break;
+            }
+        }
+        if uses.names.is_empty() {
+            uses.s = (self.at.0, self.at.0);
+        }
+        let (body, end) = self.body()?;
+        Ok(Route { method, path, segs, s, access, input, uses, body, end })
+    }
+
+    // ---- statements ---------------------------------------------------------
+
+    /// A block, and the span of its closing brace.
+    fn body(&mut self) -> P<(Vec<Stmt>, Span)> {
+        self.deeper(|p| {
+            p.expect("{")?;
+            let mut out = vec![];
+            loop {
+                let at = p.at;
+                if p.eat("}") {
+                    return Ok((out, at));
+                }
+                out.push(p.stmt()?);
+            }
+        })
+    }
+    fn cond(&mut self) -> P<Cond> {
+        if self.eat("let") {
+            let (n, s) = self.cased(false, "a name")?;
+            self.expect("=")?;
+            return Ok(Cond::Let(n, s, self.expr()?));
+        }
+        Ok(Cond::If(self.expr()?))
+    }
+    fn stmt(&mut self) -> P<Stmt> {
+        let at = self.at;
+        if self.is("let") || self.is("var") || self.is("const") {
+            if self.is("const") {
+                self.diag("OP002", "Write `let`, not `const`.", at, None, Some((at, "let")));
+            }
+            let var = self.is("var");
+            self.next();
+            let (name, s) = self.cased(false, "a name")?;
+            let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+            self.expect("=")?;
+            return Ok(Stmt::Let { name, s, ty, e: self.expr()?, var });
+        }
+        if self.eat("if") {
+            return self.if_stmt();
+        }
+        if self.eat("for") {
+            let (var, vs) = self.cased(false, "a name")?;
+            self.expect("in")?;
+            let over = self.expr()?;
+            return Ok(Stmt::For { var, vs, over, body: self.body()?.0 });
+        }
+        if self.eat("return") {
+            let e = if self.is("}") { None } else { Some(self.expr()?) };
+            return Ok(Stmt::Return(at, e));
+        }
+        if self.is("while") || self.is("loop") {
+            return self.fail("OPlang has no `while`. Use `for x in list` or `for i in range(0, n)`, so every request ends.");
+        }
+        let e = self.expr()?;
+        if self.is("=") {
+            if let E::Name(n) = &e.k {
+                self.next();
+                return Ok(Stmt::Set(n.clone(), e.s, self.expr()?));
+            }
+            return self.fail("Only a `var` can be assigned. Values themselves never change.");
+        }
+        Ok(Stmt::Ex(e))
+    }
+    fn if_stmt(&mut self) -> P<Stmt> {
+        self.deeper(|p| {
+            let c = p.cond()?;
+            let yes = p.body()?.0;
+            let no = match p.eat("else") {
+                false => vec![],
+                true if p.eat("if") => vec![p.if_stmt()?],
+                true => p.body()?.0,
+            };
+            Ok(Stmt::If(c, yes, no))
+        })
+    }
+
+    // ---- expressions --------------------------------------------------------
+
+    pub fn expr(&mut self) -> P<Expr> {
+        self.deeper(|p| p.binary(0))
+    }
+    fn op(&self, level: usize) -> Option<Op> {
+        let ops: &[(&str, Op)] = match level {
+            0 => &[("or", Op::Or)],
+            1 => &[("and", Op::And)],
+            2 => &[("==", Op::Eq), ("!=", Op::Ne), ("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt),
+                ("in", Op::In), ("contains", Op::Contains)],
+            3 => &[("??", Op::Else)],
+            4 => &[("+", Op::Add), ("-", Op::Sub)],
+            _ => &[("*", Op::Mul), ("/", Op::Div), ("%", Op::Rem)],
+        };
+        ops.iter().find(|(s, _)| self.is(s)).map(|o| o.1)
+    }
+    fn binary(&mut self, level: usize) -> P<Expr> {
+        if level == 6 {
+            return self.unary();
+        }
+        let at = self.at.0;
+        if level == 2 && self.eat("not") {
+            let e = self.deeper(|p| p.binary(2))?;
+            return Ok(Expr { s: (at, self.prev), k: E::Not(Box::new(e)) });
+        }
+        let mut a = self.binary(level + 1)?;
+        let mut length = 0;
+        while let Some(op) = self.op(level) {
+            length += 1;
+            if length > MAX_CHAIN {
+                return self.fail("This expression is too long. Split it up.");
+            }
+            self.next();
+            let b = self.binary(level + 1)?;
+            a = Expr { s: (at, self.prev), k: E::Bin(op, Box::new(a), Box::new(b)) };
+            if level == 2 && self.op(2).is_some() {
+                return self.fail("Comparisons cannot be chained. Join them with `and`.");
+            }
+        }
+        Ok(a)
+    }
+    fn unary(&mut self) -> P<Expr> {
+        let at = self.at.0;
+        if self.eat("-") {
+            let e = self.deeper(|p| p.unary())?;
+            return Ok(Expr { s: (at, self.prev), k: E::Neg(Box::new(e)) });
+        }
+        let mut e = self.primary()?;
+        let mut length = 0;
+        loop {
+            length += 1;
+            if length > MAX_CHAIN {
+                return self.fail("This expression is too long. Split it up.");
+            }
+            // A call or `?` belongs to the line it is on.
+            let same_line = !self.src[self.prev..self.at.0].contains('\n');
+            if self.eat(".") {
+                let fs = self.at;
+                let T::Id(n) = self.tok.clone() else { return self.fail("Expected a field name after `.`.") };
+                self.next();
+                let db = matches!(&e.k, E::Name(d) if d == "db") && self.is("(");
+                let k = if db { self.query(n)? } else { E::Field(Box::new(e), n, fs) };
+                e = Expr { s: (at, self.prev), k };
+            } else if same_line && self.eat("?") {
+                e = Expr { s: (at, self.prev), k: E::Try(Box::new(e)) };
+            } else if same_line && self.eat("(") {
+                let args = self.list_until(")")?;
+                e = Expr { s: (at, self.prev), k: E::Call(Box::new(e), args) };
+            } else if same_line && self.is("[") {
+                return self.fail("OPlang has no `[i]`. Use `.get(i)`, which returns an optional.");
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+    fn list_until(&mut self, close: &str) -> P<Vec<Expr>> {
+        let mut out = vec![];
+        while !self.eat(close) {
+            out.push(self.expr()?);
+            if !self.is(close) {
+                self.expect(",")?;
+            }
+        }
+        Ok(out)
+    }
+    fn fields(&mut self, eq: &str) -> P<Vec<(String, Span, Expr)>> {
+        let mut out = vec![];
+        while !self.is("}") {
+            let (n, s) = self.ident("a field name")?;
+            self.expect(eq)?;
+            out.push((n, s, self.expr()?));
+            if !self.is("}") {
+                self.expect(",")?;
+            }
+        }
+        self.next();
+        Ok(out)
+    }
+
+    fn primary(&mut self) -> P<Expr> {
+        let at = self.at;
+        let k = match self.tok.clone() {
+            T::Int(n) => {
+                self.next();
+                E::Int(n)
+            }
+            T::Float(n) => {
+                self.next();
+                E::Float(n)
+            }
+            T::Quote => {
+                let parts = self.string()?;
+                self.next();
+                E::Str(parts)
+            }
+            T::Sym("(") => {
+                self.next();
+                let e = self.expr()?;
+                self.expect(")")?;
+                return Ok(Expr { s: (at.0, self.prev), k: e.k });
+            }
+            T::Sym(".") => {
+                self.next();
+                E::Col(self.ident("a column name")?.0)
+            }
+            T::Sym("[") => {
+                self.next();
+                if self.eat("]") {
+                    E::List(vec![])
+                } else {
+                    let first = self.expr()?;
+                    if self.eat("for") {
+                        let (var, vs) = self.cased(false, "a name")?;
+                        self.expect("in")?;
+                        let over = Box::new(self.expr()?);
+                        let cond = if self.eat("if") { Some(Box::new(self.expr()?)) } else { None };
+                        self.expect("]")?;
+                        E::Comp { body: Box::new(first), var, vs, over, cond }
+                    } else {
+                        let mut all = vec![first];
+                        if !self.eat("]") {
+                            self.expect(",")?;
+                            all.extend(self.list_until("]")?);
+                        }
+                        E::List(all)
+                    }
+                }
+            }
+            T::Sym("<") => {
+                self.pos = at.0;
+                let nodes = self.element()?;
+                self.next();
+                E::Html(nodes)
+            }
+            T::Id(n) => match n.as_str() {
+                "true" | "false" => {
+                    self.next();
+                    E::Bool(n == "true")
+                }
+                "none" => {
+                    self.next();
+                    E::None
+                }
+                "if" => {
+                    self.next();
+                    let c = self.cond()?;
+                    let yes = self.braced()?;
+                    if !self.is("else") {
+                        return self.fail("An `if` used as a value needs an `else`.");
+                    }
+                    self.next();
+                    let no = if self.is("if") { self.expr()? } else { self.braced()? };
+                    E::If(Box::new(c), Box::new(yes), Box::new(no))
+                }
+                "match" => {
+                    self.next();
+                    let on = self.expr()?;
+                    self.expect("{")?;
+                    let mut arms = vec![];
+                    while !self.eat("}") {
+                        let s = self.at;
+                        let pat = if self.eat("else") {
+                            None
+                        } else {
+                            let (e, _) = self.ident("a choice, like `Status.Open`")?;
+                            self.expect(".")?;
+                            Some((e, self.ident("a choice")?.0))
+                        };
+                        let s = (s.0, self.prev);
+                        self.expect("=>")?;
+                        arms.push((pat, s, self.expr()?));
+                        self.eat(",");
+                    }
+                    E::Match(Box::new(on), arms)
+                }
+                _ => {
+                    let (n, _) = self.ident("a value")?;
+                    if n.starts_with(|c: char| c.is_ascii_uppercase()) && self.eat("{") {
+                        E::Rec(n, self.fields(":")?)
+                    } else {
+                        E::Name(n)
+                    }
+                }
+            },
+            _ => {
+                let f = self.found();
+                return self.fail(format!("Expected a value, found {f}."));
+            }
+        };
+        Ok(Expr { s: (at.0, self.prev), k })
+    }
+    fn braced(&mut self) -> P<Expr> {
+        self.expect("{")?;
+        let e = self.expr()?;
+        self.expect("}")?;
+        Ok(e)
+    }
+
+    /// `db.NAME(Table any_owner where ... set ... order ... limit ... offset ...)`
+    fn query(&mut self, name: String) -> P<E> {
+        self.expect("(")?;
+        let (table, ts) = self.cased(true, "a table name")?;
+        let mut q = Query { table, ts, any_owner: None, filter: None, fields: vec![], order: vec![], limit: None, offset: None, end: 0 };
+        let at = self.at;
+        if self.eat("any_owner") {
+            q.any_owner = Some(at);
+        }
+        if self.eat("{") {
+            q.fields = self.fields(":")?;
+        }
+        if self.eat("where") {
+            q.filter = Some(self.expr()?);
+        }
+        if self.eat("set") {
+            loop {
+                self.expect(".")?;
+                let (n, s) = self.ident("a column name")?;
+                self.expect("=")?;
+                q.fields.push((n, s, self.expr()?));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        if self.eat("order") {
+            self.eat("by");
+            loop {
+                self.expect(".")?;
+                let (n, s) = self.ident("a column name")?;
+                let desc = self.eat("desc");
+                if !desc {
+                    self.eat("asc");
+                }
+                q.order.push((n, s, desc));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        if self.eat("limit") {
+            q.limit = Some(self.expr()?);
+        }
+        if self.eat("offset") {
+            q.offset = Some(self.expr()?);
+        }
+        q.end = self.prev;
+        self.expect(")")?;
+        Ok(E::Db(name, Box::new(q)))
+    }
+
+    /// Reads a string. On entry `tok` is the opening quote; on exit `pos` is
+    /// just past the closing one and the caller moves on.
+    fn string(&mut self) -> P<Vec<Part>> {
+        let start = self.at.0;
+        self.pos = self.at.1;
+        let mut parts = vec![];
+        let mut lit = String::new();
+        loop {
+            let Some(c) = self.rest().chars().next() else {
+                self.at = (start, start + 1);
+                return self.fail("This text has no closing quote.");
+            };
+            self.pos += c.len_utf8();
+            match c {
+                '"' => break,
+                '\\' => {
+                    let n = self.rest().chars().next();
+                    self.pos += n.map_or(0, char::len_utf8);
+                    match n {
+                        Some('n') => lit.push('\n'),
+                        Some('t') => lit.push('\t'),
+                        Some(c @ ('"' | '\\' | '{' | '}')) => lit.push(c),
+                        _ => {
+                            let s = (self.pos - 1, self.pos);
+                            self.diag("OP001", "Unknown escape. Use \\n, \\t, \\\", \\\\, \\{ or \\}.", s, None, None);
+                        }
+                    }
+                }
+                '{' => {
+                    if !lit.is_empty() {
+                        parts.push(Part::Lit(std::mem::take(&mut lit)));
+                    }
+                    self.next();
+                    parts.push(Part::Ex(self.expr()?));
+                    self.expect_raw("}")?;
+                }
+                c => lit.push(c),
+            }
+        }
+        if !lit.is_empty() {
+            parts.push(Part::Lit(lit));
+        }
+        self.at = (start, self.pos);
+        Ok(parts)
+    }
+
+    // ---- HTML ---------------------------------------------------------------
+
+    fn skip_space(&mut self) {
+        let r = self.rest();
+        self.pos += r.len() - r.trim_start().len();
+    }
+    fn raw_name(&mut self) -> &'s str {
+        let r = self.rest();
+        let n = r.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(r.len());
+        self.pos += n;
+        &r[..n]
+    }
+    fn raw_fail<X>(&mut self, at: usize, msg: impl Into<String>) -> P<X> {
+        self.at = (at, (at + 1).min(self.src.len()));
+        self.fail(msg)
+    }
+
+    /// Reads one element, or `<>...</>`. `pos` starts at `<` and ends past it.
+    fn element(&mut self) -> P<Vec<Node>> {
+        self.deeper(|p| {
+            let at = p.pos;
+            p.pos += 1;
+            let name = p.raw_name().to_string();
+            let s = (at + 1, p.pos);
+            let mut attrs = vec![];
+            loop {
+                p.skip_space();
+                if p.rest().starts_with("/>") {
+                    p.pos += 2;
+                    return Ok(vec![Node::Elem { name, s, attrs, kids: vec![] }]);
+                }
+                if p.rest().starts_with('>') {
+                    p.pos += 1;
+                    break;
+                }
+                let a = p.pos;
+                let n = p.raw_name().to_string();
+                if n.is_empty() {
+                    return p.raw_fail(a, format!("Expected an attribute or `>` in <{name}>. To compare values here, put spaces around `<`."));
+                }
+                let ns = (a, p.pos);
+                let mut v = Attr::Flag;
+                if p.rest().starts_with('=') {
+                    p.pos += 1;
+                    p.next();
+                    if p.tok == T::Quote {
+                        v = Attr::Str(p.string()?);
+                    } else {
+                        p.expect("{")?;
+                        v = Attr::Ex(p.expr()?);
+                        p.expect_raw("}")?;
+                    }
+                }
+                attrs.push((n, ns, v));
+            }
+            if VOID.contains(&name.as_str()) {
+                return Ok(vec![Node::Elem { name, s, attrs, kids: vec![] }]);
+            }
+            let mut kids = vec![];
+            loop {
+                let r = p.rest();
+                let Some(n) = r.find(['<', '{', '}']) else {
+                    return p.raw_fail(at, format!("<{name}> is never closed."));
+                };
+                p.pos += n;
+                if let Some(t) = tidy(&r[..n]) {
+                    kids.push(Node::Text(t));
+                }
+                let r = p.rest();
+                if r.starts_with("</") {
+                    let at = p.pos;
+                    p.pos += 2;
+                    let close = p.raw_name();
+                    p.skip_space();
+                    if close != name || !p.rest().starts_with('>') {
+                        return p.raw_fail(at, format!("Expected </{name}>, found </{close}>."));
+                    }
+                    p.pos += 1;
+                    break;
+                } else if r.starts_with('<') {
+                    kids.extend(p.element()?);
+                } else if r.starts_with('{') {
+                    p.pos += 1;
+                    p.next();
+                    kids.push(p.node()?);
+                    p.expect_raw("}")?;
+                } else {
+                    return p.raw_fail(p.pos, "Unexpected `}`. To show a brace, write {\"}\"}.");
+                }
+            }
+            Ok(if name.is_empty() { kids } else { vec![Node::Elem { name, s, attrs, kids }] })
+        })
+    }
+
+    /// `for`, `if` or a value, inside braces in HTML.
+    fn node(&mut self) -> P<Node> {
+        if self.eat("for") {
+            let (var, vs) = self.cased(false, "a name")?;
+            self.expect("in")?;
+            let over = self.expr()?;
+            return Ok(Node::For { var, vs, over, kids: self.nodes()? });
+        }
+        if self.eat("if") {
+            let cond = self.cond()?;
+            let yes = self.nodes()?;
+            let no = match self.eat("else") {
+                false => vec![],
+                true if self.is("if") => vec![self.node()?],
+                true => self.nodes()?,
+            };
+            return Ok(Node::If { cond, yes, no });
+        }
+        Ok(Node::Ex(self.expr()?))
+    }
+    fn nodes(&mut self) -> P<Vec<Node>> {
+        self.expect("{")?;
+        let mut out = vec![];
+        while !self.eat("}") {
+            if self.is("<") {
+                self.pos = self.at.0;
+                out.extend(self.element()?);
+                self.next();
+            } else {
+                out.push(self.node()?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Same whitespace rule as JSX: line breaks and indentation disappear, spaces
+/// within a line stay. Escapes `&` unless it starts a real entity.
+fn tidy(s: &str) -> Option<String> {
+    let lines: Vec<&str> = s.split('\n').collect();
+    let last = lines.len() - 1;
+    let mut parts = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        let l = if i > 0 { l.trim_start() } else { l };
+        let l = if i < last { l.trim_end() } else { l };
+        if !l.is_empty() {
+            parts.push(l);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let text = parts.join(" ");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(['&', '>']) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let entity = tail.find(';').is_some_and(|n| (2..12).contains(&n) && tail[1..n].chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
+        out.push_str(if tail.starts_with('>') { "&gt;" } else if entity { "&" } else { "&amp;" });
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}

@@ -1,0 +1,162 @@
+// Each case is checked on its own, after the shared part. The compiler must
+// report exactly the codes listed, or nothing for `ok`.
+table User { email: Email unique password: Password name: Text max 80 admin: Bool = false }
+table Note owned by owner { owner: Id<User> title: Text max 200 tag: Text? views: Int = 0 created: Time = now }
+table Tag { name: Text unique }
+enum Status { Open, Done }
+type Card { title: Text }
+route GET "/login" access public { return not_found() }
+route GET "/notes/{id: Id<Note>}" access public { return not_found() }
+route POST "/save" access public form { title: Text max 9, pin: Secret } { return redirect("/login") }
+
+//# OP300 a route must say who may use it
+route GET "/x" { return not_found() }
+//# OP301 reading notes without limiting to the user
+route GET "/x" access signed_in(user) uses db.read { let n = db.all(Note where .title == "a" limit 5) return json(n) }
+//# OP301 an `or` lets other people's rows through
+route GET "/x" access signed_in(user) uses db.read { let n = db.all(Note where .owner == user.id or .title == "a" limit 5) return json(n) }
+//# OP301 a user loaded from the database is not the signed-in user
+route GET "/x/{id: Id<User>}" access public uses db.read { let user = db.one(User where .id == id)? let n = db.all(Note where .owner == user.id limit 5) return json(n) }
+//# OP301 deleting by id alone
+route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.write { db.delete(Note where .id == id) return redirect("/login") }
+//# OP301 creating a note for someone else
+route POST "/x/{who: Id<User>}" access signed_in(user) uses db.write { db.insert(Note { owner: who, title: "x" }) return redirect("/login") }
+//# OP301 giving a note away
+route POST "/x/{who: Id<User>}" access signed_in(user) uses db.write { db.update(Note where .owner == user.id set .owner = who) return redirect("/login") }
+//# OP301 any_owner where it is not needed
+route GET "/x" access signed_in(user) uses db.read { let n = db.count(Note any_owner where .owner == user.id) return json(n) }
+//# ok crossing accounts on purpose
+route GET "/x" access signed_in(user) uses db.read { let n = db.count(Note any_owner) return json(n) }
+//# OP105 a plain User cannot stand in for the signed-in one
+fn f(u: SignedIn) -> Id<User> { return u.id }
+route GET "/x/{id: Id<User>}" access public uses db.read { let u = db.one(User where .id == id)? return json(f(u)) }
+//# OP302 showing a secret
+route POST "/x" access public form { p: Secret } { return page("x", <p>{form.p}</p>) }
+//# OP302 logging a secret
+route POST "/x" access public form { p: Secret } uses log { log.info("got {form.p}") return not_found() }
+//# OP302 comparing a secret
+route POST "/x" access public form { p: Secret } { if form.p == form.p { return forbidden() } return not_found() }
+//# OP302 sending password hashes
+route GET "/x" access public uses db.read { return json(db.all(User limit 5)) }
+//# OP302 sending the signed-in user, hash included
+route GET "/x" access signed_in(user) { return json(user) }
+//# OP302 searching by password hash
+route POST "/x" access public form { p: Secret } uses db.read, auth { let h = password.hash(form.p) return json(db.count(User where .password == h)) }
+//# OP302 a secret in the address
+route GET "/x" access public query { p: Secret } { return not_found() }
+//# OP302 a visible password input
+fn f() -> Html { return <form method="post" action="/save"><input name="title"/><input name="pin"/></form> }
+//# OP105 storing a secret as text
+route POST "/x" access public form { p: Secret } uses db.write { db.insert(Tag { name: form.p })? return not_found() }
+//# OP303 changing data from a link
+route GET "/x" access signed_in(user) uses db.write { db.delete(Note where .owner == user.id) return redirect("/login") }
+//# OP303 signing out from a link
+route GET "/x" access signed_in(user) uses auth { auth.logout() return redirect("/login") }
+//# OP202 an effect that is not declared
+route GET "/x" access public { return json(db.count(Tag)) }
+//# OP202 an effect hidden in a function
+fn f() -> Int uses db.read { return db.count(Tag) }
+route GET "/x" access public { return json(f()) }
+//# OP203 an effect that is not needed
+route GET "/x" access public uses db.write { return not_found() }
+//# OP501 a script tag
+fn f() -> Html { return <script>alert(1)</script> }
+//# OP502 an event handler
+fn f() -> Html { return <p onclick="x()">a</p> }
+//# OP502 an inline style
+fn f() -> Html { return <p style="color:red">a</p> }
+//# OP504 an address made from data
+fn f(u: Text) -> Html { return <a href="{u}">a</a> }
+//# OP504 a scheme made to look safe
+fn f(u: Text) -> Html { return <a href="javascript:{u}">a</a> }
+//# OP504 a protocol-relative address
+fn f(u: Text) -> Html { return <a href="//{u}">a</a> }
+//# OP504 a host made from data
+fn f(u: Text) -> Html { return <a href="https://{u}">a</a> }
+//# OP105 text used as a checked address
+fn f(u: Text) -> Html { return <a href={u}>a</a> }
+//# OP504 redirecting off the site
+route GET "/x" access public { return redirect("https://example.com") }
+//# OP307 redirecting to an address from data
+route GET "/x" access public query { to: Text max 99 } { return redirect(query.to) }
+//# OP503 a link to nowhere
+fn f() -> Html { return <a href="/nope">a</a> }
+//# OP503 a link with the wrong kind of id
+fn f(id: Id<User>) -> Html { return <a href="/notes/{id}">a</a> }
+//# OP506 a form missing an input
+fn f() -> Html { return <form method="post" action="/save"><input name="title"/></form> }
+//# OP506 a form with an unknown input
+fn f() -> Html { return <form method="post" action="/save"><input name="titel"/><input name="title"/><input name="pin" type="password"/></form> }
+//# OP105 text used as HTML
+fn f(t: Text) -> Html { return t }
+//# OP306 input without a limit
+route POST "/x" access public form { a: Text } { return not_found() }
+//# OP402 a query in a loop
+route GET "/x" access public uses db.read { var n = 0 for i in range(0, 9) { n = n + db.count(Tag) } return json(n) }
+//# OP402 a query in a loop, through a function
+fn f() -> Int uses db.read { return db.count(Tag) }
+route GET "/x" access public uses db.read { return json([f() for i in range(0, 9)]) }
+//# OP404 updating everything by accident
+route POST "/x" access public uses db.write { db.delete(Tag) return not_found() }
+//# OP405 loading a whole table
+route GET "/x" access public uses db.read { return json(db.all(Tag)) }
+//# OP401 a column that does not exist
+route GET "/x" access public uses db.read { return json(db.count(Tag where .nam == "a")) }
+//# OP105 comparing a column with the wrong type
+route GET "/x" access public uses db.read { return json(db.count(Tag where .name == 5)) }
+//# OP105 comparing ids of different tables
+route GET "/x/{id: Id<User>}" access public uses db.read { return json(db.count(Tag where .id == id)) }
+//# OP403 making up a row
+fn f() -> Tag { return Tag { name: "x" } }
+//# OP107 ignoring a failed insert
+route POST "/x" access public uses db.write { db.insert(Tag { name: "x" }) return not_found() }
+//# OP107 ignoring a login result
+route POST "/x" access public form { e: Email, p: Secret } uses auth { auth.login(form.e, form.p) return not_found() }
+//# OP105 using an optional as if it were there
+fn f(t: Text?) -> Int { return t.len() }
+//# OP105 using an optional field without a check
+fn f(n: Note?) -> Text { return n.title }
+//# OP108 a match that misses a case
+fn f(s: Status) -> Int { return match s { Status.Open => 1 } }
+//# OP104 recursion
+fn f(n: Int) -> Int { return f(n - 1) }
+//# OP104 recursion through another function
+fn f(n: Int) -> Int { return g(n) }
+fn g(n: Int) -> Int { return f(n) }
+//# OP110 a path with no answer
+fn f(a: Bool) -> Int { if a { return 1 } }
+//# OP106 changing a value
+fn f() -> Int { let a = 1 a = 2 return a }
+//# OP305 two routes for one address
+route GET "/notes/{x: Int}" access public { return not_found() }
+//# OP204 an access rule that reads the database
+route GET "/x" access signed_in(user) when db.count(Tag) > 0 { return not_found() }
+//# OP204 a test that reads the clock
+test "t" { assert time.now() == time.now() }
+//# OP002 habits from other languages
+fn f(a: Bool, b: Bool) -> Bool { return a && !b; }
+//# OP001 a while loop
+fn f() -> Int { while true { } return 1 }
+//# OP001 an element that is not closed
+fn f() -> Html { return <p>a }
+//# OP102 the same name twice
+fn f(a: Int) -> Int { let a = 2 return a }
+//# OP401 a table that does not exist
+route GET "/x" access public uses db.read { return json(db.count(Tagg)) }
+//# ok optional columns, arithmetic in updates, lists
+route POST "/x" access signed_in(user) form { t: Text? max 9 } uses db.read, db.write {
+  let ids = [n.id for n in db.all(Note where .owner == user.id and (.tag == none or .tag == form.t or .tag == "x") limit 9)]
+  db.update(Note where .owner == user.id and .id in ids and not (.tag contains "a") set .views = .views + 1, .tag = form.t)
+  return json(ids)
+}
+//# ok checked addresses
+fn f(t: Text) -> Html { if let u = url.parse(t) { return <a href={u}>go</a> } return <a href="https://example.com/?q={t}">go</a> }
+//# ok a public page that knows who is looking
+route GET "/x" access public(visitor) uses db.read {
+  if let user = visitor { return json(db.count(Note where .owner == user.id)) }
+  return not_found()
+}
+//# OP105 OP301 using a visitor without checking they are signed in
+route GET "/x" access public(visitor) uses db.read { return json(db.count(Note where .owner == visitor.id)) }
+//# OP302 sending a visitor's row
+route GET "/x" access public(visitor) { return json(visitor) }

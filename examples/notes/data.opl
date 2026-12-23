@@ -1,0 +1,29 @@
+table User {
+  email: Email unique
+  password: Password
+  name: Text max 80
+  admin: Bool = false
+}
+
+enum Color { Plain, Yellow, Blue }
+
+table Note owned by owner {
+  owner: Id<User> cascade
+  title: Text max 200
+  body: Text max 10_000
+  color: Color = Color.Plain
+  created: Time = now
+}
+
+table Share owned by owner {
+  owner: Id<User> cascade
+  note: Id<Note> cascade
+  with: Id<User> cascade
+}
+
+// What the JSON API sends.
+type NoteSummary {
+  id: Id<Note>
+  title: Text
+  excerpt: Text
+}

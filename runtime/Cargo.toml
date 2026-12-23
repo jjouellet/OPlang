@@ -1,0 +1,20 @@
+[package]
+name = "oplang-rt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+argon2 = "0.5"
+bumpalo = { version = "3.20", features = ["collections"] }
+bytes = "1"
+getrandom = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+itoa = "1"
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "signal", "macros"] }
+tokio-postgres = "0.7"

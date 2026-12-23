@@ -1,0 +1,231 @@
+# OPlang guide
+
+Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
+
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`.
+
+## A complete program
+
+```
+table User {
+  email: Email unique
+  password: Password
+}
+
+table Task owned by owner {
+  owner: Id<User> cascade
+  title: Text max 200
+  done: Bool = false
+  created: Time = now
+}
+
+route GET "/tasks" access signed_in(user) uses db.read {
+  let tasks = db.all(Task where .owner == user.id order .created desc limit 100)
+  return page("Tasks", <main>
+    <h1>Tasks</h1>
+    <ul>
+      {for t in tasks {
+        <li class={if t.done { "done" } else { "open" }}>{t.title} <small>{t.created.date()}</small></li>
+      }}
+    </ul>
+    <form method="post" action="/tasks">
+      <input name="title" required/>
+      <button>Add</button>
+    </form>
+  </main>)
+}
+
+route POST "/tasks"
+  access signed_in(user)
+  form { title: Text min 1 max 200 }
+  uses db.write
+{
+  db.insert(Task { owner: user.id, title: form.title })
+  return redirect("/tasks")
+}
+```
+
+(It also needs `/login` routes, shown under Accounts.)
+
+## Files
+
+- All `.opl` files in the folder are one program. There are no imports. Names are global.
+- Top-level items: `table`, `type`, `enum`, `fn`, `route`, `style`, `test`. Order does not matter.
+- Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
+
+## Types
+
+| Type | Notes |
+| --- | --- |
+| `Int` `Float` `Bool` `Text` | No automatic conversion. `n.to_float()`, `f.round()`, `t.to_int()` (gives `Int?`), `"{n}"` |
+| `Email` | A valid, lowercase address. Usable wherever Text is |
+| `Time` | `time.now()`, `.date()`, `.iso()`, `.plus_days(n)`, `.plus_seconds(n)`, compare with `<` |
+| `Id<Table>` | Every table has `id` automatically. Ids of different tables do not mix |
+| `T?` | Optional. The empty value is `none` |
+| `[T]` | List |
+| `Html` `Reply` | Markup, and what a route returns |
+| `Url` | From `url.parse(text)`, which gives `Url?` |
+| `Secret` | Password input. Can only go to `password.hash` or `auth.login` |
+| `Password` | A stored hash. Cannot be shown, compared or sent |
+| `SignedIn` | The user from an `access` line. Has all User fields |
+
+`type Card { title: Text, note: Text? }` declares a record. Make one with `Card { title: "x" }` (optional fields may be left out).
+`enum Status { Open, Done }` declares choices, written `Status.Open`. Everywhere outside the code (pages, `"{s}"`, JSON, form values, addresses) a choice is its exact name, `Open`. Form and query fields can be enums, so do not parse them from Text.
+
+## Statements
+
+```
+let a = 1                      // never changes
+var n = 0                      // can be assigned: n = n + 1
+let t: Text? = none            // give a type when the value does not show it
+if a > 0 { ... } else if b { ... } else { ... }
+if let x = optional { ... } else { ... }
+for x in list { ... }
+for i in range(0, 10) { ... }  // 0 to 9
+return value
+```
+
+- Values never change. Only a `var` can be assigned, and only as a whole. There is no `while` and no recursion.
+- Names cannot be reused while the first is still in scope.
+- A value that is not used is an error.
+
+## Expressions
+
+- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder.
+- Text: `"Hello {name}, {n + 1}"`. Escapes: `\n \t \" \\ \{ \}`.
+- `text contains part` (exact case), `item in list`
+- Optionals: `x ?? default`. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard.
+- `if c { a } else { b }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice.
+- `[f(x) for x in list if cond]` builds a list. `[1, 2]` is a list.
+
+Methods:
+- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t) to_int()`
+- List: `len() is_empty() first() last() get(i) take(n)`, and `join(t)` on `[Text]`. `first`, `last` and `get` give optionals. There is no `list[i]`.
+- Int: `to_float() min(n) max(n)`. Float: `round() min(n) max(n)`. Optional: `is_some() is_none()`.
+
+## Functions and effects
+
+```
+fn label(t: Task) -> Text { return if t.done { "done" } else { "open" } }
+fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task where .owner == user.id and .done == false) }
+```
+
+`uses` lists exactly the effects used, including those of functions it calls. Too many is also an error.
+
+| Effect | Needed for |
+| --- | --- |
+| `db.read` | `db.one` `db.all` `db.count` |
+| `db.write` | `db.insert` `db.update` `db.delete` |
+| `auth` | `auth.login` `auth.logout` `password.hash` |
+| `clock` `random` `log` | `time.now()`, `random.token()`, `log.info(text)` |
+
+## Tables
+
+```
+table Post owned by author {
+  author: Id<User> cascade        // deleted together with the user
+  slug: Text max 80 unique
+  body: Text max 10_000
+  status: Status = Status.Open    // default, may be left out of an insert
+  parent: Id<Post>?               // optional
+}
+```
+
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a literal, or `now` for Time). Do not declare `id`.
+
+## Database
+
+Columns are written with a leading dot, everything else is an ordinary value:
+
+```
+db.one(Post where .slug == slug)                                  // Post?
+db.all(Post where .author == user.id and not (.body contains "x")
+       order .created desc, .id limit 50 offset 100)              // [Post]
+db.count(Post where .status == Status.Open)                       // Int
+db.insert(Post { author: user.id, slug: s, body: b })             // Post, or Post? if the table has a unique column
+db.update(Post where .id == id and .author == user.id set .body = b, .views = .views + 1)  // Int, rows changed
+db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
+```
+
+- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `.col == none`. No function calls on columns. In a query, `contains` ignores upper and lower case.
+- `limit` is required on `db.all`, with no fixed maximum. For pages use `offset`. `where` is required on one, update and delete.
+- There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
+- Queries inside loops are refused. Load everything first, then loop.
+- An insert into a table with a unique column gives `none` if the value is taken: `if let p = db.insert(...) { ... }`.
+- **Owned tables:** every query on a table `owned by owner` must include `.owner == user.id`, where `user` comes from the route's `access` line (or a `SignedIn` parameter). When crossing accounts is the point, such as public posts or sharing, write `any_owner` after the table name: `db.all(Post any_owner where .status == Status.Open limit 50)`. People review every `any_owner`, so use it only when needed.
+- Everything a non-GET route does is one transaction. It is undone if the route crashes or answers with an error.
+
+## Routes
+
+```
+route POST "/posts/{id: Id<Post>}/edit"
+  access signed_in(user) when user.admin
+  form { body: Text max 10_000, pin: Bool, tag: Text? max 20 }
+  uses db.write
+{ ... }
+```
+
+- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment.
+- `access` is required: `public`, `public(visitor)`, `signed_in(user)`, or `signed_in(user) when condition`.
+- With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
+- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
+- GET routes cannot use `db.write` or `auth`. Use a POST route and a form.
+- Every path ends in a reply: `page(title, html)`, `redirect("/path/{id}")`, `json(value)`, `not_found()`, `forbidden()`, `bad_request(text)`.
+- `json` cannot send rows that contain a `Password`. Build a `type` with the fields to send.
+
+## HTML
+
+Written in place, like JSX. `<>...</>` groups elements.
+
+```
+<ul class="list {extra}">
+  {for p in posts { <li><a href="/posts/{p.id}">{p.title}</a></li> }}
+  {if posts.is_empty() { <li>None yet</li> } else { <li>That is all</li> }}
+  {if let n = note { <li>{n}</li> }}
+</ul>
+```
+
+- `{value}` takes Text, Email, Int, Float, Id, an enum or Html. It is always escaped.
+- A true or false attribute: `checked={is_on}`, or just `required`. Close empty elements: `<br/>`, `<input name="q"/>`.
+- Addresses start with a fixed path, and the route must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
+- A form's inputs must match the fields of the route it submits to. A `Secret` needs `type="password"`.
+- Not available: scripts, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`.
+- A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
+
+## Accounts
+
+Signing in needs `table User` with `email: Email unique` and `password: Password`. People who are not signed in are sent to `/login` if that route exists.
+
+```
+route GET "/login" access public {
+  return page("Sign in", <form method="post" action="/login">
+    <input name="email" type="email"/><input name="password" type="password"/><button>Sign in</button>
+  </form>)
+}
+route POST "/login" access public form { email: Email, password: Secret } uses auth {
+  if auth.login(form.email, form.password) { return redirect("/tasks") }
+  return bad_request("The email or password is wrong.")
+}
+route POST "/register" access public form { email: Email, password: Secret min 10 } uses db.write, auth {
+  let hash = password.hash(form.password)
+  if let u = db.insert(User { email: form.email, password: hash }) {
+    if auth.login(u.email, form.password) { return redirect("/tasks") }
+  }
+  return bad_request("That email is already in use.")
+}
+route POST "/logout" access signed_in(user) uses auth { auth.logout() return redirect("/login") }
+```
+
+## Tests
+
+```
+test "labels" {
+  assert label_for(true) == "done"
+}
+```
+
+Tests can only call functions without effects, so keep logic in such functions.
+
+## Not in the language yet
+
+Browser scripts, file uploads, calling other servers, sending email, background jobs, joins, packages, databases other than Postgres.

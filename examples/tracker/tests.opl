@@ -1,0 +1,16 @@
+test "status filter words" {
+  assert parse_status("{Status.InProgress}") == Status.InProgress
+  assert parse_status("").is_none()
+  assert parse_status("nonsense").is_none()
+}
+
+test "status labels" {
+  assert status_label(Status.InProgress) == "In progress"
+}
+
+test "slugs" {
+  assert is_slug("my-project-2")
+  assert not is_slug("")
+  assert not is_slug("Has Space")
+  assert not is_slug("a/b")
+}

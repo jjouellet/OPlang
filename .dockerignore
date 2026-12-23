@@ -1,0 +1,8 @@
+**
+!runtime
+!compiler
+!examples
+!tests
+!GUIDE.md
+**/target
+**/.oplang

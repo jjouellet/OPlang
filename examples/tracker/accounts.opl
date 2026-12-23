@@ -1,0 +1,38 @@
+route GET "/register" access public {
+  return layout("Register", <form method="post" action="/register">
+    <label>Name <input name="name" required/></label>
+    <label>Email <input name="email" type="email" required/></label>
+    <label>Password (at least 10 characters) <input name="password" type="password" required/></label>
+    <button>Register</button>
+  </form>)
+}
+
+route POST "/register"
+  access public
+  form { name: Text min 1 max 80, email: Email, password: Secret min 10 }
+  uses db.write, auth
+{
+  let hash = password.hash(form.password)
+  if let u = db.insert(User { name: form.name, email: form.email, password: hash }) {
+    if auth.login(u.email, form.password) { return redirect("/mine") }
+  }
+  return bad_request("That email is already in use.")
+}
+
+route GET "/login" access public {
+  return layout("Sign in", <form method="post" action="/login">
+    <label>Email <input name="email" type="email" required/></label>
+    <label>Password <input name="password" type="password" required/></label>
+    <button>Sign in</button>
+  </form>)
+}
+
+route POST "/login" access public form { email: Email, password: Secret } uses auth {
+  if auth.login(form.email, form.password) { return redirect("/mine") }
+  return bad_request("The email or password is wrong.")
+}
+
+route POST "/logout" access signed_in(user) uses auth {
+  auth.logout()
+  return redirect("/login")
+}

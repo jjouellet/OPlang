@@ -1,0 +1,56 @@
+route GET "/login" access public {
+  return plain("Sign in", <>
+    <form method="post" action="/login">
+      <label>Email <input name="email" type="email" required/></label>
+      <label>Password <input name="password" type="password" required/></label>
+      <button>Sign in</button>
+    </form>
+    <p>New here? <a href="/register">Create an account</a></p>
+  </>)
+}
+
+route POST "/login"
+  access public
+  form { email: Email, password: Secret }
+  uses auth
+{
+  if auth.login(form.email, form.password) {
+    return redirect("/")
+  }
+  return bad_request("The email or password is wrong.")
+}
+
+route GET "/register" access public {
+  return plain("Create an account",
+    <form method="post" action="/register">
+      <label>Name <input name="name" required/></label>
+      <label>Email <input name="email" type="email" required/></label>
+      <label>Password <input name="password" type="password" minlength="10" required/></label>
+      <button>Create account</button>
+    </form>)
+}
+
+route POST "/register"
+  access public
+  form { name: Text min 1 max 80, email: Email, password: Secret min 10 }
+  uses db.write, auth
+{
+  let hash = password.hash(form.password)
+  if let user = db.insert(User { name: form.name, email: form.email, password: hash }) {
+    if auth.login(user.email, form.password) {
+      return redirect("/")
+    }
+  }
+  return bad_request("That email is already in use.")
+}
+
+route POST "/logout" access signed_in(user) uses auth {
+  auth.logout()
+  return redirect("/login")
+}
+
+route GET "/admin" access signed_in(user) when user.admin uses db.read {
+  let people = db.count(User)
+  let notes = db.count(Note any_owner)
+  return layout("Admin", <p>{people} people, {notes} notes</p>)
+}

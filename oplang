@@ -1,0 +1,9 @@
+#!/bin/bash
+# Runs the OPlang compiler in Docker, so nothing has to be installed.
+# Usage: ./oplang check examples/notes      (see ./oplang help)
+set -eu
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+docker image inspect oplang >/dev/null 2>&1 || { echo "Building the toolchain (first time only)..." >&2; docker build -q --target oplang -t oplang "$here" >/dev/null; }
+tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-t)
+exec docker run --rm -i "${tty[@]}" --init --network host -u "$(id -u):$(id -g)" -v "$PWD":/work \
+  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS oplang "$@"

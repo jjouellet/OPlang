@@ -173,6 +173,14 @@ check("visitor without a session", feat("GET", "/who")[1] == '"nobody"')
 check("visitor with a made-up session", feat("GET", "/who", cookie="b" * 64)[1] == '"nobody"')
 check("list queries", json.loads(feat("GET", "/lists")[1]) == [1, 1, 0, 2], feat("GET", "/lists")[1])
 check("unique whatever the names", [feat("POST", "/pair", {})[0] for _ in range(2)] == [200, 400])
+def vote(item, voter, tag=""): return feat("POST", "/vote", {"item": item, "voter": voter, "tag": tag})[0]
+check("unique together", [vote("a", 1), vote("a", 2), vote("b", 1), vote("a", 1)] == [200, 200, 200, 400])
+check("a second unique line, where none is never taken", [vote("c", 1, "x"), vote("d", 1, "x"), vote("d", 2, "x"), vote("d", 1)] == [200, 400, 200, 200])
+move = lambda a, b: feat("POST", "/vote/move", {"from": a, "to": b, "voter": 1})[:2]
+check("moving onto a taken combination", [move("a", "b")[0], move("a", "z")] == [409, (200, "1")], move("a", "z"))
+with concurrent.futures.ThreadPoolExecutor(16) as ex:
+    votes = list(ex.map(lambda _: vote("race", 7), range(64)))
+check("one vote in a race", votes.count(200) == 1 and votes.count(400) == 63, votes)
 check("NUL in a path is a clean 404", feat("GET", "/echo/%00")[0] == 404)
 me = {"email": "me@example.com", "password": "first one"}
 mine, other = token(feat("POST", "/register", me)[2]), None

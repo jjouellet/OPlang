@@ -396,6 +396,7 @@ pub struct Table {
     pub columns: &'static [Column],
     /// Column lists, as SQL.
     pub indexes: &'static [&'static str],
+    pub uniques: &'static [&'static str],
 }
 
 /// An index or constraint the program needs. The name contains a hash of the
@@ -436,6 +437,10 @@ fn rules(tables: &[Table]) -> Vec<Rule> {
         }
         for (i, cols) in t.indexes.iter().enumerate() {
             add("ix", &i.to_string(), &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" ({cols});"));
+        }
+        for cols in t.uniques {
+            let about = cols.replace('"', "").replace(", ", "_");
+            add("uq", &about, &|name| format!("CREATE UNIQUE INDEX \"{name}\" ON \"{table}\" ({cols});"));
         }
     }
     out

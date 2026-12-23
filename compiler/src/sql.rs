@@ -106,8 +106,8 @@ pub fn schema(p: &Program) -> String {
             _ = write!(out, "Column {{ name: {:?}, sql: {:?}, null: {}, unique: {}, default: {def:?}, check: {check:?}, refs: {refs} }},\n",
                 c.name, pg(&c.ty), matches!(c.ty, Ty::Opt(_)), c.unique);
         }
-        let indexes: Vec<String> = t.indexes.iter().map(|i| sorted(i)).collect();
-        _ = write!(out, "], indexes: &{indexes:?} }},\n");
+        let lines = |all: &[Index]| all.iter().map(|i| sorted(i)).collect::<Vec<_>>();
+        _ = write!(out, "], indexes: &{:?}, uniques: &{:?} }},\n", lines(&t.indexes), lines(&t.uniques));
     }
     out
 }
@@ -537,7 +537,7 @@ impl<'p> Gen<'p> {
                 true => format!("INSERT INTO {name} DEFAULT VALUES"),
                 false => format!("INSERT INTO {name} ({}) VALUES ({})", names.join(", "), values.join(", ")),
             };
-            if t.cols.iter().any(|c| c.unique) {
+            if t.can_clash() {
                 sql.push_str(" ON CONFLICT DO NOTHING");
             }
             _ = write!(sql, " RETURNING {cols}");
@@ -584,11 +584,10 @@ impl<'p> Gen<'p> {
         let lets: String = ps.0.iter().enumerate().map(|(i, p)| format!("let p{} = {p}; ", i + 1)).collect();
         let refs: Vec<_> = (1..=ps.0.len()).map(|i| format!("&p{i}")).collect();
         let run = |f: &str| format!("cx.{f}(&Q{id}, &[{}]).await?", refs.join(", "));
-        let unique = t.cols.iter().any(|c| c.unique);
         let (ty, call) = match op {
             "all" => (list(row), run(&format!("all::<T_{}>", t.name))),
             "one" => (opt(row), run(&format!("one::<T_{}>", t.name))),
-            "insert" if unique => (opt(row), run(&format!("one::<T_{}>", t.name))),
+            "insert" if t.can_clash() => (opt(row), run(&format!("one::<T_{}>", t.name))),
             "insert" => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::Conflict)?"),
             "count" => (Ty::Int, run("count")),
             "group" => (list(result.clone()), run(&format!("all::<T_{}>", sort_by.name))),

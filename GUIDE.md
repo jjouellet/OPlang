@@ -142,6 +142,8 @@ Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a literal, `now
 
 `index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index.
 
+`unique .post, .user` on a line of its own allows each combination once, such as one vote per person per post. A row where one of these columns is `none` never counts as taken. The line is also an index for queries on its first columns. `migrate` refuses to add it while the table holds duplicates.
+
 ## Database
 
 Columns are written with a leading dot, everything else is an ordinary value:
@@ -151,7 +153,7 @@ db.one(Post where .slug == slug)                                  // Post?
 db.all(Post where .author == user.id and not (.body contains "x")
        order .created desc, .id limit 50 offset 100)              // [Post]
 db.count(Post where .status == Status.Open)                       // Int
-db.insert(Post { author: user.id, slug: s, body: b })             // Post, or Post? if the table has a unique column
+db.insert(Post { author: user.id, slug: s, body: b })             // Post, or Post? if the table has anything unique
 db.update(Post where .id == id and .author == user.id set .body = b, .views = .views + 1)  // Int, rows changed
 db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
 ```
@@ -161,7 +163,7 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 - To find a day in a Time column, compare with its start, which can use an index: `.created >= d.start() and .created < d.plus_days(1).start()`.
 - There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
-- An insert into a table with a unique column gives `none` if the value is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
+- An insert into a table with a `unique` column or line gives `none` if the value or combination is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
 - **Owned tables:** every query on a table `owned by owner` must include `.owner == user.id`, where `user` comes from the route's `access` line (or a `SignedIn` parameter). When crossing accounts is the point, such as public posts or sharing, write `any_owner` after the table name: `db.all(Post any_owner where .status == Status.Open limit 50)`. People review every `any_owner`, so use it only when needed.
 - **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
 - Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
@@ -304,7 +306,7 @@ Tests can only call functions without effects, so keep logic in such functions.
 
 ```ebnf
 program   = { table | type | enum | fn | route | style | test } ;
-table     = "table" Name [ "owned" "by" name ] "{" { field | "index" columns } "}" ;
+table     = "table" Name [ "owned" "by" name ] "{" { field | ( "index" | "unique" ) columns } "}" ;
 type      = "type" Name "{" { field } "}" ;
 enum      = "enum" Name "{" { Name } "}" ;
 field     = name ":" kind { "min" int | "max" int | "unique" | "cascade" | "=" expr } ;

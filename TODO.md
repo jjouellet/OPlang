@@ -7,7 +7,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] A time of day in a form, time zones, month names, and writing a fixed date in code
 - [x] Lists: sort, sum, join two lists together
 - [x] Database totals: sum, average, smallest, largest, grouped counts
-- [ ] Unique together, like one vote per person per post
+- [x] Unique together, like one vote per person per post
 - [ ] Several choices for one form field, and nested JSON input
 - [ ] Exact decimals for money
 - [ ] Lookup tables (maps)
@@ -56,6 +56,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Packages. Last, because they are the biggest security risk
 
 ## Project
+- [ ] Just before the first public release: build apps with a ready-made recording of real use (PGO). In a trial, a recording of one app made a different app 19% (no database), 13% (one row) and 3% (50 rows) faster. Needs: a fixed Rust version in the Dockerfile, a script that remakes the recording, and `./test` failing when it is out of date. Remake it after every change to `runtime/`, `compiler/app.lock` or the Rust version. Say in the README when speed numbers include it.
 - [ ] Choose a license
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
 - [ ] A security review by someone outside the project

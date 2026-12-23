@@ -190,8 +190,16 @@ pub struct Table {
     pub owner: Option<(String, Span)>,
     pub cols: Vec<Column>,
     pub indexes: Vec<Index>,
+    /// Columns that together may hold each combination only once.
+    pub uniques: Vec<Index>,
     /// False for a plain `type`.
     pub stored: bool,
+}
+impl Table {
+    /// Whether an insert can find its place taken.
+    pub fn can_clash(&self) -> bool {
+        !self.uniques.is_empty() || self.cols.iter().any(|c| c.unique)
+    }
 }
 #[derive(Debug, Default)]
 pub struct Program {
@@ -443,9 +451,9 @@ impl<'s> Parser<'s> {
                     self.expect("by")?;
                     owner = Some(self.cased(false, "a column name")?);
                 }
-                let mut indexes = vec![];
-                let cols = self.columns(stored.then_some(&mut indexes))?;
-                p.tables.push(Table { name, s, owner, cols, indexes, stored });
+                let (mut indexes, mut uniques) = (vec![], vec![]);
+                let cols = self.columns(stored.then_some((&mut indexes, &mut uniques)))?;
+                p.tables.push(Table { name, s, owner, cols, indexes, uniques, stored });
             }
             "enum" => {
                 let (name, s) = self.cased(true, "a type name")?;
@@ -508,17 +516,19 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    /// Fields in braces. A table may also have `index .a, .b desc` lines.
-    fn columns(&mut self, mut indexes: Option<&mut Vec<Index>>) -> P<Vec<Column>> {
+    /// Fields in braces. A table may also have `index .a, .b desc` and
+    /// `unique .a, .b` lines.
+    fn columns(&mut self, mut lines: Option<(&mut Vec<Index>, &mut Vec<Index>)>) -> P<Vec<Column>> {
         self.expect("{")?;
         let mut out = vec![];
         while !self.eat("}") {
             let (name, s) = self.cased(false, "a field name")?;
-            if name == "index" && self.is(".") {
+            if (name == "index" || name == "unique") && self.is(".") {
                 let i = self.sorted()?;
-                match &mut indexes {
-                    Some(all) => all.push(i),
-                    None => self.diag("OP001", "Only a table can have an index.", s, None, None),
+                match &mut lines {
+                    Some((all, _)) if name == "index" => all.push(i),
+                    Some((_, all)) => all.push(i),
+                    None => self.diag("OP001", &format!("Only a table can have an `{name}` line."), s, None, None),
                 }
                 continue;
             }
@@ -526,8 +536,9 @@ impl<'s> Parser<'s> {
             let ty = self.ty()?;
             let mut c = Column { name, s, ty, min: None, max: None, unique: false, cascade: false, default: None };
             loop {
-                // `min: Int` is the next field, not a limit on this one.
-                if self.src[self.pos..].trim_start().starts_with(':') {
+                // `min: Int` and `unique .a, .b` are the next line, not about this field.
+                let after = self.src[self.pos..].trim_start();
+                if after.starts_with(':') || self.is("unique") && after.starts_with('.') {
                     break;
                 }
                 if self.eat("max") {

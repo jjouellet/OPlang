@@ -274,8 +274,16 @@ impl<'p> Gen<'p> {
                     self.err("OP103", format!("{} contains itself.", t.name), c.s).help = Some("Use a flat list, with an id that points to the parent.".into());
                 }
             }
-            for (n, s, _) in t.indexes.iter().flatten() {
+            for (n, s, _) in t.indexes.iter().chain(&t.uniques).flatten() {
                 self.column(t, n, *s);
+            }
+            for u in &t.uniques {
+                let again = u.iter().enumerate().find(|(i, c)| c.0 == "id" || u[..*i].iter().any(|b| b.0 == c.0));
+                if let Some((_, c)) = again {
+                    self.err("OP103", format!("`.{}` adds nothing to this `unique` line.", c.0), c.1).help = Some("List two or more different columns. `id` is always unique.".into());
+                } else if let [c] = &u[..] {
+                    self.err("OP103", "A `unique` line needs two or more columns.", c.1).help = Some(format!("For one column, write `unique` after its type: `{}: ... unique`.", c.0));
+                }
             }
             let sql = table_name(&t.name);
             if t.stored && !tables.insert(sql.clone()) {
@@ -526,7 +534,7 @@ impl<'p> Gen<'p> {
                     // `x?` alone is a guard: stop here if there is nothing.
                     (_, Ty::Unit | Ty::Err) | (E::Try(_), _) => None,
                     (E::Db(op, _), Ty::Opt(_)) if op == "insert" => {
-                        Some("This can fail because a unique value is already taken. Handle it with `if let`.")
+                        Some("This can fail because a unique value may already be taken. Handle it with `if let`.")
                     }
                     (E::Db(op, _), _) if ["insert", "update", "delete"].contains(&op.as_str()) => None,
                     _ => Some("This value is not used."),

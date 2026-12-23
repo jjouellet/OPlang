@@ -30,6 +30,10 @@ pub fn explain(p: &Program, src: &str, place: &dyn Fn(usize) -> String) {
             }
             println!("    {}: {}", c.name, notes.join(", "));
         }
+        for u in &t.uniques {
+            let names: Vec<_> = u.iter().map(|c| c.0.as_str()).collect();
+            println!("    no two with the same {}", names.join(" and "));
+        }
     }
     println!("\nPAGES AND ACTIONS");
     for r in &p.routes {

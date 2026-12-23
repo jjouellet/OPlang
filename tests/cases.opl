@@ -198,6 +198,25 @@ table Row { a: Int index: Int index .a, .index desc index .id }
 table Row { a: Int index .b }
 //# OP001 an index outside a table
 type Row { a: Int index .a }
+//# ok a combination that is unique, right after a field, and a field called unique
+table Vote { note: Id<Note> cascade user: Id<User> cascade unique .note, .user unique: Bool = false unique .user, .unique }
+route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.write {
+  if let v = db.insert(Vote { note: id, user: user.id }) { return json(v.id) }
+  return bad_request("You already voted.")
+}
+//# OP107 an insert that can find the combination taken
+table Vote { a: Int b: Int unique .a, .b }
+route POST "/x" access public uses db.write { db.insert(Vote { a: 1, b: 2 }) return redirect("/login") }
+//# OP401 a unique line with a column that does not exist
+table Vote { a: Int unique .a, .b }
+//# OP103 a unique line with one column
+table Vote { a: Int unique .a }
+//# OP103 a unique line with the same column twice
+table Vote { a: Int unique .a, .a }
+//# OP103 a unique line with the id
+table Vote { a: Int unique .a, .id }
+//# OP001 a unique line outside a table
+type Vote { a: Int b: Int unique .a, .b }
 //# ok dates
 table Bill { due: Date = today paid: Date? at: Time = now }
 route POST "/x" access public form { due: Date, until: Date? } uses db.read, db.write, clock {

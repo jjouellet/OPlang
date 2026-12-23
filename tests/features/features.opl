@@ -13,7 +13,16 @@ table Item {
 // These two once got the same index name, so the second was never unique.
 table Pair { x_y: Text max 9 unique }
 table PairX { y: Text max 9 unique }
+table Vote { item: Text max 9 voter: Int tag: Text? max 9 unique .item, .voter unique .voter, .tag }
 enum Whose { Self, Other }
+
+route POST "/vote" access public form { item: Text max 9, voter: Int, tag: Text? max 9 } uses db.write {
+  if let v = db.insert(Vote { item: form.item, voter: form.voter, tag: form.tag }) { return json(v.id) }
+  return bad_request("taken")
+}
+route POST "/vote/move" access public form { from: Text max 9, to: Text max 9, voter: Int } uses db.write {
+  return json(db.update(Vote where .item == form.from and .voter == form.voter set .item = form.to))
+}
 
 route POST "/pair" access public uses db.write {
   if let p = db.insert(PairX { y: "same" }) { return json(p.id) }

@@ -359,6 +359,40 @@ mod tests {
         assert!(wrong.is_empty(), "\n{} cases are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    fn codes(text: String) -> Vec<String> {
+        let s = Source { text, files: vec![("guide".into(), 0)], root: ".".into() };
+        analyze(&s).2.iter().map(|d| format!("{}: {}", d.code, d.msg)).collect()
+    }
+
+    /// The guide is what AIs learn from, so what it says has to be true.
+    #[test]
+    fn guide() {
+        let blocks: Vec<&str> = GUIDE.split("```").skip(1).step_by(2).collect();
+        let whole = |start: &str| *blocks.iter().find(|b| b.trim_start().starts_with(start)).unwrap();
+        let app = [whole("table User"), whole("route GET \"/login\"")].concat();
+        assert_eq!(codes(app), Vec::<String>::new());
+
+        let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
+        let table = GUIDE.split_once("| Not this | This |").unwrap().1.split_once("\n\n").unwrap().0;
+        let mut rows = 0;
+        for row in table.lines().filter(|l| l.starts_with("| `")) {
+            let (bad, good) = row.trim_matches(['|', ' ']).split_once("` | `").unwrap();
+            let problems = |code: &str| {
+                let code = code.trim_matches('`');
+                let text = match ["fn ", "import ", "//"].iter().any(|k| code.starts_with(k)) {
+                    true => format!("{shared}\n{code}\n"),
+                    false => format!("{shared}\nroute POST \"/t\" access signed_in(user) form {{ title: Text max 9, on: Bool }} {{ let notes = db.all(Note where .owner == user.id limit 5)\n{code}\nreturn redirect(\"/login\") }}\n"),
+                };
+                // The table does not show `uses` lines.
+                codes(text).into_iter().filter(|c| !c.starts_with("OP202")).collect::<Vec<_>>()
+            };
+            assert!(!problems(bad).is_empty(), "the guide says this is refused: {bad}");
+            assert_eq!(problems(good), Vec::<String>::new(), "the guide recommends this: {good}");
+            rows += 1;
+        }
+        assert!(rows > 20);
+    }
+
     /// Broken input must produce messages, never a crash.
     #[test]
     fn damaged_source() {

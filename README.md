@@ -34,7 +34,7 @@ You need Docker, nothing else.
 bench/run.sh                      # the speed test
 ```
 
-To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplang check --json`.
+To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplang check --json`. In a chat app, attach that one file to the project. Coding agents find it through [AGENTS.md](AGENTS.md). What comes next is in [TODO.md](TODO.md).
 
 ## What does not compile
 

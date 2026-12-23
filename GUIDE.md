@@ -2,7 +2,9 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, given a Postgres address in `DATABASE_URL`.
+
+If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 
 ## A complete program
 
@@ -153,7 +155,7 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 - `limit` is required on `db.all`, and never gives more than 10_000 rows. For pages use `offset`. `where` is required on one, update and delete.
 - There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
-- An insert into a table with a unique column gives `none` if the value is taken: `if let p = db.insert(...) { ... }`.
+- An insert into a table with a unique column gives `none` if the value is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
 - **Owned tables:** every query on a table `owned by owner` must include `.owner == user.id`, where `user` comes from the route's `access` line (or a `SignedIn` parameter). When crossing accounts is the point, such as public posts or sharing, write `any_owner` after the table name: `db.all(Post any_owner where .status == Status.Open limit 50)`. People review every `any_owner`, so use it only when needed.
 - **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
 - Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
@@ -192,8 +194,9 @@ Written in place, like JSX. `<>...</>` groups elements.
 - `{value}` takes Text, Email, Int, Float, Id, an enum or Html. It is always escaped.
 - A true or false attribute: `checked={is_on}`, or just `required`. Close empty elements: `<br/>`, `<input name="q"/>`.
 - Addresses start with a fixed path, and the route must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
+- Every `{value}` inside an address is encoded for you, also after `?`: `href="/?q={search}&page={n}"` is right for any text. Do not encode or replace anything yourself. The address must be written where it is used: a `Text` variable or parameter cannot be an `href`, `action` or `redirect`. To share form fields between pages, put the inputs in a function and write each `<form>` in place.
 - A form's inputs must match the fields of the route it submits to. A `Secret` needs `type="password"`.
-- Not available: scripts, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`.
+- Not available: scripts, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
 
 ## Accounts
@@ -220,6 +223,38 @@ route POST "/register" access public form { email: Email, password: Secret min 1
 route POST "/logout" access signed_in(user) uses auth { auth.logout() return redirect("/login") }
 ```
 
+## Habits from other languages that do not work here
+
+Every line on the left is refused. Write the right side.
+
+| Not this | This |
+| --- | --- |
+| `let s = "Hi " + form.title` | `let s = "Hi {form.title}"` |
+| `let s = 'text'` | `let s = "text"` |
+| `let n = notes[0]` | `let n = notes.get(0)` |
+| `let n = notes.length` | `let n = notes.len()` |
+| `let t = notes.map(n => n.title)` | `let t = [n.title for n in notes]` |
+| `let t: Text? = null` | `let t: Text? = none` |
+| `let s = form.on ? "a" : "b"` | `let s = if form.on { "a" } else { "b" }` |
+| `if form.on && not form.on { return not_found() }` | `if form.on and not form.on { return not_found() }` |
+| `if form.title.contains("a") { return not_found() }` | `if form.title contains "a" { return not_found() }` |
+| `let n = 0 n = n + 1` | `var n = 0 n = n + 1` |
+| `var n = 0 n += 1` | `var n = 0 n = n + 1` |
+| `for i in 0..10 { log.info("{i}") }` | `for i in range(0, 10) { log.info("{i}") }` |
+| `let s = "{time.now()}"` | `let s = time.now().iso()` |
+| `let n = db.count(Note where owner == user.id)` | `let n = db.count(Note where .owner == user.id)` |
+| `let n = db.all(Note where .owner == user.id)` | `let n = db.all(Note where .owner == user.id limit 100)` |
+| `let n = db.one(Note where .owner == user.id).title` | `let n = db.one(Note where .owner == user.id)?.title` |
+| `db.insert(Tag { name: "a" })` | `if let t = db.insert(Tag { name: "a" }) { log.info(t.name) }` |
+| `let to = "/login" return redirect(to)` | `return redirect("/login")` |
+| `let h = <p className="a">x</p>` | `let h = <p class="a">x</p>` |
+| `let h = <button onclick="go()">x</button>` | `let h = <form method="post" action="/save"><button>x</button></form>` |
+| `let h = <p>{form.on}</p>` | `let h = <p>{if form.on { "yes" } else { "no" }}</p>` |
+| `fn twice(n) { return n * 2 }` | `fn twice(n: Int) -> Int { return n * 2 }` |
+| `import "notes"` | `// all files are already one program` |
+
+Also: `${x}` is a dollar sign followed by the value, so write `{x}`. There is no `try`, `null`, `class`, `async`, `await` or `while`.
+
 ## Tests
 
 ```
@@ -229,6 +264,67 @@ test "labels" {
 ```
 
 Tests can only call functions without effects, so keep logic in such functions.
+
+## Grammar
+
+`{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
+
+```ebnf
+program   = { table | type | enum | fn | route | style | test } ;
+table     = "table" Name [ "owned" "by" name ] "{" { field | "index" columns } "}" ;
+type      = "type" Name "{" { field } "}" ;
+enum      = "enum" Name "{" { Name } "}" ;
+field     = name ":" kind { "min" int | "max" int | "unique" | "cascade" | "=" expr } ;
+kind      = ( Name | "Id" "<" Name ">" | "[" kind "]" ) [ "?" ] ;
+columns   = "." name [ "desc" ] { "," "." name [ "desc" ] } ;
+fn        = "fn" name "(" [ name ":" kind { "," name ":" kind } ] ")" [ "->" kind ] [ uses ] block ;
+uses      = "uses" effect { "," effect } ;
+route     = "route" METHOD path { access | input | uses } block ;
+path      = '"' { "/" ( text | "{" name ":" kind "}" ) } '"' ;
+access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] ) ;
+input     = ( "query" | "form" | "body" ) "{" { field } "}" ;
+style     = "style" '"""' css '"""' ;
+test      = "test" string "{" { "assert" expr } "}" ;
+
+block     = "{" { statement } "}" ;
+statement = ( "let" | "var" ) name [ ":" kind ] "=" expr
+          | name "=" expr
+          | "if" cond block { "else" "if" cond block } [ "else" block ]
+          | "for" name "in" expr block
+          | "return" [ expr ]
+          | expr ;
+cond      = expr | "let" name "=" expr ;
+
+(* loosest first *)
+expr      = and { "or" and } ;
+and       = compare { "and" compare } ;
+compare   = "not" compare | default [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "contains" ) default ] ;
+default   = sum { "??" sum } ;
+sum       = product { ( "+" | "-" ) product } ;
+product   = unary { ( "*" | "/" | "%" ) unary } ;
+unary     = "-" unary | value { "." name | "(" [ expr { "," expr } ] ")" | "?" } ;
+value     = int | float | string | "true" | "false" | "none" | name | Name "." Name
+          | "(" expr ")" | "[" [ expr { "," expr } ] "]"
+          | "[" expr "for" name "in" expr [ "if" expr ] "]"
+          | Name "{" [ name ":" expr { "," name ":" expr } ] "}"
+          | "if" cond "{" expr "}" "else" ( "{" expr "}" | value )
+          | "match" expr "{" { ( Name "." Name | "else" ) "=>" expr } "}"
+          | query | html ;
+string    = '"' { text | "{" expr "}" } '"' ;
+
+(* the parts of a query come in this order *)
+query     = "db." name "(" Name [ "any_owner" ] [ "{" name ":" expr { "," name ":" expr } "}" ]
+            [ "where" expr ] [ "set" "." name "=" expr { "," "." name "=" expr } ]
+            [ "order" columns ] [ "limit" expr ] [ "offset" expr ] ")" ;
+(* inside where and set, a value can also be a column: "." name *)
+
+html      = "<" tag { attr } ">" { content } "</" tag ">" | "<" tag { attr } "/>" | "<>" { content } "</>" ;
+attr      = attrname [ "=" ( string | "{" expr "}" ) ] ;
+content   = text | html | "{" node "}" ;
+node      = "for" name "in" expr "{" { html | node } "}"
+          | "if" cond "{" { html | node } "}" [ "else" ( "{" { html | node } "}" | node ) ]
+          | expr ;
+```
 
 ## Not in the language yet
 

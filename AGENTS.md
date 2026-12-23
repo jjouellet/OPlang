@@ -1,0 +1,12 @@
+# For AI agents
+
+**Writing an app in OPlang:** read [GUIDE.md](GUIDE.md) first, all of it. It is the whole language. You have not seen OPlang before, so do not fill gaps from other languages. `examples/` has two complete apps.
+
+1. Write `.opl` files in one folder.
+2. Run `./oplang check --json <folder>` after every change and fix each problem it reports.
+3. When it passes, write `test` blocks and run `./oplang test <folder>`.
+4. Run `./oplang explain <folder>` and compare what it says with what was asked for.
+
+Never add `any_owner`, make a route `public`, or widen `uses` only to silence an error. If the app needs it, tell the person why.
+
+**Changing OPlang itself:** design in `SPEC.md`, compiler in `compiler/`, web server and database code in `runtime/`. Only Docker is needed. `./test` runs everything and must pass. A new rule needs a case in `tests/cases.opl`, new runtime behavior a check in `tests/live.py`, and a language change goes in `GUIDE.md` too, including its grammar.

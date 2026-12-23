@@ -1,6 +1,6 @@
 # To do
 
-Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Rails, in the order to build them. Every new feature needs cases in `tests/cases.opl` or checks in `tests/live.py`, and a place in `GUIDE.md`.
+Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Rails, in the order to build them. Every new feature needs cases in `tests/cases.opl` or checks in `tests/live.py`, and a place in `GUIDE.md` and `tests/random_programs.py`.
 
 ## 1. Language basics
 - [x] Dates: a date in a form, reading one from text, year/month/day, the time between two dates
@@ -63,6 +63,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again
+- [ ] Random programs (`./test random`) with owned tables, accounts and forms too, and running them instead of only compiling them
 - [ ] Choose a license
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
 - [ ] A security review by someone outside the project

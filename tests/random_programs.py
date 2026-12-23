@@ -1,0 +1,426 @@
+"""Random programs that are right by the rules of GUIDE.md. The compiler has to accept
+each of them, Rust has to accept what the compiler makes of it, and Postgres its tables
+and queries. The same goes for every good program in this project. Before that, planted
+mistakes prove that all of this would be noticed. No program is run, tests/live.py does that.
+
+  ./test                           10 seconds of this, always with the same programs
+  ./test random [seconds] [seed]   only this, with new programs each time
+
+What is new in the language belongs in `Writer` too. Not in there yet: owned tables,
+accounts, forms on a page, and values of the types Secret, Url and Reply."""
+import glob, json, os, random, re, shlex, subprocess, sys, time
+from multiprocessing import Pool
+
+ENV = {"PGHOST": "127.0.0.1", "PGPORT": "55438", "PGUSER": "postgres", "PGPASSWORD": "test", "CARGO_TARGET_DIR": "/t/random", **os.environ}
+HOME, WORKERS = "/tmp/random", 8
+
+# ---- writing programs ----
+HEAD = """enum Color { Red, Green, Blue }
+type Line { name: Text price: Decimal<2> tags: [Text] note: Text? color: Color day: Date? }
+type Saved { sku: Text max 20 price: Decimal<2> count: Int? }
+table Item {
+  name: Text note: Text? n: Int m: Int? f: Float g: Float? price: Decimal<2> rate: Decimal<4>? day: Date due: Date? at: Time seen: Time?
+  open: TimeOfDay shut: TimeOfDay? zone: Zone kind: Color other: Color? flag: Bool mail: Email link: Id<Item>?
+  tags: [Text] more: [Text] colors: [Color] nums: [Int] prices: [Decimal<2>] days: [Date] lines: [Saved] one: Saved?
+}
+table Part { name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now }
+type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
+type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
+route GET "/find" access public query { q: Text? max 9, n: Int?, day: Date?, tags: [Text max 9] max 9, kinds: [Color] max 3 } { return json(query.q) }"""
+COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float", "g": "Float?", "price": "Decimal<2>", "rate": "Decimal<4>?", "day": "Date", "due": "Date?",
+           "at": "Time", "seen": "Time?", "open": "TimeOfDay", "shut": "TimeOfDay?", "zone": "Zone", "kind": "Color", "other": "Color?", "flag": "Bool",
+           "tags": "[Text]", "more": "[Text]", "colors": "[Color]", "nums": "[Int]", "prices": "[Decimal<2>]", "days": "[Date]"}
+LINE = {"name": "Text", "price": "Decimal<2>", "tags": "[Text]", "note": "Text?", "color": "Color", "day": "Date?"}
+INPUTS = {"a": "Int", "b": "Text max 90", "c": "Decimal<2>", "d": "Date", "e": "Zone", "f": "[Color] max 3", "g": "[Text max 9] max 9", "h": "Text? max 9",
+          "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4>", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool"}
+BASE = ["Int", "Float", "Bool", "Text", "Decimal<2>", "Decimal<4>", "Date", "Time", "TimeOfDay", "Zone", "Color"]
+KEYS = ["Int", "Text", "Bool", "Date", "Time", "TimeOfDay", "Zone", "Color", "Decimal<2>"]
+ORDERED = ["Int", "Float", "Text", "Decimal<2>", "Date", "Time", "TimeOfDay"]
+TYPES = BASE + ["[Int]", "[Text]", "[Color]", "[Decimal<2>]", "Line", "[Line]", "[[Int]]", "Map<Text, Int>", "Map<Date, [Text]>", "Map<Color, [Line]>", "Int?", "Text?", "Date?", "Line?", "[Int]?"]
+# The shortest way to write a value of each type.
+PLAIN = {"Int": ["0", "1", "7", "1_000", "(-3)"], "Float": ["0.5", "2.0", "(-1.25)"], "Bool": ["true", "false"], "Text": ['"a"', '""', '"x {1 + 1} y"', '"\\{é\\}"'],
+         "Decimal<2>": ["1.to_decimal(2)", "2.5.to_decimal(2)"], "Decimal<4>": ["1.to_decimal(4)", "0.0625.to_decimal(4)"], "Date": ['date("2026-01-31")', 'date("2024-02-29")'],
+         "TimeOfDay": ['time_of_day("14:30")', 'time_of_day("23:59:59")'], "Zone": ['zone("UTC")', 'zone("Asia/Tokyo")'], "Color": ["Color.Red", "Color.Blue"], "Time": ['date("2026-03-01").start()']}
+
+def is_list(t): return t[0] == "[" and t[-1] == "]"
+def is_map(t): return t.startswith("Map<") and t[-1] == ">"
+def is_optional(t): return t[-1] == "?"
+
+class Writer:
+    """Each method gives a piece of a program. `d` is how much deeper it may go, and `known`
+    says that its place already tells the type, so that `[]`, `{}` and `none` are fine there."""
+    def __init__(s, r):
+        s.r, s.names, s.functions = r, 0, []
+        s.scope = []  # every name that can be used here, with its type
+    def name(s):
+        s.names += 1
+        return f"v{s.names}"
+    def pick(s, *ways): return s.r.choice(ways)()
+    def having(s, t): return [n for n, u in s.scope if u == t]
+    def within(s, new, write):
+        s.scope += new
+        out = write()
+        del s.scope[-len(new):]
+        return out
+
+    # An expression of the type t.
+    def e(s, t, d, known=False):
+        if d <= 0 or s.r.random() < .12: return s.short(t, known)
+        d -= 1
+        if s.r.random() < .25: return s.any(t, d)
+        if is_optional(t): return s.optional(t[:-1], d, known)
+        if is_list(t): return s.list(t, d)
+        if is_map(t): return s.map(t, d)
+        if t.startswith("Decimal"): return s.decimal(t, d)
+        if t in ("Color", "Bool", "Zone") and s.r.random() < .5: return s.any(t, d)
+        return getattr(s, t.lower())(d)
+    def short(s, t, known):
+        r, names = s.r, s.having(t)
+        if names and r.random() < .7: return r.choice(names)
+        if is_optional(t): return "none" if known and r.random() < .5 else f"[{s.short(t[:-1], False)}].first()"
+        if is_list(t): return "[]" if known and r.random() < .4 else f"[{s.short(t[1:-1], False)}]"
+        if is_map(t):
+            k, v = t[4:-1].split(", ", 1)
+            return "{}" if known and r.random() < .4 else f"{{{s.short(k, False)}: {s.short(v, False)}}}"
+        return s.line(0) if t == "Line" else r.choice(PLAIN[t])
+    # Ways that work for every type.
+    def any(s, t, d):
+        r = s.r
+        ways = [lambda: f"(if {s.condition(d)} {{ {s.e(t, d)} }} else {{ {s.e(t, d)} }})", lambda: f"(match {s.e('Color', d)} {{ Color.Red => {s.e(t, d)}, else => {s.e(t, d)} }})",
+                lambda: f"(match {s.short('Color', False)} {{ Color.Red => {s.e(t, d)}, Color.Green => {s.e(t, d)} Color.Blue => {s.e(t, d)} }})"]
+        if not is_optional(t):
+            ways += [lambda: f"({s.e(t + '?', d)} ?? {s.e(t, d)})", lambda: f"({s.e(f'[{t}]', d)}.get({s.e('Int', d)}) ?? {s.e(t, d)})"]
+            if not is_list(t) and not is_map(t):
+                k = r.choice(KEYS)
+                ways.append(lambda: f"({s.e(f'Map<{k}, {t}>', d)}.get({s.e(k, d)}) ?? {s.e(t, d)})")
+        fields = [f for f, u in LINE.items() if u == t]
+        if fields: ways.append(lambda: f"{r.choice(s.having('Line') or [f'({s.line(d)})'])}.{r.choice(fields)}")
+        for name, takes in [f[:2] for f in s.functions if f[2] == t][-2:]:
+            ways.append(lambda name=name, takes=takes: f"{name}({', '.join(s.e(u, d - 1, True) for u in takes)})")
+        return r.choice(ways)()
+    def condition(s, d): return s.pick(lambda: s.short("Bool", False), lambda: f"({s.bool(d)})", lambda: f"not ({s.bool(d)})")
+    def line(s, d): return "Line { " + ", ".join(f"{n}: {s.e(t, d, True)}" for n, t in LINE.items() if not is_optional(t) or s.r.random() < .5) + " }"
+    def two(s, t, d, signs): return f"({s.e(t, d)} {s.r.choice(signs)} {s.e(t, d)})"
+    def int(s, d):
+        return s.pick(lambda: s.two("Int", d, "+-*/%"), lambda: s.two("Int", d, "+-*"), lambda: f"(-{s.e('Int', d)})", lambda: f"{s.e('Text', d)}.len()", lambda: f"{s.e('[' + s.r.choice(BASE) + ']', d)}.len()",
+            lambda: f"{s.e('Float', d)}.round()", lambda: f"{s.e('Date', d)}.{s.r.choice(['year', 'month', 'day', 'weekday'])}()", lambda: f"{s.e('Date', d)}.days_until({s.e('Date', d)})",
+            lambda: f"{s.e('Time', d)}.seconds_until({s.e('Time', d)})", lambda: f"{s.e('Time', d)}.{s.r.choice(['hour', 'minute'])}()", lambda: f"{s.e('TimeOfDay', d)}.{s.r.choice(['hour', 'minute'])}()",
+            lambda: f"{s.e('TimeOfDay', d)}.minutes_until({s.e('TimeOfDay', d)})", lambda: f"{s.e('Int', d)}.{s.r.choice(['min', 'max'])}({s.e('Int', d)})", lambda: f"{s.e('[Int]', d)}.sum()",
+            lambda: f"{s.e('Decimal<2>', d)}.round(0).to_int()", lambda: f"{s.e('Map<Text, Int>', d)}.len()")
+    def float(s, d):
+        return s.pick(lambda: s.two("Float", d, "+-*/%"), lambda: f"{s.e('Int', d)}.to_float()", lambda: f"{s.e('Decimal<2>', d)}.to_float()", lambda: f"{s.e('Float', d)}.max({s.e('Float', d)})", lambda: f"{s.e('[Float]', d)}.sum()")
+    def decimal(s, t, d):
+        n = t[8]
+        return s.pick(lambda: s.two(t, d, "+-"), lambda: f"({s.e('Decimal<2>', d)} * {s.e('Decimal<4>', d)}).round({n})", lambda: f"({s.e(t, d)} * {s.e('Int', d)})", lambda: f"({s.e('Int', d)} * {s.e(t, d)})",
+            lambda: f"({s.e(t, d)} * 1.055).round({n})", lambda: f"({s.e(t, d)} + 1.5)", lambda: f"(2 - {s.e(t, d)})", lambda: f"{s.e('Decimal<4>', d)}.round({n})", lambda: f"{s.e(t, d)}.divide({s.e('Decimal<4>', d)}, {n})",
+            lambda: f"{s.e(t, d)}.divide(3, {n})", lambda: f"{s.e('Int', d)}.to_decimal({n})", lambda: f"{s.e('Float', d)}.to_decimal({n})", lambda: f"({s.e('Text', d)}.to_decimal({n}) ?? {s.e(t, d)})",
+            lambda: f"{s.e(t, d)}.min({s.e(t, d)})", lambda: f"{s.e(f'[{t}]', d)}.sum()", lambda: f"(-{s.e(t, d)})")
+    def bool(s, d):
+        r = s.r
+        t, u, k, same = r.choice(ORDERED), r.choice(BASE + ["[Int]", "[Text]", "[Color]", "Line", "[Line]", "Map<Text, Int>", "[[Int]]"]), r.choice(KEYS), r.choice(["==", "!="])
+        return s.pick(lambda: s.two(t, d, ["<", "<=", ">", ">="]), lambda: s.two(u, d, ["==", "!="]), lambda: s.two(u, d, ["==", "!="]), lambda: s.two("Bool", d, ["and", "or"]), lambda: f"(not {s.e('Bool', d)})",
+            lambda: f"({s.e(u + '?', d)} {same} {s.e(u, d)})", lambda: f"({s.e(u, d)} {same} {s.e(u + '?', d)})", lambda: f"({s.e(u + '?', d)} {same} none)", lambda: f"({s.e(f'[{u}]', d)} {same} [])",
+            lambda: f"({s.e('Text', d)} contains {s.e('Text', d)})", lambda: f"({s.e(u, d)} in {s.e(f'[{u}]', d)})", lambda: f"({s.e(k, d)} in {s.e(f'Map<{k}, {t}>', d)})",
+            lambda: f"{s.e(f'[{u}]', d)}.{r.choice(['has_any', 'has_all'])}({s.e(f'[{u}]', d, True)})", lambda: f"{s.e(u + '?', d)}.{r.choice(['is_some', 'is_none'])}()", lambda: f"{s.e(f'[{u}]', d)}.is_empty()",
+            lambda: f"{s.e('Text', d)}.{r.choice(['starts_with', 'ends_with'])}({s.e('Text', d)})", lambda: f"({s.e('Decimal<2>', d)} {r.choice(['<', '==', '>='])} {r.choice(['0', '1.5', '19.99', s.e('Decimal<4>', d)])})")
+    def text(s, d):
+        shown = s.r.choice(["Int", "Float", "Text", "Decimal<2>", "Date", "TimeOfDay", "Zone", "Color"])
+        return s.pick(lambda: f'"{s.r.choice(["", "a ", "<b>"])}{{{s.e(shown, d)}}}{s.r.choice(["", " é", "&"])}"', lambda: f"{s.e('Text', d)}.{s.r.choice(['upper', 'lower', 'trim'])}()", lambda: f"{s.e('Text', d)}.first({s.e('Int', d)})",
+            lambda: f"{s.e('Text', d)}.replace({s.e('Text', d)}, {s.e('Text', d)})", lambda: f"{s.e('[Text]', d)}.join({s.e('Text', d)})", lambda: f"{s.e('Date', d)}.{s.r.choice(['month_name', 'weekday_name'])}()",
+            lambda: f"{s.e(s.r.choice(['Int', 'Decimal<2>', 'Decimal<4>']), d)}.with_commas()", lambda: f"{s.e('TimeOfDay', d)}.am_pm()", lambda: f"{s.e('Time', d)}.iso()")
+    def date(s, d):
+        return s.pick(lambda: f"{s.e('Date', d)}.plus_{s.r.choice(['days', 'months'])}({s.e('Int', d)})", lambda: f"{s.e('Time', d)}.date_in({s.e('Zone', d)})", lambda: f"{s.e('Time', d)}.date()", lambda: f"({s.e('Text', d)}.to_date() ?? {s.e('Date', d)})")
+    def time(s, d):
+        return s.pick(lambda: f"{s.e('Date', d)}.at({s.e('TimeOfDay', d)}, {s.e('Zone', d)})", lambda: f"{s.e('Date', d)}.start()", lambda: f"{s.e('Time', d)}.plus_{s.r.choice(['days', 'seconds'])}({s.e('Int', d)})")
+    def timeofday(s, d):
+        return s.pick(lambda: f"{s.e('TimeOfDay', d)}.plus_minutes({s.e('Int', d)})", lambda: f"{s.e('Time', d)}.time_in({s.e('Zone', d)})", lambda: f"{s.e('Time', d)}.time()", lambda: f"({s.e('Text', d)}.to_time_of_day() ?? {s.e('TimeOfDay', d)})")
+    def zone(s, d): return f"({s.e('Text', d)}.to_zone() ?? {s.e('Zone', d)})"
+    def color(s, d): return s.any("Color", d)
+    def optional(s, t, d, known):
+        ways = [lambda: f"{s.e(f'[{t}]', d)}.{s.r.choice(['first', 'last'])}()", lambda: f"{s.e(f'[{t}]', d)}.get({s.e('Int', d)})"]
+        if known: ways.append(lambda: s.e(t, d))
+        if t in BASE: ways.append(lambda: f"{s.e(f'Map<Text, {t}>', d)}.get({s.e('Text', d)})")
+        if t in ORDERED: ways.append(lambda: f"{s.e(f'[{t}]', d)}.{s.r.choice(['min', 'max'])}()")
+        read = {"Int": "to_int()", "Date": "to_date()", "TimeOfDay": "to_time_of_day()", "Zone": "to_zone()", "Decimal<2>": "to_decimal(2)"}.get(t)
+        if read: ways.append(lambda: f"{s.e('Text', d)}.{read}")
+        return s.pick(*ways)
+    def list(s, t, d):
+        i = t[1:-1]
+        ways = [lambda: "[" + ", ".join(s.e(i, d) for _ in range(s.r.choice([1, 2, 3]))) + "]", *[lambda: s.made("[", lambda turns: s.e(i, d) + turns + s.order(d), "]", d)] * 2,
+                lambda: f"{s.e(t, d)}.concat({s.e(t, d, True)})", lambda: f"{s.e(t, d)}.take({s.e('Int', d)})"]
+        if i == "Text": ways.append(lambda: f"{s.e('Text', d)}.split({s.e('Text', d)})")
+        if i == "Color": ways += [lambda: "Color.all()"] * 2
+        if i == "Zone": ways.append(lambda: "time.zones()")
+        if i in KEYS: ways.append(lambda: f"{s.e(f'Map<{i}, Int>', d)}.keys()")
+        if i in BASE: ways.append(lambda: f"{s.e(f'Map<Text, {i}>', d)}.values()")
+        return s.pick(*ways)
+    def map(s, t, d):
+        k, v = t[4:-1].split(", ", 1)
+        ways = [lambda: f"{{{s.e(k, d)}: {s.e(v, d)}}}", *[lambda: s.made("{", lambda turns: f"{s.e(k, d)}: {s.e(v, d)}{turns}", "}", d)] * 2]
+        if is_list(v): ways += [lambda: s.made("[", lambda turns: f"{s.e(v[1:-1], d)}{turns}{s.order(d)} group {s.e(k, d)}", "]", d)] * 3
+        return s.pick(*ways)
+    # A list or a table made in place. `write` gets the loops, and puts them where they belong.
+    def made(s, start, write, end, d):
+        loops, new = s.loops(d, s.r.choice([1, 1, 1, 2, 3]))
+        def inside():
+            return start + write(f" {loops}" + (f" if {s.condition(d)}" if s.r.random() < .4 else "")) + end
+        return s.within(new, inside)
+    # `for a in b for c in d`, and the names that it gives.
+    def loops(s, d, n=1):
+        out, new, before = [], [], len(s.scope)
+        for _ in range(n):
+            k = s.r.random()
+            if k < .15: names, over = [(s.name(), "Int")], f"range({s.e('Int', 0)}, {s.r.randrange(5)})"
+            elif k < .35:
+                names = [(s.name(), s.r.choice(KEYS)), (s.name(), s.r.choice(BASE))]
+                over = s.e(f"Map<{names[0][1]}, {names[1][1]}>", d)
+            else:
+                lists = [(n, t) for n, t in s.scope if is_list(t) and "Id" not in t]
+                over, t = s.r.choice(lists) if lists and s.r.random() < .6 else (None, f"[{s.r.choice(BASE + ['Line', '[Int]', '[Text]'])}]")
+                over, names = over or s.e(t, d), [(s.name(), t[1:-1])]
+            out.append(f"for {', '.join(n for n, _ in names)} in {over}")
+            s.scope += names
+            new += names
+        del s.scope[before:]
+        return " ".join(out), new
+    def order(s, d):
+        if s.r.random() < .5: return ""
+        return " order " + ", ".join(s.e(s.r.choice(ORDERED + ["Bool", "Zone", "Int?", "Text?"]), d) + s.r.choice(["", " desc"]) for _ in range(s.r.choice([1, 1, 2])))
+
+    # ---- queries
+    def where(s, d):
+        if d <= 0 or s.r.random() < .25: return s.test()
+        return s.pick(lambda: f"({s.where(d - 1)} {s.r.choice(['and', 'or'])} {s.where(d - 1)})", lambda: f"(not {s.where(d - 1)})", s.test)
+    def column(s, *types): return "." + s.r.choice([n for n, t in COLUMNS.items() if t in types])
+    # A calculation over columns that are never empty.
+    def number(s, t, d):
+        c, k = {"Int": ".n", "Float": ".f", "Decimal<2>": ".price"}[t], s.r.random()
+        if d <= 0 or k < .4: return c
+        if k < .5: return f"(-{s.number(t, d - 1)})"
+        if t == "Decimal<2>": return s.r.choice([f"({c} * {s.e('Int', 0)})", f"({c} * 1.055).round(2)", f"({c} + {s.e(t, 1)})", f"({c} - 0.5)"])
+        return f"({c} {s.r.choice('+-*')} {s.r.choice([c, s.e(t, 1)])})"
+    def test(s):
+        r, d = s.r, 1
+        n = r.choice([c for c in COLUMNS if not is_list(COLUMNS[c])])
+        t, b = COLUMNS[n], COLUMNS[n].rstrip("?")
+        l = r.choice([c for c in COLUMNS if is_list(COLUMNS[c])])
+        i, num, same = COLUMNS[l][1:-1], r.choice(["Int", "Float", "Decimal<2>"]), r.choice(["==", "!="])
+        sign = r.choice(["==", "!="] + (["<", "<=", ">", ">="] if b in ORDERED else []))
+        ways = [lambda: f"(.{n} {sign} {s.e(b, d)})", lambda: f"({s.e(b, d)} {sign} .{n})", lambda: f"(.{n} {sign} {s.column(b, b + '?')})", lambda: f"(.{n} in {s.e(f'[{b}]', d)})", lambda: f"({s.e(i, d)} in .{l})",
+                lambda: f".{l}.{r.choice(['has_any', 'has_all'])}({s.e(f'[{i}]', d)})", lambda: ".tags.has_any(.more)", lambda: f"({r.choice(['.name', '.note', '.mail'])} contains {s.e('Text', d)})",
+                lambda: f"(.at.date_in({r.choice(['.zone', s.e('Zone', d)])}) {r.choice(['==', '<', '>='])} {r.choice(['.day', '.due', s.e('Date', d)])})", lambda: f"(.at.date() == {s.e('Date', d)})",
+                lambda: f"({s.number(num, 2)} {r.choice(['<', '==', '>='])} {s.e(num, d)})", lambda: f"(.price {r.choice(['<', '=='])} {r.choice(['0', '1.555', '-1.5', '.rate', s.e('Decimal<4>', d)])})",
+                lambda: f"(.link {same} {r.choice(['.id', 'none'])})"]
+        if is_optional(t): ways += [lambda: f"(.{n} {same} none)", lambda: f"(.{n} {same} {s.e(t, d)})"]
+        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} {same} {x})" for x in s.having("Id<Item>")]
+        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} in {x})" for x in s.having("[Id<Item>]")]
+        ways += [lambda x=x: f"(.mail {same} {x})" for x in s.having("Email")]
+        return s.pick(*ways)
+    def read(s):
+        r, num = s.r, s.r.choice(["Int", "Float", "Decimal<2>"])
+        where = lambda: f" where {s.where(3)}" if r.random() < .8 else ""
+        order = lambda: r.choice(["", " order " + ", ".join(r.sample([".n desc", ".name", ".day", ".at desc", ".price", ".kind", ".open", ".id desc"], 2))])
+        day = lambda: r.choice([".day", ".at.date()", f".at.date_in({s.e('Zone', 1)})", ".at.date_in(.zone)"])
+        return s.pick(lambda: f"db.count(Item{where()})", lambda: f"db.all(Item{where()}{order()} limit {s.e('Int', 1)}{r.choice(['', ' offset ' + s.e('Int', 1)])}).len()", lambda: f"db.one(Item where {s.where(3)}).is_some()",
+            lambda: f"db.sum(Item {s.number(num, 2)}{where()})", lambda: f"db.avg(Item {s.column('Int', 'Float', 'Decimal<2>', 'Int?', 'Decimal<4>?')}{where()})",
+            lambda: f"db.{r.choice(['min', 'max'])}(Item {s.column('Int', 'Date', 'Time', 'Text', 'Decimal<2>', 'TimeOfDay', 'Date?', 'Decimal<4>?')}{where()})",
+            lambda: f"db.group(Item into Group {{ kind: .kind, other: .other, day: {day()}, n: count(), total: sum({s.number('Int', 2)}), cost: sum({s.number('Decimal<2>', 2)}), most: max(.rate), mean: avg(.f), first: min(.day) }}{where()}{r.choice(['', ' order .cost desc, .day'])} limit {s.e('Int', 1)})",
+            lambda: f"db.group(Item into Whole {{ n: count(), total: sum(.f), low: min({s.number('Decimal<2>', 2)}), late: max(.at), mean: avg(.price) }}{where()})")
+    def write(s):
+        r = s.r
+        saved = r.choice(['Saved { sku: "a", price: 1.5 }', 'Saved { sku: "a", price: 1.5, count: 2 }'])
+        sets = {"name": lambda: s.e("Text", 2), "note": lambda: r.choice(["none", s.e("Text", 1), s.e("Text?", 1), ".name"]), "n": lambda: s.number("Int", 2), "m": lambda: r.choice(["none", ".n", s.e("Int", 1)]), "price": lambda: s.number("Decimal<2>", 2),
+                "rate": lambda: r.choice(["none", "0.055", ".rate", s.e("Decimal<2>", 1)]), "day": lambda: r.choice([".at.date_in(.zone)", s.e("Date", 1)]), "due": lambda: r.choice(["none", ".day"]), "colors": lambda: r.choice(["[]", "Color.all()", s.e("[Color]", 2)]),
+                "prices": lambda: r.choice(["[1, 2.5]", s.e("[Decimal<2>]", 2)]), "lines": lambda: f"[{saved}]", "one": lambda: r.choice([saved, "none"]), "flag": lambda: r.choice([".tags.has_any(.more)", s.e("Bool", 2)]), "zone": lambda: s.e("Zone", 1)}
+        fields = {"note": lambda: s.e("Text?", 1, True), "kind": lambda: s.e("Color", 1, True), "days": lambda: s.e("[Date]", 1, True), "zone": lambda: s.e("Zone?", 1, True), "at": lambda: s.e("Time", 1, True), "lines": lambda: f"[{saved}]"}
+        def some(all, n): return [(k, all[k]()) for k in r.sample(sorted(all), n)]
+        return s.pick(lambda: f"return json(db.update(Item where {s.where(3)} set " + ", ".join(f".{k} = {v}" for k, v in some(sets, r.choice([1, 2, 3]))) + "))", lambda: f"return json(db.delete(Item where {s.where(3)}))",
+            lambda: f"if let made = db.insert(Part {{ name: {s.e('Text', 2)}, price: {s.e('Decimal<2>', 2, True)}" + "".join(f", {k}: {v}" for k, v in some(fields, r.randrange(4))) + " }) { return json(made) }\n  return json(false)")
+
+    # ---- whole programs
+    # The statements of a function that returns a t.
+    def body(s, t):
+        r, out, before = s.r, [], len(s.scope)
+        for _ in range(r.randrange(4)):
+            k, n, u, b = r.random(), s.name(), r.choice(TYPES), r.choice(BASE + ["Line", "[Int]"])
+            if k < .45: out.append(f"let {n}: {u} = {s.e(u, 2, True)}")
+            elif k < .6:
+                out.append(f"var {n}: {u} = {s.e(u, 1, True)}")
+                s.scope.append((n, u))
+                loop, new = s.loops(1)
+                out.append(f"{loop} {{ {n} = {s.within(new, lambda: s.e(u, 2, True))} }}")
+                continue
+            elif k < .75:
+                value = s.e(b + "?", 2)
+                out.append(f"if let {n} = {value} {{ return {s.within([(n, b)], lambda: s.e(t, 2, True))} }}")
+                continue
+            elif is_optional(t): out.append(f"let {n} = {s.e(b + '?', 2)}?")
+            else:
+                out.append(f"if {s.condition(2)} {{ return {s.e(t, 2, True)} }}")
+                continue
+            s.scope.append((n, u if k < .45 else b))
+        out.append(f"return {s.e(t, 4, True)}")
+        del s.scope[before:]
+        return " {\n  " + "\n  ".join(out) + "\n}"
+    def function(s):
+        name, takes, t = f"f{len(s.functions)}", [(s.name(), s.r.choice(TYPES)) for _ in range(s.r.randrange(5))], s.r.choice(TYPES)
+        text = f"fn {name}({', '.join(f'{n}: {u}' for n, u in takes)}) -> {t}" + s.within(takes, lambda: s.body(t)) if takes else f"fn {name}() -> {t}{s.body(t)}"
+        s.functions.append((name, [u for _, u in takes], t))
+        return text
+    def route(s, n, kind, uses, write):
+        inputs = s.r.sample(sorted(INPUTS), s.r.randrange(1, 5))
+        types = [(f"{kind}.{i}", re.sub(r" (min|max) \d+", "", INPUTS[i])) for i in inputs]
+        method = "GET" if kind == "query" else "POST"
+        return f'route {method} "/{kind}/{n}" access public {kind} {{ {", ".join(f"{i}: {INPUTS[i]}" for i in inputs)} }} uses {uses} {{\n  {s.within(types, write)}\n}}'
+    def page(s):
+        takes = [("lines", "[Line]"), ("counts", "Map<Text, Int>"), ("on", "Bool"), ("tags", "[Text]")]
+        def body():
+            loop, new = s.loops(1)
+            cells = s.within(new, lambda: "".join(f"<td>{{{n}}}</td>" for n, t in new if t in PLAIN and t not in ("Bool", "Time")) or "<td/>")
+            link = f'<a href="/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}&day={{{s.e("Date", 1)}}}&tags={{{s.e("[Text]", 1)}}}&kinds={{{s.e("[Color]", 1)}}}">x</a>'
+            return f"""<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
+    {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul>"""
+        return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
+    def program(s):
+        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(2)] + [s.page()]
+
+# ---- judging them ----
+def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
+
+def judge(dir, text):
+    """What is wrong with a program that should be right, or None."""
+    os.makedirs(dir, exist_ok=True)
+    with open(dir + "/main.opl", "w", encoding="utf-8") as f: f.write(text)
+    try: r = run(["oplang", "check", "--json", dir], timeout=30)
+    except subprocess.TimeoutExpired: return "The compiler does not come to an end."
+    if r.returncode not in (0, 1): return "The compiler crashed: " + r.stderr[:900]
+    for p in json.loads(r.stdout)["problems"]:
+        # The end of the file can be a line of its own.
+        line, at = (text + "\n").split("\n")[p["start"]["line"] - 1], p["start"]["column"]
+        return f"Refused, {p['code']}: {p['message']} {p.get('help', '')}\n    {line[max(0, at - 90):at + 150]}"
+    return make(dir) or rust(dir) or sql(dir)
+
+def make(dir):
+    """Writes the Rust. Without cargo, `build` stops after that."""
+    r = run(["oplang", "build", dir, "-o", dir + "/none"], env={**ENV, "PATH": f"{HOME}/no-cargo:{ENV['PATH']}"})
+    return None if "cargo could not finish" in r.stderr else "No Rust: " + r.stderr[:900]
+
+def rust(dir):
+    r = run([*rustc, "--emit=metadata", "--out-dir", dir, dir + "/.oplang/src/main.rs"])
+    return "Wrong Rust: " + r.stderr[:1500] if r.returncode else None
+
+TEXT = r'"((?:[^"\\]|\\.)*)"'
+def read(t):
+    """Text as Rust writes it."""
+    return re.sub(r"\\(u\{([0-9a-f]+)\}|.)", lambda m: chr(int(m[2], 16)) if m[2] else {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(m[1], m[1]), t, flags=re.S)
+
+def sql(dir):
+    """Makes the tables like `migrate` does, and prepares every query."""
+    with open(dir + "/.oplang/src/main.rs", encoding="utf-8") as f: code = f.read()
+    out, later = ["BEGIN;", f"CREATE SCHEMA random{os.getpid()}; SET LOCAL search_path = random{os.getpid()};"], []
+    for line in code[code.index("const TABLES"):].split("\n];")[0].split("\n"):
+        if t := re.match(f"Table {{ name: {TEXT}", line):
+            table = t[1]
+            out.append(f'CREATE TABLE "{table}" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);')
+        elif c := re.match(fr"Column {{ name: {TEXT}, sql: {TEXT}, null: (\w+), unique: (\w+), default: (?:None|Some\({TEXT}\)), check: (?:None|Some\({TEXT}\)), refs: (?:None|Some\(\({TEXT}, \w+\)\)) }},$", line):
+            name, kind, null, unique, default, rule, to = [x and read(x) for x in c.groups()]
+            out.append(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {kind}{"" if null == "true" else " NOT NULL"}{f" DEFAULT {default}" if default else ""};')
+            if rule: later.append(f'ALTER TABLE "{table}" ADD CHECK ({rule});')
+            if unique == "true": later.append(f'CREATE UNIQUE INDEX ON "{table}" ("{name}");')
+            if to: later.append(f'ALTER TABLE "{table}" ADD FOREIGN KEY ("{name}") REFERENCES "{to}"(id);')
+            # A default has to follow the rule of its own column.
+            if rule and default: later.append(f'SELECT 1 / (CASE WHEN {rule} THEN 1 ELSE 0 END) AS "default of {name}" FROM (SELECT ({default})::{kind} AS "{name}") x \\g /dev/null')
+        elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], inserts: \w+ },$", line):
+            later += [f'CREATE INDEX ON "{table}" {read(i)};' for i in re.findall(TEXT, x[1])] + [f'CREATE UNIQUE INDEX ON "{table}" ({read(u)});' for u in re.findall(TEXT, x[2])]
+        elif not line.startswith("const TABLES"): return "This test cannot read: " + line
+    if '"user"' in code: later.append('CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz);')
+    queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT} }};", code)
+    if len(queries) != code.count("Query = Query {"): return "This test cannot read every query."
+    out += later + [f"PREPARE q{i} AS {read(q)};" for i, q in enumerate(queries)] + ["ROLLBACK;"]
+    with open(dir + "/all.sql", "w", encoding="utf-8") as f: f.write("\n".join(out))
+    r = run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "random", "-f", dir + "/all.sql"], env=ENV)
+    line = re.search(r"all\.sql:(\d+):", r.stderr)
+    return f"Wrong SQL: {r.stderr[:700]}\n    {out[int(line[1]) - 1][:900] if line else ''}" if r.returncode else None
+
+# ---- the test ----
+def good():
+    """Every program in this project that has to be right: (name, text)."""
+    for folder in ["tests/features", *sorted(glob.glob("examples/*"))]:
+        yield folder, "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(folder + "/**/*.opl", recursive=True)))
+    shared, *cases = open("tests/cases.opl", encoding="utf-8").read().split("//# ")
+    for case in cases:
+        name, text = case.split("\n", 1)
+        if name.startswith("ok"): yield name, shared + text
+
+def prepare():
+    """Makes the runtime ready, and learns from cargo how to check a program with it."""
+    os.makedirs(HOME + "/no-cargo", exist_ok=True)
+    with open(HOME + "/no-cargo/cargo", "w") as f: f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(HOME + "/no-cargo/cargo", 0o755)
+    os.makedirs(HOME + "/first", exist_ok=True)
+    with open(HOME + "/first/main.opl", "w") as f: f.write(HEAD)
+    make(HOME + "/first")
+    r = run(["cargo", "check", "--locked", "-v"], cwd=HOME + "/first/.oplang", env=ENV)
+    words = shlex.split((re.findall(r"Running `(.* --crate-name app .*)`", r.stderr) or sys.exit("cargo failed:\n" + r.stderr[-3000:]))[-1])
+    for _ in range(100):
+        if run(["psql", "-qd", "postgres", "-c", "drop database if exists random", "-c", "create database random"], env=ENV).returncode == 0: break
+        time.sleep(.3)
+    else: sys.exit("Postgres does not answer.")
+    return [words[0], "--crate-name", "app", *[w for w in words if w.startswith("--edition")], *[x for a, b in zip(words, words[1:]) if a in ("-L", "--extern") for x in (a, b)]]
+
+def plant():
+    """Puts mistakes into what the compiler makes. Every one has to be found."""
+    dir, (_, text) = HOME + "/planted", next(good())
+    if wrong := judge(dir, text): return [f"tests/features: {wrong}"]
+    if not (judge(HOME + "/first", HEAD + "\nfn f() -> Int { return true }") or "").startswith("Refused, OP105"): return ["A wrong program was not refused."]
+    main = dir + "/.oplang/src/main.rs"
+    with open(main, encoding="utf-8") as f: code = f.read()
+    missed = []
+    for what, check, a, b in [("column", sql, r'sum(\"total\")', r'sum(\"totall\")'), ("type in a query", sql, r'\"total\" > $1', r'\"code\" > $1'), ("rule", sql, r'(\"code\") <= 20', r'(\"code\") <= '),
+                              ("default", sql, "Some(\"'Small'\")", "Some(\"'Smalll'\")"), ("type in Rust", rust, "c_total: Decimal<2>", "c_total: Decimal<3>")]:
+        with open(main, "w", encoding="utf-8") as f: f.write(code.replace(a, b, 1))
+        if a not in code or not (check(dir) or "").startswith("Wrong"): missed.append(f"A planted mistake was not found: a wrong {what}.")
+    return missed
+
+def about(wrong):
+    """The same for all problems of one kind."""
+    return re.sub(r'\d+|`[^`]*`|"[^"]*"', "#", wrong.split("\n")[0]).split(". ")[0][:120]
+
+def shorter(dir, parts, wrong):
+    """Leaves out what a problem does not need: first whole parts, then single lines."""
+    lines = parts
+    for step in range(2):
+        for x in lines[1:]:
+            less = [y for y in lines if y is not x]
+            now = judge(dir, "\n".join(less))
+            if now and about(now) == about(wrong): lines, wrong = less, now
+        lines = [HEAD] + "\n".join(lines[1:]).split("\n")
+    return wrong + "\n  " + "\n  ".join(lines[1:])
+
+def check_good(program): return program[0], judge(f"{HOME}/{os.getpid()}", program[1])
+
+def check_random(job):
+    first, seed, end = job
+    count, found, dir = 0, {}, f"{HOME}/{os.getpid()}"
+    for n in range(first, sys.maxsize, WORKERS):
+        if time.time() > end: return count, found
+        parts = Writer(random.Random(f"{seed}-{n}")).program()
+        count += 1
+        wrong = judge(dir, "\n".join(parts))
+        if wrong and about(wrong) not in found: found[about(wrong)] = shorter(dir, parts, wrong)
+
+if __name__ == "__main__":
+    seconds, seed = float((sys.argv + ["10"])[1]), (sys.argv + ["", "1"])[2]
+    rustc = prepare()
+    bad = plant()
+    with Pool(WORKERS) as pool:
+        programs = [] if bad else list(good())
+        bad += [f"{name}\n{wrong}" for name, wrong in pool.imap_unordered(check_good, programs) if wrong]
+        found, count = {}, 0
+        if not bad:
+            for n, some in pool.imap_unordered(check_random, [(n, seed, time.time() + seconds) for n in range(WORKERS)]):
+                count, found = count + n, {**some, **found}
+    for wrong in bad + list(found.values()): print("FAIL", wrong, "\n")
+    if bad: sys.exit("Something is wrong with programs that are not random. Those come first.")
+    print(f"{len(programs)} good programs and {count} random ones (seed {seed}): " + (f"{len(found)} kinds of problems. The programs above come after HEAD in tests/random_programs.py." if found else "all fine"))
+    sys.exit(bool(found))

@@ -32,6 +32,7 @@ You need Docker, nothing else.
 ./oplang explain examples/notes   # what the app can do, in plain English
 ./oplang build examples/notes     # one native program
 ./test                            # every test
+./test random                     # a minute of random programs, new ones each time
 bench/run.sh                      # the speed test
 bench/record.sh                   # remakes the speed recording, before a release
 ```

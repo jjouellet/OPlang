@@ -1,6 +1,6 @@
 //! JSON: written from any value, and read straight into the types of a program.
-use crate::input::{at, bad, in_email, positive, too_many, Bad};
-use crate::{parse, Buf, Choice, Ctx, Date, DbRow, List, Put, Reply, Stop, Time, TimeOfDay, Url, Zone};
+use crate::input::{at, bad, in_email, in_time_of_day, positive, too_many, Bad};
+use crate::{parse, Buf, Choice, Ctx, Date, DbRow, Decimal, List, Put, Reply, Stop, Time, TimeOfDay, Url, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
 use std::error::Error;
@@ -10,41 +10,53 @@ use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 // ---- writing ----------------------------------------------------------------
 
 pub trait ToJson {
-    fn json(&self, o: &mut Buf);
+    /// `exact` keeps fractions of a second. Others get whole ones.
+    fn json(&self, o: &mut Buf, exact: bool);
 }
 pub fn json<'a, T: ToJson>(cx: &Ctx<'a>, v: T) -> Reply<'a> {
     let mut o = cx.buf();
-    v.json(&mut o);
+    v.json(&mut o, false);
     Reply::Json(o.into_bump_str())
 }
 
 impl ToJson for &str {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         o.push('"');
-        for c in self.chars() {
-            match c {
-                '"' => o.push_str("\\\""),
-                '\\' => o.push_str("\\\\"),
-                '\n' => o.push_str("\\n"),
-                '\r' => o.push_str("\\r"),
-                '\t' => o.push_str("\\t"),
-                // Also escape markup so JSON is inert if a browser sniffs it.
-                '<' | '>' | '&' | '\u{2028}' | '\u{2029}' | '\0'..='\x1f' => {
-                    let _ = write!(o, "\\u{:04x}", c as u32);
-                }
-                _ => o.push(c),
+        let mut from = 0;
+        for (i, b) in self.bytes().enumerate() {
+            // Also escapes markup, so JSON is inert if a browser sniffs it.
+            let (text, len) = match b {
+                b'"' => ("\\\"", 1),
+                b'\\' => ("\\\\", 1),
+                b'\n' => ("\\n", 1),
+                b'\r' => ("\\r", 1),
+                b'\t' => ("\\t", 1),
+                b'<' => ("\\u003c", 1),
+                b'>' => ("\\u003e", 1),
+                b'&' => ("\\u0026", 1),
+                0xe2 if self[i..].starts_with('\u{2028}') => ("\\u2028", 3),
+                0xe2 if self[i..].starts_with('\u{2029}') => ("\\u2029", 3),
+                0..=0x1f => ("", 1),
+                _ => continue,
+            };
+            o.push_str(&self[from..i]);
+            o.push_str(text);
+            if text.is_empty() {
+                let _ = write!(o, "\\u{b:04x}");
             }
+            from = i + len;
         }
+        o.push_str(&self[from..]);
         o.push('"');
     }
 }
 impl ToJson for i64 {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         self.text(o)
     }
 }
 impl ToJson for f64 {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         if self.is_finite() {
             self.text(o)
         } else {
@@ -53,13 +65,16 @@ impl ToJson for f64 {
     }
 }
 impl ToJson for bool {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         o.push_str(if *self { "true" } else { "false" })
     }
 }
 impl ToJson for Time {
-    fn json(&self, o: &mut Buf) {
-        let _ = write!(o, "{}", self.0.div_euclid(1_000_000));
+    fn json(&self, o: &mut Buf, exact: bool) {
+        let _ = match self.0 % 1_000_000 {
+            part if exact && part != 0 => write!(o, "{}", Decimal::<6>(self.0.into())),
+            _ => write!(o, "{}", self.0.div_euclid(1_000_000)),
+        };
     }
 }
 /// For values whose text has nothing to escape.
@@ -69,46 +84,49 @@ pub(crate) fn quoted(v: &impl Put, o: &mut Buf) {
     o.push('"');
 }
 impl ToJson for Date {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         quoted(self, o)
     }
 }
 impl ToJson for TimeOfDay {
-    fn json(&self, o: &mut Buf) {
-        quoted(self, o)
+    fn json(&self, o: &mut Buf, exact: bool) {
+        match self.0 % 1_000_000 {
+            part if exact && part != 0 => _ = write!(o, "\"{:02}:{:02}:{:02}.{part:06}\"", self.hour(), self.minute(), self.0 / 1_000_000 % 60),
+            _ => quoted(self, o),
+        }
     }
 }
 impl ToJson for Zone {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         quoted(self, o)
     }
 }
 impl<T: Choice> ToJson for T {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         quoted(self, o)
     }
 }
 impl ToJson for Url<'_> {
-    fn json(&self, o: &mut Buf) {
-        self.0.json(o)
+    fn json(&self, o: &mut Buf, exact: bool) {
+        self.0.json(o, exact)
     }
 }
 impl<T: ToJson> ToJson for Option<T> {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, exact: bool) {
         match self {
-            Some(v) => v.json(o),
+            Some(v) => v.json(o, exact),
             None => o.push_str("null"),
         }
     }
 }
 impl<T: ToJson> ToJson for &[T] {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, exact: bool) {
         o.push('[');
         for (i, v) in self.iter().enumerate() {
             if i > 0 {
                 o.push(',');
             }
-            v.json(o);
+            v.json(o, exact);
         }
         o.push(']');
     }
@@ -125,7 +143,8 @@ pub struct Json<'a> {
     pos: usize,
     /// Inside how many values that nobody asked for.
     depth: usize,
-    /// It comes from a visitor, so lists stop at their limit.
+    /// It comes from a visitor, so lists stop at their limit, and times are
+    /// whole seconds.
     outside: bool,
 }
 
@@ -269,11 +288,18 @@ impl<'a> Json<'a> {
     pub fn id(&mut self) -> Read<i64> {
         self.int().and_then(positive)
     }
-    /// Seconds since 1970, as they are written.
+    /// Seconds since 1970.
     pub fn time(&mut self) -> Read<Time> {
-        let n = self.int()?;
-        let years = parse::days(1, 1, 1) * 86_400..parse::days(10_000, 1, 1) * 86_400;
-        if years.contains(&n) { Ok(Time(n * 1_000_000)) } else { Err(bad("must be a time, in seconds since 1970")) }
+        let n = if self.outside { i128::from(self.int()?) * 1_000_000 } else { parse::decimal(self.number()?, 6).map_err(bad)? };
+        let years = parse::days(1, 1, 1) * 86_400_000_000..parse::days(10_000, 1, 1) * 86_400_000_000;
+        let n = i64::try_from(n).ok().filter(|n| years.contains(n));
+        n.map(Time).ok_or_else(|| bad("must be a time, in seconds since 1970"))
+    }
+    pub fn time_of_day(&mut self) -> Read<TimeOfDay> {
+        let s = self.text()?;
+        let (clock, part) = s.split_at(s.find('.').filter(|_| !self.outside).unwrap_or(s.len()));
+        let part = if part.is_empty() { 0 } else { parse::decimal(part, 6).map_err(bad)? as i64 };
+        in_time_of_day(clock).map(|t| TimeOfDay(t.0 + part))
     }
     pub fn email(&mut self) -> Read<&'a str> {
         let s = self.text()?;
@@ -383,7 +409,7 @@ pub struct Saved<'a>(&'a str);
 
 pub fn save<'a, T: ToJson>(cx: &Ctx<'a>, v: T) -> Saved<'a> {
     let mut o = cx.buf();
-    v.json(&mut o);
+    v.json(&mut o, true);
     Saved(o.into_bump_str())
 }
 pub fn save_opt<'a, T: ToJson>(cx: &Ctx<'a>, v: Option<T>) -> Option<Saved<'a>> {
@@ -499,6 +525,67 @@ mod tests {
                 agree(&format!("{}{extra}{}", &src[..w[0]], &src[w[0]..]));
                 agree(&format!("{}{extra}{}", &src[..w[0]], &src[w[1]..]));
             }
+        }
+    }
+
+    #[test]
+    fn texts() {
+        let arena = Bump::new();
+        let written = |s: &str| {
+            let mut o = Buf::new_in(&arena);
+            s.json(&mut o, false);
+            o.into_bump_str()
+        };
+        assert_eq!(written("a \"b\"\\\n\r\t<é>&\u{2028}\u{1}😀"), r#""a \"b\"\\\n\r\t\u003cé\u003e\u0026\u2028\u0001😀""#);
+        // Every character, alone and next to others.
+        for c in '\0'..='\u{3000}' {
+            for s in [c.into(), format!("{c}é"), format!("a{c}"), format!("é{c}{c}\"{c}b")] {
+                let all = written(&s);
+                assert_eq!(serde_json::from_str::<String>(all).unwrap(), s);
+                assert!(!all.contains(|c| matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}' | '\0'..='\x1f')), "{all}");
+            }
+        }
+    }
+
+    /// A column keeps every fraction of a second. Others neither get nor send them.
+    #[test]
+    fn times() {
+        let arena = Bump::new();
+        let written = |v: &dyn Fn(&mut Buf, bool), exact| {
+            let mut o = Buf::new_in(&arena);
+            v(&mut o, exact);
+            o.into_bump_str()
+        };
+        for (n, exact, whole) in [
+            (0, "0", "0"),
+            (1_500_000, "1.500000", "1"),
+            (-500_000, "-0.500000", "-1"),
+            (-1_000_000, "-1", "-1"),
+            (1_767_225_600_000_001, "1767225600.000001", "1767225600"),
+            (-62_135_596_800_000_000, "-62135596800", "-62135596800"),
+            (253_402_300_799_999_999, "253402300799.999999", "253402300799"),
+        ] {
+            let write = |o: &mut Buf, exact| Time(n).json(o, exact);
+            assert_eq!((written(&write, true), written(&write, false)), (exact, whole));
+            assert_eq!(Json::read(&arena, exact, false, Json::time).map_err(|b| b.to_string()), Ok(Time(n)));
+            assert_eq!(Json::read(&arena, exact, true, Json::time).is_ok(), exact == whole, "{exact}");
+        }
+        for (n, exact, whole) in [
+            (0, "\"00:00\"", "\"00:00\""),
+            (52_200_000_001, "\"14:30:00.000001\"", "\"14:30\""),
+            (86_399_999_999, "\"23:59:59.999999\"", "\"23:59:59\""),
+            (52_201_000_000, "\"14:30:01\"", "\"14:30:01\""),
+        ] {
+            let write = |o: &mut Buf, exact| TimeOfDay(n).json(o, exact);
+            assert_eq!((written(&write, true), written(&write, false)), (exact, whole));
+            assert_eq!(Json::read(&arena, exact, false, Json::time_of_day).map_err(|b| b.to_string()), Ok(TimeOfDay(n)));
+            assert_eq!(Json::read(&arena, exact, true, Json::time_of_day).is_ok(), exact == whole, "{exact}");
+        }
+        for s in ["253402300800", "-62135596800.000001", "1.0000005", "1e400", "\"1\"", "null"] {
+            assert!(Json::read(&arena, s, false, Json::time).is_err(), "{s}");
+        }
+        for s in ["\"24:00\"", "\"14:30:00.0000001\"", "\"14:30:00.-1\"", "\".5\"", "\"14:30:00.5.5\"", "52200"] {
+            assert!(Json::read(&arena, s, false, Json::time_of_day).is_err(), "{s}");
         }
     }
 

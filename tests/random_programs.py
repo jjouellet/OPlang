@@ -32,7 +32,7 @@ COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float
            "tags": "[Text]", "more": "[Text]", "colors": "[Color]", "nums": "[Int]", "prices": "[Decimal<2>]", "days": "[Date]"}
 LINE = {"name": "Text", "price": "Decimal<2>", "tags": "[Text]", "note": "Text?", "color": "Color", "day": "Date?"}
 INPUTS = {"a": "Int", "b": "Text max 90", "c": "Decimal<2>", "d": "Date", "e": "Zone", "f": "[Color] max 3", "g": "[Text max 9] max 9", "h": "Text? max 9",
-          "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4>", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool"}
+          "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4>", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool", "q": "[Email] max 9", "r": "Email?"}
 BASE = ["Int", "Float", "Bool", "Text", "Decimal<2>", "Decimal<4>", "Date", "Time", "TimeOfDay", "Zone", "Color"]
 KEYS = ["Int", "Text", "Bool", "Date", "Time", "TimeOfDay", "Zone", "Color", "Decimal<2>"]
 ORDERED = ["Int", "Float", "Text", "Decimal<2>", "Date", "Time", "TimeOfDay"]
@@ -57,6 +57,7 @@ class Writer:
         return f"v{s.names}"
     def pick(s, *ways): return s.r.choice(ways)()
     def having(s, t): return [n for n, u in s.scope if u == t]
+    def mails(s, t): return s.having(t.replace("Text", "Email")) if "Text" in t else []  # an Email is a Text as well
     def within(s, new, write):
         s.scope += new
         out = write()
@@ -75,7 +76,7 @@ class Writer:
         if t in ("Color", "Bool", "Zone") and s.r.random() < .5: return s.any(t, d)
         return getattr(s, t.lower())(d)
     def short(s, t, known):
-        r, names = s.r, s.having(t)
+        r, names = s.r, s.having(t) + (s.mails(t) if known else [])
         if names and r.random() < .7: return r.choice(names)
         if is_optional(t): return "none" if known and r.random() < .5 else f"[{s.short(t[:-1], False)}].first()"
         if is_list(t): return "[]" if known and r.random() < .4 else f"[{s.short(t[1:-1], False)}]"
@@ -93,6 +94,9 @@ class Writer:
             if not is_list(t) and not is_map(t):
                 k = r.choice(KEYS)
                 ways.append(lambda: f"({s.e(f'Map<{k}, {t}>', d)}.get({s.e(k, d)}) ?? {s.e(t, d)})")
+        # Next to a Text, an Email is one.
+        ways += [lambda x=x: f"(if {s.condition(d)} {{ {x} }} else {{ {s.e(t, d)} }})" for x in s.mails(t)]
+        if t == "Text": ways += [lambda x=x: f"({x} ?? {s.e(t, d)})" for x in s.having("Email?")]
         fields = [f for f, u in LINE.items() if u == t]
         if fields: ways.append(lambda: f"{r.choice(s.having('Line') or [f'({s.line(d)})'])}.{r.choice(fields)}")
         for name, takes in [f[:2] for f in s.functions if f[2] == t][-2:]:
@@ -100,7 +104,10 @@ class Writer:
         return r.choice(ways)()
     def condition(s, d): return s.pick(lambda: s.short("Bool", False), lambda: f"({s.bool(d)})", lambda: f"not ({s.bool(d)})")
     def line(s, d): return "Line { " + ", ".join(f"{n}: {s.e(t, d, True)}" for n, t in LINE.items() if not is_optional(t) or s.r.random() < .5) + " }"
-    def two(s, t, d, signs): return f"({s.e(t, d)} {s.r.choice(signs)} {s.e(t, d)})"
+    def two(s, t, d, signs):
+        a, sign, b = s.e(t, d), s.r.choice(signs), s.e(t, d)
+        # Dividing by a zero that is written out, also as `(-0)`, is refused.
+        return f"({a} {'*' if sign in '/%' and b.strip('(-)') == '0' else sign} {b})"
     def int(s, d):
         return s.pick(lambda: s.two("Int", d, "+-*/%"), lambda: s.two("Int", d, "+-*"), lambda: f"(-{s.e('Int', d)})", lambda: f"{s.e('Text', d)}.len()", lambda: f"{s.e('[' + s.r.choice(BASE) + ']', d)}.len()",
             lambda: f"{s.e('Float', d)}.round()", lambda: f"{s.e('Date', d)}.{s.r.choice(['year', 'month', 'day', 'weekday'])}()", lambda: f"{s.e('Date', d)}.days_until({s.e('Date', d)})",
@@ -156,7 +163,9 @@ class Writer:
         return s.pick(*ways)
     def map(s, t, d):
         k, v = t[4:-1].split(", ", 1)
-        ways = [lambda: f"{{{s.e(k, d)}: {s.e(v, d)}}}", *[lambda: s.made("{", lambda turns: f"{s.e(k, d)}: {s.e(v, d)}{turns}", "}", d)] * 2]
+        # Keys that turn out to be the same are fine, only not if they are written out.
+        names = s.having(k)
+        ways = [lambda: f"{{{s.e(k, d)}: {s.e(v, d)}" + (f", {s.r.choice(names)}: {s.e(v, d)}" * s.r.randrange(3) if names else "") + "}", *[lambda: s.made("{", lambda turns: f"{s.e(k, d)}: {s.e(v, d)}{turns}", "}", d)] * 2]
         if is_list(v): ways += [lambda: s.made("[", lambda turns: f"{s.e(v[1:-1], d)}{turns}{s.order(d)} group {s.e(k, d)}", "]", d)] * 3
         return s.pick(*ways)
     # A list or a table made in place. `write` gets the loops, and puts them where they belong.
@@ -214,7 +223,9 @@ class Writer:
         if is_optional(t): ways += [lambda: f"(.{n} {same} none)", lambda: f"(.{n} {same} {s.e(t, d)})"]
         ways += [lambda x=x: f"({r.choice(['.id', '.link'])} {same} {x})" for x in s.having("Id<Item>")]
         ways += [lambda x=x: f"({r.choice(['.id', '.link'])} in {x})" for x in s.having("[Id<Item>]")]
-        ways += [lambda x=x: f"(.mail {same} {x})" for x in s.having("Email")]
+        ways += [lambda x=x: f"({r.choice(['.mail', '.name', '.note'])} {same} {x})" for x in s.having("Email")]
+        ways += [lambda x=x: r.choice([f"({r.choice(['.mail', '.name', '.note'])} in {x})", f".tags.has_any({x})"]) for x in s.having("[Email]")]
+        ways.append(lambda: r.choice([f"(.mail {r.choice(['<', '>='])} {s.e('Text', d)})", f"(.mail {sign if b in ORDERED else same} {r.choice(['.name', '.note'])})", "(.mail in .tags)"]))
         return s.pick(*ways)
     def read(s):
         r, num = s.r, s.r.choice(["Int", "Float", "Decimal<2>"])
@@ -223,13 +234,13 @@ class Writer:
         day = lambda: r.choice([".day", ".at.date()", f".at.date_in({s.e('Zone', 1)})", ".at.date_in(.zone)"])
         return s.pick(lambda: f"db.count(Item{where()})", lambda: f"db.all(Item{where()}{order()} limit {s.e('Int', 1)}{r.choice(['', ' offset ' + s.e('Int', 1)])}).len()", lambda: f"db.one(Item where {s.where(3)}).is_some()",
             lambda: f"db.sum(Item {s.number(num, 2)}{where()})", lambda: f"db.avg(Item {s.column('Int', 'Float', 'Decimal<2>', 'Int?', 'Decimal<4>?')}{where()})",
-            lambda: f"db.{r.choice(['min', 'max'])}(Item {s.column('Int', 'Date', 'Time', 'Text', 'Decimal<2>', 'TimeOfDay', 'Date?', 'Decimal<4>?')}{where()})",
+            lambda: f"db.{r.choice(['min', 'max'])}(Item {r.choice(['.mail', s.column('Int', 'Date', 'Time', 'Text', 'Decimal<2>', 'TimeOfDay', 'Date?', 'Decimal<4>?')])}{where()})",
             lambda: f"db.group(Item into Group {{ kind: .kind, other: .other, day: {day()}, n: count(), total: sum({s.number('Int', 2)}), cost: sum({s.number('Decimal<2>', 2)}), most: max(.rate), mean: avg(.f), first: min(.day) }}{where()}{r.choice(['', ' order .cost desc, .day'])} limit {s.e('Int', 1)})",
             lambda: f"db.group(Item into Whole {{ n: count(), total: sum(.f), low: min({s.number('Decimal<2>', 2)}), late: max(.at), mean: avg(.price) }}{where()})")
     def write(s):
         r = s.r
         saved = r.choice(['Saved { sku: "a", price: 1.5 }', 'Saved { sku: "a", price: 1.5, count: 2 }'])
-        sets = {"name": lambda: s.e("Text", 2), "note": lambda: r.choice(["none", s.e("Text", 1), s.e("Text?", 1), ".name"]), "n": lambda: s.number("Int", 2), "m": lambda: r.choice(["none", ".n", s.e("Int", 1)]), "price": lambda: s.number("Decimal<2>", 2),
+        sets = {"name": lambda: r.choice([".mail", s.e("Text", 2, True)]), "note": lambda: r.choice(["none", s.e("Text", 1), s.e("Text?", 1, True), ".name", ".mail"]), "n": lambda: s.number("Int", 2), "m": lambda: r.choice(["none", ".n", s.e("Int", 1)]), "price": lambda: s.number("Decimal<2>", 2),
                 "rate": lambda: r.choice(["none", "0.055", ".rate", s.e("Decimal<2>", 1)]), "day": lambda: r.choice([".at.date_in(.zone)", s.e("Date", 1)]), "due": lambda: r.choice(["none", ".day"]), "colors": lambda: r.choice(["[]", "Color.all()", s.e("[Color]", 2)]),
                 "prices": lambda: r.choice(["[1, 2.5]", s.e("[Decimal<2>]", 2)]), "lines": lambda: f"[{saved}]", "one": lambda: r.choice([saved, "none"]), "flag": lambda: r.choice([".tags.has_any(.more)", s.e("Bool", 2)]), "zone": lambda: s.e("Zone", 1)}
         fields = {"note": lambda: s.e("Text?", 1, True), "kind": lambda: s.e("Color", 1, True), "days": lambda: s.e("[Date]", 1, True), "zone": lambda: s.e("Zone?", 1, True), "at": lambda: s.e("Time", 1, True), "lines": lambda: f"[{saved}]"}
@@ -324,12 +335,13 @@ def sql(dir):
             out.append(f'CREATE TABLE "{table}" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);')
         elif c := re.match(fr"Column {{ name: {TEXT}, sql: {TEXT}, null: (\w+), unique: (\w+), default: (?:None|Some\({TEXT}\)), check: (?:None|Some\({TEXT}\)), refs: (?:None|Some\(\({TEXT}, \w+\)\)) }},$", line):
             name, kind, null, unique, default, rule, to = [x and read(x) for x in c.groups()]
+            if kind == "text": kind = 'text COLLATE "C"'
             out.append(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {kind}{"" if null == "true" else " NOT NULL"}{f" DEFAULT {default}" if default else ""};')
             if rule: later.append(f'ALTER TABLE "{table}" ADD CHECK ({rule});')
             if unique == "true": later.append(f'CREATE UNIQUE INDEX ON "{table}" ("{name}");')
             if to: later.append(f'ALTER TABLE "{table}" ADD FOREIGN KEY ("{name}") REFERENCES "{to}"(id);')
             # A default has to follow the rule of its own column.
-            if rule and default: later.append(f'SELECT 1 / (CASE WHEN {rule} THEN 1 ELSE 0 END) AS "default of {name}" FROM (SELECT ({default})::{kind} AS "{name}") x \\g /dev/null')
+            if rule and default: later.append(f'SELECT 1 / (CASE WHEN {rule} THEN 1 ELSE 0 END) AS "default of {name}" FROM (SELECT ({default})::{c[2]} AS "{name}") x \\g /dev/null')
         elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], inserts: \w+ },$", line):
             later += [f'CREATE INDEX ON "{table}" {read(i)};' for i in re.findall(TEXT, x[1])] + [f'CREATE UNIQUE INDEX ON "{table}" ({read(u)});' for u in re.findall(TEXT, x[2])]
         elif not line.startswith("const TABLES"): return "This test cannot read: " + line

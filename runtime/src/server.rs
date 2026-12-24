@@ -44,6 +44,8 @@ pub type Test = (&'static str, fn(&Ctx) -> Result<(), String>);
 /// What the compiler generates for a program.
 pub trait App: 'static {
     const TABLES: &'static [Table];
+    /// Whether a query works out the day in a time zone.
+    const ZONES: bool;
     const STYLE: &'static str;
     /// Where to send people who need to sign in, if the app has such a page.
     const LOGIN: Option<&'static str>;
@@ -473,6 +475,10 @@ fn run<A: App>() -> Result<(), String> {
         }
         main.block_on(crate::verify(&client, A::TABLES))?;
         allowed = main.block_on(crate::db::allowed(&client)).unwrap_or(100);
+        let unknown = if A::ZONES { main.block_on(crate::db::unknown_zones(&client)) } else { vec![] };
+        if let Some(first) = unknown.first() {
+            eprintln!("[note] The database does not know {} of the time zones, like {first}. A query with `.date_in(zone)` fails for them. Update Postgres.", unknown.len());
+        }
         config.connect_timeout(Duration::from_secs(5));
         // Ours first, so options in DATABASE_URL are kept and win.
         let theirs = config.get_options().unwrap_or("").to_string();

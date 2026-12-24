@@ -107,8 +107,8 @@ check("garbage refused", b" 200 " not in wire(b"\x16\x03\x01 nonsense\r\n\r\n"))
 # ---- guessing passwords ----
 def login(email, pw): 
     a = time.perf_counter(); s, t, _ = notes("POST", "/login", {"email": email, "password": pw}); return s, t, time.perf_counter() - a
-known = sorted(login("bob@example.com", "wrong")[2] for _ in range(5))[2]
-missing = sorted(login("nobody@example.com", "wrong")[2] for _ in range(5))[2]
+# In turns, and the fastest of each, because other work on this machine only adds time.
+known, missing = map(min, zip(*[(login("bob@example.com", "wrong")[2], login("nobody@example.com", "wrong")[2]) for _ in range(5)]))
 check("login time does not reveal accounts", 0.5 < known / missing < 2, (known, missing))
 for _ in range(5): login("bob@example.com", "wrong")
 s, t, _ = login("bob@example.com", "correct horse")
@@ -196,6 +196,20 @@ time.sleep(0.2)
 check("nothing left behind", "undone" not in feat("GET", "/items/all")[1] and "crashed" not in feat("GET", "/items/all")[1])
 check("same route works after", feat("POST", "/crash", {"by": 5})[1] == "2")
 check("overflow is an error", feat("GET", "/overflow?n=9999999999")[0] == 500)
+check("also where the compiler could have known", [feat("GET", f"/never?n={n}")[0] for n in (0, 1)] == [500, 500])
+# These databases sort text like people do, as most do outside of Docker.
+sql("insert into word (text, low) values ('b', 'x'), ('B', null), ('a', 'X'), ('Zoe', '-x'), ('_', 'x'), ('-a', null), ('été', 'y'), ('A b', 'Y')", FEATURES)
+check("this database has another order of its own", sql("select string_agg(t, ' ' order by t) from unnest('{b,B,a,_}'::text[]) t", FEATURES) == "_ a b B")
+words = [json.loads(feat("GET", "/words?" + U.urlencode({"from": w}))[1]) for w in ("a", "Z", "é", "x")]
+check("text has one order everywhere", words == [{"order": ["-a", "A b", "B", "Zoe", "_", "a", "b", "été"], "wrong": []}] * 4, words)
+plan = [sql(f"set enable_seqscan = off; set enable_bitmapscan = off; set enable_sort = off; explain select from word {q}", FEATURES) for q in ("where text = 'a'", "where text < 'a'", "order by text", "where low = 'x' order by text", "order by low, text")]
+check("and an index that has it too", all("Index" in p and "Sort" not in p for p in plan), plan)
+sql("update word set tags = '{A b,x}' where text in ('A b', '_'); update word set low = text where text = '-a'", FEATURES)
+pairs = [feat("GET", "/words/pairs")[1] for _ in range(4)]
+# As if another program made these two columns, for people in Sweden.
+sql("alter table word alter low type text collate \"sv-SE-x-icu\", alter tags type text[] collate \"sv-SE-x-icu\"", FEATURES)
+later = [feat("GET", "/words/pairs")[1] for _ in range(12)]
+check("columns with different orders, and changed while the server runs", pairs + later[-4:] == ["6"] * 8, pairs + later)
 check("runaway loop stopped", feat("GET", "/spin?n=1000000")[0] == 500)
 check("memory limit", feat("GET", "/memory?n=100000000")[0] == 500)
 check("normal loop fine", feat("GET", "/spin?n=100")[0] == 200)
@@ -223,6 +237,10 @@ check("today as a default", feat("POST", "/sales/today", {}, tom)[1] == "0")
 check("grouping by a choice and an optional", [(x["kind"], x["tag"], x["n"]) for x in json.loads(feat("GET", "/kinds/count")[1])] == [("Big", "x", 1), ("Small", "ax", 1), ("Small", None, 1)], feat("GET", "/kinds/count")[1])
 total = lambda q: json.loads(feat("GET", "/sales/totals?item=" + q, cookie=sue)[1])
 check("single totals", total("pen") == {"sum": 155, "rates": 0.5, "avg": 77.5, "min": "2026-01-31", "max": "pen", "last": None, "in_days": 4}, total("pen"))
+rich = seller("rich@example.com")
+for item in ("a", "b"): sell(rich, item, "2026-01-31", 9_000_000_000_000_000_000)
+s, t, _ = feat("GET", "/sales/all", cookie=rich)
+check("a total that is too large is not the visitor's mistake", s == 500 and "GET /sales/all: database: 22003" in open("/tmp/t19202.log").read(), (s, t))
 check("single totals of nothing", total("secret") == {"sum": 0, "rates": 0, "avg": None, "min": None, "max": None, "last": None, "in_days": 4}, total("secret"))
 # ---- lookup tables, nested JSON, lists, exact numbers, time zones ----
 s, t, _ = feat("GET", "/tables")
@@ -232,6 +250,8 @@ line = {"sku": "a", "amount": 2, "price": "19.99", "note": None, "gift": True, "
 other = {**line, "price": 0.01, "note": "hi \"<é>\"", "gift": False, "colors": []}
 order = {"code": "A1", "lines": [line, other], "tags": ["new", "x y"], "colors": ["Green"], "rate": 0.2125, "address": {
     "street": "Main 1", "since": "2020-02-29", "open": "08:30", "zone": "US/Eastern", "at": 1.0, "weight": 1.5e-3, "email": "A@B.co"}}
+# As if these tables were made by a program with other defaults.
+sql("alter table \"order\" alter sizes set default '{9}', alter prices drop default, alter days set default '{2000-01-01}', alter open drop default, alter zone set default 'UTC', alter due set default '2000-01-01'", FEATURES)
 s, t, _ = feat("POST", "/orders", js=order); saved = json.loads(t) if s == 200 else {}
 check("nested JSON is stored and sent back", saved.get("lines") == [line, {**other, "price": "0.01"}] and "<" not in t, (s, t))
 check("in the one way that we write it", saved["address"] == {"street": "Main 1", "zip": None, "since": "2020-02-29", "open": "08:30", "zone": "America/New_York", "at": 1, "weight": 0.0015, "email": "a@b.co"}, t)
@@ -296,6 +316,15 @@ check("the day depends on the zone", [days(z) for z in ("UTC", "America/New_York
 check("exact totals", json.loads(feat("GET", "/orders/days?zone=UTC")[1]) == [{"day": "2026-03-08", "orders": 2, "total": "82.21", "best": "42.21", "each": 41.105}], feat("GET", "/orders/days?zone=UTC")[1])
 s, t, _ = feat("GET", "/orders/sums?zone=Asia/Tokyo&day=2026-03-08")
 check("single exact totals", json.loads(t) == {"sum": "82.21", "with_rate": "3381.684100", "min": "40.00", "open": "09:00", "avg": 41.105, "late": 2}, t)
+kept = [json.loads(feat("POST", "/guests", {})[1]) for _ in range(3)]
+check("fractions of a second come back from JSON", kept == [[True] * 4] * 3, kept)
+sql("update guest set at = '2026-01-01T00:00:00Z'::timestamptz + id * interval '0.4 s', clock = '14:30'::time + id * interval '0.4 s', visits = '[{\"at\": -1.5, \"clock\": \"14:30:00.000001\"}]'", FEATURES)
+seen = [feat("GET", p)[1] for p in ("/guests", "/guests/clock")]
+check("others see whole seconds, but every key is there", seen == [
+    '{"1767225600.400000":[-2],"1767225600.800000":[-2],"1767225601.200000":[-2]}',
+    '{"14:30:00.400000":1767225600,"14:30:00.800000":1767225600,"14:30:01.200000":1767225601}'], seen)
+finer = [f"update guest set visits = '[{{\"at\": {at}, \"clock\": \"{clock}\"}}]' returning id" for at, clock in [("1.0000005", "14:30"), ("1", "14:30:00.0000005"), ("1", "14:30:00."), ("1", "14:30.5"), ("253402300800", "14:30")]]
+check("nothing finer than the program can hold", [q for q in finer if sql(q, FEATURES)] == [])
 s, t, _ = feat("GET", "/prefs?colors=Red&colors=Blue")
 check("a page with choices", all(x in t for x in ['value="Red" checked>', 'value="Green">', 'value="Blue" checked>', "<option selected>UTC</option>", "<option>Asia/Tokyo</option>", 'value="2026-01-31"', 'value="14:30"', 'value="9.90"',
     'href="/prefs?colors=Red&amp;colors=Blue&amp;page=1"']) and t.count("<option") > 400, t)

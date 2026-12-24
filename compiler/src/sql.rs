@@ -1,7 +1,7 @@
 //! Database queries. SQL text is assembled here from names the compiler has
 //! checked. Every value becomes a numbered parameter.
 
-use crate::check::{bare, fixed, from_json, limit, list, opt, result, rust, show, table_name, written, Gen};
+use crate::check::{also, bare, fixed, from_json, limit, list, opt, result, rust, show, table_name, written, Gen};
 use crate::parse;
 use crate::syntax::*;
 use std::fmt::Write;
@@ -32,6 +32,12 @@ fn cast(t: &Ty) -> String {
         Ty::List(t) if matches!(**t, Ty::Decimal(_)) => "numeric[]".into(),
         t => pg(t),
     }
+}
+
+/// Follows the second of two columns that are compared. Each can sort text in
+/// its own way, and then Postgres does not know which one to use.
+fn order(t: &Ty) -> &'static str {
+    if pg(t).starts_with("text") { " COLLATE \"C\"" } else { "" }
 }
 
 /// Whether a column keeps this as JSON.
@@ -206,11 +212,11 @@ fn shape(p: &Program, t: &Ty, at: &str, out: &mut String) -> Option<()> {
             out.push_str(")))");
         }
         Ty::Int => _ = write!(out, " && {at}.floor() == {at} && {at} >= {} && {at} <= {}", i64::MIN, i64::MAX),
-        // The years 1 to 9999.
-        Ty::Time => _ = write!(out, " && {at}.floor() == {at} && {at} >= -62135596800 && {at} < 253402300800"),
+        // The years 1 to 9999, in microseconds.
+        Ty::Time => _ = write!(out, " && ({at} * 1000000).floor() == {at} * 1000000 && {at} >= -62135596800 && {at} < 253402300800"),
         Ty::Float => _ = write!(out, " && {at}.abs() <= {:e}", f64::MAX),
         Ty::Date => _ = write!(out, " && {at} like_regex \"^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$\" && !({at} starts with \"0000\") && exists({at} ? (@.datetime().type() == \"date\"))"),
-        Ty::TimeOfDay => _ = write!(out, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$\""),
+        Ty::TimeOfDay => _ = write!(out, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{{1,6}})?)?$\""),
         Ty::Zone => _ = write!(out, " && {at} == $zones[*]"),
         Ty::Enum(n) => {
             let all: Vec<_> = p.enums.iter().filter(|e| e.0 == *n).flat_map(|e| &e.2).map(|v| format!("{at} == \"{}\"", v.0)).collect();
@@ -272,10 +278,11 @@ impl Params {
     }
 }
 
-/// Whether a column of type `to` can take a Decimal from the database as it is.
-fn fewer(from: &Ty, to: &Ty) -> bool {
+/// Whether a column of type `to` can take what the database has as `from`.
+fn takes(to: &Ty, from: &Ty) -> bool {
     let optional = |t: &Ty| matches!(t, Ty::Opt(_));
-    matches!((bare(from), bare(to)), (Ty::Decimal(n), Ty::Decimal(m)) if n <= m) && (optional(to) || !optional(from))
+    let fewer = matches!((bare(from), bare(to)), (Ty::Decimal(n), Ty::Decimal(m)) if n <= m);
+    *from == Ty::Err || (also(bare(from), bare(to)) || fewer) && (optional(to) || !optional(from))
 }
 
 fn has_col(e: &Expr) -> bool {
@@ -376,10 +383,11 @@ impl<'p> Gen<'p> {
             ("round", Ty::Decimal(_), [Expr { k: E::Int(n), .. }]) if (0..=i64::from(MAX_PLACES)).contains(n) => (Ty::Decimal(*n as u32), format!("round({c}, {n})")),
             ("has_any" | "has_all", Ty::List(i), [l]) if !is_json(i) => {
                 let (other, l) = self.sql(t, l, Some(&ty), ps, false);
-                if other != ty && other != Ty::Err {
+                if !also(&other, &ty) && other != Ty::Err {
                     self.err("OP105", format!("Expected {}, found {}.", show(&ty), show(&other)), s);
                 }
-                (Ty::Bool, format!("({c} {} {l})", if m == "has_any" { "&&" } else { "@>" }))
+                let order = if has_col(&args[0]) { order(&ty) } else { "" };
+                (Ty::Bool, format!("({c} {} {l}{order})", if m == "has_any" { "&&" } else { "@>" }))
             }
             _ => {
                 let d = self.err("OP105", format!("`.{m}` cannot be used like this in a query, on {}.", show(&ty)), s);
@@ -403,10 +411,10 @@ impl<'p> Gen<'p> {
         };
         let x = if has_col(a) {
             let (ta, x) = self.sql(t, a, None, ps, false);
-            if *bare(&ta) != item && ta != Ty::Err && item != Ty::Err {
+            if !also(bare(&ta), &item) && ta != Ty::Err && item != Ty::Err {
                 self.err("OP105", format!("Cannot look for {} in {}.", show(&ta), show(&list)), s);
             }
-            x
+            x + order(&item)
         } else {
             self.param(a, Some(&item), ps).1
         };
@@ -425,8 +433,9 @@ impl<'p> Gen<'p> {
         if op == Op::In && has_col(b) {
             return self.member(t, a, b, ps, s);
         }
-        // What is searched for is text, also in an Email.
-        let beside = |t: &Ty| if (op, t) == (Op::Contains, &Ty::Email) { Ty::Text } else { t.clone() };
+        let sorts = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
+        // What an Email contains, or comes before, is any text.
+        let beside = |t: &Ty| if *t == Ty::Email && (sorts || op == Op::Contains) { Ty::Text } else { t.clone() };
         // Work out the type from whichever side is a column.
         let (ta, x, tb, y);
         if has_col(a) {
@@ -448,7 +457,7 @@ impl<'p> Gen<'p> {
             };
             if has_col(b) {
                 let bb = bare(&tb);
-                let ok = *bb == base || matches!((bb, &base), (Ty::Decimal(_), Ty::Decimal(_))) || result(op, &base, bb).is_some();
+                let ok = also(bb, &base) || also(&base, bb) || matches!((bb, &base), (Ty::Decimal(_), Ty::Decimal(_))) || result(op, &base, bb).is_some();
                 if !ok && base != Ty::Err && *bb != Ty::Err {
                     self.err("OP105", format!("Cannot combine {} with {}.", show(&ta), show(&tb)), s);
                 }
@@ -484,7 +493,8 @@ impl<'p> Gen<'p> {
                 if !matches!(base, Ty::Text | Ty::Email | Ty::Err) {
                     self.err("OP105", "`contains` searches in text.", s);
                 }
-                let c = format!("(position(lower({y}) in lower({x})) > 0)");
+                // Not in the order of the column, which only knows the letters a to z.
+                let c = format!("(position(lower({y} COLLATE \"default\") in lower({x} COLLATE \"default\")) > 0)");
                 return (Ty::Bool, if not && nullable { format!("COALESCE({c}, false)") } else { c });
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
@@ -494,6 +504,9 @@ impl<'p> Gen<'p> {
                     Op::Mul => "*",
                     _ => "/",
                 };
+                if op == Op::Div {
+                    self.no_zero(b);
+                }
                 let gives = result(op, &ta, &tb);
                 if gives.is_none() && ta != Ty::Err && tb != Ty::Err {
                     if matches!((&ta, &tb), (Ty::Decimal(_), Ty::Decimal(_))) && op == Op::Div {
@@ -514,10 +527,11 @@ impl<'p> Gen<'p> {
         if matches!(base, Ty::List(_)) || is_json(base) {
             let help = if is_json(base) { "Queries cannot look inside JSON. Give what you search by a column of its own." } else { "Look for one value: `x in .tags`." };
             self.err("OP105", format!("{} cannot be compared in a query.", show(&ta)), s).help = Some(help.into());
-        } else if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && !matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Err) {
+        } else if sorts && !matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Email | Ty::Err) {
             self.err("OP105", format!("{} has no order to compare.", show(&ta)), s);
         }
-        let c = format!("({x} {word} {y})");
+        let order = if has_col(a) && has_col(b) { order(base) } else { "" };
+        let c = format!("({x} {word} {y}{order})");
         let coalesce = not && nullable && word != "IS NOT DISTINCT FROM" && op != Op::Ne;
         (Ty::Bool, if coalesce { format!("COALESCE({c}, false)") } else { c })
     }
@@ -625,8 +639,7 @@ impl<'p> Gen<'p> {
                     (Ty::Err, String::new())
                 }
             };
-            let fits = ty == c.ty || c.ty == opt(ty.clone()) || (ty == Ty::Email && *base == Ty::Text) || ty == Ty::Err || fewer(&ty, &c.ty);
-            if !fits {
+            if !takes(&c.ty, &ty) {
                 let d = self.err("OP105", format!("`{}` is {}, this is {}.", c.name, show(&c.ty), show(&ty)), *fs);
                 if ty == opt(c.ty.clone()) {
                     d.help = Some(format!("It is `none` when there is nothing to work with. Declare `{}: {}`.", c.name, show(&ty)));
@@ -729,7 +742,7 @@ impl<'p> Gen<'p> {
             let Some(c) = t.cols.iter().find(|c| c.name == *n) else { continue };
             let v = if update && has_col(e) {
                 let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, false);
-                if ty != c.ty && ty != Ty::Err && c.ty != opt(ty.clone()) && !fewer(&ty, &c.ty) {
+                if !takes(&c.ty, &ty) {
                     let d = self.err("OP105", format!("`{n}` is {}, this is {}.", show(&c.ty), show(&ty)), *fs);
                     if let (Ty::Decimal(_), Ty::Decimal(places)) = (bare(&ty), bare(&c.ty)) {
                         d.help = Some(format!("Say that it may be rounded: `(...).round({places})`."));
@@ -770,6 +783,9 @@ impl<'p> Gen<'p> {
                     self.err("OP109", format!("`{}` is missing.", c.name), s);
                 }
             }
+            // The database may still have a default from an older program.
+            let rest = t.cols.iter().filter(|c| !q.fields.iter().any(|f| f.0 == c.name));
+            sets.extend(rest.filter_map(|c| Some((&c.name, default(self.p, bare(&c.ty), c.default.as_ref()?)?))));
             let names: Vec<_> = sets.iter().map(|s| format!("\"{}\"", s.0)).collect();
             let values: Vec<_> = sets.iter().map(|s| s.1.clone()).collect();
             sql = match names.is_empty() {

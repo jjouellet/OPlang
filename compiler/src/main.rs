@@ -372,7 +372,7 @@ fn run() -> Result<bool, String> {
     }
     match command.as_str() {
         "check" if !json => println!("No problems."),
-        "explain" => explain::explain(&p, &s.text, &|at| s.line(at)),
+        "explain" => print!("{}", explain::explain(&p, &s.text, &|at| s.line(at))),
         "test" => {
             let app = build(&s, &rust, false)?;
             return Ok(Command::new(app).arg("test").status().map_err(|e| e.to_string())?.success());
@@ -537,6 +537,44 @@ mod tests {
         assert_eq!(s.text.trim(), of("for n in all { <>{n}</> <>{-n}</> <b>{n}</b> if on { n } n }").trim());
         assert_eq!(analyze(&s).2.len(), 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn explains() {
+        let text = "enum Color { Red, Green }
+table Shop { name: Text min 1 max 20 unique lines: [Line] max 9 tags: [Text min 2 max 5] max 3 = [] }
+type Line { sku: Text max 8 parts: [Part] note: Text? }
+type Part { size: Int min 1 color: Color }
+type Wish { sku: Text max 7 }
+type Unused { x: Int }
+route POST \"/w\" access public body { wish: Wish? } uses db.read { return json(db.count(Shop)) }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(explain::explain(&p, &s.text, &|at| s.line(at)), "DATA
+  Shop
+    name: Text, at least 1, at most 20, no duplicates
+    lines: [Line], at most 9
+    tags: [Text], at most 3, each at least 2, each at most 5
+  Line (inside a column or a request)
+    sku: Text, at most 8
+    parts: [Part]
+    note: Text?
+  Part (inside a column or a request)
+    size: Int, at least 1
+    color: Color
+  Wish (inside a column or a request)
+    sku: Text, at most 7
+
+PAGES AND ACTIONS
+  POST /w
+    who:   anyone
+    does:  reads the database
+    takes: wish (Wish?)
+
+CROSSES ACCOUNTS (worth a human look)
+  nothing
+");
     }
 
     #[test]

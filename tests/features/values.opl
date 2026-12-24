@@ -170,6 +170,19 @@ route GET "/orders/sums" access public query { zone: Zone, day: Date } uses db.r
   })
 }
 
+// Fractions of a second do not show, but they are not lost.
+type Visit { at: Time clock: TimeOfDay }
+table Guest { at: Time clock: TimeOfDay visits: [Visit] }
+route POST "/guests" access public uses db.write, clock {
+  let now = time.now()
+  let long_ago = now.plus_days(-40_000)
+  let visits = [Visit { at: now, clock: now.time() }, Visit { at: long_ago, clock: long_ago.time_in(zone("Asia/Kolkata")) }]
+  let g = db.insert(Guest { at: now, clock: now.time(), visits: visits })
+  return json([g.visits == visits, g.at == now, g.clock == now.time(), Visit { at: g.at, clock: g.clock } in g.visits])
+}
+route GET "/guests" access public uses db.read { return json({g.at: [v.at for v in g.visits] for g in db.all(Guest order .id limit 9)}) }
+route GET "/guests/clock" access public uses db.read { return json({g.clock: g.at for g in db.all(Guest order .id limit 9)}) }
+
 type Prefs { colors: [Color] tags: [Text] sizes: [Int] ids: [Id<Order>] days: [Date] at: Time time: TimeOfDay zone: Zone amount: Decimal<2> all: Bool kind: Kind? }
 route GET "/prefs" access public query { colors: [Color] max 3, page: Int? } {
   return page("Prefs", <form method="post" action="/prefs">

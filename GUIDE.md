@@ -60,7 +60,7 @@ route POST "/tasks"
 | Type | Notes |
 | --- | --- |
 | `Int` `Float` `Bool` `Text` | No automatic conversion. `n.to_float()`, `f.round()`, `t.to_int()` (gives `Int?`), `"{n}"` |
-| `Email` | A valid, lowercase address. Usable wherever Text is |
+| `Email` | A valid, lowercase address. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
 | `Decimal<2>` | An exact number with 2 decimals (0 to 12 are possible). For money, because a Float is not exact |
 | `Time` | A moment. `time.now()`. Not a form field, so ask for a `Date` and a `TimeOfDay` |
 | `Date` | A calendar day, like a birthday or a due date. Shown and read as `2026-01-31` |
@@ -99,16 +99,16 @@ return value
 
 ## Expressions
 
-- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
+- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing an Int or a Decimal by zero ends the request with status 500, so check first. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
 - Text: `"Hello {name}, {n + 1}"`. Escapes: `\n \t \" \\ \{ \}`.
 - Fixed days, times and zones: `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")`. The compiler checks that they exist.
 - `text contains part` (exact case), `item in list`
 - Optionals: `x ?? default`. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard.
-- `if c { a } else { b }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice.
+- `if c { a } else { b }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice, each of them once, with `else` last.
 - `[f(x) for x in list if cond]` builds a list. `[1, 2]` is a list.
 - `[l.sku for o in orders for l in o.lines]` goes through lists in lists. Build long lists this way, not with `concat` in a loop, because that copies the whole list every time.
-- `[x for x in list order x.age desc, x.name]` builds a sorted list. Sort by any number, text, date, time or `Bool`. Capital letters sort before small ones, so use `x.name.lower()` for names. `none` comes last.
-- `{"a": 1, "b": 2}` is a lookup table, and `{u.id: u.name for u in users if cond}` builds one. When a key comes twice, the last value counts. `[x for x in list order x.name group x.kind]` builds one with a list for each kind.
+- `[x for x in list order x.age desc, x.name]` builds a sorted list. Sort by any number, text, date, time or `Bool`. Capital letters sort before small ones, so use `x.name.lower()` for names. `none` comes last, and first with `desc`. Queries sort in the same way.
+- `{"a": 1, "b": 2}` is a lookup table, and `{u.id: u.name for u in users if cond}` builds one. When a key comes twice, the last value counts, but the same key cannot be written out twice. `[x for x in list order x.name group x.kind]` builds one with a list for each kind.
 - `key in table`, `table.get(key)` (optional). A lookup table keeps the order in which its keys were added. A key can be a choice, an id, a text, a date and so on, but not a Float.
 
 Methods:
@@ -158,7 +158,7 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `[]`, `Status.Open` or `zone("UTC")`, `now` for Time, `today` for Date in UTC). Only columns have defaults. Do not declare `id`.
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `[]`, `Status.Open` or `zone("UTC")`, `now` for Time, `today` for Date in UTC). Only columns have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`.
 
 A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are saved and loaded as a whole. Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
@@ -180,7 +180,7 @@ db.update(Post where .id == id and .author == user.id set .body = b, .views = .v
 db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
 ```
 
-- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own.
+- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
 - The only functions on a column are `.created.date()` (the day in UTC), `.created.date_in(zone)`, `.price.round(2)`, also as `(.price * 1.055).round(2)`, and for lists `.tags.has_any(list)` and `.tags.has_all(list)`.
 - `limit` is required on `db.all`, and never gives more than 10_000 rows. For pages use `offset`. `where` is required on one, update and delete.
 - To find a day in a Time column, compare with its start, which can use an index: `.created >= d.start() and .created < d.plus_days(1).start()`. For a zone, the start is `d.at(time_of_day("00:00"), zone)`.
@@ -233,7 +233,7 @@ route POST "/posts/{id: Id<Post>}/edit"
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
 - Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
 - JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every Text and list in it needs `max`. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
-- In JSON, sent or received, an Id is a number, a Time is a number (seconds since 1970), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates and choices look as they do everywhere.
+- In JSON, sent or received, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates and choices look as they do everywhere.
 - GET routes cannot use `db.write` or `auth`. Use a POST route and a form.
 - Every path ends in a reply: `page(title, html)`, `redirect("/path/{id}")`, `json(value)`, `not_found()`, `forbidden()`, `bad_request(text)`.
 - `json` cannot send rows that contain a `Password`. Build a `type` with the fields to send.

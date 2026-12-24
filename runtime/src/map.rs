@@ -94,21 +94,22 @@ impl<K: Order, V: PartialEq> PartialEq for Map<'_, K, V> {
 }
 
 impl<K: ToJson, V: ToJson> ToJson for Map<'_, K, V> {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, exact: bool) {
         o.push('{');
         for (i, (k, v)) in self.items.iter().enumerate() {
             if i > 0 {
                 o.push(',');
             }
-            // In JSON every key is text, also a number.
+            // In JSON every key is text, also a number. Always exact, because two
+            // times in the same second would get the same name.
             let at = o.len();
-            k.json(o);
+            k.json(o, true);
             if !o[at..].starts_with('"') {
                 o.insert(at, '"');
                 o.push('"');
             }
             o.push(':');
-            v.json(o);
+            v.json(o, exact);
         }
         o.push('}');
     }

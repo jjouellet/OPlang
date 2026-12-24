@@ -19,7 +19,8 @@ prepare examples/blog t19204 & d=$!
 wait $a; wait $b; wait $c; wait $d
 for port in 19201 19202 19203 19204; do
   db=t$port
-  psql -qc "drop database if exists $db" -c "create database $db" 2>/dev/null
+  # Text in the order of English, to notice where a program leaves that to the database.
+  psql -qc "drop database if exists $db" -c "create database $db template template0 locale_provider icu icu_locale 'en-US'" 2>/dev/null
   export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/$db
   /tmp/$db serve 2>/dev/null && { echo "FAIL served an empty database"; exit 1; }
   /tmp/$db migrate && /tmp/$db migrate >/dev/null
@@ -47,6 +48,12 @@ expect "nothing to do" "$(ask rules "select string_agg(oid::text, ',' order by o
 ask rules "do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where indexname like 'op_uq%' limit 1); end \$\$"
 expect "missing index" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'is missing')" 1
 /tmp/t19202 migrate >/dev/null
+# A new column gets its default in the rows that are there. An optional one does
+# not keep it in the database, where it would outlive the one in the program.
+ask rules "alter table pair drop column note; insert into pair (x_y) values ('old')"
+/tmp/t19202 migrate >/dev/null
+ask rules "insert into pair (x_y) values ('others')"
+expect "defaults of a new column" "$(ask rules "with gone as (delete from pair returning *) select string_agg(coalesce(note, '-'), ',' order by id) from gone")" "new,-"
 # Exact numbers may have fewer digits in the database, but not other decimals.
 fits() { expect "$1" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."; }
 ask rules 'alter table "order" alter total type numeric(10,2)'
@@ -67,6 +74,10 @@ ask rules "alter table vote add column old text not null"
 expect "unknown required column" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'without "old"')" 1
 ask rules "create function fill() returns trigger language plpgsql as 'begin new.old := 1; return new; end'; create trigger fill before insert on vote for each row execute function fill()"
 fits "a trigger fills it in"
+# A database can have an older list of time zones.
+ask rules "create schema old; create view old.pg_timezone_names as select * from pg_catalog.pg_timezone_names where name not in ('Europe/Kyiv', 'Asia/Tokyo')"
+zones() { PORT=19209 DATABASE_URL="$DATABASE_URL${1:-}" timeout 2 /tmp/t19202 serve 2>&1 | grep -c "does not know 2 of the time zones, like Asia/Tokyo"; }
+expect "unknown time zones" "$(zones "?options=-c%20search_path%3Dpublic%2Cold%2Cpg_catalog")/$(zones)" 1/0
 # Options in the address are kept: here, a schema of its own.
 ask rules "create schema apart"
 export DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3Dapart"

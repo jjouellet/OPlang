@@ -118,12 +118,32 @@ pub(crate) fn written(e: &Expr) -> Option<u32> {
         _ => None,
     }
 }
+/// Whether `e` is a zero written in code.
+fn zero(e: &Expr) -> bool {
+    match &e.k {
+        E::Int(n) => *n == 0,
+        E::Float(n) => n.bytes().all(|b| matches!(b, b'0' | b'.')),
+        E::Neg(e) => zero(e),
+        _ => false,
+    }
+}
 /// Whether `e` only calculates with numbers written in code.
 fn constant(e: &Expr) -> bool {
     match &e.k {
         E::Neg(x) => constant(x),
         E::Bin(Op::Add | Op::Sub | Op::Mul, a, b) => constant(a) && constant(b),
         _ => written(e).is_some(),
+    }
+}
+/// Whether every `a` is also a `b`: an Email is a Text, and a list of them is a
+/// list of Text. Rust has the same type for both.
+pub(crate) fn also(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Email, Ty::Text) => true,
+        (Ty::SignedIn, Ty::Row(n)) => n == "User",
+        (Ty::List(a), Ty::List(b)) | (Ty::Opt(a), Ty::Opt(b)) => also(a, b),
+        (Ty::Map(k, v), Ty::Map(l, w)) => also(k, l) && also(v, w),
+        _ => a == b,
     }
 }
 /// The type for two values that stand in the same place. They may differ in how
@@ -133,8 +153,7 @@ fn common(a: &Ty, b: &Ty) -> Ty {
     let t = match (bare(a), bare(b)) {
         (Ty::Err, _) | (_, Ty::Err) => return Ty::Err,
         (Ty::Decimal(n), Ty::Decimal(m)) => Ty::Decimal(*n.max(m)),
-        (Ty::Email, Ty::Text) => Ty::Text,
-        (t, u) if unclear(t) && *u != Ty::Never => u.clone(),
+        (t, u) if also(t, u) || unclear(t) && *u != Ty::Never => u.clone(),
         (t, _) => t.clone(),
     };
     if [a, b].iter().any(|t| matches!(t, Ty::Opt(_))) { opt(t) } else { t }
@@ -515,6 +534,14 @@ impl<'p> Gen<'p> {
                     self.err("OP103", format!("{} cannot be `unique`.", show(&ty)), *s);
                 }
             }
+            for lines in [&t.indexes, &t.uniques] {
+                let names = |l: &Index| l.iter().map(|c| (c.0.clone(), c.2)).collect::<Vec<_>>();
+                for (i, line) in lines.iter().enumerate() {
+                    if lines[..i].iter().any(|l| names(l) == names(line)) {
+                        self.err("OP102", "This line is in the table twice.", line[0].1);
+                    }
+                }
+            }
             for u in &t.uniques {
                 let again = u.iter().enumerate().find(|(i, c)| c.0 == "id" || u[..*i].iter().any(|b| b.0 == c.0));
                 if let Some((_, c)) = again {
@@ -876,7 +903,7 @@ impl<'p> Gen<'p> {
     }
     pub fn fit(&mut self, got: Ty, c: String, t: &Ty, s: Span) -> String {
         match (&got, t) {
-            (a, b) if a == b => c,
+            (a, b) if also(a, b) => c,
             (Ty::Err, _) | (_, Ty::Err) => c,
             (Ty::Opt(n), Ty::Opt(_)) if **n == Ty::Never => c,
             (Ty::Opt(n), Ty::Opt(t)) if common(n, t) == **t => format!("({c}).map(|v| {})", self.fit((**n).clone(), "v".into(), t, s)),
@@ -884,8 +911,6 @@ impl<'p> Gen<'p> {
             (Ty::List(n), Ty::List(_)) if **n == Ty::Never => format!("({c} as {})", rust(t)),
             (Ty::Map(k, _), Ty::Map(..)) if **k == Ty::Never => c,
             (Ty::Decimal(n), Ty::Decimal(m)) if n < m => format!("({c}).to::<{m}>()"),
-            (Ty::Email, Ty::Text) => c,
-            (Ty::SignedIn, Ty::Row(u)) if u == "User" => c,
             (g, Ty::Opt(t)) if !matches!(g, Ty::Opt(_)) => format!("Some({})", self.fit(got, c, t, s)),
             _ => {
                 let d = self.err("OP105", format!("Expected {}, found {}.", show(t), show(&got)), s);
@@ -1079,6 +1104,19 @@ impl<'p> Gen<'p> {
         (t, codes)
     }
 
+    /// Whether `e` is written out as a value, so that the same Rust means the
+    /// same value.
+    fn written_out(&self, e: &Expr) -> bool {
+        match &e.k {
+            E::Int(_) | E::Float(_) | E::Bool(_) | E::None => true,
+            E::Neg(e) => self.written_out(e),
+            E::Str(parts) => parts.iter().all(|p| matches!(p, Part::Lit(_))),
+            E::Field(b, ..) => matches!(&b.k, E::Name(n) if self.p.enums.iter().any(|e| e.0 == *n)),
+            E::Call(f, _) => matches!(&f.k, E::Name(n) if ["date", "time_of_day", "zone"].contains(&n.as_str())),
+            _ => false,
+        }
+    }
+
     /// A lookup table written out.
     fn map(&mut self, all: &'p [(Expr, Expr)], want: Option<&Ty>) -> Typed {
         if all.is_empty() {
@@ -1097,18 +1135,8 @@ impl<'p> Gen<'p> {
         let (kt, keys) = self.alike(&all.iter().map(|x| &x.0).collect::<Vec<_>>(), k);
         self.key(&kt, all[0].0.s);
         let mut seen = HashSet::new();
-        for (k, _) in all {
-            let fixed = match &k.k {
-                E::Int(n) => Some(n.to_string()),
-                E::Str(p) => match p.as_slice() {
-                    [] => Some(String::new()),
-                    [Part::Lit(t)] => Some(t.clone()),
-                    _ => None,
-                },
-                E::Field(b, v, _) if matches!(&b.k, E::Name(n) if self.p.enums.iter().any(|e| e.0 == *n)) => Some(v.clone()),
-                _ => None,
-            };
-            if fixed.is_some_and(|f| !seen.insert(f)) {
+        for ((k, _), code) in all.iter().zip(&keys) {
+            if self.written_out(k) && !code.is_empty() && !seen.insert(code) {
                 self.err("OP102", "This key is in the table twice.", k.s);
             }
         }
@@ -1212,22 +1240,30 @@ impl<'p> Gen<'p> {
         let mut left: Vec<&str> = all.iter().map(|v| v.0.as_str()).collect();
         let (out, codes) = self.alike(&arms.iter().map(|a| &a.2).collect::<Vec<_>>(), want);
         let mut code = format!("(match {c} {{ ");
+        let mut rest = false;
         for ((pat, ps, _), c) in arms.iter().zip(codes) {
+            let mut late = rest;
             match pat {
                 None => {
                     left.clear();
+                    rest = true;
                     code.push_str("_ => ");
                 }
                 Some((en, v)) => {
                     if en != name || !all.iter().any(|a| a.0 == *v) {
                         let known: Vec<_> = all.iter().map(|a| format!("{name}.{}", a.0)).collect();
                         self.unknown("OP101", "choice", &format!("{en}.{v}"), *ps, &known);
+                    } else {
+                        late |= !left.contains(&v.as_str());
                     }
                     left.retain(|l| l != v);
                     _ = write!(code, "E_{en}::V_{v} => ");
                 }
             }
             _ = write!(code, "{c}, ");
+            if late {
+                self.err("OP108", "This is never used, because a line before it covers it already.", *ps);
+            }
         }
         if !left.is_empty() {
             self.err("OP108", format!("This `match` does not cover {}.", left.join(", ")), s);
@@ -1337,8 +1373,11 @@ impl<'p> Gen<'p> {
                 }
                 return (Ty::Err, x);
             };
-            let y = self.want(b, &t);
-            return (*t, format!("(match {x} {{ Some(v) => v, None => {y} }})"));
+            let (u, y) = self.expr(b, Some(&t));
+            // `email ?? "nobody"` is a Text.
+            let t = if also(&t, &u) { u.clone() } else { *t };
+            let y = self.fit(u, y, &t, b.s);
+            return (t, format!("(match {x} {{ Some(v) => v, None => {y} }})"));
         }
         if op == Op::In {
             return self.within(a, b);
@@ -1391,7 +1430,7 @@ impl<'p> Gen<'p> {
         }
         // Either of the two may be the one that can be `none`, or an empty list.
         let (t, x) = if math || order {
-            (t, x)
+            (if t == Ty::Email { Ty::Text } else { t }, x)
         } else {
             let all = common(&t, &u);
             if !self.comparable(&all, s) || !self.clear(&all, s) {
@@ -1422,6 +1461,9 @@ impl<'p> Gen<'p> {
         if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text) {
             self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
         }
+        if matches!(op, Op::Div | Op::Rem) {
+            self.no_zero(b);
+        }
         (if math { t } else { Ty::Bool }, format!("({x} {o} {y})"))
     }
 
@@ -1441,6 +1483,11 @@ impl<'p> Gen<'p> {
                 self.no_math(op, &t, &u, s);
                 (if math { Ty::Err } else { Ty::Bool }, String::new())
             }
+        }
+    }
+    pub fn no_zero(&mut self, by: &Expr) {
+        if zero(by) {
+            self.err("OP105", "Nothing can be divided by 0.", by.s);
         }
     }
     /// Says why `a op b` does not work when one of them is a Decimal.
@@ -1691,6 +1738,7 @@ impl<'p> Gen<'p> {
             a.iter().for_each(|e| drop(self.expr(e, None)));
             return (Ty::Err, String::new());
         }
+        let t = if t == Ty::Email { Ty::Text } else { t };
         if let Some(r) = self.places(&t, &c, m, a, s) {
             return r;
         }
@@ -1699,7 +1747,7 @@ impl<'p> Gen<'p> {
         type M = (&'static str, Vec<Ty>, Ty, &'static str);
         let all: Vec<M> = match &t {
             Err => vec![],
-            Text | Email => vec![
+            Text => vec![
                 ("len", vec![], Int, "({s}.chars().count() as i64)"),
                 ("is_empty", vec![], Bool, "{s}.is_empty()"),
                 ("trim", vec![], Text, "{s}.trim()"),
@@ -1783,11 +1831,11 @@ impl<'p> Gen<'p> {
                 if matches!(**i, Int | Float | Decimal(_)) {
                     v.push(("sum", vec![], (**i).clone(), "rt::sum({s})"));
                 }
-                if matches!(**i, Int | Float | Decimal(_) | Time | Date | TimeOfDay | Text) {
+                if matches!(**i, Int | Float | Decimal(_) | Time | Date | TimeOfDay | Text | Email) {
                     v.push(("min", vec![], opt((**i).clone()), "rt::lowest({s})"));
                     v.push(("max", vec![], opt((**i).clone()), "rt::highest({s})"));
                 }
-                if **i == Text {
+                if matches!(**i, Text | Email) {
                     v.push(("join", vec![Text], Text, "rt::join(cx, {s}, {0})"));
                 }
                 if self.no_equal(i).is_none() {
@@ -1875,7 +1923,10 @@ impl<'p> Gen<'p> {
             E::Int(n) => u32::try_from(n).ok().filter(|n| *n <= MAX_PLACES),
             _ => None,
         };
-        let by = by.map(|b| (self.expr(b, constant(b).then(|| Ty::Decimal(written(b).unwrap_or(0))).as_ref()), b.s));
+        let by = by.map(|b| {
+            self.no_zero(b);
+            (self.expr(b, constant(b).then(|| Ty::Decimal(written(b).unwrap_or(0))).as_ref()), b.s)
+        });
         let Some(n) = places else {
             self.err("OP105", format!("The number of decimals is written in place, from 0 to {MAX_PLACES}."), n.s);
             return bad;
@@ -2426,6 +2477,7 @@ pub(crate) fn from_json(t: &Ty, l: &Limits) -> String {
         Ty::Int => "Json::int".into(),
         Ty::Id(_) => "Json::id".into(),
         Ty::Time => "Json::time".into(),
+        Ty::TimeOfDay => "Json::time_of_day".into(),
         Ty::Email => "Json::email".into(),
         Ty::Float => "|j| rt::in_float(j.number()?)".into(),
         Ty::Decimal(n) => format!("|j| rt::in_decimal::<{n}>(j.number_or_text()?)"),
@@ -2511,7 +2563,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
     };
     g.declarations();
     let mut out = String::from(
-        "// Generated by oplang. Edit the .opl source instead.\n#![forbid(unsafe_code)]\n#![allow(warnings)]\nuse rt::*;\nuse std::marker::PhantomData;\n\n",
+        "// Generated by oplang. Edit the .opl source instead.\n#![forbid(unsafe_code)]\n#![allow(warnings, arithmetic_overflow, unconditional_panic)]\nuse rt::*;\nuse std::marker::PhantomData;\n\n",
     );
 
     for (n, _, vs) in &p.enums {
@@ -2533,10 +2585,10 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
             let mut body = String::new();
             for (i, n) in id.into_iter().chain(t.cols.iter().map(|c| c.name.as_str())).enumerate() {
                 let lead = if i == 0 { "{" } else { "," };
-                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o); ", format!("{lead}\"{n}\":"));
+                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o, exact); ", format!("{lead}\"{n}\":"));
             }
             let open = if body.is_empty() { "o.push('{'); " } else { "" };
-            _ = writeln!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf) {{ {open}{body}o.push('}}'); }} }}", t.name);
+            _ = writeln!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf, exact: bool) {{ {open}{body}o.push('}}'); }} }}", t.name);
         }
     }
 
@@ -2722,7 +2774,8 @@ impl<'p> Gen<'p> {
         };
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
-        _ = write!(out, "const STYLE_TAG: &str = {tag:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: &'static str = {:?};\nconst LOGIN: Option<&'static str> = {login};\nconst TABLES: &'static [Table] = &[\n{}];\n", p.style.trim(), sql::schema(p));
+        let zones = self.queries.iter().any(|q| q.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
+        _ = write!(out, "const STYLE_TAG: &str = {tag:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: &'static str = {:?};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst TABLES: &'static [Table] = &[\n{}];\n", p.style.trim(), sql::schema(p));
         out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()?) {\n");
         for i in order {
             let r = &p.routes[i];

@@ -11,7 +11,7 @@ table Item {
   index .kind, .at desc
 }
 // These two once got the same index name, so the second was never unique.
-table Pair { x_y: Text max 9 unique }
+table Pair { x_y: Text max 9 unique note: Text? max 9 = "new" }
 table PairX { y: Text max 9 unique }
 table Vote { item: Text max 9 voter: Int tag: Text? max 9 unique .item, .voter unique .voter, .tag }
 enum Whose { Self, Other }
@@ -104,6 +104,32 @@ route GET "/memory" access public query { n: Int max 1_000_000_000 } {
   return json(big.len())
 }
 route GET "/overflow" access public query { n: Int } { return json(query.n * query.n) }
+// Rust sees that these cannot work. They still have to build, and fail when they run.
+fn never(n: Int) -> Int {
+  let zero = 0
+  return if n == 0 { n % zero } else { 9_223_372_036_854_775_807 + 1 }
+}
+route GET "/never" access public query { n: Int } { return json(never(query.n)) }
+table Word { text: Text max 9 unique low: Text? max 9 tags: [Text] = [] index .low, .text }
+// The database has to put everything in the same order as the program.
+route GET "/words" access public query { from: Text max 9 } uses db.read {
+  let all = db.all(Word limit 100)
+  let same = [
+    db.all(Word order .text limit 100) == [w for w in all order w.text],
+    db.all(Word order .low, .text desc limit 100) == [w for w in all order w.low, w.text desc],
+    db.all(Word order .low desc, .text limit 100) == [w for w in all order w.low desc, w.text],
+    db.all(Word where .text > query.from or .low <= query.from order .id limit 100) == [w for w in all if w.text > query.from or w.low != none and (w.low ?? "") <= query.from order w.id],
+    db.min(Word .text) == [w.text for w in all].min() and db.max(Word .text) == [w.text for w in all].max(),
+    db.count(Word where .text contains query.from) == db.count(Word where .text contains query.from.upper())
+  ]
+  return json({"order": [w.text for w in db.all(Word order .text limit 100)], "wrong": ["{i}" for i in range(0, same.len()) if same.get(i) != true]})
+}
+// How many words are like this. Less than nothing if the database disagrees.
+route GET "/words/pairs" access public uses db.read {
+  let found = db.all(Word where .text == .low or .low < .text or .text in .tags or .tags.has_all(.tags) and .low in .tags order .id limit 100)
+  let mine = [w for w in db.all(Word limit 100) if w.text == w.low or (w.low ?? w.text) < w.text or w.text in w.tags or (w.low ?? w.text) in w.tags order w.id]
+  return json(if found == mine { found.len() } else { -1 })
+}
 route GET "/echo/{word: Text}" access public { return json(word) }
 
 table Sale owned by who {

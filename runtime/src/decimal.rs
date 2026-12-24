@@ -37,8 +37,10 @@ impl<const N: u32> Decimal<N> {
     pub fn divide<const M: u32, const R: u32>(self, by: Decimal<M>) -> Decimal<R> {
         Decimal(if R + M >= N { divide(self.0 * unit(R + M - N), by.0) } else { divide(self.0, by.0 * unit(N - R - M)) })
     }
+    /// The Float that is closest.
     pub fn to_float(self) -> f64 {
-        self.0 as f64 / unit(N) as f64
+        // A Float holds both of these exactly, so only the result is rounded.
+        if self.0.unsigned_abs() <= 1 << 53 && N <= 22 { self.0 as f64 / unit(N) as f64 } else { self.to_string().parse().expect("a number") }
     }
 }
 impl Decimal<0> {
@@ -113,7 +115,7 @@ impl<const N: u32> Put for Decimal<N> {
 }
 /// As text, because many programs would read a number as an inexact one.
 impl<const N: u32> ToJson for Decimal<N> {
-    fn json(&self, o: &mut Buf) {
+    fn json(&self, o: &mut Buf, _: bool) {
         quoted(self, o)
     }
 }
@@ -197,6 +199,9 @@ mod tests {
         assert_eq!(d::<2>("19.99").times::<0, 2>(int_to_decimal(3)), d("59.97"));
         assert_eq!((d::<2>("-0.05").to_string(), d::<0>("-12").to_string(), d::<3>("0").to_string()), ("-0.05".into(), "-12".into(), "0.000".into()));
         assert_eq!((d::<2>("0.29").to_float(), float_to_decimal::<2>(-2.5), int_to_decimal::<2>(-3)), (0.29, d("-2.50"), d("-3.00")));
+        for s in ["-43195545904.22555", "910317764672.003", "9007199254.740993", "0.000001", "99999999999999999999999999999999.999999"] {
+            assert_eq!(d::<6>(s).to_float(), s.parse::<f64>().unwrap(), "{s}");
+        }
     }
 
     #[test]

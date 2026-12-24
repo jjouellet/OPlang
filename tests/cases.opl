@@ -118,6 +118,12 @@ fn f(t: Text?) -> Int { return t.len() }
 fn f(n: Note?) -> Text { return n.title }
 //# OP108 a match that misses a case
 fn f(s: Status) -> Int { return match s { Status.Open => 1 } }
+//# OP108 a match with the same choice twice
+fn f(s: Status) -> Int { return match s { Status.Open => 1, Status.Done => 2, Status.Open => 3 } }
+//# OP108 a match with a choice after `else`
+fn f(s: Status) -> Int { return match s { Status.Open => 1, else => 2, Status.Done => 3 } }
+//# OP108 a match with two times `else`
+fn f(s: Status) -> Int { return match s { else => 1, else => 2 } }
 //# OP104 recursion
 fn f(n: Int) -> Int { return f(n - 1) }
 //# OP104 recursion through another function
@@ -215,6 +221,12 @@ table Vote { a: Int unique .a }
 table Vote { a: Int unique .a, .a }
 //# OP103 a unique line with the id
 table Vote { a: Int unique .a, .id }
+//# OP102 the same unique line twice
+table Vote { a: Int b: Int unique .a, .b unique .a, .b }
+//# OP102 the same index line twice
+table Vote { a: Int b: Int index .a, .b desc index .b index .a, .b desc }
+//# ok lines with the same columns that are not the same
+table Vote { a: Int b: Int unique .a, .b unique .b, .a index .a, .b desc index .a, .b index .b }
 //# OP001 a unique line outside a table
 type Vote { a: Int b: Int unique .a, .b }
 //# ok dates
@@ -439,6 +451,17 @@ fn f(a: Decimal<2>, n: Int) -> Decimal<2> { return a + n }
 fn f(a: Decimal<2>) -> Decimal<2> { return a / 3 }
 //# OP105 rounding without saying so
 fn f(a: Decimal<2>, rate: Decimal<4>) -> Decimal<2> { return a * rate }
+//# OP105 dividing by zero
+fn f(n: Int) -> Int { return n / 0 }
+//# OP105 what is left after dividing by zero
+fn f(n: Float) -> Float { return n % -0.0 }
+//# OP105 dividing money by zero
+fn f(a: Decimal<2>) -> Decimal<2> { return a.divide(0.00, 2) }
+//# OP105 dividing by zero in a query
+route GET "/x" access public uses db.read { return json(db.sum(Note any_owner .views / 0)) }
+//# ok calculations that only fail when they run
+fn f(n: Int) -> Int { let zero = 0 return n / zero + n % zero + 9223372036854775807 + 1 + 0 / 5 }
+fn g(n: Int) -> Int { return -9223372036854775807 - 2 + 5_000_000_000 * 5_000_000_000 + n }
 //# OP105 more decimals than the type has
 fn f() -> Decimal<2> { return 1.005 }
 //# OP105 a whole number where money is expected
@@ -488,6 +511,14 @@ fn f(a: [Note]) -> Int { return {x: 1 for x in a}.len() }
 route POST "/x" access public form { p: Secret } { return json({form.p: 1}.len()) }
 //# OP102 the same key twice
 fn f() -> Int { return {"a": 1, "b": 2, "a": 3}.len() }
+//# OP102 the same day twice as a key
+fn f() -> Int { return {date("2026-01-31"): 1, date("2026-02-01"): 2, date("2026-01-31"): 3}.len() }
+//# OP102 the same number twice as a key, written in two ways
+fn f() -> Map<Decimal<2>, Text> { return {-1: "a", -1.0: "b"} }
+//# OP102 the same choice twice as a key, next to nothing
+fn f() -> Map<Status?, Int> { return {Status.Open: 1, none: 2, Status.Open: 3} }
+//# ok keys that may turn out to be the same
+fn f(a: Text, b: Text) -> Int { return {a: 1, b: 2, "{a}": 3, "{a}": 4, "a": 5, "b": 6, a.lower(): 7, a.lower(): 8}.len() + {-1: 1, 1: 2, 0: 3}.len() }
 //# OP101 a key without quotes
 fn f() -> Int { return {name: 1}.len() }
 //# OP105 values of different types
@@ -509,6 +540,23 @@ route GET "/x" access public uses db.read { return json({u.id: u for u in db.all
 //# OP101 lists have no method for grouping
 fn f(n: [Note]) -> Int { return n.group_by().len() }
 
+//# ok an Email wherever a Text can be, also inside other types
+table Sent { to: Email from: Email? name: Text copy: Text? all: [Email] = [] words: [Text] = [] }
+type PerMail { mail: Text last: Text? n: Int }
+fn size(all: [Text], one: Text?, by: Map<Text, [Text]>) -> Int { return all.len() + by.len() + (one ?? "").len() }
+fn names(all: [Email], more: [Text], by: Map<Email, [Email]>, one: Email?) -> Text {
+  let both = if all.len() > 2 { all } else { more }
+  let each: [[Text]] = [all, more, both, more.concat(all)]
+  if (all.min() ?? "nobody") < "b" and size(all, all.max(), by) > 1 and all == more and more.has_any(all) and one == more.first() { return all.join(", ") }
+  return "{one ?? "nobody"} {(all.first() ?? "nobody").first(9)}"
+}
+fn who(u: User?) -> Text { return if let x = u { x.email } else { "nobody" } }
+route POST "/x" access public(visitor) form { to: [Email] max 9 } uses db.read, db.write {
+  db.update(Sent where .to == .copy or .to in .words or .words.has_any(.all) or .to < "m" or .copy in form.to set .copy = .from, .name = .to, .words = .all)
+  return json({who(visitor): db.group(Sent into PerMail { mail: .to, last: max(.from), n: count() } where .name in form.to limit 9)})
+}
+//# OP105 a Text is not always an Email
+fn f(all: [Text]) -> [Email] { return all }
 //# ok lists and JSON in columns
 type Part { sku: Text max 9 price: Decimal<2> status: Status? at: Date? }
 table Box { tags: [Text max 20] max 9 = [] states: [Status] = [] main: Text? parts: [Part] max 50 lid: Part? sizes: [Int min 1] = [] index .tags index .main desc }

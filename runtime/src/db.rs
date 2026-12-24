@@ -256,15 +256,29 @@ impl From<tokio_postgres::Error> for Stop {
                 eprintln!("[busy] database: {}", e.as_db_error().map_or("", |d| d.message()).escape_debug());
                 Stop::Busy
             }
-            _ => {
-                // The error's detail can quote row values, so leave it out of the log.
-                let what = match e.as_db_error() {
-                    Some(d) => format!("{} {}", d.code().code(), d.message()),
-                    None => e.to_string(),
-                };
-                Stop::Internal(format!("database: {what}"))
-            }
+            _ => internal(&e),
         }
+    }
+}
+fn internal(e: &tokio_postgres::Error) -> Stop {
+    // The error's detail can quote row values, so leave it out of the log.
+    let what = match e.as_db_error() {
+        Some(d) => format!("{} {}", d.code().code(), d.message()),
+        None => e.to_string(),
+    };
+    Stop::Internal(format!("database: {what}"))
+}
+impl Query {
+    /// Why it failed. A number that is too large for its column comes from a
+    /// visitor. In a total or a condition it is the calculation that went wrong.
+    fn failed(&self, conn: &Conn, e: tokio_postgres::Error) -> Stop {
+        match e.code().map(|c| c.code()) {
+            Some("22003") if self.sql.starts_with("SELECT") => return internal(&e),
+            // Someone changed a column. Prepared again, the query works.
+            Some("0A000") => conn.prepared.borrow_mut()[self.id] = None,
+            _ => {}
+        }
+        e.into()
     }
 }
 
@@ -318,11 +332,11 @@ impl<'a> Ctx<'a> {
 
 async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
     let s = c.conn.statement(q).await?;
-    let mut rows = std::pin::pin!(c.conn.client.query_raw(&s, p.iter().copied()).await?);
+    let mut rows = std::pin::pin!(c.conn.client.query_raw(&s, p.iter().copied()).await.map_err(|e| q.failed(&c.conn, e))?);
     // What each row takes besides its data.
     let more = 128 + 24 * s.columns().len();
     let (mut out, mut size, mut held) = (Vec::new(), 0, Held::default());
-    while let Some(r) = rows.try_next().await? {
+    while let Some(r) = rows.try_next().await.map_err(|e| q.failed(&c.conn, e))? {
         size += r.raw_size_bytes() + more;
         if size > MAX_ROWS_SIZE {
             return Err(Stop::Internal("a query returned more than 64 MB".into()));
@@ -475,13 +489,18 @@ fn rules(tables: &[Table]) -> Vec<Rule> {
     let mut out = Vec::new();
     for t in tables {
         let table = t.name;
+        // The columns that a definition names.
+        let named = |sql: &str| sql.split('"').skip(1).step_by(2).collect::<Vec<_>>().join("_");
         let mut add = |kind: &str, about: &str, make: &dyn Fn(&str) -> String| {
             let id = format!("{table}\n{about}\n{}", make(""));
             let h = id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
             let mut name = format!("op_{kind}_{h:016x}_{table}_{about}");
             // Postgres would cut it here anyway.
             name.truncate(63);
-            out.push(Rule { table, sql: make(&name), name });
+            // `index .owner` asks for what every Id column gets anyway.
+            if !out.iter().any(|r: &Rule| r.name == name) {
+                out.push(Rule { table, sql: make(&name), name });
+            }
         };
         for c in t.columns {
             let n = c.name;
@@ -499,12 +518,11 @@ fn rules(tables: &[Table]) -> Vec<Rule> {
                 add("ix", n, &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" (\"{n}\");"));
             }
         }
-        for (i, on) in t.indexes.iter().enumerate() {
-            add("ix", &i.to_string(), &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" {on};"));
+        for on in t.indexes {
+            add("ix", &named(on), &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" {on};"));
         }
         for cols in t.uniques {
-            let about = cols.replace('"', "").replace(", ", "_");
-            add("uq", &about, &|name| format!("CREATE UNIQUE INDEX \"{name}\" ON \"{table}\" ({cols});"));
+            add("uq", &named(cols), &|name| format!("CREATE UNIQUE INDEX \"{name}\" ON \"{table}\" ({cols});"));
         }
     }
     out
@@ -553,6 +571,14 @@ pub(crate) async fn allowed(client: &Client) -> Option<usize> {
     client.query_one(sql, &[]).await.ok()?.try_get::<_, i32>(0).ok()?.try_into().ok()
 }
 
+/// Time zones that the program knows and the database does not. It has a list of
+/// its own, which can be older.
+pub(crate) async fn unknown_zones(client: &Client) -> Vec<String> {
+    let ours: Vec<&str> = crate::parse::zones().map(|z| z.1).collect();
+    let sql = "SELECT DISTINCT z FROM unnest($1::text[]) z WHERE z NOT IN (SELECT name FROM pg_timezone_names) ORDER BY z";
+    client.query(sql, &[&ours]).await.map_or(vec![], |all| all.iter().map(|r| r.get(0)).collect())
+}
+
 fn refused(e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(d) if d.code().code() == "55P03" => "migration refused: other programs kept a table busy. Nothing was changed. Try again.".into(),
@@ -579,8 +605,18 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
         // Even asking for a column that exists would lock the table.
         for c in t.columns.iter().filter(|c| !exists(t, c)) {
             let null = if c.null { "" } else { " NOT NULL" };
+            // Without this, text sorts differently on every server. The program
+            // itself compares it like this too.
+            let order = if c.sql == "text" { " COLLATE \"C\"" } else { "" };
+            // For the rows that are there, and for others who add some. The
+            // program writes its defaults itself, because they can change.
             let default = c.default.map(|d| format!(" DEFAULT {d}")).unwrap_or_default();
-            let _ = writeln!(sql, "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}{null}{default};", t.name, c.name, c.sql);
+            let _ = writeln!(sql, "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}{order}{null}{default};", t.name, c.name, c.sql);
+            // An insert leaves this column out once the program has no default
+            // for it, and then it has to stay empty.
+            if c.null && c.default.is_some() {
+                let _ = writeln!(sql, "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT;", t.name, c.name);
+            }
         }
     }
     if tables.iter().any(|t| t.name == "user") && !found.iter().any(|r| r.get::<_, &str>(0) == "op_session") {
@@ -694,5 +730,24 @@ mod tests {
         ] {
             assert_eq!(usable(found, wanted), ok, "{found} for {wanted}");
         }
+    }
+
+    /// `migrate` builds an index again when its name changes, so moving a line
+    /// must not do that.
+    #[test]
+    fn names_of_indexes() {
+        const fn column(name: &'static str, refs: Option<(&'static str, bool)>) -> Column {
+            Column { name, sql: "bigint", null: false, unique: false, default: None, check: None, refs }
+        }
+        static COLUMNS: [Column; 2] = [column("owner", Some(("user", true))), column("at", None)];
+        let names = |indexes, uniques| {
+            let all = rules(&[Table { name: "note", columns: &COLUMNS, indexes, uniques, inserts: true }]);
+            all.into_iter().map(|r| r.name).collect::<std::collections::BTreeSet<_>>()
+        };
+        let one = names(&["(\"owner\", \"at\" DESC)", "(\"at\")"], &[]);
+        assert_eq!(one, names(&["(\"at\")", "(\"owner\", \"at\" DESC)", "(\"at\")", "(\"owner\")"], &[]));
+        assert_eq!(one.len(), 4);
+        assert_ne!(one, names(&["(\"owner\", \"at\")", "(\"at\")"], &[]));
+        assert_eq!(names(&[], &["\"owner\", \"at\"", "\"owner\", \"at\"", "\"at\", \"owner\""]).len(), 4);
     }
 }

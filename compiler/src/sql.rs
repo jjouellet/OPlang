@@ -101,13 +101,6 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
     })
 }
 
-/// Every name of a time zone that the program can read.
-fn zones(between: &str) -> String {
-    parse::zones().map(|z| z.0).collect::<Vec<_>>().join(between)
-}
-fn languages(between: &str) -> String {
-    parse::languages().collect::<Vec<_>>().join(between)
-}
 /// The names of an enum's choices, as SQL.
 fn choices(p: &Program, name: &str) -> String {
     let all: Vec<_> = p.enums.iter().filter(|e| e.0 == *name).flat_map(|e| &e.2).map(|v| format!("'{}'", v.0)).collect();
@@ -132,19 +125,13 @@ pub fn check(p: &Program, c: &Column) -> Option<Option<String>> {
     let (base, q) = (bare(&c.ty), format!("\"{}\"", c.name));
     let (min, max) = (c.limits.min.iter(), c.limits.max.iter());
     if is_json(base) {
-        let mut path = String::new();
-        shape(p, base, "@", &mut path)?;
+        let (mut path, mut names) = (String::new(), vec![]);
+        shape(p, base, "@", "$", &mut path, &mut names)?;
         min.for_each(|n| _ = write!(path, " && @.size() >= {n}"));
         max.for_each(|n| _ = write!(path, " && @.size() <= {n}"));
         let empty = if let Ty::Opt(_) = c.ty { format!("{q} IS NULL OR ") } else { String::new() };
-        // Lists that the condition looks in.
-        let lists = [("zones", zones("\",\"")), ("languages", languages("\",\""))].into_iter().filter(|(n, _)| path.contains(&format!("${n}[")));
-        let lists: Vec<_> = lists.map(|(n, all)| format!("\"{n}\":[\"{all}\"]")).collect();
-        let test = match lists.is_empty() {
-            true => format!("({q} @? 'strict $ ? ({path})')"),
-            false => format!("jsonb_path_exists({q}, 'strict $ ? ({path})', '{{{}}}', true)", lists.join(",")),
-        };
-        return Some(Some(format!("{empty}{test} IS TRUE")));
+        let names: String = names.iter().map(|(zones, at)| format!(" AND {}(jsonb_path_query_array({q}, 'lax {at}'))", parse::known(*zones).0)).collect();
+        return Some(Some(format!("{empty}({q} @? 'strict $ ? ({path})') IS TRUE{names}")));
     }
     let size = match base {
         Ty::Text => format!("char_length({q})"),
@@ -155,15 +142,13 @@ pub fn check(p: &Program, c: &Column) -> Option<Option<String>> {
     checks.extend(unusual(base).iter().map(|test| format!("{test} {q}")));
     match base {
         Ty::Enum(n) => checks.push(format!("{q} IN ({})", choices(p, n))),
-        Ty::Zone => checks.push(format!("{q} = ANY ('{{{}}}'::text[])", zones(","))),
-        Ty::Language => checks.push(format!("{q} = ANY ('{{{}}}'::text[])", languages(","))),
+        Ty::Zone | Ty::Language => checks.push(format!("{}({q})", parse::known(*base == Ty::Zone).0)),
         Ty::List(t) => {
             checks.push(format!("array_position({q}, NULL) IS NULL"));
             checks.extend(unusual(t).iter().map(|test| format!("{test} ALL({q})")));
             match &**t {
                 Ty::Enum(n) => checks.push(format!("{q} <@ ARRAY[{}]::text[]", choices(p, n))),
-                Ty::Zone => checks.push(format!("{q} <@ '{{{}}}'::text[]", zones(","))),
-                Ty::Language => checks.push(format!("{q} <@ '{{{}}}'::text[]", languages(","))),
+                Ty::Zone | Ty::Language => checks.push(format!("{}({q})", parse::known(**t == Ty::Zone).0)),
                 Ty::Int | Ty::Float | Ty::Decimal(_) => {
                     checks.extend(c.items.min.iter().map(|n| format!("{n} <= ALL({q})")));
                     checks.extend(c.items.max.iter().map(|n| format!("{n} >= ALL({q})")));
@@ -181,8 +166,13 @@ const MAX_SHAPE: usize = 30_000;
 
 /// A condition, as a Postgres JSON path, that only JSON meets that `from_json`
 /// can read. `at` is the value it is about. Every part is true or false, never
-/// unknown, because the kind of a value is tested before what is in it.
-fn shape(p: &Program, t: &Ty, at: &str, out: &mut String) -> Option<()> {
+/// unknown, because the kind of a value is tested before what is in it. `names`
+/// gets the places of time zones and languages, which are looked up apart from
+/// this, and `whole` is where `at` is in all of the column.
+///
+/// No method follows parentheses, as in `(@ * 100).floor()`. Postgres leaves them
+/// out when it writes the rule into a backup, which then cannot be read again.
+fn shape(p: &Program, t: &Ty, at: &str, whole: &str, out: &mut String, names: &mut Vec<(bool, String)>) -> Option<()> {
     if out.len() > MAX_SHAPE {
         return None;
     }
@@ -194,7 +184,7 @@ fn shape(p: &Program, t: &Ty, at: &str, out: &mut String) -> Option<()> {
         Ty::Decimal(n) => {
             // Our own are text, but others may have written a number.
             let (unit, part) = (format!("1{}", "0".repeat(*n as usize)), if *n > 0 { format!("([.][0-9]{{1,{n}}})?") } else { String::new() });
-            let number = format!("{at}.type() == \"number\" && ({at} * {unit}).floor() == {at} * {unit} && {at}.abs() < 1{}", "0".repeat((DIGITS - n) as usize));
+            let number = format!("{at}.type() == \"number\" && {at} * {unit} % 1 == 0 && {at}.abs() < 1{}", "0".repeat((DIGITS - n) as usize));
             _ = write!(out, "({number} || {at}.type() == \"string\" && {at} like_regex \"^-?[0-9]{{1,{}}}{part}$\")", DIGITS - n);
             return Some(());
         }
@@ -210,23 +200,22 @@ fn shape(p: &Program, t: &Ty, at: &str, out: &mut String) -> Option<()> {
                     Ty::Opt(_) => _ = write!(out, " && ({missing} || {field}.type() == \"null\" || "),
                     _ => _ = write!(out, " && !({missing}) && ("),
                 }
-                shape(p, bare(&c.ty), &field, out)?;
+                shape(p, bare(&c.ty), &field, &format!("{whole}.\"{}\"", c.name), out, names)?;
                 out.push(')');
             }
         }
         Ty::List(t) => {
             _ = write!(out, " && !exists({at}[*] ? (!(");
-            shape(p, t, "@", out)?;
+            shape(p, t, "@", &format!("{whole}[*]"), out, names)?;
             out.push_str(")))");
         }
         Ty::Int => _ = write!(out, " && {at}.floor() == {at} && {at} >= {} && {at} <= {}", i64::MIN, i64::MAX),
         // The years 1 to 9999, in microseconds.
-        Ty::Time => _ = write!(out, " && ({at} * 1000000).floor() == {at} * 1000000 && {at} >= -62135596800 && {at} < 253402300800"),
+        Ty::Time => _ = write!(out, " && {at} * 1000000 % 1 == 0 && {at} >= -62135596800 && {at} < 253402300800"),
         Ty::Float => _ = write!(out, " && {at}.abs() <= {:e}", f64::MAX),
         Ty::Date => _ = write!(out, " && {at} like_regex \"^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$\" && !({at} starts with \"0000\") && exists({at} ? (@.datetime().type() == \"date\"))"),
         Ty::TimeOfDay => _ = write!(out, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{{1,6}})?)?$\""),
-        Ty::Zone => _ = write!(out, " && {at} == $zones[*]"),
-        Ty::Language => _ = write!(out, " && {at} == $languages[*]"),
+        Ty::Zone | Ty::Language => names.push((*t == Ty::Zone, whole.into())),
         Ty::Enum(n) => {
             let all: Vec<_> = p.enums.iter().filter(|e| e.0 == *n).flat_map(|e| &e.2).map(|v| format!("{at} == \"{}\"", v.0)).collect();
             _ = write!(out, " && ({})", all.join(" || "));
@@ -352,7 +341,9 @@ impl<'p> Gen<'p> {
                 let best = known.iter().find(|k| k.eq_ignore_ascii_case(n)).cloned();
                 let d = self.err("OP401", format!("{} has no column `{n}`.", t.name), s);
                 d.help = Some(format!("Columns: {}.", known.join(", ")));
-                d.edit = best.map(|b| (s, format!(".{b}")));
+                // In some places, the dot is not part of what is wrong.
+                let dot = if s.1 - s.0 > n.len() { "." } else { "" };
+                d.edit = best.map(|b| (s, format!("{dot}{b}")));
                 Ty::Err
             }
         }
@@ -384,7 +375,8 @@ impl<'p> Gen<'p> {
     }
 
     /// An expression over columns, as SQL. Parts without columns become
-    /// parameters. `not` marks that the result will be negated.
+    /// parameters. `not` marks that it makes a difference whether the result is
+    /// false or unknown, because it will be negated, compared or saved.
     fn sql(&mut self, t: &'p Table, e: &'p Expr, want: Option<&Ty>, ps: &mut Params, not: bool) -> (Ty, String) {
         if !has_col(e) {
             return self.param(e, want, ps);
@@ -461,7 +453,7 @@ impl<'p> Gen<'p> {
             }
         };
         let x = if has_col(a) {
-            let (ta, x) = self.sql(t, a, None, ps, false);
+            let (ta, x) = self.sql(t, a, None, ps, true);
             if !also(bare(&ta), &item) && ta != Ty::Err && item != Ty::Err {
                 self.err("OP105", format!("Cannot look for {} in {}.", show(&ta), show(&list)), s);
             }
@@ -489,8 +481,10 @@ impl<'p> Gen<'p> {
         let beside = |t: &Ty| if *t == Ty::Email && (sorts || op == Op::Contains) { Ty::Text } else { t.clone() };
         // Work out the type from whichever side is a column.
         let (ta, x, tb, y);
+        // Either side can be a comparison itself, and then it has to be true or
+        // false: `.tag == "x"` is false when there is no tag.
         if has_col(a) {
-            (ta, x) = self.sql(t, a, None, ps, not);
+            (ta, x) = self.sql(t, a, None, ps, true);
             let base = bare(&ta).clone();
             if matches!(b.k, E::None) && matches!(op, Op::Eq | Op::Ne) {
                 if !matches!(ta, Ty::Opt(_) | Ty::Err) {
@@ -499,7 +493,7 @@ impl<'p> Gen<'p> {
                 return (Ty::Bool, format!("({x} IS {}NULL)", if op == Op::Ne { "NOT " } else { "" }));
             }
             (tb, y) = match op {
-                _ if has_col(b) => self.sql(t, b, None, ps, not),
+                _ if has_col(b) => self.sql(t, b, None, ps, true),
                 _ if base == Ty::Err => self.param(b, None, ps),
                 Op::In => self.param(b, Some(&list(base.clone())), ps),
                 // A value that may be `none` has to match an empty column.
@@ -514,7 +508,7 @@ impl<'p> Gen<'p> {
                 }
             }
         } else {
-            (tb, y) = self.sql(t, b, None, ps, not);
+            (tb, y) = self.sql(t, b, None, ps, true);
             // Parameters are numbered, so building the right side first is fine.
             (ta, x) = match bare(&tb).clone() {
                 Ty::Err => self.param(a, None, ps),
@@ -771,6 +765,7 @@ impl<'p> Gen<'p> {
 
     pub fn db(&mut self, op: &str, q: &'p Query, s: Span) -> (Ty, String) {
         let bad = (Ty::Err, String::new());
+        let unused = std::mem::take(&mut self.unused);
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
         let Some(t) = self.table(&q.table).filter(|t| t.stored) else {
             let known: Vec<_> = self.p.tables.iter().filter(|t| t.stored).map(|t| t.name.clone()).collect();
@@ -868,7 +863,7 @@ impl<'p> Gen<'p> {
             let v = if let Some(v) = changed {
                 v
             } else if update && has_col(e) {
-                let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, false);
+                let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, true);
                 if !takes(&c.ty, &ty) {
                     let d = self.err("OP105", format!("`{n}` is {}, this is {}.", show(&c.ty), show(&ty)), *fs);
                     if let (Ty::Decimal(_), Ty::Decimal(places)) = (bare(&ty), bare(&c.ty)) {
@@ -944,7 +939,9 @@ impl<'p> Gen<'p> {
             if t.can_clash() {
                 sql.push_str(" ON CONFLICT DO NOTHING");
             }
-            _ = write!(sql, " RETURNING {cols}");
+            if !unused {
+                _ = write!(sql, " RETURNING {cols}");
+            }
         } else if update {
             let sets: Vec<_> = sets.iter().map(|(n, v)| format!("\"{n}\" = {v}")).collect();
             sql = format!("UPDATE {name} SET {}", sets.join(", "));
@@ -972,7 +969,10 @@ impl<'p> Gen<'p> {
             sql.push_str(" LIMIT 1");
         }
         for (word, e) in [("LIMIT", &q.limit), ("OFFSET", &q.offset)] {
-            if let Some(e) = e {
+            // Written in place, so that Postgres knows it when it makes a plan.
+            if let Some(E::Int(n)) = e.as_ref().map(|e| &e.k) {
+                _ = write!(sql, " {word} {}", if word == "LIMIT" { *n.min(&MAX_LIMIT) } else { *n });
+            } else if let Some(e) = e {
                 let v = self.param(e, Some(&Ty::Int), &mut ps).1;
                 _ = match word {
                     "LIMIT" => write!(sql, " LIMIT least(greatest({v}, 0), {MAX_LIMIT})"),
@@ -981,7 +981,9 @@ impl<'p> Gen<'p> {
             }
         }
         if q.lock.is_some() {
-            sql.push_str(" FOR UPDATE");
+            // Not `FOR UPDATE`. That also waits for everyone who has just added a
+            // row that points at this one, and they would wait for each other.
+            sql.push_str(" FOR NO KEY UPDATE");
         }
         // A new password signs that person out everywhere.
         let password = update && t.name == "User" && t.cols.iter().any(|c| c.ty == Ty::Password && q.fields.iter().any(|f| f.0 == c.name));
@@ -995,6 +997,7 @@ impl<'p> Gen<'p> {
         let (ty, call) = match op {
             "all" => (list(row), run(&format!("all::<T_{}>", t.name))),
             "one" => (opt(row), run(&format!("one::<T_{}>", t.name))),
+            "insert" if unused => (if t.can_clash() { opt(row) } else { row }, format!("if {} == 0 {{ return Err(Stop::Conflict); }}", run("exec"))),
             "insert" if t.can_clash() => (opt(row), run(&format!("one::<T_{}>", t.name))),
             "insert" => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::Conflict)?"),
             "count" => (Ty::Int, run("count")),

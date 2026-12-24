@@ -101,13 +101,13 @@ return value
 
 ## Expressions
 
-- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing an Int or a Decimal by zero ends the request with status 500, and so does a result that is too large, so check first and give numbers in input a `max`. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
+- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing by zero ends the request with status 500, and so does a result that is too large, so check first and give numbers in input a `max`. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
 - Text: `"Hello {name}, {n + 1}"`. Escapes: `\n \t \" \\ \{ \}`.
 - Between three quotes, text is exactly what is written, without escapes or values: `"""\d{4} "x" {y}"""`. If it starts on a new line, that line break and the indentation are left out.
 - Fixed days, times, zones and languages: `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")`, `language("nl")`. The compiler checks that they exist.
 - `text contains part` (exact case), `item in list`
-- Optionals: `x ?? default`. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard. There is no `a?.b ?? c` as in other languages, because without an `a` it stops at the `?`.
-- `if c { a } else { b }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice, each of them once, with `else` last.
+- Optionals: `x ?? default`, and `a ?? b ?? default` for the first one that is there. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard. There is no `a?.b ?? c` as in other languages, because without an `a` it stops at the `?`.
+- `if c { a } else if d { b } else { c }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice, each of them once, with `else` last.
 - `[f(x) for x in list if cond]` builds a list. `[1, 2]` is a list.
 - `[l.sku for o in orders for l in o.lines]` goes through lists in lists. Build long lists this way, not with `concat` in a loop, because that copies the whole list every time.
 - `[x for x in list order x.age desc, x.name]` builds a sorted list. Sort by any number, text, date, time or `Bool`. Capital letters sort before small ones, so use `x.name.lower()` for names. `none` comes last, and first with `desc`. Queries sort in the same way.
@@ -140,6 +140,8 @@ Languages: dates and numbers are written differently in each. These methods take
 
 An amount keeps the decimals of its number, so an Int has none. All of this is written as browsers do it, so some of the spaces in there are ones where a line cannot break. In a test, compare with `n.money("EUR", l).replace_matches("""\s""", " ")`.
 
+Digits are always 0 to 9 and years are like 2026, also in languages where browsers show others, such as `fa`, `bn` and `th`.
+
 There are 94 languages, most without a country: `"nl-NL".to_language()` gives `nl`. Give the page its language too, with `PageInfo`. The words on your pages are not translated for you. To let people choose, name the ones that you have: `{for l in [language("en"), language("nl")] { <option value={l} selected={l == user.lang}>{l.name()}</option> }}`.
 
 Patterns (regular expressions) are written in place, best between three quotes:
@@ -155,6 +157,7 @@ fn one_space(t: Text) -> Text { return t.replace_matches("""\s+""", " ") }      
 - There is no looking ahead or back, and no `\1`, because such patterns can run forever. `(?i)` at the start ignores upper and lower case.
 - `\d`, `\w` and `\s` stand for the digits, letters and spaces of all languages. For codes and addresses, write `[0-9]` and `[a-z0-9_]`.
 - For a fixed text, use `contains`, `starts_with`, `split` or `replace`.
+- The size of the pattern times the length of the text has a limit, and going over it ends the request with status 500. Short patterns can take hundreds of thousands of letters. Give the field a `max`, or check `text.len()` first.
 
 Exact numbers: a number in the code is a Decimal where one is needed (`price * 1.21`, `price > 0`, `Item { price: 9.90 }`), and an Int can multiply one (`price * count`). Where nothing asks for one, `5.00` is a Float: write `let price: Decimal<2> = 5.00`.
 
@@ -194,7 +197,7 @@ Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value l
 
 A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
-`index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index. `index .tags` makes looking in a list fast.
+`index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index. `index .tags` makes looking in a list fast. All text in one `index` or `unique` together can have at most 2600 letters, so give those columns a `max`.
 
 `unique .post, .user` on a line of its own allows each combination once, such as one vote per person per post. A row where one of these columns is `none` never counts as taken. The line is also an index for queries on its first columns. `migrate` refuses to add it while the table holds duplicates.
 
@@ -234,7 +237,7 @@ db.update(Post where .id == id set .address.city = city, .address.note = none)  
 ```
 
   The other fields stay as they are. Where the record around a field is `none`, nothing changes. In a list of records, one record cannot be reached like this.
-- When a new value needs more than that, load the row with `lock`, at the very end: `let p = db.one(Post where .id == id lock)?`. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value.
+- When a new value needs more than that, load the row with `lock`, the last word in the query: `let p = db.one(Post where .id == id lock)?`. Then calculate and save. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value. When a route locks several rows, load them with one `db.all` that has an `order`. Two requests that wait for each other's rows cannot both go on, and one of them is answered with 409.
 
 ### Totals
 
@@ -257,6 +260,7 @@ db.group(Sale into PerDay { day: .created.date(), n: count(), cents: sum(.cents)
 - Each field is a column to group by (`.status`, `.created.date()`, or `.created.date_in(zone)`), or a total: `count()`, `sum(.x)`, `avg(.x)`, `min(.x)`, `max(.x)`. `order` uses the field names of the type.
 - Without a column to group by there is exactly one row, and no `limit` is needed. Then `avg`, `min` and `max` can be `none`, so declare those fields optional.
 - Do not load rows only to count or add them up.
+- `db.all` loads whole rows. For a long list that needs little of them, `db.group` can load just a few columns, when one of them is `unique`: `db.group(Post into Listed { slug: .slug, title: .title } order .slug limit 10_000)`.
 - `any_owner` goes right after the table name, as everywhere: `db.sum(Sale any_owner .cents)`.
 
 ## Routes
@@ -280,10 +284,10 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 
 - For a day, use a `Date` field and `<input type="date" name="due"/>`. For a time, `TimeOfDay` and `type="time"`. For money, `Decimal<2>` and `type="number" step="0.01"`.
 - For several choices, use a list: `colors: [Color] max 3`, or `tags: [Text max 20] min 1 max 5`. It takes every input with that name, like `{for c in Color.all() { <input type="checkbox" name="colors" value={c} checked={c in chosen}/> }}` or a `<select name="colors" multiple>`. Nothing chosen gives an empty list.
-- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
+- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. An Id or an Int only fits a number. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
 - `access` is required: `public`, `public(visitor)`, `signed_in(user)`, or `signed_in(user) when condition`.
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
-- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
+- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
 - JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every Text and list in it needs `max`. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
 - In JSON, sent or received, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates, choices and languages look as they do everywhere.
 - GET routes cannot use `db.write` or `auth`. Use a POST route and a form.
@@ -299,10 +303,10 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 | `moved("/new/{id}")` | The same, for a page that has another address from now on. Can also be a whole address, `https://...` |
 | `redirect_outside("https://pay.example.com/{id}")` | To another site. The part before the first single `/` is written in place, or it is a `Url`. With a `Url` that a visitor gave, your site sends people anywhere, so only do that if it is the point |
 | `not_found()` `forbidden()` `bad_request(text)` | 404, 403 and 400 |
-| `with_status(201, json(post))` | Any of these with another status, except the redirects. 204 sends no content |
+| `with_status(201, json(post))` | Any of these with another status, except the redirects. 204 sends no content. For an error, the status has to be 400 or more |
 
 - An error is a status with a short message: 400 for bad input, 401 signed out, 403 not allowed, 404 not found, 409 taken, 500 for a mistake in the program. Browsers get a page. Programs that do not ask for `text/html` get JSON: `{"error":"Not found.","status":404}`.
-- To give that page the look of your site, write this function. It is used by itself for every error, so do not call it. It cannot have `uses`, and does not know who is signed in.
+- To give that page the look of your site, write this function. It is used by itself for every error, so do not call it. Only 503, when the server is too busy, always gets a short page. It cannot have `uses`, and does not know who is signed in.
 
 ```
 fn error_page(status: Int, message: Text) -> Reply {
@@ -326,10 +330,10 @@ Written in place, like JSX. `<>...</>` groups elements.
 - Directly inside a block, another `for`, `if` or value takes no braces of its own, like in the last line. To put a value next to something else there, group them: `<>{n} <b>x</b></>`.
 
 - `{value}` takes Text, numbers, an Id, Date, TimeOfDay, Zone, Language, an enum or Html. It is always escaped.
-- A true or false attribute: `checked={is_on}`, or just `required`. Close empty elements: `<br/>`, `<input name="q"/>`.
+- A true or false attribute: `checked={is_on}`, or just `required`. Others, like `aria-hidden={is_on}`, get the text `true` or `false`. Close empty elements: `<br/>`, `<input name="q"/>`.
 - Addresses start with a fixed path, and the route or file must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
 - Every `{value}` inside an address is encoded for you, also after `?`: `href="/?q={search}&page={n}"` is right for any text. A list is repeated: `href="/items?tag={tags}"` becomes `/items?tag=a&tag=b`, and an empty one is read as empty. Only names in that route's `query` can be used, and the required ones must be there. Do not encode or replace anything yourself. In a path, a value that is empty, `.` or `..` becomes `%00`, which is never found, so no value can lead to another page or site than the one you wrote. The address must be written where it is used: a `Text` variable or parameter cannot be an `href`, `action` or `redirect`. A `Url` can be an `href`, `src` or `cite`. To share form fields between pages, put the inputs in a function and write each `<form>` in place.
-- A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `Secret` needs `type="password"`.
+- A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `Secret` needs `type="password"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
 - Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
 - Not available: scripts, frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
@@ -354,8 +358,9 @@ Leave out what you do not need. For values that every page shares, make the `Pag
 Inside `xml(...)`, in a function that returns `Xml` and after `let x: Xml =`, elements are XML. Every name is fine, also `<media:title>`, and every element is closed. There is one element around everything. Values are escaped, and `Html` in there becomes text. Feeds want that for the text of an item, because their readers take it for HTML. It has to come from a function that returns `Html`: an element written inside `xml(...)` is XML, also between braces.
 
 ```
+type Listed { slug: Text }
 route GET "/sitemap.xml" access public uses db.read {
-  let posts = db.all(Post any_owner where .status == Status.Open limit 10_000)
+  let posts = db.group(Post any_owner into Listed { slug: .slug } where .status == Status.Open order .slug limit 10_000)
   return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     {for p in posts { <url><loc>{url.to("/posts/{p.slug}").full()}</loc></url> }}
   </urlset>)
@@ -371,7 +376,7 @@ Everything in the folder `public` becomes part of the program, and anyone can op
 - Use it like any address: `<img src="/img/logo.png" alt="Logo"/>`, `href="/manual.pdf"`, `url.to("/img/logo.png")`, or `url("/img/back.jpg")` in a style. The compiler checks that the file exists. Browsers keep it until it changes.
 - An address can have a value in it, like `src="/flags/{country.code}.svg"`, as long as some file fits. A file wins from a route with a parameter.
 - `favicon.svg`, `favicon.png` or `favicon.ico`, directly in `public`, is the icon of every page.
-- Names have letters without accents, digits, `-`, `_` and `.`, and no spaces. Files that start with a dot are left out, except in a folder `.well-known`. All files together can be 100 MB.
+- Names have letters without accents, digits, `-`, `_` and `.`, and no spaces. Files and folders that start with a dot are left out, except a folder `.well-known`. All files together can be 100 MB.
 - Pictures, video and sound can also have an `https://` address. Styles and fonts cannot, so put a font in `public`: `@font-face { font-family: "Inter"; src: url("/inter.woff2") }`.
 
 ## Accounts
@@ -492,7 +497,7 @@ cond      = expr | "let" name "=" expr ;
 expr      = and { "or" and } ;
 and       = compare { "and" compare } ;
 compare   = "not" compare | default [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "contains" ) default ] ;
-default   = sum { "??" sum } ;
+default   = sum [ "??" default ] ;
 sum       = product { ( "+" | "-" ) product } ;
 product   = unary { ( "*" | "/" | "%" ) unary } ;
 unary     = "-" unary | value { "." name | "(" [ expr { "," expr } ] ")" | "?" } ;
@@ -501,9 +506,10 @@ value     = int | float | string | "true" | "false" | "none" | name | Name "." N
           | "[" expr "for" turns { "for" turns } [ "if" expr ] [ "order" key { "," key } ] [ "group" expr ] "]"
           | "{" [ expr ":" expr { "," expr ":" expr } ] "}" | "{" expr ":" expr "for" turns { "for" turns } [ "if" expr ] "}"
           | Name "{" [ name ":" expr { "," name ":" expr } ] "}"
-          | "if" cond "{" expr "}" "else" ( "{" expr "}" | value )
+          | choice
           | "match" expr "{" { ( Name "." Name | "else" ) "=>" expr } "}"
           | query | html | xml ;
+choice    = "if" cond "{" expr "}" "else" ( "{" expr "}" | choice ) ;
 key       = expr [ "desc" ] ;
 string    = '"' { text | "{" expr "}" } '"' | '"""' text '"""' ;
 
@@ -512,7 +518,7 @@ query     = "db." name "(" Name [ "any_owner" ] [ expr ] [ [ "into" Name ] "{" n
             [ "where" expr ] [ "set" change { "," change } ]
             [ "order" columns ] [ "limit" expr ] [ "offset" expr ] [ "lock" ] ")" ;
 change    = "." name { "." name } "=" expr ;
-(* inside where, set, into and totals, a value can also be a column: "." name *)
+(* inside where, set, into and totals, a value can also be a column: "." name. A total starts with a column, a number, `-` or `(` *)
 
 html      = "<" tag { attr } ">" { content } "</" tag ">" | "<" tag { attr } "/>" | "<>" { content } "</>" ;
 attr      = attrname [ "=" ( string | "{" expr "}" ) ] ;

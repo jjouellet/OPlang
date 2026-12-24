@@ -118,9 +118,9 @@ pub fn need<'a, T>(f: Fields<'a>, name: &str, read: impl FnOnce(&'a str) -> Resu
 pub fn maybe<'a, T>(f: Fields<'a>, name: &str, read: impl FnOnce(&'a str) -> Result<T, Bad>) -> Result<Option<T>, Bad> {
     at(name, field(f, name).and_then(|v| v.filter(|s| filled(s)).map(read).transpose()))
 }
-/// Whether a checkbox is ticked.
+/// Whether a checkbox is ticked. One that is not is left out.
 pub fn ticked(f: Fields, name: &str) -> Result<bool, Bad> {
-    at(name, field(f, name)).map(|v| v.is_some_and(in_bool))
+    at(name, field(f, name).and_then(|v| v.map_or(Ok(false), in_bool)))
 }
 /// Every value with this name, except the empty ones. Stops at the first one
 /// too many, before it does work for thousands.
@@ -160,8 +160,8 @@ pub fn in_float(s: &str) -> Result<f64, Bad> {
 pub fn in_decimal<const N: u32>(s: &str) -> Result<Decimal<N>, Bad> {
     parse::decimal(s, N).map(Decimal).map_err(bad)
 }
-pub fn in_bool(s: &str) -> bool {
-    matches!(s, "on" | "true" | "1")
+pub fn in_bool(s: &str) -> Result<bool, Bad> {
+    parse::yes_or_no(s).ok_or_else(|| bad("must be true or false"))
 }
 pub fn in_email<'a>(arena: &'a Bump, s: &str) -> Result<&'a str, Bad> {
     let mut o = Buf::with_capacity_in(s.len(), arena);

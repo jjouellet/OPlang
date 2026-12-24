@@ -91,3 +91,5 @@ Missing so far: browser scripts, file uploads, calling other services, packages,
 ## License
 
 Copyright 2026 the OPlang authors. OPlang is free software under the [Apache License 2.0](LICENSE). How dates and amounts look in each language comes from the Unicode CLDR, which has [a license of its own](LICENSE-UNICODE).
+
+A program that you build contains OPlang's runtime and about 80 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it.

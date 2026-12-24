@@ -82,7 +82,7 @@ fn fill<'a>(cx: &Ctx<'a>, pattern: &str, value: impl Fn(&mut Buf, &str)) -> &'a 
         rest = after;
     }
     o.push_str(rest);
-    o.into_bump_str()
+    crate::done(o)
 }
 fn two(o: &mut Buf, n: i64) {
     o.push((b'0' + (n / 10 % 10) as u8) as char);
@@ -158,7 +158,8 @@ impl Digits {
         }
     }
     fn write<'a>(&self, cx: &Ctx<'a>, n: impl Put, currency: &str) -> &'a str {
-        let (mut s, mut o) = (cx.buf(), cx.buf());
+        // What is made last can give back its room, so the answer comes first.
+        let (mut o, mut s) = (cx.buf(), cx.buf());
         n.text(&mut s);
         let (minus, digits) = s.strip_prefix('-').map_or((0, s.as_str()), |d| (1, d));
         let (whole, part) = digits.split_once('.').map_or((digits, None), |(w, p)| (w, Some(p)));
@@ -172,7 +173,8 @@ impl Digits {
                 c => o.push(c),
             }
         }
-        o.into_bump_str()
+        drop(s);
+        crate::done(o)
     }
 }
 /// `1234567.5` in German is `1.234.567,5`.
@@ -247,11 +249,44 @@ mod tests {
             assert!([w.months.len(), w.months_inside.len()] == [12, 12] && [w.days.len(), w.days_inside.len()] == [7, 7], "{tag}");
             assert!(w.money.ways.len() == 4 && w.number.ways.len() == 2 && [0, 2, 24].contains(&w.periods.len()), "{tag}");
         }
-        for (given, tag) in [("NL", "nl"), ("nl-NL", "nl"), ("pt-pt", "pt-PT"), ("pt-BR", "pt"), ("en_GB", "en-GB"), ("zh-Hant-TW", "zh-TW"), ("zh-Hant", "zh-TW"), ("zh-Hans-CN", "zh"), (" fr-ca ", "fr-CA"), ("no", "nb")] {
+        for (given, tag) in [("NL", "nl"), ("nl-NL", "nl"), ("pt-pt", "pt-PT"), ("pt-BR", "pt"), ("en_GB", "en-GB"), ("zh-Hant-TW", "zh-TW"), ("zh-Hant", "zh-TW"), ("zh-Hans-CN", "zh"), (" fr-ca ", "fr-CA"), ("no", "nb"),
+            ("zh-HK", "zh-HK"), ("zh-MO", "zh-HK"), ("zh-Hant-HK", "zh-HK"), ("zh_Hant_MO", "zh-HK"), ("zh-Hans-HK", "zh"), ("zh-SG", "zh"), ("yue-Hant", "zh-TW"),
+            ("iw", "he"), ("iw-IL", "he"), ("in-ID", "id"), ("tl", "fil"), ("tl-PH", "fil"), ("mo", "ro"), ("no-NO", "nb"), ("nn-NO", "nn")] {
             assert_eq!(parse_language(given).map(Language::tag), Some(tag), "{given}");
         }
         for given in ["", "-", "xx", "xx-NL", "english", "n", "nl\0", "é", "nl,en;q=0.5"] {
             assert_eq!(parse_language(given), None, "{given}");
+        }
+        // Few fonts have the large letters of Georgian, which are only for whole words.
+        assert_eq!(parse_language("ka").unwrap().name(), "ქართული");
+    }
+
+    /// Amounts and dates fill tables with thousands of rows, so what is needed to
+    /// make one must not stay behind.
+    #[test]
+    fn leaves_nothing_behind() {
+        let (nl, day, at) = (parse_language("nl").unwrap(), parse_date("2026-12-24").unwrap(), parse_time_of_day("14:30").unwrap());
+        type Make<'m> = &'m dyn Fn(&Ctx) -> usize;
+        let all: [(&str, Make); 11] = [
+            ("format", &|cx| format(cx, Decimal::<2>(123_456_789), nl).len()),
+            ("money", &|cx| money(cx, Decimal::<2>(-123_456_789), "EUR", nl).len()),
+            ("with_commas", &|cx| crate::with_commas(cx, 123_456_789i64).len()),
+            ("a date", &|cx| day.written(cx, nl, 0).len()),
+            ("a time", &|cx| at.written(cx, nl).len() + at.am_pm(cx).len()),
+            ("iso", &|cx| crate::now().iso(cx).len()),
+            ("rfc2822", &|cx| crate::now().rfc2822(cx).len()),
+            ("lower", &|cx| crate::lower(cx, "ABC").len()),
+            ("upper", &|cx| crate::upper(cx, "abc").len()),
+            ("replace", &|cx| crate::replace(cx, "abc", "b", "x").len()),
+            ("join", &|cx| crate::join(cx, &["a", "b"], ", ").len()),
+        ];
+        for (name, make) in all {
+            crate::testing(|cx| {
+                let length: usize = (0..10_000).map(|_| make(cx)).sum();
+                // The arena grows in steps, each twice as large as the one before.
+                let took = cx.arena.allocated_bytes();
+                assert!(took < 4 * length + 4096, "{name}: {took} bytes for {length}");
+            });
         }
     }
 }

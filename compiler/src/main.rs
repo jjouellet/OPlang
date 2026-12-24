@@ -503,7 +503,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn cases() {
@@ -512,9 +511,12 @@ mod tests {
         let mut wrong = vec![];
         for case in rest.split("//# ") {
             let (title, code) = case.split_once('\n').unwrap();
-            let want: BTreeSet<&str> = title.split(' ').take_while(|w| w.starts_with("OP")).collect();
+            // How often each comes up counts too.
+            let mut want: Vec<&str> = title.split(' ').take_while(|w| w.starts_with("OP")).collect();
+            want.sort();
             let diags = problems(format!("{shared}\n{code}"));
-            let got: BTreeSet<&str> = diags.iter().map(|d| d.code).collect();
+            let mut got: Vec<&str> = diags.iter().map(|d| d.code).collect();
+            got.sort();
             if got != want {
                 let all: Vec<_> = diags.iter().map(|d| format!("    {}: {}", d.code, d.msg)).collect();
                 wrong.push(format!("{title}\n{}", all.join("\n")));
@@ -589,7 +591,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oplang-fix-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let put = |n: &str, t: &str| fs::write(dir.join(n), t).unwrap();
-        put("a.opl", "// é\nfn a() -> Bool { let x = true; return x && !x; }\n");
+        put("a.opl", "// é\nfn a() -> Bool { let x = true;return x&&!x || !x||x; }\n");
         put("b.opl", "fn b() -> Int { return 1 }");
         put("c.txt", ";fn c() -> Int { return 1 };");
         put(".a.opl.new", "left behind");
@@ -598,15 +600,86 @@ mod tests {
         let untouched = fs::metadata(dir.join("b.opl")).unwrap().ino();
 
         let s = load(&dir).unwrap();
-        assert_eq!(s.fix(&analyze(&s).2), Ok(6));
+        assert_eq!(s.fix(&analyze(&s).2), Ok(9));
         let s = load(&dir).unwrap();
-        assert_eq!(s.text, "// é\nfn a() -> Bool { let x = true return x and not x }\n\nfn b() -> Int { return 1 }\nfn c() -> Int { return 1 }\n");
+        assert_eq!(s.text, "// é\nfn a() -> Bool { let x = true return x and not x or not x or x }\n\nfn b() -> Int { return 1 }\nfn c() -> Int { return 1 }\n");
         assert_eq!(analyze(&s).2.len(), 0);
         assert_eq!(fs::metadata(dir.join("a.opl")).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(fs::metadata(dir.join("b.opl")).unwrap().ino(), untouched);
         assert!(fs::symlink_metadata(dir.join("c.opl")).unwrap().is_symlink());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Changes a program the way all suggestions together say.
+    fn followed(code: &str) -> (String, Vec<&'static str>) {
+        let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
+        let s = Source::new(format!("{shared}{code}"), vec![("a.opl".into(), 0)], ".".into());
+        let mut edits: Vec<_> = analyze(&s).2.into_iter().filter_map(|d| d.edit).collect();
+        edits.sort();
+        let mut text = s.text.clone();
+        edits.iter().rev().for_each(|(s, new)| text.replace_range(s.0..s.1, new));
+        let left = problems(text.clone()).iter().map(|d| d.code).collect();
+        (text[shared.len()..].into(), left)
+    }
+    #[test]
+    fn suggestions_work() {
+        for (code, want) in [
+            ("route POST \"/x\" access public form { tags: [Text] note: Text min 3 on: Bool // why, \"so\"\n } { return json(form.on) }", "route POST \"/x\" access public form { tags: [Text max 200] max 100 note: Text max 200 min 3 on: Bool // why, \"so\"\n } { return json(form.on) }"),
+            ("fn f() -> [Tag] uses db.read { return db.all(Tag where true offset 5) }", "fn f() -> [Tag] uses db.read { return db.all(Tag where true limit 100 offset 5) }"),
+            ("fn f() -> [Tag] uses db.read { return db.all(Tag where .Name == \"a\" order .Name limit 5) }", "fn f() -> [Tag] uses db.read { return db.all(Tag where .name == \"a\" order .name limit 5) }"),
+            ("table A { b: Text max 9 index .B unique .B, .id }", "table A { b: Text max 9 index .b unique .b, .id }"),
+        ] {
+            let (text, left) = followed(code);
+            assert_eq!(text, want);
+            assert!(left.is_empty() || code.contains("unique"), "{left:?} in {text}");
+        }
+    }
+
+    /// `check --fix` must not decide what a part of the program can touch.
+    #[test]
+    fn fixes_only_take_effects_away() {
+        let dir = std::env::temp_dir().join(format!("oplang-uses-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fixed = |code: &str| {
+            fs::write(dir.join("a.opl"), format!("table Tag {{ name: Text }}\n{code}")).unwrap();
+            let (mut s, mut n) = (load(&dir).unwrap(), 1);
+            while n > 0 {
+                n = s.fix(&analyze(&s).2).unwrap();
+                s = load(&dir).unwrap();
+            }
+            let left: Vec<_> = analyze(&s).2.iter().map(|d| d.code).collect();
+            (s.text.lines().nth(1).unwrap().to_string(), left)
+        };
+        assert_eq!(fixed("fn f() uses log { db.delete(Tag where true) }"), ("fn f()  { db.delete(Tag where true) }".into(), vec!["OP202"]));
+        assert_eq!(fixed("fn f() uses log, db.write, clock { db.delete(Tag where true) }"), ("fn f() uses db.write { db.delete(Tag where true) }".into(), vec![]));
+        assert_eq!(fixed("fn f() uses log, db.write { db.delete(Tag where .name == \"{time.now().iso()}\") }"), ("fn f() uses db.write { db.delete(Tag where .name == \"{time.now().iso()}\") }".into(), vec!["OP202"]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files from Windows end their lines in another way. That is not a part of
+    /// what a program says.
+    #[test]
+    fn line_breaks_from_windows() {
+        let unix = "fn f() -> Text { return \"\"\"\n  a\n    b\n\n  c\n\"\"\" }\nfn g() -> Text { return \"a\n  b\" }\nfn h() -> Html { return <p>a\n  b</p> }\nstyle \"\"\"\n a { color: red }\n\"\"\"\n";
+        let made = |text: String| {
+            let (_, made, all) = analyze(&Source::new(text, vec![("a.opl".into(), 0)], ".".into()));
+            assert!(all.is_empty(), "{all:?}");
+            made.rust
+        };
+        assert!(made(unix.into()).contains("a\\n  b\\n\\nc"));
+        assert_eq!(made(unix.replace('\n', "\r\n")), made(unix.into()));
+    }
+
+    /// Many functions that call each other must not take longer and longer.
+    #[test]
+    fn many_calls() {
+        let n = 3000;
+        let start = std::time::Instant::now();
+        let all: String = (0..n).map(|i| format!("fn f{i}() -> Int {{ return {} }}\n", (1..4).filter(|k| i + k < n).map(|k| format!("f{}() + ", i + k)).collect::<String>() + "1")).collect();
+        assert_eq!(codes(all.clone()), Vec::<String>::new());
+        assert_eq!(codes(all.replace("f2999() -> Int { return 1", "f2999() -> Int { return f0()")).len(), n);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     /// Braces that a block does not need, next to all kinds of neighbours.
@@ -623,6 +696,12 @@ mod tests {
         let s = load(&dir).unwrap();
         assert_eq!(s.text.trim(), of("for n in all { <>{n}</> <>{-n}</> <b>{n}</b> if on { n } n }").trim());
         assert_eq!(analyze(&s).2.len(), 0);
+        // What someone wrote about it must not get lost.
+        for with in ["{ // why\n 1 }", "{ 1 // why\n }"] {
+            fs::write(dir.join("a.opl"), of(with)).unwrap();
+            let s = load(&dir).unwrap();
+            assert_eq!((analyze(&s).2.len(), s.fix(&analyze(&s).2)), (1, Ok(0)));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

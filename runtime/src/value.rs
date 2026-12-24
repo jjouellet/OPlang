@@ -51,13 +51,19 @@ pub fn esc_xml(o: &mut Buf, s: &str) {
 }
 
 pub(crate) fn percent(o: &mut Buf, s: &str) {
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            o.push(b as char);
-        } else {
-            let _ = write!(o, "%{b:02X}");
+    let mut from = 0;
+    for (i, c) in s.char_indices() {
+        if !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~')) {
+            o.push_str(&s[from..i]);
+            from = i + c.len_utf8();
+            for b in s[i..from].bytes() {
+                o.push('%');
+                o.push(b"0123456789ABCDEF"[usize::from(b >> 4)] as char);
+                o.push(b"0123456789ABCDEF"[usize::from(b & 15)] as char);
+            }
         }
     }
+    o.push_str(&s[from..]);
 }
 
 /// Writes a value as plain text, as escaped HTML, or as one URL component.
@@ -156,12 +162,12 @@ pub fn parse_url(s: &str) -> Option<Url<'_>> {
 pub fn lower<'a>(cx: &Ctx<'a>, s: &str) -> &'a str {
     let mut o = cx.buf();
     s.chars().flat_map(char::to_lowercase).for_each(|c| o.push(c));
-    o.into_bump_str()
+    crate::done(o)
 }
 pub fn upper<'a>(cx: &Ctx<'a>, s: &str) -> &'a str {
     let mut o = cx.buf();
     s.chars().flat_map(char::to_uppercase).for_each(|c| o.push(c));
-    o.into_bump_str()
+    crate::done(o)
 }
 pub fn replace<'a>(cx: &Ctx<'a>, s: &str, from: &str, to: &str) -> &'a str {
     if from.is_empty() {
@@ -175,7 +181,7 @@ pub fn replace<'a>(cx: &Ctx<'a>, s: &str, from: &str, to: &str) -> &'a str {
         last = i + m.len();
     }
     o.push_str(&s[last..]);
-    o.into_bump_str()
+    crate::done(o)
 }
 /// First `n` characters.
 pub fn first_chars(s: &str, n: i64) -> &str {
@@ -201,7 +207,7 @@ pub fn join<'a>(cx: &Ctx<'a>, l: &[&str], by: &str) -> &'a str {
         }
         o.push_str(s);
     }
-    o.into_bump_str()
+    crate::done(o)
 }
 pub fn get<T: Copy>(l: &[T], i: i64) -> Option<T> {
     l.get(usize::try_from(i).ok()?).copied()
@@ -212,13 +218,40 @@ pub fn take<T>(l: &[T], n: i64) -> &[T] {
 
 /// Whether at least one of these values is in the list. Counts as a loop,
 /// because both can be long.
-pub fn has_any<T: PartialEq>(cx: &Ctx, l: &[T], of: &[T]) -> bool {
+pub fn has_any<T: Order + PartialEq + Copy>(cx: &Ctx, l: &[T], of: &[T]) -> bool {
+    match sorted(l, of) {
+        Some(l) => of.iter().any(|v| {
+            cx.tick();
+            l.binary_search_by(|x| x.order(v)).is_ok()
+        }),
+        None => holds_any(cx, l, of),
+    }
+}
+pub fn has_all<T: Order + PartialEq + Copy>(cx: &Ctx, l: &[T], of: &[T]) -> bool {
+    match sorted(l, of) {
+        Some(l) => of.iter().all(|v| {
+            cx.tick();
+            l.binary_search_by(|x| x.order(v)).is_ok()
+        }),
+        None => holds_all(cx, l, of),
+    }
+}
+/// The list in order, if there is enough to look up in it to be worth that.
+fn sorted<T: Order + Copy>(l: &[T], of: &[T]) -> Option<Vec<T>> {
+    (l.len().min(of.len()) > 64).then(|| {
+        let mut l = l.to_vec();
+        l.sort_unstable_by(Order::order);
+        l
+    })
+}
+/// The same for values that have no order, like records.
+pub fn holds_any<T: PartialEq>(cx: &Ctx, l: &[T], of: &[T]) -> bool {
     of.iter().any(|v| {
         cx.tick();
         l.contains(v)
     })
 }
-pub fn has_all<T: PartialEq>(cx: &Ctx, l: &[T], of: &[T]) -> bool {
+pub fn holds_all<T: PartialEq>(cx: &Ctx, l: &[T], of: &[T]) -> bool {
     of.iter().all(|v| {
         cx.tick();
         l.contains(v)
@@ -246,8 +279,17 @@ impl<T: Choice> Order for T {
 }
 impl Order for f64 {
     fn order(&self, o: &Self) -> Ordering {
-        self.total_cmp(o)
+        // Adding a zero makes `-0` a plain one.
+        (self + 0.0).total_cmp(&(o + 0.0))
     }
+}
+/// What a Float is divided by. Whole numbers and the database refuse a zero
+/// there too.
+pub fn not_zero(n: f64) -> f64 {
+    if n == 0.0 {
+        panic!("attempt to divide by zero");
+    }
+    n
 }
 impl<T: Order> Order for Option<T> {
     fn order(&self, o: &Self) -> Ordering {
@@ -296,5 +338,50 @@ mod tests {
             assert_eq!(end(fine, true), fine);
         }
         assert_eq!(end("https://a.example//b/../", false), "https://a.example//b/%00/");
+    }
+
+    #[test]
+    fn parts_of_an_address() {
+        let b = Bump::new();
+        let written = |s: &str| {
+            let mut o = Buf::new_in(&b);
+            percent(&mut o, s);
+            o.into_bump_str()
+        };
+        assert_eq!(written("a b/c?d=é&~x_y-z.\n%"), "a%20b%2Fc%3Fd%3D%C3%A9%26~x_y-z.%0A%25");
+        // Every character, alone and next to others.
+        for c in ('\0'..='\u{3000}').chain(['😀', '\u{ffff}', '\u{10ffff}']) {
+            for s in [c.into(), format!("a{c}"), format!("{c}{c}é{c}b")] {
+                let right: String = s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).into() } else { format!("%{b:02X}") }).collect();
+                assert_eq!(written(&s), right, "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_lists() {
+        crate::testing(|cx| {
+            // Whether it is sorted first or not, the answer is the same.
+            for (n, m) in [(3, 70), (70, 3), (70, 70), (200, 90), (90, 200)] {
+                for step in 1..40i64 {
+                    let list = |n: i64, from: i64| (0..n).map(|i| (from + i * 7919) % (n * step / 9 + 2)).collect::<Vec<_>>();
+                    let (a, b) = (list(n, 1), list(m, step));
+                    let text = |l: &[i64]| l.iter().map(|x| format!("é{x}")).collect::<Vec<_>>();
+                    let (ta, tb) = (text(&a), text(&b));
+                    let (ta, tb): (Vec<&str>, Vec<&str>) = (ta.iter().map(|s| &**s).collect(), tb.iter().map(|s| &**s).collect());
+                    let right = (b.iter().any(|x| a.contains(x)), b.iter().all(|x| a.contains(x)));
+                    assert_eq!((has_any(cx, &a, &b), has_all(cx, &a, &b)), right, "{n} {m} {step}");
+                    assert_eq!((has_any(cx, &ta, &tb), has_all(cx, &ta, &tb)), right, "{n} {m} {step}");
+                }
+            }
+            let zeros = [-0.0f64; 100];
+            assert!(has_all(cx, &[0.0; 100], &zeros) && has_any(cx, &[0.0; 100], &zeros) && has_all(cx, &zeros, &[0.0]));
+        });
+        // 30,000 times 30,000 would take many seconds.
+        let all: Vec<String> = (0..30_000).map(|n| format!("a name {n}")).collect();
+        let (all, others): (Vec<&str>, Vec<&str>) = (all.iter().map(|s| &**s).collect(), all.iter().map(|s| &s[1..]).collect());
+        let start = std::time::Instant::now();
+        crate::testing(|cx| assert!(has_all(cx, &all, &all) && !has_any(cx, &all, &others)));
+        assert!(start.elapsed().as_secs() < 2, "took {:?}", start.elapsed());
     }
 }

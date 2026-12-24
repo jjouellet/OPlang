@@ -57,6 +57,8 @@ pub trait App: 'static {
     const POLICY: &'static str = "default-src 'none'; style-src 'self'; img-src 'self' https:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
     /// Whether some address is written in full, as in a feed.
     const FULL: bool = false;
+    /// How many patterns it looks for in text.
+    const PATTERNS: usize = 0;
     fn handle<'a>(cx: &'a Ctx<'a>) -> impl Future<Output = Result<Reply<'a>, Stop>>;
     /// The program's own page for errors, if it has one.
     fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
@@ -551,6 +553,10 @@ fn run<A: App>() -> Result<(), String> {
     if command == "test" {
         return test::<A>();
     }
+    if command == "migrate" && A::TABLES.is_empty() {
+        println!("This program has no tables, so there is nothing to do.");
+        return Ok(());
+    }
     let main = rt()?;
     // Database connections. Without a database there is nothing to divide.
     let mut allowed = usize::MAX;
@@ -606,6 +612,8 @@ fn run<A: App>() -> Result<(), String> {
     let writers = setting("OP_WRITERS", writers)?.max(1);
     let extra = setting("OP_EXTRA_READERS", extra)?;
     let limit = Duration::from_secs(setting("OP_STALL_SECONDS", 20u64)?.max(1));
+    #[cfg(feature = "patterns")]
+    crate::pattern::divide(A::PATTERNS, threads);
     PROXIES.store(setting("OP_PROXIES", 0)?, Relaxed);
     let most = threads * (readers + writers) + extra;
     if most > allowed {

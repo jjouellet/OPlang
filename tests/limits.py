@@ -1,6 +1,6 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program"""
-import asyncio, concurrent.futures, itertools, os, resource, signal, socket, subprocess, sys, time, urllib.parse as U
+import asyncio, concurrent.futures, itertools, os, random, resource, signal, socket, subprocess, sys, time, urllib.parse as U
 from client import ask, check, finish, psql, token
 
 NOTES, FEATURES = sys.argv[1:3]
@@ -191,6 +191,29 @@ def migrating():
     check("migrating does not wait long for a table", code == 1 and "kept a table busy" in said and took < 7, (code, said, took))
     s.sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(30)' and pid <> pg_backend_pid() and datname = current_database()"); time.sleep(0.3)
     code, said, took = migrate(); check("and can be repeated", code == 0, (code, said, took))
+    # A rule that takes a while to check, because every row has a long list.
+    s.sql("do $$ begin execute (select 'alter table \"order\" drop constraint ' || conname from pg_constraint where conname like 'op_ck%order_lines'); end $$")
+    s.sql("""insert into "order" (code, lines) select 'c' || n, l from generate_series(1, 6000) n, (select jsonb_agg('{"sku": "a", "amount": 1, "price": 1.5, "gift": true, "colors": ["Red"]}'::jsonb) l from generate_series(1, 50)) x""")
+    line, slowest, seen = {"sku": "a", "amount": 1, "price": 1, "gift": True, "colors": []}, 0, []
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        busy = ex.submit(migrate)
+        while not busy.done():
+            start = time.time(); seen.append(s.ask("POST", "/orders", js={"code": f"n{len(seen)}", "lines": [line], "tags": []})[0]); slowest = max(slowest, time.time() - start)
+        code, said, took = busy.result()
+    check("everyone can go on while a new rule is compared with all rows", code == 0 and took > .2 and slowest < took / 3 and set(seen) == {200}, (code, said, took, slowest, len(seen)))
+    s.sql("update \"order\" set code = 'long' where code = 'c1'; alter table \"order\" drop constraint " + s.sql("select conname from pg_constraint where conname like 'op_ck%order_code'") + "; update \"order\" set code = repeat('x', 21) where code = 'long'")
+    before = s.sql("select string_agg(oid::text, ',' order by oid) from pg_constraint"); code, said, took = migrate()
+    check("a row that breaks a new rule stops all of it", code == 1 and "order.code is violated by some row. Nothing was changed" in said and s.sql("select string_agg(oid::text, ',' order by oid) from pg_constraint") == before, (code, said))
+    s.stop()
+
+def odd_texts():
+    s = Server(FEATURES, OP_THREADS=8, OP_MEMORY_MB=200)
+    def search(text):
+        with concurrent.futures.ThreadPoolExecutor(32) as ex: seen = set(ex.map(lambda n: s.ask("POST", "/found", {"text": text(n)})[0], range(128)))
+        return seen, s.peak()
+    plain, before = search(lambda n: "hello world " * 4800)
+    odd, after = search(lambda n: "".join(random.Random(n).choices("01ab ", k=57_600)))
+    check("what patterns remember of odd texts does not fill the memory", plain == odd == {200} and after - before < 10, (plain, odd, before, after))
     s.stop()
 
 def own_address():
@@ -202,7 +225,7 @@ def own_address():
     starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
     check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)
 
-all_of_them = [own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating]
+all_of_them = [own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating, odd_texts]
 def run(f):
     start = time.time()
     try: f()

@@ -81,7 +81,7 @@ impl<const N: u32> Neg for Decimal<N> {
 
 /// `1234.5` becomes `1,234.5`.
 pub fn with_commas<'a>(cx: &Ctx<'a>, n: impl Put) -> &'a str {
-    let (mut s, mut o) = (cx.buf(), cx.buf());
+    let (mut o, mut s) = (cx.buf(), cx.buf());
     n.text(&mut s);
     let whole = s.find('.').unwrap_or(s.len());
     for (i, c) in s.char_indices() {
@@ -90,7 +90,8 @@ pub fn with_commas<'a>(cx: &Ctx<'a>, n: impl Put) -> &'a str {
         }
         o.push(c);
     }
-    o.into_bump_str()
+    drop(s);
+    crate::done(o)
 }
 
 impl<const N: u32> fmt::Display for Decimal<N> {

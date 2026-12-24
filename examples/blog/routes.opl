@@ -105,8 +105,11 @@ route GET "/feed.xml" access public uses db.read {
   </rss>)
 }
 
+// Only what a site map needs, because this reads thousands of posts.
+type Listed { slug: Text created: Time? }
+
 route GET "/sitemap.xml" access public uses db.read {
-  let posts = db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 10_000)
+  let posts = db.group(Post any_owner into Listed { slug: .slug, created: max(.created) } where .status == Status.Published order .created desc, .slug limit 10_000)
   return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url><loc>{url.to("/").full()}</loc></url>
     {for post in posts { <url><loc>{url.to("/posts/{post.slug}").full()}</loc></url> }}

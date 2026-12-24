@@ -31,17 +31,47 @@ pub fn language(s: &str) -> Option<u16> {
     if s.len() > 40 {
         return None;
     }
-    let mut s = s.to_ascii_lowercase().replace('_', "-");
-    if s.split('-').any(|p| p == "hant") {
-        s = "zh-tw".into();
-    } else if s.split('-').next() == Some("no") {
-        s = "nb".into();
-    }
+    let all = s.to_ascii_lowercase().replace('_', "-");
+    let (first, rest) = all.split_once('-').unwrap_or((&all, ""));
+    let says = |p: &str| rest.split('-').any(|r| r == p);
+    // Hong Kong and Macau have words of their own for what Taiwan writes in the
+    // same characters. The others are names that these languages used to have.
+    let mut s = match first {
+        "zh" if (says("hk") || says("mo")) && !says("hans") => "zh-hk".into(),
+        _ if says("hant") => if says("hk") || says("mo") { "zh-hk" } else { "zh-tw" }.into(),
+        "iw" => "he".into(),
+        "in" => "id".into(),
+        "tl" => "fil".into(),
+        "mo" => "ro".into(),
+        "no" => "nb".into(),
+        _ => all,
+    };
     loop {
         if let Some(n) = ALL.get(&s) {
             return Some(*n);
         }
         s.truncate(s.rfind('-')?);
+    }
+}
+
+/// What the database needs to look up a name in one of our two lists: what the
+/// function for that is called, and the names, as the keys of a JSON object. A
+/// rule with all of them in it would be read again for every change to a table,
+/// and that takes longer than the change. The function is called after what is
+/// in the list, so a program from before an update keeps the one it knows.
+pub fn known(zones: bool) -> (String, String) {
+    let all: Vec<&str> = if zones { self::zones().map(|z| z.0).collect() } else { languages().collect() };
+    let keys = format!("{{\"{}\":1}}", all.join("\":1,\""));
+    let hash = keys.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    (format!("op_{}_{hash:016x}", if zones { "zones" } else { "languages" }), keys)
+}
+
+/// What a form sends for a Bool. A ticked box sends `on`, if it has no value.
+pub fn yes_or_no(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" | "" => Some(false),
+        _ => None,
     }
 }
 

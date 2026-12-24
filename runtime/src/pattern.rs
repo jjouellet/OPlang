@@ -1,7 +1,8 @@
 //! Patterns in text. The library never goes back in the text to try again, so
 //! the time for a search only grows with the pattern times the text.
-use crate::{parse, Ctx};
+use crate::{limits::share, parse, Ctx};
 use regex::Regex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 pub use std::sync::LazyLock;
 
 pub struct Pattern {
@@ -13,11 +14,25 @@ pub struct Pattern {
 /// to 10 nanoseconds each, so this is about two seconds.
 const MOST_STEPS: usize = 200_000_000;
 
+/// Most memory for what a pattern remembers of the texts it has seen, which makes
+/// the next search faster. Every thread remembers for itself, and separately for
+/// the way back.
+static REMEMBERS: AtomicUsize = AtomicUsize::new(2 << 20);
+/// Divides a fixed part of the memory over all patterns on all threads.
+pub(crate) fn divide(patterns: usize, threads: usize) {
+    REMEMBERS.store(portion(share(8), patterns * threads), Relaxed);
+}
+/// With less than this, many ordinary patterns are searched for in another way,
+/// which can take 40 times as long.
+fn portion(all: usize, uses: usize) -> usize {
+    (all / (uses * 2).max(1)).clamp(128 << 10, 2 << 20)
+}
+
 /// A pattern that the compiler has checked in the same way, and counted the
 /// steps of. `whole` means that it has to fit the whole text.
 pub fn pattern(p: &str, whole: bool, steps: usize) -> Pattern {
     let p = if whole { parse::whole(p) } else { p.into() };
-    let regex = regex::RegexBuilder::new(&p).size_limit(parse::PATTERN_SIZE).build().expect("the compiler has checked this pattern");
+    let regex = regex::RegexBuilder::new(&p).size_limit(parse::PATTERN_SIZE).dfa_size_limit(REMEMBERS.load(Relaxed)).build().expect("the compiler has checked this pattern");
     Pattern { regex, steps }
 }
 impl Pattern {
@@ -60,7 +75,7 @@ pub fn replace_matches<'a>(cx: &Ctx<'a>, s: &str, p: &Pattern, to: &str) -> &'a 
         last = m.end();
     });
     o.push_str(&s[last..]);
-    o.into_bump_str()
+    crate::done(o)
 }
 /// What the parts in parentheses are in the first place that fits. Empty for
 /// one that is not used there.
@@ -94,6 +109,11 @@ mod tests {
             assert_eq!(groups(cx, "op 2026-12-23", &of("([0-9]{4})-([0-9]{2})(x)?")), Some(&["2026", "12", ""][..]));
             assert!(groups(cx, "niets", &of("([0-9])")).is_none());
         });
+    }
+
+    #[test]
+    fn memory_is_divided() {
+        assert_eq!([portion(128 << 20, 3 * 8), portion(16 << 20, 5 * 4), portion(1 << 20, 100 * 8), portion(1 << 20, 0)], [2 << 20, (16 << 20) / 40, 128 << 10, 1 << 20]);
     }
 
     /// Patterns and texts that take others minutes, or forever.

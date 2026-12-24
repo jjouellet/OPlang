@@ -48,7 +48,8 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Sign-in with Google and others, two-factor codes, API keys
 - [ ] Check ownership through links between tables, like comments on a private note
 - [x] The visitor's real address behind a proxy, for the login limit
-- [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of the one transaction that `migrate` is now)
+- [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of a transaction)
+- [ ] Reading only the columns that a page uses. Now `db.all` and `db.one` always load whole rows
 - [ ] Caching
 
 ## 6. Tools

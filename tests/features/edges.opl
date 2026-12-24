@@ -1,0 +1,89 @@
+// Odd values, many visitors at once, and what the database makes of them.
+// Driven by tests/live.py, like the rest of this folder.
+
+// ---- saving in two tables at once ----
+table Bill { total: Int = 0 }
+table BillLine { bill: Id<Bill> cents: Int }
+route POST "/bills" access public uses db.write { return json(db.insert(Bill {}).id) }
+// A new line keeps others from deleting its bill. Locking the bill after that
+// must not make two visitors wait for each other.
+route POST "/bills/{id: Id<Bill>}" access public form { cents: Int } uses db.read, db.write {
+  db.insert(BillLine { bill: id, cents: form.cents })
+  let bill = db.one(Bill where .id == id lock)?
+  return json(db.update(Bill where .id == id set .total = bill.total + form.cents))
+}
+route GET "/bills/{id: Id<Bill>}" access public uses db.read {
+  let bill = db.one(Bill where .id == id)?
+  return json([bill.total, db.sum(BillLine .cents where .bill == id)])
+}
+
+// ---- which route gets an address ----
+route GET "/either/{n: Int}" access public { return json("number {n}") }
+route GET "/either/{path: [Text]}" access public { return json("path {path.len()}") }
+route GET "/pick/{n: Int}/next" access public { return json("after {n}") }
+route GET "/{word: Text}/{name: Text}/next" access public { return json("{word} {name}") }
+
+// ---- yes or no ----
+route POST "/yes" access public form { ok: Bool } { return json(form.ok) }
+route GET "/yes" access public query { ok: Bool } {
+  return page("Yes", <main>
+    <p aria-hidden={query.ok} data-ok={query.ok} hidden={query.ok}>x</p>
+    <form method="post" action="/yes"><input type="hidden" name="ok" value={query.ok}/></form>
+  </main>)
+}
+
+// ---- comparing what can be empty ----
+table Odd { a: Int? b: Int? tags: [Int] max 9 = [] both: Bool = false }
+route POST "/odd" access public uses db.read, db.write {
+  let some: [Int?] = [none, 1, 2]
+  for a in some { for b in some { db.insert(Odd { a: a, b: b, tags: [2] }) } }
+  let all = db.all(Odd order .id limit 99)
+  let same = [
+    db.all(Odd where (.a == 1) == (.b == 1) order .id limit 99) == [o for o in all if (o.a == 1) == (o.b == 1)],
+    db.all(Odd where (.a != 1) == (.b in [1, 2]) order .id limit 99) == [o for o in all if (o.a != 1) == (o.b in [1, 2])],
+    db.all(Odd where (.a in .tags) == false order .id limit 99) == [o for o in all if (if let a = o.a { a in o.tags } else { false }) == false],
+    db.all(Odd where (not (.a == 2)) == (.b == none) order .id limit 99) == [o for o in all if (not (o.a == 2)) == (o.b == none)],
+    db.count(Odd where (.a == .b) == true) == [o for o in all if o.a == o.b].len()
+  ]
+  let set = db.update(Odd where .both == false set .both = .a == 1 and not (.b == 1))
+  let right = [o for o in db.all(Odd order .id limit 99) if o.both == (o.a == 1 and o.b != 1)].len()
+  return json({"wrong": ["{i}" for i in range(0, same.len()) if same.get(i) != true], "set": ["{set}", "{right}"]})
+}
+
+// ---- too long for an index ----
+table Long { text: Text max 2600 unique }
+route POST "/long" access public form { text: Text max 2600 } uses db.write {
+  if let l = db.insert(Long { text: form.text }) { return json(l.text.len()) }
+  return bad_request("taken")
+}
+
+// ---- a pattern that can remember a lot ----
+route POST "/found" access public form { text: Text max 60_000 } {
+  return json(form.text.find_all("""(?i)(ab|ba|a1|b0)[ab01 ]{0,40}zz""").len())
+}
+
+// ---- numbers ----
+route GET "/share" access public query { a: Float, b: Float } { return json([query.a / query.b, query.a % query.b]) }
+
+// ---- records with a time of day, in a list ----
+type Slot { from: TimeOfDay zone: Zone? }
+table Week { slots: [Slot] max 9 }
+route POST "/weeks" access public uses db.write, db.read {
+  let morning = Slot { from: time_of_day("09:00"), zone: zone("Asia/Tokyo") }
+  let w = db.insert(Week { slots: [morning, Slot { from: time_of_day("14:30:15") }, morning] })
+  db.update(Week where .id == w.id set .slots = .slots.without(morning))
+  return json(db.one(Week where .id == w.id)?.slots)
+}
+
+fn cost(vip: Bool, member: Bool) -> Int { return if vip { 1 } else if member { 2 } else { 3 } + 10 }
+fn first(a: Int?, b: Int?) -> Int { return a ?? b ?? 3 }
+test "a choice of three, and what comes after it" {
+  assert cost(true, false) == 11 and cost(false, true) == 12 and cost(false, false) == 13
+  assert ["-{if n == 1 { " a " } else if n == 2 { " b " } else { " c " }.trim()}-" for n in [1, 2, 3]] == ["-a-", "-b-", "-c-"]
+  assert first(1, 2) == 1 and first(none, 2) == 2 and first(none, none) == 3
+}
+fn many() -> [Int] { return [n for n in range(0, 5000)] }
+test "many values at once" {
+  assert many().has_all([n for n in many() order n desc]) and not many().has_all(many().concat([5000])) and many().concat([7, 7]).has_all(many())
+  assert ["{n}" for n in many()].has_any(["x{n}" for n in many()].concat(["4999"])) and not ["{n}" for n in many()].has_any(["x{n}" for n in many()])
+}

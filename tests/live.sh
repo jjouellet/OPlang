@@ -54,6 +54,20 @@ ask rules "alter table pair drop column note; insert into pair (x_y) values ('ol
 /tmp/t19202 migrate >/dev/null
 ask rules "insert into pair (x_y) values ('others')"
 expect "defaults of a new column" "$(ask rules "with gone as (delete from pair returning *) select string_agg(coalesce(note, '-'), ',' order by id) from gone")" "new,-"
+# What Postgres shows of a rule has to make the same rule. A backup has nothing else.
+ask rules "create view shown as select conrelid::regclass::text on_table, conname, pg_get_constraintdef(oid) rule from pg_constraint where conname like 'op\_ck\_%'; create table kept as table shown"
+ask rules "do \$\$ declare r record; begin for r in table kept loop
+  execute format('alter table %s drop constraint %I', r.on_table, r.conname); execute format('alter table %s add constraint %I %s', r.on_table, r.conname, r.rule); end loop; end \$\$"
+expect "rules from a backup" "$(ask rules "select count(*) > 30, count(*) filter (where s.rule is distinct from k.rule) from kept k left join shown s using (on_table, conname)")" "t|0"
+# A migration that stopped before it had looked at all rows goes on where it was.
+unsure() { ask rules "select count(*) from pg_constraint where not convalidated"; }
+ask rules "do \$\$ declare r record; begin for r in select * from kept where conname like '%item_size' or conname like '%word_text' loop
+  execute format('alter table %s drop constraint %I', r.on_table, r.conname); execute format('alter table %s add constraint %I %s not valid', r.on_table, r.conname, r.rule); end loop; end \$\$"
+half=$(unsure)
+expect "a rule that nobody checked" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'is missing')" 1
+/tmp/t19202 migrate >/dev/null
+expect "is checked by the next one" "$((half > 0))/$(unsure)" 1/0
+ask rules "drop view shown; drop table kept"
 # Exact numbers may have fewer digits in the database, but not other decimals.
 fits() { expect "$1" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."; }
 ask rules 'alter table "order" alter total type numeric(10,2)'
@@ -74,6 +88,19 @@ ask rules "alter table vote add column old text not null"
 expect "unknown required column" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'without "old"')" 1
 ask rules "create function fill() returns trigger language plpgsql as 'begin new.old := 1; return new; end'; create trigger fill before insert on vote for each row execute function fill()"
 fits "a trigger fills it in"
+# Other programs often number their rows with a smaller type, or not at all.
+ask rules 'alter table pair alter id type integer'
+expect "a smaller id" "$(/tmp/t19202 migrate 2>&1 | grep -c 'pair.id is integer, but the program needs bigint: ALTER TABLE "pair" ALTER COLUMN "id" TYPE bigint')" 1
+ask rules "create table held as select * from pair; drop table pair; create table pair (x_y text, note integer)"
+expect "no id, and a column of another type" "$(/tmp/t19202 migrate 2>&1 | grep -c 'pair has no id, which every table needs: ALTER TABLE.*pair.note is integer, but the program needs text')" 1
+ask rules 'drop table pair; alter table held rename to pair; alter table pair add primary key (id), alter x_y set not null'
+ask rules 'alter table "pair" alter column "id" type bigint;'
+fits "an id where it adds no rows"
+ask rules "insert into pair_x (y) values ('a'), ('b'); alter table pair_x alter id drop identity"
+how=$(/tmp/t19202 migrate 2>&1 | grep -o 'ALTER TABLE.*' || true)
+ask rules "$how" >/dev/null
+fits "an id that gets no number, after what the message says"
+expect "and the next number is free" "$(ask rules "insert into pair_x (y) values ('c') returning id")" 3
 # A database can have an older list of time zones.
 ask rules "create schema old; create view old.pg_timezone_names as select * from pg_catalog.pg_timezone_names where name not in ('Europe/Kyiv', 'Asia/Tokyo')"
 zones() { PORT=19209 DATABASE_URL="$DATABASE_URL${1:-}" timeout 2 /tmp/t19202 serve 2>&1 | grep -c "does not know 2 of the time zones, like Asia/Tokyo"; }

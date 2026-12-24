@@ -31,6 +31,7 @@ type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal
 type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
 route GET "/find" access public query Find { return json(query.q) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
+route GET "/docs/{n: Int}" access public { return json(n) }
 fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{if message.matches("[A-Z].*") { message } else { "x" }}</p>) }"""
 COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float", "g": "Float?", "price": "Decimal<2>", "rate": "Decimal<4>?", "day": "Date", "due": "Date?",
            "at": "Time", "seen": "Time?", "open": "TimeOfDay", "shut": "TimeOfDay?", "zone": "Zone", "kind": "Color", "other": "Color?", "flag": "Bool",
@@ -96,9 +97,10 @@ class Writer:
     def any(s, t, d):
         r = s.r
         ways = [lambda: f"(if {s.condition(d)} {{ {s.e(t, d)} }} else {{ {s.e(t, d)} }})", lambda: f"(match {s.e('Color', d)} {{ Color.Red => {s.e(t, d)}, else => {s.e(t, d)} }})",
+                lambda: f"(if {s.condition(d)} {{ {s.e(t, d)} }} else if {s.condition(d)} {{ {s.e(t, d)} }} else {{ {s.e(t, d)} }})",
                 lambda: f"(match {s.short('Color', False)} {{ Color.Red => {s.e(t, d)}, Color.Green => {s.e(t, d)} Color.Blue => {s.e(t, d)} }})"]
         if not is_optional(t):
-            ways += [lambda: f"({s.e(t + '?', d)} ?? {s.e(t, d)})", lambda: f"({s.e(f'[{t}]', d)}.get({s.e('Int', d)}) ?? {s.e(t, d)})"]
+            ways += [lambda: f"({s.e(t + '?', d)} ?? {s.e(t, d)})", lambda: f"({s.e(t + '?', d)} ?? {s.e(t + '?', d)} ?? {s.e(t, d)})", lambda: f"({s.e(f'[{t}]', d)}.get({s.e('Int', d)}) ?? {s.e(t, d)})"]
             if not is_list(t) and not is_map(t):
                 k = r.choice(KEYS)
                 ways.append(lambda: f"({s.e(f'Map<{k}, {t}>', d)}.get({s.e(k, d)}) ?? {s.e(t, d)})")
@@ -117,7 +119,7 @@ class Writer:
         # Dividing by a zero that is written out, also as `(-0)`, is refused.
         return f"({a} {'*' if sign in '/%' and b.strip('(-)') == '0' else sign} {b})"
     def int(s, d):
-        return s.pick(lambda: s.two("Int", d, "+-*/%"), lambda: s.two("Int", d, "+-*"), lambda: f"(-{s.e('Int', d)})", lambda: f"{s.e('Text', d)}.len()", lambda: f"{s.e('[' + s.r.choice(BASE) + ']', d)}.len()",
+        return s.pick(lambda: s.two("Int", d, "+-*/%"), lambda: s.two("Int", d, "+-*"), lambda: f"(if {s.condition(d)} {{ {s.e('Int', d)} }} else if {s.condition(d)} {{ {s.e('Int', d)} }} else {{ {s.e('Int', d)} }} + {s.e('Int', d)})", lambda: f"(-{s.e('Int', d)})", lambda: f"{s.e('Text', d)}.len()", lambda: f"{s.e('[' + s.r.choice(BASE) + ']', d)}.len()",
             lambda: f"{s.e('Float', d)}.round()", lambda: f"{s.e('Date', d)}.{s.r.choice(['year', 'month', 'day', 'weekday'])}()", lambda: f"{s.e('Date', d)}.days_until({s.e('Date', d)})",
             lambda: f"{s.e('Time', d)}.seconds_until({s.e('Time', d)})", lambda: f"{s.e('Time', d)}.{s.r.choice(['hour', 'minute'])}()", lambda: f"{s.e('TimeOfDay', d)}.{s.r.choice(['hour', 'minute'])}()",
             lambda: f"{s.e('TimeOfDay', d)}.minutes_until({s.e('TimeOfDay', d)})", lambda: f"{s.e('Int', d)}.{s.r.choice(['min', 'max'])}({s.e('Int', d)})", lambda: f"{s.e('[Int]', d)}.sum()",
@@ -214,7 +216,9 @@ class Writer:
     # ---- queries
     def where(s, d):
         if d <= 0 or s.r.random() < .25: return s.test()
-        return s.pick(lambda: f"({s.where(d - 1)} {s.r.choice(['and', 'or'])} {s.where(d - 1)})", lambda: f"(not {s.where(d - 1)})", s.test)
+        same = s.r.choice(["==", "!="])
+        return s.pick(lambda: f"({s.where(d - 1)} {s.r.choice(['and', 'or'])} {s.where(d - 1)})", lambda: f"(not {s.where(d - 1)})", s.test,
+            lambda: f"({s.where(d - 1)} {same} {s.r.choice(['.flag', s.where(d - 1), s.short('Bool', False)])})")
     def column(s, *types): return "." + s.r.choice([n for n, t in COLUMNS.items() if t in types])
     # A calculation over columns that are never empty.
     def number(s, t, d):
@@ -257,7 +261,7 @@ class Writer:
         saved = r.choice(['Saved { sku: "a", price: 1.5 }', 'Saved { sku: "a", price: 1.5, count: 2 }'])
         sets = {"name": lambda: r.choice([".mail", s.e("Text", 2, True)]), "note": lambda: r.choice(["none", s.e("Text", 1), s.e("Text?", 1, True), ".name", ".mail"]), "n": lambda: s.number("Int", 2), "m": lambda: r.choice(["none", ".n", s.e("Int", 1)]), "price": lambda: s.number("Decimal<2>", 2),
                 "rate": lambda: r.choice(["none", "0.055", ".rate", s.e("Decimal<2>", 1)]), "day": lambda: r.choice([".at.date_in(.zone)", s.e("Date", 1)]), "due": lambda: r.choice(["none", ".day"]), "colors": lambda: r.choice(["[]", "Color.all()", s.e("[Color]", 2)]),
-                "prices": lambda: r.choice(["[1, 2.5]", s.e("[Decimal<2>]", 2)]), "lines": lambda: f"[{saved}]", "one": lambda: r.choice([saved, "none"]), "flag": lambda: r.choice([".tags.has_any(.more)", s.e("Bool", 2)]), "zone": lambda: s.e("Zone", 1)}
+                "prices": lambda: r.choice(["[1, 2.5]", s.e("[Decimal<2>]", 2)]), "lines": lambda: f"[{saved}]", "one": lambda: r.choice([saved, "none"]), "flag": lambda: r.choice([".tags.has_any(.more)", s.where(1), s.e("Bool", 2)]), "zone": lambda: s.e("Zone", 1)}
         # A list that changes itself, and values inside of stored JSON.
         def change(c, i):
             return lambda: f".{c}" + "".join(r.choice([lambda: f".concat({s.e(f'[{i}]', 1, True)})", lambda: f".without({s.e(i, 1, True)})"])() for _ in range(r.choice([1, 1, 2, 3])))
@@ -287,7 +291,7 @@ class Writer:
         info = {"description": lambda: s.e("Text?", 1, True), "image": lambda: f"url.to({path()})", "language": lambda: s.e("Language?", 1, True), "address": lambda: f"url.parse({t()})", "feed": lambda: f"url.to({path()})", "hidden": lambda: s.e("Bool", 1, True)}
         picked = s.r.sample(sorted(info), s.r.randrange(5))
         return s.pick(lambda: f"return page({t()}, <p>{{{t()}}}</p>, PageInfo {{ {', '.join(f'{k}: {info[k]()}' for k in picked)} }})", lambda: f"return xml(<r.s>{{feed({s.e('[Line]', 1)}, {s.e('Bool', 1)}, {s.e('[Text]', 1)})}}{{<b>{{{t()}}}</b>}}</r.s>)",
-            lambda: f"return with_status({status}, {s.pick(lambda: f'plain_text({t()})', lambda: f'json({s.e(s.r.choice(TYPES), 2)})', lambda: f'bad_request({t()})', lambda: 'not_found()')})", lambda: f"return moved({path()})", lambda: f"return redirect({path()})",
+            lambda: f"return with_status({status}, {s.pick(lambda: f'plain_text({t()})', lambda: f'json({s.e(s.r.choice(TYPES), 2)})', *[lambda: f'bad_request({t()})', lambda: 'not_found()'][:2 * (status >= 400)])})", lambda: f"return moved({path()})", lambda: f"return redirect({path()})",
             lambda: f'return redirect_outside("https://example.com/{{{t()}}}?a={{{s.e("Int", 1)}}}")', lambda: f"if let u = url.parse({t()}) {{ return if {s.condition(1)} {{ redirect_outside(u) }} else {{ plain_text(u.full()) }} }}\n  return plain_text(url.to({path()}).full())")
     def feed(s):
         takes = [("lines", "[Line]"), ("on", "Bool"), ("tags", "[Text]")]
@@ -336,7 +340,7 @@ class Writer:
             loop, new = s.loops(1)
             cells = s.within(new, lambda: "".join(f"<td>{{{n}}}</td>" for n, t in new if t in PLAIN and t not in ("Bool", "Time")) or "<td/>")
             link = f'<a href="/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}&day={{{s.e("Date", 1)}}}&tags={{{s.e("[Text]", 1)}}}&kinds={{{s.e("[Color]", 1)}}}">x</a>'
-            return f"""<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
+            return f"""<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
     {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul>"""
         return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
     def program(s):
@@ -394,6 +398,9 @@ def sql(dir):
         elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], inserts: \w+ },$", line):
             later += [f'CREATE INDEX ON "{table}" {read(i)};' for i in re.findall(TEXT, x[1])] + [f'CREATE UNIQUE INDEX ON "{table}" ({read(u)});' for u in re.findall(TEXT, x[2])]
         elif not line.startswith("const TABLES"): return "This test cannot read: " + line
+    # Rules look up names with a function, which tests/live.py tries out.
+    for f in sorted(set(re.findall(r"\bop_(?:zones|languages)_[0-9a-f]{16}\b", code))):
+        out[2:2] = [f"CREATE FUNCTION {f}(v {kind}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';" for kind in ("text", "text[]", "jsonb")]
     if '"user"' in code: later.append('CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz);')
     queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT} }};", code)
     if len(queries) != code.count("Query = Query {"): return "This test cannot read every query."

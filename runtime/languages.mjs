@@ -141,6 +141,8 @@ function same(tag, mine, right) {
 }
 const own = (tag) => {
   const name = new Intl.DisplayNames([tag], { type: "language" }).of(tag);
+  // Large letters are only for whole words there, and few fonts have them.
+  if (/^\p{Script=Georgian}/u.test(name)) return name;
   return name.charAt(0).toLocaleUpperCase(tag) + name.slice(1);
 };
 const list = (a) => a.join("|");

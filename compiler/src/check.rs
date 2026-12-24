@@ -4,7 +4,7 @@
 use crate::parse;
 use crate::sql;
 use crate::syntax::*;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 pub(crate) const EFFECTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
@@ -70,6 +70,12 @@ pub(crate) struct Gen<'p> {
     full: bool,
     /// Whether elements are XML here.
     xml: bool,
+    /// The values in pages that are markup themselves.
+    markup: HashSet<Span>,
+    /// The route that the last `action` leads to.
+    action: Option<&'p Route>,
+    /// Whether nothing is done with the result of the query that comes next.
+    pub unused: bool,
     scopes: Vec<Vec<Var>>,
     /// Effects used by the function being checked, and where first.
     used: BTreeMap<&'static str, Span>,
@@ -191,6 +197,8 @@ fn common(a: &Ty, b: &Ty) -> Ty {
     };
     if [a, b].iter().any(|t| matches!(t, Ty::Opt(_))) { opt(t) } else { t }
 }
+/// Most letters in one row of an index. Postgres stops at 2,704 bytes.
+const MOST_INDEXED: u64 = 2600;
 /// Most decimals a Decimal can end up with after multiplying.
 const MOST_PLACES: u32 = 2 * MAX_PLACES;
 /// What arithmetic on two numbers gives. A Decimal keeps every digit, and an
@@ -229,6 +237,53 @@ pub(crate) fn fixed<'e>(what: &str, args: &'e [Expr]) -> Result<Fixed, Option<(&
     Ok(Fixed { ty, rust, sql: format!("'{}'", text.trim()) })
 }
 
+/// The functions that end up calling themselves, given which ones each of them
+/// calls. Takes no longer than reading all the calls twice.
+fn circles(calls: &[Vec<usize>]) -> Vec<usize> {
+    // First the order in which a walk through all calls is done with them.
+    let (mut seen, mut done) = (vec![false; calls.len()], vec![]);
+    for start in 0..calls.len() {
+        if std::mem::replace(&mut seen[start], true) {
+            continue;
+        }
+        let mut way = vec![(start, 0)];
+        while let Some((f, next)) = way.last_mut() {
+            if let Some(&g) = calls[*f].get(*next) {
+                *next += 1;
+                if !std::mem::replace(&mut seen[g], true) {
+                    way.push((g, 0));
+                }
+            } else {
+                done.push(*f);
+                way.pop();
+            }
+        }
+    }
+    // Going back from the last of them, from a function to who calls it, only
+    // leads to those that it also reaches itself.
+    let mut callers = vec![vec![]; calls.len()];
+    calls.iter().enumerate().for_each(|(f, all)| all.iter().for_each(|g| callers[*g].push(f)));
+    let mut out = vec![];
+    for start in done.into_iter().rev() {
+        if !std::mem::replace(&mut seen[start], false) {
+            continue;
+        }
+        let (mut group, mut n) = (vec![start], 0);
+        while n < group.len() {
+            for f in &callers[group[n]] {
+                if std::mem::replace(&mut seen[*f], false) {
+                    group.push(*f);
+                }
+            }
+            n += 1;
+        }
+        if group.len() > 1 || calls[start].contains(&start) {
+            out.extend(group);
+        }
+    }
+    out
+}
+
 /// "BlogPost" to "blog_post".
 pub(crate) fn table_name(n: &str) -> String {
     let mut out = String::new();
@@ -261,6 +316,8 @@ fn escape(s: &str) -> String {
 
 const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details dfn div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
 const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media ";
+/// Attributes that are there or not. All others have a value.
+const FLAGS: &str = " hidden required disabled checked selected readonly multiple autofocus open controls autoplay loop muted playsinline default download ";
 /// Attributes that hold an address.
 const ADDRESSES: [&str; 5] = ["href", "src", "action", "cite", "poster"];
 
@@ -388,8 +445,13 @@ impl<'p> Gen<'p> {
             } else if list && c.ty != *base && (table || single) {
                 self.err("OP103", "A list here cannot be optional.", c.s).help = Some("Leave out the `?`. An empty list means that there is nothing.".into());
             }
-            if table && (c.name == "id" || c.name.starts_with("op_")) {
-                let why = if c.name == "id" { "Every table already has `id`." } else { "Names starting with `op_` are reserved." };
+            let why = match c.name.as_str() {
+                "id" => "Every table already has `id`.",
+                "xmin" | "xmax" | "cmin" | "cmax" | "ctid" | "tableoid" => "Postgres has a column with this name itself.",
+                n if n.starts_with("op_") => "Names starting with `op_` are reserved.",
+                _ => "",
+            };
+            if table && !why.is_empty() {
                 self.err("OP102", why, c.s);
             }
             self.limits(&c.limits, base, c.s);
@@ -401,6 +463,8 @@ impl<'p> Gen<'p> {
                 }
             } else if c.unique && (list || sql::is_json(base)) {
                 self.err("OP103", format!("{} cannot be `unique`.", show(&c.ty)), c.s);
+            } else if c.unique {
+                self.indexed(&[c], c.s);
             }
             if c.cascade && !matches!(base, Ty::Id(_)) {
                 self.err("OP103", "`cascade` only works on an Id.", c.s);
@@ -433,6 +497,19 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// The database keeps all of a text in an index, and has little room there.
+    fn indexed(&mut self, cols: &[&Column], s: Span) {
+        let longest = |c: &&Column| match &c.ty {
+            Ty::List(t) if **t == Ty::Text => c.items.max.as_ref().and_then(|n| n.parse().ok()),
+            t if *bare(t) == Ty::Text => c.limits.max.as_ref().and_then(|n| n.parse().ok()),
+            _ => None,
+        };
+        if cols.iter().filter_map(longest).fold(0, u64::saturating_add) > MOST_INDEXED {
+            self.err("OP103", "This can be too long for an index, and then it cannot be saved.", s).help =
+                Some(format!("Lower the `max`. There is room for {MOST_INDEXED} letters, and for fewer that are not from a to z."));
+        }
+    }
+
     /// Checks that `min` and `max` make sense for the type.
     fn limits(&mut self, l: &Limits, t: &Ty, s: Span) {
         for n in l.min.iter().chain(&l.max) {
@@ -462,9 +539,7 @@ impl<'p> Gen<'p> {
 
     /// What comes from outside needs a limit on its size.
     fn sized(&mut self, c: &Column) {
-        let rest = &self.src[c.s.1..];
-        let end = rest.find([',', '\n', '}']).unwrap_or(rest.len());
-        let end = c.s.1 + rest[..end].split("//").next().unwrap_or("").trim_end().len();
+        let end = c.end;
         let (list, item, size) = match bare(&c.ty) {
             Ty::List(t) => (true, &**t, &c.items),
             t => (false, t, &c.limits),
@@ -475,7 +550,7 @@ impl<'p> Gen<'p> {
             d.edit = Some(((end, end), " max 100".into()));
         }
         if *item == Ty::Text && size.max.is_none() {
-            let at = if list { rest.find(']').map_or(end, |n| c.s.1 + n) } else { end };
+            let at = if list { self.src[..end].rfind(']').unwrap_or(end) } else { end };
             let d = self.err("OP306", format!("`{}` accepts text of any length.", c.name), c.s);
             d.help = Some(format!("Add a limit, for example `{}`.", if list { "[Text max 200]" } else { "max 200" }));
             d.edit = Some(((at, at), " max 200".into()));
@@ -583,6 +658,10 @@ impl<'p> Gen<'p> {
                     }
                 }
             }
+            for line in t.indexes.iter().chain(&t.uniques) {
+                let cols: Vec<_> = line.iter().filter_map(|l| t.cols.iter().find(|c| c.name == l.0)).collect();
+                self.indexed(&cols, line[0].1);
+            }
             for u in &t.uniques {
                 let again = u.iter().enumerate().find(|(i, c)| c.0 == "id" || u[..*i].iter().any(|b| b.0 == c.0));
                 if let Some((_, c)) = again {
@@ -619,33 +698,26 @@ impl<'p> Gen<'p> {
                 }
             }
             self.check_type(&f.ret, f.s);
-            self.recursion(f, f, &mut HashSet::new());
         }
+        self.recursion();
     }
 
     /// Recursion is refused, so together with the loop budget every request ends.
-    fn recursion(&mut self, root: &'p Func, f: &'p Func, seen: &mut HashSet<&'p str>) {
-        let mut calls = vec![];
-        for s in &f.body {
-            crate::walk::stmt(s, &mut |e| {
-                if let E::Call(c, _) = &e.k {
-                    if let E::Name(n) = &c.k {
-                        calls.push(n.as_str());
-                    }
+    fn recursion(&mut self) {
+        let places: HashMap<&str, usize> = self.p.funcs.iter().enumerate().rev().map(|(i, f)| (f.name.as_str(), i)).collect();
+        let calls: Vec<Vec<usize>> = self.p.funcs.iter().map(|f| {
+            let mut calls = vec![];
+            let mut find = |e: &Expr| if let E::Call(c, _) = &e.k {
+                if let E::Name(n) = &c.k {
+                    calls.extend(places.get(n.as_str()));
                 }
-            });
-        }
-        for n in calls {
-            if n == root.name {
-                self.err("OP104", format!("`{n}` ends up calling itself. Recursion is not supported."), root.s).help =
-                    Some("Use a loop over a list.".into());
-                return;
-            }
-            if seen.insert(n) {
-                if let Some(g) = self.p.funcs.iter().find(|g| g.name == n) {
-                    self.recursion(root, g, seen);
-                }
-            }
+            };
+            f.body.iter().for_each(|s| crate::walk::stmt(s, &mut find));
+            calls
+        }).collect();
+        for i in circles(&calls) {
+            let f = &self.p.funcs[i];
+            self.err("OP104", format!("`{}` ends up calling itself. Recursion is not supported.", f.name), f.s).help = Some("Use a loop over a list.".into());
         }
     }
 
@@ -673,6 +745,7 @@ impl<'p> Gen<'p> {
     }
 
     fn check_effects(&mut self, uses: &Uses, what: &str) {
+        let used = std::mem::take(&mut self.used);
         for (n, s) in &uses.names {
             if !EFFECTS.contains(&n.as_str()) {
                 let known: Vec<_> = EFFECTS.iter().map(|e| e.to_string()).collect();
@@ -680,7 +753,6 @@ impl<'p> Gen<'p> {
                 return;
             }
         }
-        let used = std::mem::take(&mut self.used);
         let has = |e: &str| uses.names.iter().any(|(n, _)| n == e);
         let missing: Vec<_> = used.iter().filter(|(e, _)| !has(e)).collect();
         let extra: Vec<_> = uses.names.iter().filter(|(n, _)| !used.contains_key(n.as_str())).collect();
@@ -688,20 +760,17 @@ impl<'p> Gen<'p> {
             return;
         }
         let want = used.keys().copied().collect::<Vec<_>>().join(", ");
-        let edit = match (want.is_empty(), uses.s.0 == uses.s.1) {
-            (true, _) => String::new(),
-            (_, true) => format!("uses {want} "),
-            _ => format!("uses {want}"),
-        };
         for (e, s) in &missing {
             let d = self.err("OP202", format!("This uses `{e}`, which {what} does not declare."), **s);
             d.help = Some(format!("Declare `uses {want}`."));
-            d.edit = Some((uses.s, edit.clone()));
         }
+        // Only takes away. What a part of the program can touch does not grow
+        // without someone deciding that.
+        let kept = uses.names.iter().filter(|(n, _)| used.contains_key(n.as_str())).map(|n| n.0.as_str()).collect::<Vec<_>>().join(", ");
         for (e, s) in &extra {
             let d = self.err("OP203", format!("{what} declares `{e}` but never uses it."), *s);
             d.help = Some("Declare only what is needed.".into());
-            d.edit = Some((uses.s, edit.clone()));
+            d.edit = Some((uses.s, if kept.is_empty() { String::new() } else { format!("uses {kept}") }));
         }
     }
 
@@ -879,6 +948,7 @@ impl<'p> Gen<'p> {
                 if wrap { format!("return Ok({c});\n") } else { format!("return {c};\n") }
             }
             Stmt::Ex(e) => {
+                self.unused = matches!(e.k, E::Db(..));
                 let (t, c) = self.expr(e, None);
                 let ignored = match (&e.k, &t) {
                     // `x?` alone is a guard: stop here if there is nothing.
@@ -988,11 +1058,16 @@ impl<'p> Gen<'p> {
             }
         }
     }
+    /// Checks values that something around them has no use for. Without this, the
+    /// effects in there would look as if they were not needed.
+    fn visit(&mut self, a: &'p [Expr]) {
+        a.iter().for_each(|e| drop(self.expr(e, None)));
+    }
     fn args(&mut self, name: &str, sig: &[Ty], a: &'p [Expr], s: Span) -> Option<Vec<String>> {
         if a.len() != sig.len() {
             let want: Vec<_> = sig.iter().map(show).collect();
             self.err("OP105", format!("`{name}` takes ({}), found {} values.", want.join(", "), a.len()), s);
-            a.iter().for_each(|e| drop(self.expr(e, None)));
+            self.visit(a);
             return None;
         }
         Some(a.iter().zip(sig).map(|(e, t)| self.want(e, t)).collect())
@@ -1016,7 +1091,7 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        c + &format!(" {o}.into_bump_str() }}")
+        c + &format!(" rt::done({o}) }}")
     }
     fn printable(&mut self, t: &Ty, s: Span, place: &str) -> bool {
         let (code, help) = match t {
@@ -1115,7 +1190,7 @@ impl<'p> Gen<'p> {
                 self.xml = old;
                 flush(&o, &mut c, &mut lit);
                 let t = if xml { Ty::Xml } else { Ty::Html };
-                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}({o}.into_bump_str()) }}");
+                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}(rt::done({o})) }}");
                 (t, code)
             }
             E::Db(op, q) => self.db(op, q, e.s),
@@ -1537,6 +1612,9 @@ impl<'p> Gen<'p> {
         }
         if matches!(op, Op::Div | Op::Rem) {
             self.no_zero(b);
+            if t == Ty::Float && written(b).is_none() {
+                return (t, format!("({x} {o} rt::not_zero({y}))"));
+            }
         }
         (if math { t } else { Ty::Bool }, format!("({x} {o} {y})"))
     }
@@ -1647,7 +1725,7 @@ impl<'p> Gen<'p> {
                     if let Some(e) = self.p.enums.iter().find(|e| e.0 == *ns) {
                         if m != "all" || !a.is_empty() {
                             self.err("OP101", format!("The only function of an enum is `{ns}.all()`."), s).help = Some("It gives a list of all choices.".into());
-                            a.iter().for_each(|e| drop(self.expr(e, None)));
+                            self.visit(a);
                         }
                         let all: String = e.2.iter().map(|v| format!("E_{ns}::V_{}, ", v.0)).collect();
                         return (list(Ty::Enum(ns.clone())), format!("(&[{all}] as &'a [E_{ns}])"));
@@ -1657,6 +1735,7 @@ impl<'p> Gen<'p> {
             }
             _ => {
                 self.err("OP105", "This cannot be called.", c.s);
+                self.visit(a);
                 return bad;
             }
         };
@@ -1686,11 +1765,13 @@ impl<'p> Gen<'p> {
             "not_found" | "forbidden" => &[],
             "range" => {
                 self.err("OP105", "`range` only works as the source of a loop.", s);
+                self.visit(a);
                 return bad;
             }
             "json" => {
                 let [x] = a else {
                     self.err("OP105", "`json` takes one value.", s);
+                    self.visit(a);
                     return bad;
                 };
                 let (t, v) = self.expr(x, None);
@@ -1706,14 +1787,18 @@ impl<'p> Gen<'p> {
             "with_status" => {
                 let [Expr { k: E::Int(status), s: ss }, r] = a else {
                     self.err("OP105", "`with_status` takes a number written in place and a reply, like `with_status(201, json(note))`.", s);
+                    self.visit(a);
                     return bad;
                 };
                 if !matches!(status, 200..=204 | 206..=299 | 400..=599) {
                     self.err("OP105", format!("A reply cannot have the status {status}."), *ss).help =
                         Some("Use 200 to 299, or 400 to 599 for what went wrong. `redirect` and `moved` have 303 and 301.".into());
                 }
-                if matches!(&r.k, E::Call(f, _) if matches!(&f.k, E::Name(n) if ["redirect", "moved", "redirect_outside"].contains(&n.as_str()))) {
+                let calls = |names: &[&str]| matches!(&r.k, E::Call(f, _) if matches!(&f.k, E::Name(n) if names.contains(&n.as_str())));
+                if calls(&["redirect", "moved", "redirect_outside"]) {
                     self.err("OP105", "A redirect has a status of its own.", r.s).help = Some("`redirect` is 303. `moved` is 301, for addresses that changed for good.".into());
+                } else if (200..300).contains(status) && calls(&["not_found", "forbidden", "bad_request"]) {
+                    self.err("OP105", format!("The status {status} would say that all went well."), *ss).help = Some("For an error, use 400 to 599.".into());
                 }
                 return (Ty::Reply, format!("rt::with_status({status}, {})", self.want(r, &Ty::Reply)));
             }
@@ -1757,6 +1842,7 @@ impl<'p> Gen<'p> {
                             _ => "a time, like `time_of_day(\"14:30\")`",
                         };
                         self.err("OP105", format!("`{n}` takes {like}."), s).help = Some(format!("For text from somewhere else, use `text.to_{n}()`, which may be `none`."));
+                        self.visit(a);
                         bad
                     }
                 };
@@ -1764,7 +1850,7 @@ impl<'p> Gen<'p> {
             _ => {
                 let known: Vec<_> = self.p.funcs.iter().map(|f| f.name.clone()).chain(FUNCTIONS.map(String::from)).collect();
                 self.unknown("OP101", "function", n, c.s, &known);
-                a.iter().for_each(|e| drop(self.expr(e, None)));
+                self.visit(a);
                 return bad;
             }
         };
@@ -1804,6 +1890,7 @@ impl<'p> Gen<'p> {
             _ => {
                 let like = if n == "redirect_outside" { "an address, like `redirect_outside(\"https://example.com/pay/{id}\")`, or a Url" } else { "a path written in place, like `redirect(\"/notes/{id}\")`" };
                 self.err("OP307", format!("`{n}` takes {like}."), s);
+                self.visit(a);
                 return String::new();
             }
         };
@@ -1848,6 +1935,9 @@ impl<'p> Gen<'p> {
         if l.chars().any(|c| c.is_control() || c == ' ' || !c.is_ascii()) {
             self.err("OP504", "An address can only contain plain characters without spaces.", s);
         }
+        if l.contains("&amp;") {
+            self.err("OP504", "In an address, write `&` and not `&amp;`.", s).help = Some("It is escaped where that is needed.".into());
+        }
     }
 
     /// The part of a type that has no JSON form, if any.
@@ -1864,12 +1954,13 @@ impl<'p> Gen<'p> {
         if (ns, m) == ("url", "to") {
             let [Expr { k: E::Str(parts), s: ps }] = a else {
                 self.err("OP105", "`url.to` takes a path written in place, like `url.to(\"/notes/{id}\")`.", s).help = Some("For text from somewhere else, use `url.parse(text)`.".into());
+                self.visit(a);
                 return (Ty::Err, String::new());
             };
             let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
             self.link(parts, *ps, "GET", "address", &o, &mut c, &mut lit);
             flush(&o, &mut c, &mut lit);
-            return (Ty::Url, format!("{{ let mut {o} = cx.buf(); {c} rt::address({o}.into_bump_str()) }}"));
+            return (Ty::Url, format!("{{ let mut {o} = cx.buf(); {c} rt::address(rt::done({o})) }}"));
         }
         let (sig, effect, ret, code): (&[Ty], _, _, _) = match (ns, m) {
             ("url", "parse") => (&[Ty::Text], None, opt(Ty::Url), "rt::parse_url({0})"),
@@ -1883,6 +1974,7 @@ impl<'p> Gen<'p> {
             _ => {
                 let known = ["url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
                 self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
+                self.visit(a);
                 return (Ty::Err, String::new());
             }
         };
@@ -1921,7 +2013,7 @@ impl<'p> Gen<'p> {
         }
         let (t, c) = self.expr(b, None);
         if !self.clear(&t, b.s) {
-            a.iter().for_each(|e| drop(self.expr(e, None)));
+            self.visit(a);
             return (Ty::Err, String::new());
         }
         let t = if t == Ty::Email { Ty::Text } else { t };
@@ -2047,8 +2139,13 @@ impl<'p> Gen<'p> {
                     v.push(("join", vec![Text], Text, "rt::join(cx, {s}, {0})"));
                 }
                 if self.no_equal(i).is_none() {
-                    v.push(("has_any", vec![t.clone()], Bool, "rt::has_any(cx, {s}, {0})"));
-                    v.push(("has_all", vec![t.clone()], Bool, "rt::has_all(cx, {s}, {0})"));
+                    // Values with an order can be looked up faster.
+                    let (any, all) = match plain(i) || **i == Time {
+                        true => ("rt::has_any(cx, {s}, {0})", "rt::has_all(cx, {s}, {0})"),
+                        false => ("rt::holds_any(cx, {s}, {0})", "rt::holds_all(cx, {s}, {0})"),
+                    };
+                    v.push(("has_any", vec![t.clone()], Bool, any));
+                    v.push(("has_all", vec![t.clone()], Bool, all));
                     v.push(("without", vec![(**i).clone()], t.clone(), "rt::without(cx, {s}, {0})"));
                 }
                 v
@@ -2099,7 +2196,7 @@ impl<'p> Gen<'p> {
                     self.unknown("OP101", &format!("method on {}", show(&t)), m, ms, &known);
                 }
             }
-            a.iter().for_each(|e| drop(self.expr(e, None)));
+            self.visit(a);
             return (Err, String::new());
         };
         let Some(args) = self.args(m, sig, a, s) else { return (ret.clone(), String::new()) };
@@ -2219,6 +2316,9 @@ impl<'p> Gen<'p> {
                 Node::Text(t) => lit.push_str(t),
                 Node::Ex(e) => {
                     let (t, v) = self.expr(e, None);
+                    if matches!(t, Ty::Html | Ty::Err) {
+                        self.markup.insert(e.s);
+                    }
                     flush(o, c, lit);
                     let kind = if self.xml { "xml" } else { "html" };
                     if t == if self.xml { Ty::Xml } else { Ty::Html } {
@@ -2272,7 +2372,7 @@ impl<'p> Gen<'p> {
             _ = write!(lit, " {n}=\"");
             match v {
                 Attr::Flag => _ = self.err("OP502", format!("In XML, `{n}` needs a value."), *ns),
-                Attr::Str(parts) => self.attr_text(parts, o, c, lit),
+                Attr::Str(parts) => self.attr_text(parts, *ns, o, c, lit),
                 Attr::Ex(e) => self.attr_value(e, o, c, lit),
             }
             lit.push('"');
@@ -2312,6 +2412,7 @@ impl<'p> Gen<'p> {
         }
         lit.push('<');
         lit.push_str(name);
+        self.action = None;
         let mut seen = HashSet::new();
         for (n, ns, v) in attrs {
             let known = ATTRS.contains(&format!(" {n} ")) || n.starts_with("data-") || n.starts_with("aria-");
@@ -2351,14 +2452,20 @@ impl<'p> Gen<'p> {
                 Attr::Flag => _ = write!(lit, " {n}"),
                 Attr::Str(parts) => {
                     _ = write!(lit, " {n}=\"");
-                    self.attr_text(parts, o, c, lit);
+                    self.attr_text(parts, *ns, o, c, lit);
                     lit.push('"');
                 }
                 Attr::Ex(e) => {
                     let (t, v) = self.expr(e, None);
-                    if t == Ty::Bool {
+                    if t == Ty::Bool && FLAGS.contains(&format!(" {n} ")) {
                         flush(o, c, lit);
                         _ = writeln!(c, "if {v} {{ {o}.push_str(\" {n}\"); }}");
+                    } else if t == Ty::Bool {
+                        // For all others, being there and being true are not the same.
+                        _ = write!(lit, " {n}=\"");
+                        flush(o, c, lit);
+                        _ = writeln!(c, "{o}.push_str(if {v} {{ \"true\" }} else {{ \"false\" }});");
+                        lit.push('"');
                     } else if self.printable(&t, e.s, "an attribute") {
                         _ = write!(lit, " {n}=\"");
                         flush(o, c, lit);
@@ -2369,9 +2476,7 @@ impl<'p> Gen<'p> {
             }
         }
         lit.push('>');
-        if name == "form" {
-            self.form(attrs, post, kids, s);
-        }
+        let action = if name == "form" { self.action.take() } else { None };
         if VOID.contains(&name) {
             if !kids.is_empty() {
                 self.err("OP501", format!("<{name}> cannot contain anything."), s);
@@ -2380,11 +2485,21 @@ impl<'p> Gen<'p> {
         }
         self.nodes(kids, o, c, lit);
         _ = write!(lit, "</{name}>");
+        if name == "form" {
+            self.form(attrs, post, kids, action, s);
+        }
     }
-    fn attr_text(&mut self, parts: &'p [Part], o: &str, c: &mut String, lit: &mut String) {
+    fn attr_text(&mut self, parts: &'p [Part], s: Span, o: &str, c: &mut String, lit: &mut String) {
         for p in parts {
             match p {
-                Part::Lit(t) => lit.push_str(&escape(t)),
+                Part::Lit(t) => {
+                    // As in the text of a page, `&amp;` and `&copy;` stay what they are.
+                    let t = escaped(t).replace('"', "&quot;");
+                    if let Some(name) = self.xml.then(|| foreign(&t)).flatten() {
+                        self.err("OP501", format!("XML does not know `{name}`."), s).help = Some(XML_KNOWS.into());
+                    }
+                    lit.push_str(&t);
+                }
                 Part::Ex(e) => self.attr_value(e, o, c, lit),
             }
         }
@@ -2483,6 +2598,9 @@ impl<'p> Gen<'p> {
                 _ => "For an address that comes from data, use `if let link = url.parse(text)` and `href={link}`.".to_string(),
             });
         }
+        if first.starts_with("http://") && ["src", "poster"].contains(&place) {
+            self.err("OP504", "Browsers do not load this from an `http://` address here.", s).help = Some("Use `https://`, or put the file in the folder `public`.".into());
+        }
         if let Some(a) = self.versioned(first).filter(|_| only && page) {
             lit.push_str(&if raw { a } else { escape(&a) });
             return;
@@ -2558,6 +2676,9 @@ impl<'p> Gen<'p> {
         }
         // Fixed segments win over parameters, as they do in the server.
         if let Some(r) = self.p.routes.iter().filter(|r| r.method == method && goes_to(r, &segs)).min_by_key(|r| params(r)) {
+            if place == "action" {
+                self.action = Some(r);
+            }
             self.after(r, parts, &lists, place, s);
         } else if !(page && self.files.iter().any(|f| could_be(&f.path, &segs))) {
             if segs.iter().any(|(_, values)| values.iter().any(|v| matches!(v, Ty::List(_)))) {
@@ -2595,35 +2716,27 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// Compares a form's inputs with what the route it posts to expects.
-    fn form(&mut self, attrs: &'p [(String, Span, Attr)], post: bool, kids: &'p [Node], s: Span) {
-        let Some((_, _, Attr::Str(parts))) = attrs.iter().find(|a| a.0 == "action") else {
+    /// Compares a form's inputs with what the route it leads to expects.
+    fn form(&mut self, attrs: &'p [(String, Span, Attr)], post: bool, kids: &'p [Node], route: Option<&'p Route>, s: Span) {
+        let Some((_, at, Attr::Str(parts))) = attrs.iter().find(|a| a.0 == "action") else {
             self.err("OP503", "A form needs an `action`.", s);
             return;
         };
-        let path: String = parts.iter().map(|p| match p {
-            Part::Lit(l) => l.clone(),
-            Part::Ex(_) => "\0".into(),
-        }).collect();
-        let segs: Vec<_> = path.split(['?', '#']).next().unwrap_or("").split('/').filter(|s| !s.is_empty()).map(String::from).collect();
-        let method = if post { "POST" } else { "GET" };
-        let fits = self.p.routes.iter().filter(|r| {
-            r.method == method
-                && along(r, &segs, |a, b| match a {
-                    Seg::Lit(l) => l == b,
-                    Seg::Param(..) => true,
-                })
-        });
-        // Fixed segments win over parameters, as they do in the server.
-        let Some(route) = fits.min_by_key(|r| params(r)) else { return };
-        let empty = vec![];
+        if !post && parts.iter().any(|p| matches!(p, Part::Lit(l) if l.contains('?'))) {
+            self.err("OP506", "Browsers replace what comes after `?` here with the inputs of the form.", *at).help =
+                Some("Send it with a hidden input, like `<input type=\"hidden\" name=\"sort\" value={sort}>`.".into());
+        }
+        // An address that leads nowhere is an error of its own.
+        let Some(route) = route else { return };
+        let (method, empty) = (&route.method, vec![]);
         let (kind, fields) = route.input.as_ref().map_or(("", &empty), |i| (i.kind.as_str(), &i.cols));
         if kind == "body" {
             self.err("OP506", "This route expects JSON, which a form cannot send.", s).help = Some("Use `form { ... }` in the route.".into());
             return;
         }
-        let mut open = false;
-        let found = inputs(kids, &mut open);
+        let mut form = Sent { markup: &self.markup, open: false, off: HashSet::new() };
+        let found = form.inputs(kids, false);
+        let (open, off) = (form.open, form.off);
         for i in &found {
             let n = i.name;
             let Some(f) = fields.iter().find(|f| f.name == n) else {
@@ -2640,8 +2753,21 @@ impl<'p> Gen<'p> {
                 let step = if let Ty::Decimal(places) = item { format!("0.{:0>1$}", 1, *places as usize) } else { "any".into() };
                 self.err("OP506", "Without a `step`, browsers only accept whole numbers here.", i.s).help = Some(format!("Add `step=\"{step}\"`."));
             }
+            if *base == Ty::Bool {
+                // A box is only sent when it is ticked, so what it sends has to mean yes.
+                let box_ = i.kind == "checkbox";
+                let wrong = match i.value {
+                    Some(Some(v)) if parse::yes_or_no(v).is_none() => Some(format!("`{v}` is not a yes or a no")),
+                    Some(v) if box_ && v.and_then(parse::yes_or_no) != Some(true) => Some("A ticked box has to send a yes".into()),
+                    _ => None,
+                };
+                if let Some(wrong) = wrong {
+                    let help = if box_ { "Leave out `value`. For a box that starts out ticked, use `checked`." } else { "Send `true` or `false`." };
+                    self.err("OP506", format!("{wrong}, and `{n}` is a Bool."), i.s).help = Some(help.into());
+                }
+            }
             if let Ty::List(_) = base {
-                if i.kind == "checkbox" && !i.value {
+                if i.kind == "checkbox" && i.value.is_none() {
                     self.err("OP506", "Without a `value`, a ticked box only sends `on`.", i.s).help = Some("Say what it stands for, like `value={color}`.".into());
                 }
             } else if i.several {
@@ -2654,7 +2780,10 @@ impl<'p> Gen<'p> {
         }
         for f in fields {
             if !open && needed(f) && !found.iter().any(|i| i.name == f.name) {
-                self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.name, route.path), s);
+                let d = self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.name, route.path), s);
+                if off.contains(&*f.name) {
+                    d.help = Some("Browsers leave out an input that is `disabled`. Use `readonly`, or add a hidden input.".into());
+                }
             }
         }
     }
@@ -2816,8 +2945,8 @@ struct Input<'p> {
     name: &'p str,
     s: Span,
     kind: &'p str,
-    /// Whether it says what value it sends.
-    value: bool,
+    /// What it sends, if it says so, and if that is written in place.
+    value: Option<Option<&'p str>>,
     /// Whether it says which numbers it takes.
     step: bool,
     /// Whether the form can send more than one value with this name.
@@ -2825,76 +2954,91 @@ struct Input<'p> {
     /// One of many is sent, like with radio buttons.
     choice: bool,
 }
-/// The named inputs in a form, each name once for every place it comes up in.
-/// `open` means some of the form comes from elsewhere, so a missing input
-/// cannot be proven.
-fn inputs<'p>(nodes: &'p [Node], open: &mut bool) -> Vec<Input<'p>> {
-    let mut out: Vec<Input> = vec![];
-    // Adds what comes after or inside of what is already there.
-    let add = |out: &mut Vec<Input<'p>>, more: Vec<Input<'p>>| {
-        for mut new in more {
-            for old in out.iter_mut().filter(|old| old.name == new.name && !(old.choice && new.choice)) {
-                (old.several, new.several) = (true, true);
-            }
-            out.push(new);
-        }
-    };
-    for n in nodes {
-        match n {
-            Node::Text(_) => {}
-            Node::Ex(e) => *open |= !matches!(e.k, E::Str(_) | E::Int(_) | E::Field(..)),
-            Node::For(_, kids) => {
-                let mut all = inputs(kids, open);
-                all.iter_mut().for_each(|i| i.several |= !i.choice);
-                add(&mut out, all);
-            }
-            Node::If { yes, no, .. } => {
-                // Only one of the two is there.
-                let mut all = inputs(yes, open);
-                all.extend(inputs(no, open));
-                let old = out.len();
-                for new in all {
-                    let twice = out[..old].iter().any(|i| i.name == new.name && !(i.choice && new.choice));
-                    out[..old].iter_mut().filter(|i| i.name == new.name).for_each(|i| i.several |= twice);
-                    out.push(Input { several: new.several || twice, ..new });
+/// What a form sends, as far as the program shows it.
+struct Sent<'a, 'p> {
+    /// The values in pages that are markup themselves.
+    markup: &'a HashSet<Span>,
+    /// Whether some of the form comes from elsewhere, so that a missing input
+    /// cannot be proven.
+    open: bool,
+    /// Inputs that browsers leave out, because they are `disabled`.
+    off: HashSet<&'p str>,
+}
+impl<'p> Sent<'_, 'p> {
+    /// The named inputs, each name once for every place it comes up in. `off` says
+    /// that something around them is `disabled`.
+    fn inputs(&mut self, nodes: &'p [Node], off: bool) -> Vec<Input<'p>> {
+        let mut out: Vec<Input> = vec![];
+        // Adds what comes after or inside of what is already there.
+        let add = |out: &mut Vec<Input<'p>>, more: Vec<Input<'p>>| {
+            for mut new in more {
+                for old in out.iter_mut().filter(|old| old.name == new.name && !(old.choice && new.choice)) {
+                    (old.several, new.several) = (true, true);
                 }
+                out.push(new);
             }
-            Node::Elem { name, attrs, kids, .. } => {
-                let get = |k: &str| attrs.iter().find(|a| a.0 == k);
-                let text = |k: &str| {
-                    get(k).map(|a| match &a.2 {
-                        Attr::Str(p) => match p.as_slice() {
-                            [Part::Lit(s)] => (Some(s.as_str()), a.1),
-                            _ => (None, a.1),
-                        },
-                        _ => (None, a.1),
-                    })
-                };
-                if ["input", "textarea", "select", "button"].contains(&name.as_str()) {
-                    let kind = text("type").and_then(|t| t.0).unwrap_or("text");
-                    match text("name") {
-                        Some((Some(n), s)) => {
-                            let new = Input {
-                                name: n,
-                                s,
-                                kind,
-                                value: get("value").is_some(),
-                                step: get("step").is_some(),
-                                several: name == "select" && get("multiple").is_some(),
-                                choice: name == "button" || (name == "input" && ["radio", "submit", "image"].contains(&kind)),
-                            };
-                            add(&mut out, vec![new]);
-                        }
-                        Some((None, _)) => *open = true,
-                        None => {}
+        };
+        for n in nodes {
+            match n {
+                Node::Text(_) => {}
+                Node::Ex(e) => self.open |= self.markup.contains(&e.s),
+                Node::For(_, kids) => {
+                    let mut all = self.inputs(kids, off);
+                    all.iter_mut().for_each(|i| i.several |= !i.choice);
+                    add(&mut out, all);
+                }
+                Node::If { yes, no, .. } => {
+                    // Only one of the two is there.
+                    let mut all = self.inputs(yes, off);
+                    all.extend(self.inputs(no, off));
+                    let old = out.len();
+                    for new in all {
+                        let twice = out[..old].iter().any(|i| i.name == new.name && !(i.choice && new.choice));
+                        out[..old].iter_mut().filter(|i| i.name == new.name).for_each(|i| i.several |= twice);
+                        out.push(Input { several: new.several || twice, ..new });
                     }
                 }
-                let inner = inputs(kids, open);
-                add(&mut out, inner);
+                Node::Elem { name, attrs, kids, .. } => {
+                    let get = |k: &str| attrs.iter().find(|a| a.0 == k);
+                    let text = |k: &str| {
+                        get(k).map(|a| match &a.2 {
+                            Attr::Str(p) => match p.as_slice() {
+                                [Part::Lit(s)] => (Some(s.as_str()), a.1),
+                                _ => (None, a.1),
+                            },
+                            _ => (None, a.1),
+                        })
+                    };
+                    let off = off || get("disabled").is_some_and(|a| !matches!(a.2, Attr::Ex(_)));
+                    if ["input", "textarea", "select", "button"].contains(&name.as_str()) {
+                        let kind = text("type").and_then(|t| t.0).unwrap_or("text");
+                        match text("name") {
+                            Some((Some(n), _)) if off => _ = self.off.insert(n),
+                            // These only do something with a script.
+                            _ if ["button", "reset"].contains(&kind) => {}
+                            Some((Some(n), s)) => {
+                                let new = Input {
+                                    name: n,
+                                    s,
+                                    kind,
+                                    value: text("value").map(|v| v.0),
+                                    step: get("step").is_some(),
+                                    several: name == "select" && get("multiple").is_some(),
+                                    choice: name == "button" || (name == "input" && ["radio", "submit", "image"].contains(&kind)),
+                                };
+                                add(&mut out, vec![new]);
+                            }
+                            Some((None, _)) => self.open |= !off,
+                            None => {}
+                        }
+                    }
+                    let inner = self.inputs(kids, off);
+                    add(&mut out, inner);
+                }
             }
         }
+        out
     }
-    out
 }
 
 fn awaits(u: &Uses) -> bool {
@@ -2918,7 +3062,7 @@ fn settle(t: &mut Ty, enums: &HashSet<String>) {
 fn settle_all(p: &mut Program, src: &str) {
     if src.contains("PageInfo") {
         let col = |(name, ty): (&str, Ty)| Column {
-            name: name.into(), s: (0, 0), ty: opt(ty), limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None,
+            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None,
         };
         let cols = PAGE_INFO.map(col).into();
         p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, cols, indexes: vec![], uniques: vec![], stored: false });
@@ -2967,7 +3111,7 @@ fn from_text(t: &Ty) -> String {
         Ty::Zone => "rt::in_zone".into(),
         Ty::Language => "rt::in_language".into(),
         Ty::Enum(e) => format!("rt::in_choice::<E_{e}>"),
-        _ => "|s| Ok(rt::in_bool(s))".into(),
+        _ => "rt::in_bool".into(),
     }
 }
 /// Rust that reads one field of a form or an address.
@@ -3074,6 +3218,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         leaves: BTreeSet::new(),
         full: false,
         xml: false,
+        markup: HashSet::new(),
+        action: None,
+        unused: false,
         scopes: vec![],
         used: BTreeMap::new(),
         loops: 0,
@@ -3332,7 +3479,7 @@ impl<'p> Gen<'p> {
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
         let zones = self.queries.iter().any(|q| q.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{}];\n", version(style.as_bytes()), self.full, sql::schema(p));
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{}];\n", version(style.as_bytes()), self.full, self.patterns.len(), sql::schema(p));
         if p.funcs.iter().any(|f| f.name == "error_page") {
             out.push_str("fn error_page<'a>(cx: &'a Ctx<'a>, status: i64, message: &'a str) -> Option<Reply<'a>> { Some(f_error_page(cx, status, message)) }\n");
         }
@@ -3349,9 +3496,8 @@ impl<'p> Gen<'p> {
                         _ = write!(args, ", p{n}");
                     }
                     Seg::Param(_, _, t) => {
-                        if *t == Ty::Text {
-                            when.push(format!("!p{n}.is_empty()"));
-                        }
+                        // What does not fit can still belong to another route.
+                        when.push(if *t == Ty::Text { format!("!p{n}.is_empty()") } else { format!("p{n}.parse::<i64>().is_ok()") });
                         pat.push(format!("p{n}"));
                         if *t != Ty::Text {
                             _ = write!(parse, "let p{n}: i64 = p{n}.parse().map_err(|_| Stop::NotFound)?; ");
@@ -3370,19 +3516,34 @@ impl<'p> Gen<'p> {
         let mut out = String::new();
         for &(from, to) in &self.p.styles {
             let mut at = from;
-            if let Some(n) = self.src[from..to].find("@import") {
+            // CSS makes no difference between large and small letters here.
+            let low = self.src[from..to].to_ascii_lowercase();
+            if let Some(n) = low.find("@import") {
                 self.err("OP504", "Browsers do not load other styles here.", (from + n, from + n + 7)).help =
                     Some("Copy the CSS into a `style` block. For letters, put the file in the folder `public`: `@font-face { font-family: \"Inter\"; src: url(\"/inter.woff2\") }`.".into());
             }
-            while let Some(n) = self.src[at..to].find("url(") {
+            for (n, name) in low.match_indices("image-set(") {
+                // Only those between its own parentheses, and not in `url("...")`.
+                let depth = |c: char, d: &mut usize| match c {
+                    '(' => { *d += 1; Some(*d) }
+                    ')' => { *d = d.checked_sub(1)?; Some(*d) }
+                    _ => Some(*d),
+                };
+                let inner = low[n + name.len()..].char_indices().scan(0, |d, (i, c)| depth(c, d).map(|d| (i, c, d)));
+                if let Some((i, ..)) = inner.into_iter().find(|(_, c, d)| *d == 0 && matches!(c, '"' | '\'')) {
+                    let at = from + n + name.len() + i;
+                    self.err("OP504", "Without `url(...)`, this address is not checked.", (at, at + 1)).help = Some("Write `image-set(url(\"/logo.png\") 1x, url(\"/logo-large.png\") 2x)`.".into());
+                }
+            }
+            while let Some(n) = low[at - from..].find("url(") {
                 let start = at + n + 4;
+                let font = low[at - from..start - from].rsplit('}').next().is_some_and(|b| b.contains("@font-face"));
                 let rest = &self.src[start..to];
                 let inner = rest.trim_start().trim_start_matches(['"', '\'']);
                 let from = start + rest.len() - inner.len();
                 let end = from + inner.find(['"', '\'', ')', ' ', '\n']).unwrap_or(inner.len());
                 out.push_str(&self.src[at..from]);
                 let (address, s) = (&self.src[from..end], (from, end));
-                let font = self.src[at..start].rsplit('}').next().is_some_and(|b| b.contains("@font-face"));
                 if font && !address.starts_with('/') {
                     self.err("OP504", "Browsers only load fonts from this site here.", s).help = Some("Put the file in the folder `public`, and write `url(\"/name.woff2\")`.".into());
                 } else if address.starts_with("data:") {

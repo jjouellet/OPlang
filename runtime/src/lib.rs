@@ -150,6 +150,13 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Ends a text. It gives back the room that it did not need, as long as nothing
+/// came into the arena after it. A page can have thousands of short ones.
+pub fn done<'a>(mut o: Buf<'a>) -> &'a str {
+    o.shrink_to_fit();
+    o.into_bump_str()
+}
+
 /// Runs something that needs a request, without a server.
 pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
     let (parts, _) = hyper::Request::new(()).into_parts();

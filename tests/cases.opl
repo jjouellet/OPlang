@@ -150,7 +150,7 @@ fn f(s: Status) -> Int { return match s { Status.Open => 1, else => 2, Status.Do
 fn f(s: Status) -> Int { return match s { else => 1, else => 2 } }
 //# OP104 recursion
 fn f(n: Int) -> Int { return f(n - 1) }
-//# OP104 recursion through another function
+//# OP104 OP104 recursion through another function
 fn f(n: Int) -> Int { return g(n) }
 fn g(n: Int) -> Int { return f(n) }
 //# OP110 a path with no answer
@@ -163,7 +163,7 @@ route GET "/notes/{x: Int}" access public { return not_found() }
 route GET "/x" access signed_in(user) when db.count(Tag) > 0 { return not_found() }
 //# OP204 a test that reads the clock
 test "t" { assert time.now() == time.now() }
-//# OP002 habits from other languages
+//# OP002 OP002 OP002 habits from other languages
 fn f(a: Bool, b: Bool) -> Bool { return a && !b; }
 //# OP001 a while loop
 fn f() -> Int { while true { } return 1 }
@@ -208,7 +208,7 @@ route GET "/x/" access public { return not_found() }
 route GET "/x" access public { return page("x", <a href="/login/">x</a>) }
 //# OP103 a type inside itself
 type Tree { name: Text kids: [Tree] }
-//# OP103 a type inside itself, the long way round
+//# OP103 OP103 a type inside itself, the long way round
 type Aa { b: Bb? }
 type Bb { a: Aa? }
 //# OP102 two tables with one database name
@@ -270,7 +270,7 @@ fn f(a: Date, b: Date) -> Int { return a - b }
 fn f(a: Date, b: Time) -> Bool { return a == b }
 //# OP103 `now` is not a day
 table Bill { due: Date = now }
-//# OP105 the day of something that is not a time
+//# OP105 OP105 the day of something that is not a time
 route GET "/x" access public uses db.read { return json(db.count(Tag where .name.date() == .name.date())) }
 //# ok sorting, adding up and joining lists
 fn f(n: [Note]) -> [Text] { return [x.title for x in n if x.views > 1 order x.tag, x.created desc].concat(["a", "b"]) }
@@ -326,7 +326,7 @@ route GET "/x" access public uses db.read { return json(db.group(Tag into G { t:
 //# OP109 a group that leaves out a field
 type G { t: Text n: Int }
 route GET "/x" access public uses db.read { return json(db.group(Tag into G { t: .name } limit 9)) }
-//# OP401 sorting groups by something they do not have
+//# OP401 OP401 sorting groups by something they do not have
 type G { t: Text n: Int }
 route GET "/x" access public uses db.read { return json(db.group(Tag into G { t: .name, n: count() } order .name, .id limit 9)) }
 //# OP402 a total in a loop
@@ -408,7 +408,7 @@ fn f() -> Html { return <form method="post" action="/x">{for s in [Status.Open, 
 //# OP506 a list to choose several from, for a field that takes one
 route POST "/x" access public form { status: Status } { return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><select name="status" multiple><option>Open</option></select></form> }
-//# OP506 a hidden input next to a checkbox
+//# OP506 OP506 a hidden input next to a checkbox
 route POST "/x" access public form { on: Bool } { return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><input type="hidden" name="on" value="0"/><input type="checkbox" name="on"/></form> }
 //# OP506 a box that does not say what it stands for
@@ -770,7 +770,7 @@ table Item { lines: [Line] }
 route GET "/x" access public uses db.read { return json(db.count(Item where .lines.has_any([]))) }
 //# OP002 braces around an if in a block
 fn list(all: [Int]) -> Html { return <ul>{for n in all { <li>{n}</li> {if n > 1 { <li>big</li> }} }}</ul> }
-//# OP002 braces around a loop and a value in a block
+//# OP002 OP002 braces around a loop and a value in a block
 fn list(all: [Int], more: Bool) -> Html { return <ul>{if more { {for n in all { {n} }} }}</ul> }
 //# ok addresses with names that the route takes
 route GET "/find" access public query { q: Text max 9, page: Int?, tag: [Text max 9] max 3 } { return json(query.q) }
@@ -808,7 +808,7 @@ table Item { n: Int price: Decimal<2> }
 route GET "/x" access public uses db.read {
   return json(db.sum(Item (.n + 1) * 2) + db.sum(Item -.n) + db.sum(Item 2 * -(-.n) where .n > -1 and -.n < .n) + db.sum(Item (.price * 1.055).round(2)).round(0).to_int())
 }
-//# OP105 a minus in front of a column of text
+//# OP105 OP105 a minus in front of a column of text
 route GET "/x" access public uses db.read { return json(db.count(Note any_owner where -.title == 1)) }
 //# OP105 a minus in front of a column that may be none
 table Item { n: Int? }
@@ -832,7 +832,7 @@ route GET "/old/{id: Id<Note>}" access public { return moved("/notes/{id}") }
 route GET "/older" access public { return moved("https://example.com/x") }
 route POST "/pay" access public form { id: Text max 9 } { return redirect_outside("https://pay.example.com:8443/{form.id}?a={form.id}") }
 route GET "/go" access public query { to: Text max 99 } { return redirect_outside(url.parse(query.to)?) }
-//# OP102 a type that is built in
+//# OP102 OP102 OP102 a type that is built in
 type PageInfo { a: Text }
 type Language { a: Text }
 //# OP102 a function that is built in
@@ -878,10 +878,14 @@ route GET "/x" access public query { n: Int } { return with_status(query.n, json
 route GET "/x" access public { return with_status(304, json(1)) }
 //# OP105 a status that sends no content and still wants some
 route GET "/x" access public { return with_status(205, json(1)) }
-//# OP105 a redirect with another status
+//# OP105 OP105 a redirect with another status
 route GET "/x" access public { return with_status(307, redirect("/login")) }
 //# OP105 a redirect with the status of an error
 route GET "/x" access public { return with_status(404, redirect("/login")) }
+//# OP105 OP105 an error with the status of a success
+route GET "/x" access public { return with_status(201, not_found()) }
+route GET "/y" access public { return with_status(204, bad_request("no")) }
+route GET "/z" access public { return with_status(410, not_found()) }
 //# OP105 a status for something that is no answer
 route GET "/x" access public { return with_status(201, "made") }
 //# OP307 moved to a path from a variable
@@ -1035,7 +1039,7 @@ route POST "/x" access public form Entry { return json(form.part) }
 //# OP302 a secret in the address, from a type
 type Entry { p: Secret }
 route GET "/x" access public query Entry { return redirect("/login") }
-//# OP506 a form that lacks a field of the type
+//# OP506 OP506 a form that lacks a field of the type
 type Entry { title: Text max 9 }
 route POST "/x" access public form Entry { return json(form.title) }
 fn f() -> Html { return <form method="post" action="/x"><input name="name"/></form> }
@@ -1155,7 +1159,7 @@ route POST "/x/{id: Id<Tag>}" access public uses db.write { return json(db.updat
 //# OP401 a new row with `set`
 table Shop { spot: Card }
 route POST "/x" access public uses db.write { return json(db.insert(Shop { spot: Card { title: "a" } } set .spot.title = "b")) }
-//# OP401 an update without `set`
+//# OP401 OP401 an update without `set`
 route POST "/x/{id: Id<Tag>}" access public uses db.write { return json(db.update(Tag { name: "a" } where .id == id)) }
 //# OP401 totals with `set`
 type Per { n: Int m: Int? }
@@ -1178,3 +1182,100 @@ fn f(t: Text) -> Html {
 //# ok the opposite of a choice, where `none` is possible too
 fn f(s: Status) -> Int? { return -(match s { Status.Open => 1, else => 2 }) }
 fn g(b: Bool) -> Decimal<2>? { return -(if b { 1.5 } else { 2 }) }
+//# OP506 a ticked box that sends something else than a yes
+route POST "/t" access public form { on: Bool } { return json(form.on) }
+fn f() -> Html { return <form method="post" action="/t"><input type="checkbox" name="on" value="ticked"/></form> }
+//# OP506 a ticked box that sends a no
+route POST "/t" access public form { on: Bool } { return json(form.on) }
+fn f() -> Html { return <form method="post" action="/t"><input type="checkbox" name="on" value="0"/></form> }
+//# OP506 a ticked box that sends what data says
+route POST "/t" access public form { on: Bool } { return json(form.on) }
+fn f(b: Bool) -> Html { return <form method="post" action="/t"><input type="checkbox" name="on" value={b}/></form> }
+//# OP506 a choice between a yes and something else
+route POST "/t" access public form { on: Bool } { return json(form.on) }
+fn f() -> Html { return <form method="post" action="/t"><input type="radio" name="on" value="yes"/><input type="radio" name="on" value="never"/></form> }
+//# ok yes and no in all kinds of inputs
+route POST "/t" access public form { on: Bool more: Bool? } { return json(form.on) }
+fn f(b: Bool) -> Html { return <form method="post" action="/t"><input type="checkbox" name="on" checked={b}/><input type="hidden" name="more" value={b}/></form> }
+fn g() -> Html { return <form method="post" action="/t"><input type="checkbox" name="on" value="yes"/><input type="radio" name="more" value="Yes"/><input type="radio" name="more" value="no"/></form> }
+//# OP506 a missing input next to values that are not markup
+fn f(n: Int, t: Text) -> Html { return <form method="post" action="/save"><input name="pin" type="password"/>{n + 1} {t.upper()}</form> }
+//# ok an input that comes from a function
+fn field() -> Html { return <input name="title"/> }
+fn f() -> Html { return <form method="post" action="/save"><input name="pin" type="password"/>{field()}</form> }
+//# ok an input that comes with a record
+type Part { body: Html }
+fn f(p: Part) -> Html { return <form method="post" action="/save"><input name="pin" type="password"/>{p.body}</form> }
+//# OP506 an input that browsers leave out
+fn f() -> Html { return <form method="post" action="/save"><input name="title" disabled/><input name="pin" type="password"/></form> }
+//# OP506 OP506 a group of inputs that browsers leave out
+fn f() -> Html { return <form method="post" action="/save"><fieldset disabled><input name="title"/><input name="pin" type="password"/></fieldset></form> }
+//# OP506 a button that only a script could use
+fn f() -> Html { return <form method="post" action="/save"><button type="button" name="title" value="a">a</button><input name="pin" type="password"/></form> }
+//# ok an input that is only sometimes left out
+fn f(b: Bool) -> Html { return <form method="post" action="/save"><input name="title" disabled={b}/><input name="pin" type="password"/></form> }
+//# OP506 a search form with something that browsers replace
+route GET "/find" access public query { q: Text max 9 sort: Text? max 9 } { return json(query.q) }
+fn f() -> Html { return <form action="/find?sort=new"><input name="q"/></form> }
+//# OP506 OP506 a form that leads to the route for all other addresses
+route POST "/a/{id: Id<Note>}" access public form { n: Int } { return json(form.n) }
+route POST "/a/{path: [Text]}" access public form { t: Text max 9 } { return json(form.t) }
+fn f(t: Text) -> Html { return <form method="post" action="/a/{t}"><input name="n" type="number"/></form> }
+//# ok forms to two routes with the same start
+route POST "/a/{id: Id<Note>}" access public form { n: Int } { return json(form.n) }
+route POST "/a/{path: [Text]}" access public form { t: Text max 9 } { return json(form.t) }
+fn f(t: Text) -> Html { return <form method="post" action="/a/{t}"><input name="t"/></form> }
+fn g(id: Id<Note>) -> Html { return <form method="post" action="/a/{id}"><input name="n" type="number"/></form> }
+//# OP103 a text that is too long to be unique
+table Page { url: Text max 3000 unique }
+//# OP103 an index on texts that are too long together
+table Page { a: Text max 2000 b: Text max 2000 index .a, .b }
+//# OP103 two columns that are too long to be unique together
+table Page { a: Text max 2000 b: Text max 2000 unique .a, .b }
+//# OP103 an index on a list of long texts
+table Page { tags: [Text max 3000] max 9 index .tags }
+//# ok long texts without an index, and shorter ones with
+table Page { a: Text max 9000 b: Text max 2600 unique c: Text max 1300 d: Text max 1300 e: Text f: [Text max 40] max 90 index .c, .d index .e index .f }
+//# OP102 a column that Postgres has itself
+table Spot { xmin: Int }
+//# ok the same name where it is not a column
+type Spot { xmin: Int }
+//# OP504 a picture that browsers do not load
+fn f() -> Html { return <img src="http://example.com/a.png" alt=""/> }
+//# OP504 a poster that browsers do not load
+fn f() -> Html { return <video src="https://example.com/a.mp4" poster="http://example.com/a.png"></video> }
+//# OP504 an address that is escaped twice
+fn f() -> Html { return <a href="https://example.com/?a=1&amp;b=2">x</a> }
+//# OP501 a name in an attribute that only HTML has
+route GET "/feed" access public { return xml(<a b="&nbsp;"/>) }
+//# ok names for characters in attributes
+fn f() -> Html { return <a href="/login" title="&copy; A &amp; B & C">x</a> }
+route GET "/feed" access public { return xml(<a b="A &amp; B & C &lt;"/>) }
+//# OP105 a wrong call still uses the database
+route GET "/x" access public uses db.read { return json(db.count(Tag), 1) }
+//# OP105 a status that is not written in place, with what the reply uses
+route GET "/x" access public uses db.read { let n = 201 return with_status(n, json(db.count(Tag))) }
+//# OP202 OP203 an effect too many and one too few
+route POST "/x" access public uses log { db.delete(Tag where true) return not_found() }
+//# OP201 an effect that does not exist, and nothing about what comes after it
+fn f() -> Int uses db.reed { return db.count(Tag) }
+fn g() -> Int { return 1 }
+//# ok two defaults in a row
+fn f(a: Text?, b: Text?) -> Text { return a ?? b ?? "c" }
+//# OP104 OP104 OP104 functions that call each other, next to some that only use them
+fn a() -> Int { return b() + d() }
+fn b() -> Int { return c() + 1 }
+fn c() -> Int { return if d() == 1 { a() } else { b() } }
+fn d() -> Int { return 1 }
+fn e() -> Int { return a() + d() + d() }
+//# OP104 a function that calls itself
+fn a(n: Int) -> Int { return if n < 1 { 1 } else { a(n - 1) } }
+fn b() -> Int { return a(1) }
+//# OP504 a style from elsewhere, in capitals
+style """ @IMPORT "/a.css"; """
+//# OP503 a style with a picture that is not there, in capitals
+style """ a { background: URL(/a.png) } """
+//# OP504 a style with pictures in sizes that are not checked
+style """ a { background: image-set("/a.png" 1x, "/b.png" 2x) } """
+//# ok a style with pictures in sizes
+style """ a { background: image-set(url("/login") 1x, url('/login') type("image/png") 2x) } b::after { content: "url" } """

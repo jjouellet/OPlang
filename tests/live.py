@@ -32,6 +32,14 @@ check("made-up session refused", notes("GET", "/", cookie="a" * 64)[0] == 303)
 check("odd session refused", notes("GET", "/", cookie="' OR 1=1 --")[0] == 303)
 check("admin page refused", notes("GET", "/admin", cookie=ann)[0] == 403)
 
+def cookies(*lines):
+    with socket.create_connection(("127.0.0.1", NOTES), 5) as c:
+        c.sendall(b"GET /api/notes HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + b"".join(b"Cookie: " + l + b"\r\n" for l in lines) + b"\r\n")
+        return c.recv(12)[9:]
+mine = b"__Host-session=" + ann.encode()
+seen = [cookies(mine), cookies(b"a=1", mine), cookies("a=caf\u00e9; ".encode() + mine), cookies("a=caf\u00e9".encode("latin-1"), b"b=2; " + mine + b" "), cookies(b"a=1"), cookies(b"x" + mine), cookies("__Host-session=\u00e9".encode() * 64)]
+check("cookies of others do not hide ours", seen == [b"200"] * 4 + [b"401"] * 3, seen)
+
 # ---- XSS ----
 def new(cookie, title, body="text"):
     s, t, r = notes("POST", "/notes", {"title": title, "body": body, "color": "Yellow"}, cookie)
@@ -293,6 +301,8 @@ broken = ["lines = '[]'", "lines = '{}'", "lines = '[{\"sku\": \"a\"}]'", "lines
     "address = jsonb_set(address, '{open}', '\"24:00\"')", "address = jsonb_set(address, '{at}', '1e15')", "tags = '{a,NULL}'", "tags = '{{a,b}}'", "tags = '{a,b,c,d,e,f}'", "colors = '{Pink}'",
     "sizes = '{10}'", "prices = '{NaN}'", "days = '{infinity}'", "rate = 'NaN'", "total = -1", "open = '24:00'", "zone = 'Mars/Base'", "due = 'infinity'", "at = '-infinity'"]
 check("the database refuses what cannot be read", [b for b in broken if meddle(b)] == [] and stored() == saved, [b for b in broken if meddle(b)])
+names = ["address = jsonb_set(address, '{zone}', '5')", "address = jsonb_set(address, '{zone}', '[\"UTC\"]')", "address = jsonb_set(address, '{zone}', '\"\"')", "zone = ''", "zone = 'utc'"]
+check("names of zones that are not on the list", [b for b in names if meddle(b)] == [] and [sql(f"update reader set {c} returning id", FEATURES) for c in ("more = '{nl,NULL}'", "more = '{{nl,nl}}'", "maybe = ''")] == [""] * 3, [b for b in names if meddle(b)])
 check("and takes what can", meddle("lines = jsonb_set(lines, '{0,price}', '19.9'), address = address - 'zip' || '{\"more\": 1}'") and stored()["lines"][0]["price"] == "19.90" and stored()["address"] == saved["address"], stored())
 found = [json.loads(feat("GET", "/orders?" + q)[1]) for q in ("tag=new&tag=x+y&above=39.99", "tag=nope", "color=Green&tag=", "above=40.0001")]
 check("several values in an address", found == [["A1", "C"], [], ["A1", "C"], []], found)
@@ -498,6 +508,8 @@ check("no record is not an empty record", feat("POST", "/drawers")[1] == "1" and
 check("a few languages", feat("POST", "/speaks", {"langs": ["nl", "pt-BR-x-y"]})[:2] == (200, '["Nederlands","Português"]'), feat("POST", "/speaks", {"langs": ["nl", "pt-BR-x-y"]})[:2])
 start = time.time(); s, t, _ = feat("POST", "/speaks", {"langs": ["nl" + "-a" * 19] * 22_000}); took = time.time() - start
 check("thousands of languages cost no time", s == 400 and "langs can have at most 3 values" in t and took < 2, (s, t, took))
+s, t, _ = feat("POST", "/speaks", {"langs": ["nl"] * 3 + ["xx"]})
+check("because reading stops at the first one too many", s == 400 and "langs can have at most 3 values" in t, (s, t))
 s, t, _ = feat("POST", "/readers", js={"lang": "NL-nl", "more": ["pt-BR", "zh-Hant-TW"], "maybe": "en-us"})
 check("languages in JSON and in columns", (s, {k: v for k, v in json.loads(t).items() if k != "id"}) == (200, {"lang": "nl", "more": ["pt", "zh-TW"], "maybe": "en"}), t)
 check("in addresses, queries and keys", [json.loads(feat("GET", "/readers?l=" + l)[1]) for l in ("nl", "pt", "pt-PT")] == [{"of": {k: 1}, "all": ["Nederlands", "Português europeu"]} for k in ("nl", "pt", "pt-PT")], feat("GET", "/readers?l=nl")[1])
@@ -508,6 +520,24 @@ check("dates and amounts for readers", [written(l) for l in ("nl", "en-GB", "ja"
     f'<p lang="nl" title="nl">5 december 2026 | €{space}-1.234.567,50 | Nederlands</p>', '<p lang="en-GB" title="en-GB">5 December 2026 | -€1,234,567.50 | British English</p>',
     '<p lang="ja" title="ja">2026年12月5日 | -€1,234,567.50 | 日本語</p>', f'<p lang="fr" title="fr">5 décembre 2026 | -1\u202f234\u202f567,50{space}€ | Français</p>'], [written(l) for l in ("nl", "en-GB", "ja", "fr")])
 check("right to left", '<html lang="he" dir="rtl">' in feat("GET", "/written?day=2026-12-05&amount=1&l=he")[1])
+
+# ---- odd values, and many visitors at once ----
+bill = json.loads(feat("POST", "/bills")[1])
+with concurrent.futures.ThreadPoolExecutor(24) as ex:
+    done = list(ex.map(lambda n: feat("POST", f"/bills/{bill}", {"cents": n})[:2], range(1, 97)))
+check("locking a row after adding one that refers to it", done == [(200, "1")] * 96 and json.loads(feat("GET", f"/bills/{bill}")[1]) == [96 * 97 // 2] * 2, ([d for d in done if d[0] != 200][:3], feat("GET", f"/bills/{bill}")[1]))
+ways = {p: json.loads(feat("GET", p)[1]) for p in ("/either/12", "/either/-3", "/either/abc", "/either/99999999999999999999", "/either/1.5", "/either/12/13", "/pick/12/next", "/pick/abc/next")}
+check("a number goes to the route for numbers, the rest to the next one", list(ways.values()) == ["number 12", "number -3", "path 1", "path 1", "path 1", "path 2", "after 12", "pick abc"], ways)
+yes = [feat("POST", "/yes", {"ok": v})[:2] for v in ("on", "yes", "TRUE", "1", "off", "no", "false", "0", "", "maybe")] + [feat("POST", "/yes", {"other": "1"})[:2]]
+check("yes and no in a form", yes[:4] == [(200, "true")] * 4 and yes[4:9] == [(200, "false")] * 5 and yes[9][0] == 400 and "ok must be true or false" in yes[9][1] and yes[10] == (200, "false"), yes)
+ways = [re.search("<main>.*</main>", feat("GET", "/yes?ok=" + v)[1], re.S).group() for v in ("true", "false")]
+check("yes and no in a page", all(f'aria-hidden="{v}" data-ok="{v}"' in w and f'name="ok" value="{v}"' in w and (" hidden>" in w) == (v == "true") for w, v in zip(ways, ("true", "false"))), ways)
+s, t, _ = feat("POST", "/odd")
+check("comparing empty values, in the database and in the program", (s, json.loads(t)) == (200, {"wrong": [], "set": ["9", "9"]}), t)
+odd = [feat("POST", "/long", {"text": x})[:2] for x in ("".join(chr(97 + (i * i * 7 + i // 3) % 26) for i in range(2600)), "".join(chr(0x4e00 + (i * i * 31 + i * 7) % 20000) for i in range(2600)), "short")]
+check("a text that does not fit in an index", odd[0] == (200, "2600") and odd[1][0] == 400 and "A value is too long." in odd[1][1] and odd[2] == (200, "5"), odd)
+check("dividing by zero", [feat("GET", f"/share?a={a}&b={b}")[:2] for a, b in ((7, 2), (1, 0), (0, 0), (1, "-0"))][0] == (200, "[3.5,1]") and [feat("GET", f"/share?a={a}&b={b}")[0] for a, b in ((1, 0), (0, 0), (1, "-0"))] == [500] * 3)
+check("a time of day in a list of records", json.loads(feat("POST", "/weeks")[1]) == [{"from": "14:30:15", "zone": None}], feat("POST", "/weeks")[1])
 
 # ---- patterns ----
 def search(text): a = time.time(); s, t, _ = feat("POST", "/find", {"text": text}); return s, t, time.time() - a

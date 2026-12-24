@@ -153,7 +153,7 @@ pub fn full<'a>(cx: &Ctx<'a>, u: Url<'a>) -> &'a str {
     let mut o = cx.buf();
     o.push_str(SITE.get().map_or("http://localhost:8080", |s| s));
     o.push_str(u.0);
-    o.into_bump_str()
+    crate::done(o)
 }
 /// Reads the setting for it: a scheme and a host, and nothing after that.
 pub(crate) fn site(given: &str) -> Option<String> {

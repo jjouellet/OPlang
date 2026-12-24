@@ -186,6 +186,8 @@ pub struct Column {
     pub name: String,
     pub s: Span,
     pub ty: Ty,
+    /// Where its type ends.
+    pub end: usize,
     pub limits: Limits,
     /// For each item of a list: `[Text max 30]`.
     pub items: Limits,
@@ -327,6 +329,10 @@ impl<'s> Parser<'s> {
     fn rest(&self) -> &'s str {
         &self.src[self.pos..]
     }
+    /// What stands right before and right after these characters.
+    fn around(&self, s: Span) -> [Option<char>; 2] {
+        [self.src[..s.0].chars().next_back(), self.src[s.1..].chars().next()]
+    }
     fn diag(&mut self, code: &'static str, msg: impl Into<String>, span: Span, help: Option<&str>, edit: Option<(Span, &str)>) {
         let edit = edit.map(|(s, t)| (s, t.to_string()));
         self.diags.push(Diag { code, msg: msg.into(), span, help: help.map(Into::into), edit });
@@ -352,7 +358,9 @@ impl<'s> Parser<'s> {
                 self.pos += t.find('\n').unwrap_or(t.len());
             } else if t.starts_with(';') {
                 let s = (self.pos, self.pos + 1);
-                self.diag("OP002", "OPlang has no semicolons.", s, Some("Remove it."), Some((s, "")));
+                let [before, after] = self.around(s);
+                let gap = if [before, after].iter().all(|c| c.is_some_and(in_word)) { " " } else { "" };
+                self.diag("OP002", "OPlang has no semicolons.", s, Some("Remove it."), Some((s, gap)));
                 self.pos += 1;
             } else {
                 break;
@@ -401,14 +409,17 @@ impl<'s> Parser<'s> {
                     };
                     if !instead.is_empty() {
                         let sp = (start, start + s.len());
-                        self.diag("OP002", format!("Write `{instead}`, not `{s}`."), sp, None, Some((sp, instead)));
+                        // Unlike a sign, a word needs space on both sides.
+                        let gap = self.around(sp).map(|c| if matches!(tok, T::Id(_)) && c.is_some_and(|c| !c.is_whitespace()) { " " } else { "" });
+                        self.diag("OP002", format!("Write `{instead}`, not `{s}`."), sp, None, Some((sp, &format!("{}{instead}{}", gap[0], gap[1]))));
                     }
                     (tok, s.len())
                 } else if c == '%' {
                     (T::Sym("%"), 1)
                 } else if c == '!' {
                     let sp = (start, start + 1);
-                    self.diag("OP002", "Write `not`, not `!`.", sp, None, Some((sp, "not ")));
+                    let not = if self.around(sp)[0].is_some_and(in_word) { " not " } else { "not " };
+                    self.diag("OP002", "Write `not`, not `!`.", sp, None, Some((sp, not)));
                     (T::Id("not".into()), 1)
                 } else {
                     let sp = (start, start + c.len_utf8());
@@ -616,7 +627,7 @@ impl<'s> Parser<'s> {
             self.expect(":")?;
             let mut items = Limits::default();
             let ty = self.ty_with(Some(&mut items))?;
-            let mut c = Column { name, s, ty, limits: Limits::default(), items, unique: false, cascade: false, default: None };
+            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, default: None };
             loop {
                 // `min: Int` and `unique .a, .b` are the next line, not about this field.
                 let after = self.src[self.pos..].trim_start();
@@ -1034,7 +1045,8 @@ impl<'s> Parser<'s> {
                 return self.fail("This expression is too long. Split it up.");
             }
             self.next();
-            let b = self.binary(level + 1)?;
+            // `a ?? b ?? c` is `a ?? (b ?? c)`, because only the last is never `none`.
+            let b = if op == Op::Else { self.deeper(|p| p.binary(level))? } else { self.binary(level + 1)? };
             a = Expr { s: (at, self.prev), k: E::Bin(op, Box::new(a), Box::new(b)) };
             if level == 2 && self.op(2).is_some() {
                 return self.fail("Comparisons cannot be chained. Join them with `and`.");
@@ -1196,7 +1208,9 @@ impl<'s> Parser<'s> {
                         return self.fail("An `if` used as a value needs an `else`.");
                     }
                     self.next();
-                    let no = if self.is("if") { self.expr()? } else { self.braced()? };
+                    // Only the `if` itself. What comes after it is about the
+                    // whole value, not just about the last `else`.
+                    let no = if self.is("if") { self.deeper(|p| p.primary())? } else { self.braced()? };
                     E::If(Box::new(c), Box::new(yes), Box::new(no))
                 }
                 "match" => {
@@ -1324,13 +1338,13 @@ impl<'s> Parser<'s> {
             self.eat("by");
             q.order = self.sorted()?;
         }
+        q.end = self.prev;
         if self.eat("limit") {
             q.limit = Some(self.expr()?);
         }
         if self.eat("offset") {
             q.offset = Some(self.expr()?);
         }
-        q.end = self.prev;
         let at = self.at;
         if self.eat("lock") {
             q.lock = Some(at);
@@ -1359,7 +1373,7 @@ impl<'s> Parser<'s> {
             let n = n + text[n + 3..].bytes().take_while(|b| *b == b'"').count();
             self.pos = start + n + 6;
             self.at = (start, self.pos);
-            let text = as_written(&text[..n]);
+            let text = as_written(&text[..n].replace("\r\n", "\n"));
             return Ok(if text.is_empty() { vec![] } else { vec![Part::Lit(text)] });
         }
         let mut parts = vec![];
@@ -1394,6 +1408,8 @@ impl<'s> Parser<'s> {
                     parts.push(Part::Ex(self.expr()?));
                     self.expect_raw("}")?;
                 }
+                // A line break is the same one, whoever saved the file.
+                '\r' if self.rest().starts_with('\n') => {}
                 c => lit.push(c),
             }
         }
@@ -1473,8 +1489,7 @@ impl<'s> Parser<'s> {
                 if let Some(t) = tidy(&r[..n]) {
                     if let Some(name) = p.xml.then(|| foreign(&t)).flatten() {
                         let from = p.pos - n;
-                        let help = "Write the character itself. XML only has `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&apos;`.";
-                        p.diag("OP501", format!("XML does not know `{name}`."), (from, p.pos), Some(help), None);
+                        p.diag("OP501", format!("XML does not know `{name}`."), (from, p.pos), Some(XML_KNOWS), None);
                     }
                     kids.push(Node::Text(t));
                 }
@@ -1535,12 +1550,15 @@ impl<'s> Parser<'s> {
                 let from = self.at.0;
                 let node = self.node()?;
                 let inside = &self.src[from..self.prev];
+                // A comment there would get lost.
+                let clean = [&self.src[start + 1..from], &self.src[self.prev..self.at.0]].iter().all(|t| t.trim().is_empty());
                 self.expect("}")?;
                 let s = (start, self.prev);
                 // A value would run into what comes after it: `n <b>`, `a -b`.
                 let alone = !matches!(node, Node::Ex(_)) || self.is("}");
                 let (help, group) = ("To put a value next to something else, group them: `<>{n} <b>x</b></>`.", format!("<>{{{inside}}}</>"));
-                self.diag("OP002", "Directly inside a block, `if`, `for` and values take no braces.", s, (!alone).then_some(help), Some((s, if alone { inside } else { &group })));
+                let edit = clean.then_some((s, if alone { inside } else { &group }));
+                self.diag("OP002", "Directly inside a block, `if`, `for` and values take no braces.", s, (!alone).then_some(help), edit);
                 out.push(node);
             } else {
                 out.push(self.node()?);
@@ -1550,6 +1568,10 @@ impl<'s> Parser<'s> {
     }
 }
 
+/// Whether this can be part of a name or a number.
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 fn is_xml(t: &Ty) -> bool {
     match t {
         Ty::Xml => true,
@@ -1557,8 +1579,9 @@ fn is_xml(t: &Ty) -> bool {
         _ => false,
     }
 }
+pub const XML_KNOWS: &str = "Write the character itself. XML only has `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&apos;`.";
 /// The first name like `&nbsp;` that only HTML has.
-fn foreign(text: &str) -> Option<String> {
+pub fn foreign(text: &str) -> Option<String> {
     let names = text.split('&').skip(1).filter_map(|t| t.split_once(';')).map(|t| t.0);
     let mut names = names.filter(|n| !n.starts_with('#') && !["amp", "lt", "gt", "quot", "apos"].contains(n));
     names.next().map(|n| format!("&{n};"))
@@ -1575,7 +1598,7 @@ fn as_written(s: &str) -> String {
 }
 
 /// Same whitespace rule as JSX: line breaks and indentation disappear, spaces
-/// within a line stay. Escapes `&` unless it starts a real entity.
+/// within a line stay.
 fn tidy(s: &str) -> Option<String> {
     let lines: Vec<&str> = s.split('\n').collect();
     let last = lines.len() - 1;
@@ -1590,16 +1613,23 @@ fn tidy(s: &str) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    let text = parts.join(" ");
+    Some(escaped(&parts.join(" ")))
+}
+/// Text that is written in place, for a page. An `&` stays one where it starts
+/// an entity.
+pub fn escaped(mut rest: &str) -> String {
     let mut out = String::new();
-    let mut rest = text.as_str();
-    while let Some(i) = rest.find(['&', '>']) {
+    while let Some(i) = rest.find(['&', '<', '>']) {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
         let entity = tail.find(';').is_some_and(|n| (2..12).contains(&n) && tail[1..n].chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
-        out.push_str(if tail.starts_with('>') { "&gt;" } else if entity { "&" } else { "&amp;" });
+        out.push_str(match tail.as_bytes()[0] {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ if entity => "&",
+            _ => "&amp;",
+        });
         rest = &tail[1..];
     }
-    out.push_str(rest);
-    Some(out)
+    out + rest
 }

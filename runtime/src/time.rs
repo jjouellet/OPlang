@@ -44,7 +44,7 @@ impl Time {
         let mut o = cx.buf();
         self.date().text(&mut o);
         let _ = write!(o, "T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60);
-        o.into_bump_str()
+        crate::done(o)
     }
     /// `Wed, 23 Dec 2026 14:30:00 +0000`, for feeds and emails.
     pub fn rfc2822<'a>(self, cx: &Ctx<'a>) -> &'a str {
@@ -52,7 +52,7 @@ impl Time {
         let (day, month) = (&self.date().weekday_name()[..3], &MONTHS[m as usize - 1][..3]);
         let mut o = cx.buf();
         let _ = write!(o, "{day}, {d:02} {month} {y:04} {:02}:{:02}:{:02} +0000", s / 3600, s / 60 % 60, s % 60);
-        o.into_bump_str()
+        crate::done(o)
     }
     pub fn date_in(self, z: Zone) -> Date {
         Time(self.0 + z.ahead(self.0)).date()
@@ -143,7 +143,7 @@ impl TimeOfDay {
     pub fn am_pm<'a>(self, cx: &Ctx<'a>) -> &'a str {
         let (h, mut o) = (self.hour(), cx.buf());
         let _ = write!(o, "{}:{:02} {}", (h + 11) % 12 + 1, self.minute(), if h % 24 < 12 { "AM" } else { "PM" });
-        o.into_bump_str()
+        crate::done(o)
     }
 }
 

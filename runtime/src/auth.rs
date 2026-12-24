@@ -149,9 +149,11 @@ fn hex(b: &[u8]) -> String {
 
 impl<'a> Ctx<'a> {
     fn token(&self) -> Option<&'a str> {
-        let cookies = self.req.header("cookie")?;
-        let found = cookies.split(';').filter_map(|c| c.trim().split_once('='));
-        found.into_iter().find(|(k, _)| *k == COOKIE).map(|(_, v)| v).filter(|v| v.len() == 64)
+        // Cookies of others can have any characters, and a proxy may send them
+        // in more than one line.
+        let all = self.req.parts.headers.get_all("cookie").iter().flat_map(|c| c.as_bytes().split(|b| *b == b';'));
+        let mut ours = all.filter_map(|c| c.trim_ascii().strip_prefix(COOKIE.as_bytes())?.strip_prefix(b"="));
+        ours.next().filter(|v| v.len() == 64).and_then(|v| std::str::from_utf8(v).ok())
     }
 
     /// The signed-in user, if any.

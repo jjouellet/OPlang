@@ -22,6 +22,7 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang test [path]                     check, then run the program's tests
   oplang build [path] [-o file]          make one native program, tuned for speed
   oplang run [path]                      quick build, update the database, serve
+                                         (with the settings in the file .env there)
   oplang explain [path]                  say in plain English what the program can do
   oplang guide                           print the language guide
 
@@ -29,7 +30,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 19] = [
+const RUNTIME: [(&str, &str); 20] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
@@ -46,6 +47,7 @@ const RUNTIME: [(&str, &str); 19] = [
     ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
     ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
+    ("src/settings.rs", include_str!("../../runtime/src/settings.rs")),
     ("src/time.rs", include_str!("../../runtime/src/time.rs")),
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
     ("src/zones.txt", parse::ZONES),
@@ -247,10 +249,13 @@ impl Source {
         let (f, l, c) = self.place(d.span.0);
         let (from, to) = (self.text.floor_char_boundary(d.span.0), self.text.ceil_char_boundary(d.span.1));
         let start = self.text[..from].rfind('\n').map_or(0, |n| n + 1);
-        let line = self.text[start..].lines().next().unwrap_or("");
+        let line = self.hide(self.text[start..].lines().next().unwrap_or(""));
         let width = self.text[from..to].lines().next().map_or(1, |s| s.chars().count().max(1));
-        let help = d.help.as_ref().map_or(String::new(), |h| format!("\n    help: {h}"));
-        format!("{}:{l}:{c}: {}: {}\n    {line}\n    {}{}{help}", f.display(), d.code, d.msg, " ".repeat(c - 1), "^".repeat(width))
+        let help = d.help.as_ref().map_or(String::new(), |h| format!("\n    help: {}", self.hide(h)));
+        format!("{}:{l}:{c}: {}: {}\n    {line}\n    {}{}{help}", f.display(), d.code, self.hide(&d.msg), " ".repeat(c - 1), "^".repeat(width))
+    }
+    fn hide(&self, shown: &str) -> String {
+        check::hide_keys(shown, &self.text)
     }
     fn json(&self, diags: &[Diag]) -> String {
         let q = |s: &str| {
@@ -272,9 +277,9 @@ impl Source {
         };
         let items: Vec<_> = diags.iter().take(SHOWN).map(|d| {
             let mut o = format!("{{\"code\":{},\"message\":{},\"file\":{},\"start\":{},\"end\":{}",
-                q(d.code), q(&d.msg), q(&self.place(d.span.0).0.display().to_string()), at(d.span.0), at(d.span.1));
+                q(d.code), q(&self.hide(&d.msg)), q(&self.place(d.span.0).0.display().to_string()), at(d.span.0), at(d.span.1));
             if let Some(h) = &d.help {
-                o += &format!(",\"help\":{}", q(h));
+                o += &format!(",\"help\":{}", q(&self.hide(h)));
             }
             if let Some((s, t)) = &d.edit {
                 o += &format!(",\"fix\":{{\"start\":{},\"end\":{},\"replace_with\":{}}}", at(s.0), at(s.1), q(t));
@@ -402,6 +407,54 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
     Ok(target.join(if release { "release/app" } else { "debug/app" }))
 }
 
+/// What a file with settings says, for trying a program out: the number of each
+/// line, a name and a value. Only the number is ever shown, because the rest
+/// can be a key, or the second half of one.
+fn env_file(text: &str) -> Result<Vec<(usize, String, String)>, String> {
+    let mut out = vec![];
+    // Some editors begin a file with a mark that nobody sees.
+    for (n, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let wrong = |why: &str| Err(format!("line {}: {why}", n + 1));
+        let (name, value) = line.split_once('=').unwrap_or_default();
+        let (name, value) = (name.trim_end(), value.trim_start());
+        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+            return wrong("write it like APP_NAME=value, with the name in capitals. If this is the rest of a key, put all of it on one line");
+        }
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let value = match quote {
+            Some(q) => match value[1..].strip_suffix(q) {
+                Some(v) if !v.contains(q) => v,
+                _ => return wrong("the text in quotes ends before the line does, or not at all"),
+            },
+            // Some programs take the rest for a comment, and others do not.
+            None if value.contains('#') => return wrong("a value with `#` in it needs quotes"),
+            None => value,
+        };
+        out.push((n + 1, name.to_string(), value.to_string()));
+    }
+    Ok(out)
+}
+/// The settings in `.env`, next to the program. What is set already wins. Only
+/// what programs read is taken over, because other names can make a computer run
+/// something else.
+fn local_settings(dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>, String> {
+    let path = dir.join(".env");
+    let text = match fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r.map_err(|e| format!("{}: {e}", path.display()))?,
+    };
+    let all = env_file(&text).map_err(|e| format!("{}, {e}", path.display()))?;
+    let known = |n: &str| ["APP_", "OP_"].iter().any(|s| n.starts_with(s)) || ["DATABASE_URL", "HOST", "PORT"].contains(&n);
+    for (line, ..) in all.iter().filter(|(_, n, _)| !known(n)) {
+        eprintln!("Note: {}, line {line}: this is left out, because no program reads that name. The names of settings start with APP_.", path.display());
+    }
+    Ok(all.into_iter().filter(|(_, n, _)| known(n) && !set(n)).map(|(_, n, v)| (n, v)).collect())
+}
+
 /// Whether Rust found an error in code from us. Otherwise something else went
 /// wrong, such as a full disk or no way to download the libraries.
 fn our_fault(log: &str) -> bool {
@@ -471,12 +524,18 @@ fn run() -> Result<bool, String> {
             println!("Built {}", to.display());
         }
         "run" => {
+            let local = local_settings(&s.root, |n| std::env::var_os(n).is_some())?;
             let app = build(&s, &made, false)?;
-            if p.tables.iter().any(|t| t.stored) && !Command::new(&app).arg("migrate").status().map_err(|e| e.to_string())?.success() {
+            let command = |what: &str| {
+                let mut c = Command::new(&app);
+                c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
+                c
+            };
+            if p.tables.iter().any(|t| t.stored) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
                 return Ok(false);
             }
             use std::os::unix::process::CommandExt;
-            return Err(Command::new(app).exec().to_string());
+            return Err(command("serve").exec().to_string());
         }
         _ => {}
     }
@@ -547,6 +606,8 @@ mod tests {
         assert_eq!(codes(app), Vec::<String>::new());
 
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
+        let without = shared.lines().filter(|l| !l.starts_with("settings ")).collect::<Vec<_>>().join("\n");
+        assert_eq!(codes([&without, whole("settings {"), whole("// Sign something.")].concat()), Vec::<String>::new());
         let table = GUIDE.split_once("| Not this | This |").unwrap().1.split_once("\n\n").unwrap().0;
         let mut rows = 0;
         for row in table.lines().filter(|l| l.starts_with("| `")) {
@@ -807,6 +868,91 @@ SENDS PEOPLE TO OTHER SITES
 CROSSES ACCOUNTS (worth a human look)
   nothing
 ");
+    }
+
+    /// The keys and settings of a program, for a person who has to look after it.
+    #[test]
+    fn explains_settings() {
+        let text = "settings { shop_name: Text max 20 = \"My shop\" owner: Email motto: Text? link_key: SecretKey old_key: SecretKey min 32 }
+fn link() -> Text uses secrets { return settings.link_key.sign(\"a\") }
+route GET \"/a\" access public uses secrets { return plain_text(link()) }
+route GET \"/b\" access public query { sig: Text max 64 } uses secrets { return json(settings.link_key.verify(\"a\", query.sig)) }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        assert!(said.contains("    does:  uses secret keys\n"), "{said}");
+        assert!(said.contains("
+SETTINGS OF THE SERVER
+  APP_SHOP_NAME: Text, at most 20, \"My shop\" if not set
+  APP_OWNER: Email, required
+  APP_MOTTO: Text?
+  APP_LINK_KEY: SecretKey, required
+    used by GET /b, function link
+  APP_OLD_KEY: SecretKey, at least 32, required
+    used by nothing
+
+CROSSES"), "{said}");
+    }
+
+    /// Every kind of key that is known by its looks, and what only resembles one.
+    /// They are put together here, because this file must not have one in it.
+    #[test]
+    fn keys_in_the_code() {
+        let (a, h) = ("a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5", "0123456789abcdef".repeat(4));
+        let body = format!("MIIEvQ{a}{a}");
+        let real = [
+            format!("sk_live_{}", &a[..24]), format!("rk_test_{}", &a[..24]), format!("whsec_{}", &a[..32]), format!("sk-ant-api03-{}", &a[..40]), format!("sk-proj-{}", &a[..48]), format!("sk-svcacct-{}", &a[..48]), format!("sk-{}", &a[..48]),
+            format!("ghp_{}", &a[..36]), format!("github_pat_{}", &a[..22]), format!("glpat-{}", &a[..20]), format!("xoxb-123456789012-{}", &a[..24]), format!("xapp-1-A0{}", &a[..24]), format!("AKIA{}", a[..16].to_uppercase()), format!("AIza{}", &a[..35]),
+            format!("GOCSPX-{}", &a[..28]), format!("SG.{}.{}", &a[..22], &a[..43]), format!("hf_{}", &a[..34]), format!("npm_{}", &a[..36]), format!("pypi-{}{a}", &a[..20]), format!("shpat_{}", &h[..32]), format!("dop_v1_{h}"), format!("SK{}", &h[..32]),
+            format!("key-{}", &h[..32]), format!("{}-us14", &h[..32]), format!("-----BEGIN RSA PRIVATE KEY-----\\n{body}"), format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n{body}"),
+        ];
+        let after = |key: &str, text: String, codes: &[&str]| {
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let all = analyze(&s).2;
+            assert_eq!(all.iter().map(|d| d.code).collect::<Vec<_>>(), codes, "{}", s.text);
+            // The answer can end up in a log that more people read.
+            let said = all.iter().map(|d| s.show(d)).chain([s.json(&all)]).collect::<String>();
+            assert!(!said.contains(&key[key.len() - 12..]) && said.contains("***"), "{said}");
+        };
+        for key in &real {
+            after(key, format!("// {key} é ?\nfn f() -> Text {{ return \"{key}\" }}"), &["OP302", "OP302"]);
+            after(key, format!("fn f() -> Text {{ return \"New:\\n{key}\\t{key} my_{key}\" }}"), &["OP302"; 3]);
+        }
+        // What is wrong can be something else, and then the message is about the key.
+        after(a, format!("fn f() -> Text {{ return ghp_{} }}", &a[..36]).replace(&a[..36], &a[14..]), &["OP101", "OP302"]);
+        after(a, format!("route POST \"/x\" access public {{ return redirect(\"/pay?key=sk_live_{a}\") }}"), &["OP503", "OP302"]);
+        after(&body, format!("// -----BEGIN PRIVATE KEY-----\n{body}\n// -----END PRIVATE KEY-----"), &["OP001"]);
+
+        for text in [
+            format!("sk_live_{}", &a[..15]), format!("ghp_{}", &a[..35]), format!("task_live_{}", &a[..24]), format!("pk_live_{}", &a[..24]), "-----BEGIN PUBLIC KEY-----".into(), "It starts with -----BEGIN PRIVATE KEY-----".into(),
+            "sk-ant-colony-photo-gallery-wide-2".into(), "sk-proj-overview-header-title-2 sk-proj-a-name-that-is-really-very-long-for-a-style".into(), "ASIAPACIFICLEADERSHIPSUMMIT2027 ASIAPACIFICLEADERSHI".into(), format!("SK{h}"),
+        ] {
+            assert_eq!(codes(format!("fn f() -> Text {{ return \"{text}\" }}")), Vec::<String>::new());
+        }
+        let shown = "There is no route `GET /Products2024/CategoriesOfTheSeason/SubCategories/Overview`.";
+        assert_eq!(check::hide_keys(shown, "a program without keys"), shown);
+    }
+
+    #[test]
+    fn local_settings_from_a_file() {
+        let read = |t: &str| env_file(t).map(|all| all.iter().map(|(l, n, v)| format!("{l} {n}:{v}")).collect::<Vec<_>>().join("|"));
+        assert_eq!(read("\u{feff}# mine\n\nAPP_A=1\r\n APP_B = two words \nAPP_C=\"a # b\"\nAPP_D='it is \"x\"'\nAPP_E=a=b==\nAPP_F=\n"),
+            Ok("3 APP_A:1|4 APP_B:two words|5 APP_C:a # b|6 APP_D:it is \"x\"|7 APP_E:a=b==|8 APP_F:".into()));
+        for (text, line) in [
+            ("hunter2", 1), ("\n=hunter2", 2), ("export APP_A=hunter2", 1), ("APP_A=1\n\nAPP_B=\"hunter2", 3), ("APP_A=\"hunter2\" # y", 1), ("APP_A=hunter2 # y", 1), ("APP_A='hunter2'y'", 1), ("APP_A=\"", 1),
+            // Long keys that came with a line break in them.
+            ("APP_A=x\nhunter2hunter2A==", 2), ("APP_A=x\nhunter2/+", 2), ("APP_A=x\n2HUNTER2=", 2), ("APP_A=-----BEGIN KEY-----\nhunter2", 2),
+        ] {
+            let said = read(text).unwrap_err();
+            assert!(said.starts_with(&format!("line {line}: ")) && !said.to_lowercase().contains("hunter2"), "{said}");
+        }
+        let dir = std::env::temp_dir().join(format!("oplang-env-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(local_settings(&dir, |_| false), Ok(vec![]));
+        fs::write(dir.join(".env"), "APP_X=1\nLD_PRELOAD=/x.so\nPORT=1\nAPP_Y=2\n").unwrap();
+        assert_eq!(local_settings(&dir, |n| n == "APP_Y"), Ok(vec![("APP_X".into(), "1".into()), ("PORT".into(), "1".into())]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -27,12 +27,13 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [x] Video and audio
 
 ## 3. The outside world
-- [ ] Settings and secret keys, which cannot be shown or logged
+- [x] Settings and secret keys, which cannot be shown or logged
 - [ ] Calling other services, limited to the addresses an app declares
 - [ ] Sending email
 - [ ] Password reset and email confirmation
 - [ ] File and image uploads
 - [ ] Reading request headers and setting cookies, for example to follow the language of a visitor's browser, or to remember their choice
+- [ ] Webhooks: checking what another service has signed, such as a payment. Keys can only check what OPlang has signed
 
 ## 4. Deploy
 - [ ] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy (with `OP_PROXIES=1`). Running it again updates the site. Test it on a throwaway server in Docker. Can move up if something should go online sooner.

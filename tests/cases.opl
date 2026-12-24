@@ -5,6 +5,7 @@ table Note owned by owner { owner: Id<User> title: Text max 200 tag: Text? views
 table Tag { name: Text unique }
 enum Status { Open, Done }
 type Card { title: Text }
+settings { shop_name: Text = "My shop" link_key: SecretKey }
 route GET "/login" access public { return not_found() }
 route GET "/notes/{id: Id<Note>}" access public { return not_found() }
 route POST "/save" access public form { title: Text max 9, pin: Secret } { return redirect("/login") }
@@ -1279,3 +1280,144 @@ style """ a { background: URL(/a.png) } """
 style """ a { background: image-set("/a.png" 1x, "/b.png" 2x) } """
 //# ok a style with pictures in sizes
 style """ a { background: image-set(url("/login") 1x, url('/login') type("image/png") 2x) } b::after { content: "url" } """
+
+//# ok settings of every kind, in two blocks
+settings { name: Text min 2 max 20 = "Bo" mail: Email = "Help@Example.com" motto: Text? size: Int min 1 max 9 = 5, share: Float = -0.5 }
+settings {
+  fee: Decimal<2> min 0 = 1.5 open: Bool = true day: Date = date("2026-01-31") noon: TimeOfDay = time_of_day("12:00")
+  zone: Zone = zone("Europe/Paris") lang: Language = language("nl") status: Status = Status.Done owner: Email job_key: SecretKey min 32 max 64
+}
+fn all() -> Text { return "{settings.name} {settings.mail} {settings.motto ?? "-"} {settings.size + 1} {settings.share * 2.0} {settings.fee * 2} {settings.day.year()} {settings.noon} {settings.zone} {settings.lang} {settings.status}" }
+fn error_page(status: Int, message: Text) -> Reply { return page(settings.name, <p>{message} {if settings.open { "open" } else { "closed" }}</p>) }
+route GET "/x" access signed_in(user) when user.email == settings.owner uses db.read { return json(db.all(Tag where .name == settings.name limit settings.size)) }
+test "defaults" { assert all().len() > 5 assert settings.motto == none and settings.mail == "help@example.com" }
+//# ok signing, checking and comparing with a key
+settings { job_key: SecretKey }
+fn sig(key: SecretKey, id: Id<User>, day: Date) -> Text { return key.sign("open {id} until {day}") }
+fn known(all: [SecretKey], id: Id<User>, sig: Text) -> Bool { return [k for k in all if k.verify("open {id}", sig)].len() > 0 }
+route GET "/x/{id: Id<User>}" access public query { sig: Text max 64 day: Date } uses secrets {
+  let key = settings.link_key
+  if not key.verify("open {id} until {query.day}", query.sig) and not known([key, settings.job_key], id, query.sig) { return forbidden() }
+  return plain_text(sig(key, id, query.day))
+}
+route POST "/x" access public form { key: Secret } uses secrets { return if settings.job_key.equals(form.key) { json("yes") } else { forbidden() } }
+//# OP101 a setting that nobody declared
+fn f() -> Text { return settings.shopname }
+//# OP101 all settings at once
+route GET "/x" access public { return json(settings) }
+//# OP101 the way other languages read them
+fn f() -> Text { return process.env.SHOP_NAME }
+//# OP102 the same setting in two blocks
+settings { shop_name: Text }
+//# OP102 a variable with that name
+fn f(settings: Text) -> Text { return "a" }
+//# OP102 a setting where the file of a key goes
+settings { link_key_file: Text }
+//# OP003 a setting with large letters
+settings { shopOwner: Text }
+//# OP103 OP103 OP103 OP103 OP103 OP103 OP103 OP103 what a server cannot say
+settings { a: [Text] b: Id<User> c: Card d: Map<Text, Int> e: Time f: Url g: Secret h: Password }
+//# OP103 OP103 a key that can be missing, and a list of them
+settings { a_key: SecretKey? all_keys: [SecretKey] }
+//# OP103 OP103 what only a table has
+settings { a: Text unique b: Text unique }
+//# OP103 OP103 OP103 OP103 OP103 OP103 OP103 defaults that do not fit
+settings { a: Int = "a" b: Int max 5 = 6 c: Text min 3 = "ab" d: Date = today e: Email = "nobody" f: Text = "{1}" g: Status = Status.Gone }
+//# OP103 a default that is never needed
+settings { a: Text? = "a" }
+//# OP103 a limit that makes no sense
+settings { a: Bool max 5 }
+//# OP302 a key in the code
+settings { shop_key: SecretKey = "0123456789abcdef" }
+//# OP302 OP302 OP302 OP302 keys that everyone could be shown
+settings { stripe_secret: Text admin_password: Text? api_key: Text = "none" smtp_pass: Text }
+//# ok a key that everyone may see
+settings { public_map_key: Text site_key: Text key_words: Text passes: Text }
+//# OP302 a real key in the code
+fn f() -> Text { return "AKIAIOSFODNN7EXAMPLE" }
+//# OP302 OP302 also in a comment, and right after a line break
+// AKIAIOSFODNN7EXAMPLE
+fn f() -> Text { return "New:\nAKIAIOSFODNN7EXAMPLE" }
+//# ok what only looks a little like one
+fn f() -> Text { return "sk_live_ AKIAshort MAKIAIOSFODNN7EXAMPLE https://example.com/ghp_x #ASIAPACIFICLEADERSHIPSUMMIT -----BEGIN PRIVATE KEY-----" }
+fn g() -> Html { return <p class="sk-proj-overview-header-title">x</p> }
+style """ .sk-ant-colony-photo-gallery-wide { margin: 0 } """
+//# OP202 reading a key without saying so
+route GET "/x" access public { return plain_text(settings.link_key.sign("x")) }
+//# OP202 a function that reads a key
+fn sig() -> Text uses secrets { return settings.link_key.sign("x") }
+route GET "/x" access public { return plain_text(sig()) }
+//# OP203 saying so without reading one
+route GET "/x" access public uses secrets { return plain_text(settings.shop_name) }
+//# OP302 showing a key
+route GET "/x" access public uses secrets { return page("x", <p>{settings.link_key}</p>) }
+//# OP302 a key in an attribute
+route GET "/x" access public uses secrets { return page("x", <p title={settings.link_key}>x</p>) }
+//# OP302 a key in an address
+route GET "/x" access public query { key: Text? max 9 } uses secrets { return page("x", <a href="/x?key={settings.link_key}">x</a>) }
+//# OP302 a key in a redirect
+route GET "/x" access public query { key: Text? max 9 } uses secrets { return redirect("/x?key={settings.link_key}") }
+//# OP302 a key for another site
+route GET "/x" access public uses secrets { return redirect_outside("https://example.com/?key={settings.link_key}") }
+//# OP302 logging a key
+route GET "/x" access public uses secrets, log { log.info("key {settings.link_key}") return not_found() }
+//# OP302 sending a key
+route GET "/x" access public uses secrets { return json([settings.link_key]) }
+//# OP302 comparing a key
+route POST "/x" access public form { key: Secret } uses secrets { return json(settings.link_key == settings.link_key) }
+//# OP302 looking for a key in a list
+fn f(key: SecretKey, all: [SecretKey]) -> Bool { return key in all }
+//# OP302 OP302 sorting by a key, and looking things up with it
+fn f(all: [SecretKey]) -> Int { let a = [1 for k in all order k] let b = {k: 1 for k in all} return a.len() + b.len() }
+//# OP105 a key as text
+fn f(key: SecretKey) -> Text { return key }
+//# OP105 storing a key
+route POST "/x" access public uses secrets, db.write { db.insert(Tag { name: settings.link_key })? return not_found() }
+//# OP105 OP105 searching with a key
+route GET "/x" access public uses secrets, db.read { return json(db.count(Tag where .name == settings.link_key) + db.count(Tag where .name in [settings.link_key])) }
+//# OP105 a key as a password
+route POST "/x" access public uses secrets, auth { let h = password.hash(settings.link_key) return not_found() }
+//# OP105 OP105 what a visitor sends, as a key
+fn f(key: SecretKey) -> Text { return key.sign("x") }
+route POST "/x" access public form { a: Secret b: Text max 9 } { return json([f(form.a), f(form.b)]) }
+//# OP105 a key from a visitor as readable text
+route POST "/x" access public form { key: Text max 99 } uses secrets { return json(settings.link_key.equals(form.key)) }
+//# OP103 OP103 OP103 a key in a record, a table and a form
+type Box { key: SecretKey }
+table Safe { keys: [SecretKey] }
+route POST "/x" access public form { key: SecretKey } { return not_found() }
+//# OP101 what a key cannot do
+fn f(key: SecretKey) -> Int { return key.len() }
+//# OP105 OP105 OP105 signing what is not written in place
+fn f(key: SecretKey, t: Text) -> Text { return key.sign(t) }
+fn g(key: SecretKey, t: Text) -> Bool { return key.verify("open {t}") or key.verify(t, t) }
+//# OP302 OP302 a signature that does not say what it is for
+fn f(key: SecretKey, id: Int) -> Bool { return key.verify("{id}", key.sign("{id}: 5")) }
+//# OP105 OP105 OP302 signing what cannot be written
+fn f(key: SecretKey, on: Bool, t: Text?) -> Text { return key.sign("on {on} {t} {key}") }
+//# OP107 not looking at the answer
+fn f(key: SecretKey, t: Text) { key.verify("open {t}", t) }
+//# OP204 a setting that has no value in a test
+settings { owner: Email }
+test "x" { assert settings.owner.len() > 3 }
+//# OP204 OP204 the same through functions, once for each
+settings { owner: Email size: Int }
+fn a() -> Text { return "{b()} {b()}" }
+fn b() -> Text { return if settings.size > 5 { settings.owner } else { "x" } }
+test "x" { assert a() == "x" }
+test "y" { assert b() == "x" }
+//# OP204 a key in a test
+test "x" { assert settings.link_key.sign("x") == "x" }
+//# OP204 a key in an access rule
+route GET "/x" access signed_in(user) when settings.link_key.verify("x", user.name) { return not_found() }
+//# OP103 a key on an error page
+fn error_page(status: Int, message: Text) -> Reply uses secrets { return plain_text(settings.link_key.sign("x")) }
+//# OP302 OP302 OP302 a key that can be guessed
+settings { a_key: SecretKey min 4 b_key: SecretKey max 12 c_key: SecretKey min 4 max 99 }
+//# OP103 a setting as the default of a column
+table Spot { name: Text max 99 = settings.shop_name }
+//# OP103 OP103 OP103 OP103 a key deep in a record
+type Box { a: Map<Text, SecretKey> b: [[SecretKey]] c: [SecretKey?] d: SecretKey? }
+//# OP103 OP103 limits that leave no room
+settings { a_key: SecretKey min 300 }
+route POST "/x" access public form { pin: Secret min 300 } { return not_found() }

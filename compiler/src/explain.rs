@@ -1,5 +1,5 @@
 //! `oplang explain`: what a program can do, in plain English.
-use crate::check::{show, Public};
+use crate::check::{env_name, show, Public};
 use crate::syntax::*;
 use std::fmt::Write;
 
@@ -8,6 +8,7 @@ fn effect(e: &str) -> &str {
         "db.read" => "reads the database",
         "db.write" => "changes the database",
         "auth" => "handles passwords or sessions",
+        "secrets" => "uses secret keys",
         "clock" => "reads the time",
         "random" => "makes random tokens",
         "log" => "writes to the log",
@@ -17,6 +18,9 @@ fn effect(e: &str) -> &str {
 
 /// What a field holds, with its limits.
 fn field(c: &Column) -> String {
+    format!("    {}: {}\n", c.name, notes(c).join(", "))
+}
+fn notes(c: &Column) -> Vec<String> {
     let mut notes = vec![show(&c.ty)];
     for (limits, each) in [(&c.limits, ""), (&c.items, "each ")] {
         limits.min.iter().for_each(|m| notes.push(format!("{each}at least {m}")));
@@ -28,7 +32,7 @@ fn field(c: &Column) -> String {
     if c.cascade {
         notes.push("deleted together".into());
     }
-    format!("    {}: {}\n", c.name, notes.join(", "))
+    notes
 }
 
 /// Adds the records that these fields hold, and those inside them.
@@ -93,6 +97,23 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         if let Some(takes) = &r.input {
             let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", c.name, show(&c.ty))).collect();
             _ = writeln!(out, "    takes: {}", f.join(", "));
+        }
+    }
+    if !p.settings.is_empty() {
+        out.push_str("\nSETTINGS OF THE SERVER\n");
+    }
+    for c in &p.settings {
+        let mut notes = notes(c);
+        match &c.default {
+            Some(e) => notes.push(format!("{} if not set", &src[e.s.0..e.s.1])),
+            None if !matches!(c.ty, Ty::Opt(_)) => notes.push("required".into()),
+            None => {}
+        }
+        _ = writeln!(out, "  {}: {}", env_name(&c.name), notes.join(", "));
+        if c.ty == Ty::SecretKey {
+            let mut users: Vec<_> = each(p, &|e| matches!(&e.k, E::Field(b, n, _) if *n == c.name && matches!(&b.k, E::Name(s) if s == "settings"))).into_iter().map(|u| u.0).collect();
+            users.dedup();
+            _ = writeln!(out, "    used by {}", if users.is_empty() { "nothing".into() } else { users.join(", ") });
         }
     }
     if !files.is_empty() {

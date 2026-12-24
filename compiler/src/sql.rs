@@ -89,6 +89,10 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
             [Part::Lit(s)] => format!("'{}'", s.replace('\'', "''")),
             _ => return None,
         },
+        (E::Str(parts), Ty::Email) => match parts.as_slice() {
+            [Part::Lit(s)] => Some(parse::small(s).collect::<String>()).filter(|s| parse::email(s)).map(|s| format!("'{}'", s.replace('\'', "''")))?,
+            _ => return None,
+        },
         (E::Call(f, args), Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language) => match &f.k {
             E::Name(n) => fixed(n, args).ok().filter(|f| f.ty == *t)?.sql,
             _ => return None,

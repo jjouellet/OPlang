@@ -143,7 +143,7 @@ fn too_many() -> Stop {
     Stop::Invalid("Too many attempts. Try again in a few minutes.".into())
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 

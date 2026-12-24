@@ -18,6 +18,7 @@ mod parse;
 mod pattern;
 mod reply;
 mod server;
+mod settings;
 mod time;
 mod value;
 
@@ -36,6 +37,7 @@ pub use map::*;
 pub use pattern::*;
 pub use reply::*;
 pub use server::*;
+pub use settings::*;
 pub use time::*;
 pub use tokio_postgres::Row as DbRow;
 pub use value::*;

@@ -225,7 +225,29 @@ def own_address():
     starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
     check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)
 
-all_of_them = [own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating, odd_texts]
+def server_settings():
+    given = {"APP_MOTTO": "Caf\u00e9 <b>", "APP_OWNER": " Bo@X.nl ", "APP_HELPER": "h@x.nl", "APP_BANNER": "hi", "APP_ROWS": "9", "APP_RATE": "2", "APP_FEE": "9.9", "APP_OPEN": "no", "APP_SINCE": "2024-02-29", "APP_NOON": "13:30", "APP_HOME": "Asia/Calcutta", "APP_SPEAKS": "pt-BR", "APP_MOOD": "Quiet"}
+    key = f"/tmp/link-key-{os.getpid()}"
+    with open(key, "w") as f: f.write(os.environ["APP_LINK_KEY"] + "\n")
+    s = Server(FEATURES, OP_THREADS=1, **given, APP_LINK_KEY="", APP_LINK_KEY_FILE=key, APP_MOTO="x")
+    seen = s.ask("GET", "/settings")[1]
+    check("the server decides about settings", seen == '{"motto":"Caf\u00e9 \\u003cb\\u003e","owner":"bo@x.nl","helper":"h@x.nl","banner":"hi","rows":9,"rate":2,"fee":"9.90","open":false,"since":"2024-02-29","noon":"13:30","home":"Asia/Kolkata","speaks":"pt","mood":"Quiet"}', seen)
+    ticket = s.ask("GET", "/tickets/a/2026-05-01")[1]
+    other = Server(FEATURES, db=s.db, OP_THREADS=1, APP_LINK_KEY="another key of this length")
+    enter = lambda on: on.ask("GET", f"/enter/a/2026-05-01?sig={ticket}")[0]
+    check("a signature belongs to its key, which can be in a file", (enter(s), enter(other)) == (200, 403), (enter(s), enter(other)))
+    check("a setting that does not exist is mentioned", "APP_MOTO is set, but" in s.said() and s.said().count("is set, but") == 1, s.said())
+    s.stop(); other.stop()
+    def start(**env): return subprocess.run([FEATURES, "serve"], env={**s.env, **env}, capture_output=True, text=True, timeout=10)
+    bad = {"APP_MOTTO": "\u00e9", "APP_OWNER": "bo.x.nl", "APP_HELPER": "a@b@c.nl", "APP_BANNER": "b" * 41, "APP_ROWS": "10", "APP_RATE": "inf", "APP_FEE": "1.005", "APP_OPEN": "perhaps", "APP_SINCE": "2026-02-30", "APP_NOON": "noon", "APP_HOME": "Moon", "APP_SPEAKS": "elvish", "APP_MOOD": "quiet", "APP_LINK_KEY_FILE": "/nowhere", "APP_JOB_KEY": "hunter2 " * 11}
+    r = start(**bad)
+    check("everything that is wrong is said at once", r.returncode == 1 and [l.split()[0] for l in r.stderr.splitlines()[-15:]] == list(bad), r.stderr)
+    check("but never what the values are", not any(v in r.stdout + r.stderr for v in ("bo.x", "a@b", "bbb", "perhaps", "02-30", "Moon", "elvish", "hunter2")), r.stderr)
+    r = start(APP_LINK_KEY="a key of enough letters")
+    check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
+    os.remove(key)
+
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating, odd_texts]
 def run(f):
     start = time.time()
     try: f()

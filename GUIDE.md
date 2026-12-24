@@ -2,7 +2,7 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, given a Postgres address in `DATABASE_URL`.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, given a Postgres address in `DATABASE_URL`, and what its `settings` ask for.
 
 If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 
@@ -53,7 +53,7 @@ route POST "/tasks"
 
 - All `.opl` files in the folder are one program. There are no imports. Names are global.
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
-- Top-level items: `table`, `type`, `enum`, `fn`, `route`, `style`, `test`. Order does not matter.
+- Top-level items: `table`, `type`, `enum`, `settings`, `fn`, `route`, `style`, `test`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
 
 ## Types
@@ -74,8 +74,9 @@ route POST "/tasks"
 | `Map<K, V>` | Lookup table, with one value for each key |
 | `Html` `Xml` `Reply` | Markup, XML, and what a route returns |
 | `Url` | An address, from `url.to("/tasks")` for a page of this site, or from `url.parse(text)`, which gives `Url?` |
-| `Secret` | Password input. Can only go to `password.hash` or `auth.login` |
+| `Secret` | Password input. Can only go to `password.hash`, `auth.login` or `equals` of a `SecretKey` |
 | `Password` | A stored hash. Cannot be shown, compared or sent |
+| `SecretKey` | A key that only the server knows, see Settings and secret keys |
 | `SignedIn` | The user from an `access` line. Has all User fields |
 
 `type Card { title: Text, note: Text? }` declares a record. Make one with `Card { title: "x" }` (optional fields may be left out).
@@ -120,11 +121,11 @@ Methods:
 - Map: `get(key) len() is_empty() keys() values()`.
 - Int: `to_float() to_decimal(2) with_commas()` (`1,234,567`), `min(n) max(n)`. Float: `round() to_decimal(2) min(n) max(n)`. Optional: `is_some() is_none()`.
 - Decimal: `round(2) divide(b, 2) to_float() with_commas() min(n) max(n)`, and `round(0).to_int()`.
-- Date: `year() month() day() weekday()` (Monday is 1, Sunday is 7), `month_name() weekday_name()` (in English), `plus_days(n) plus_months(n)` (January 31 plus one month is the last day of February), `days_until(date)`, `at(time, zone)` (the Time when clocks there show this), `start()` (its first moment in UTC).
-- TimeOfDay: `hour() minute() am_pm()` (`2:30 PM`), `plus_minutes(n)` (after midnight it goes on at 00:00), `minutes_until(t)`.
+- Date: `year() month() day() weekday()` (Monday is 1, Sunday is 7), `month_name() weekday_name()` (in English), `plus_days(n) plus_months(n)` (January 31 plus one month is the last day of February), `days_until(date)` (below 0 for an earlier one), `at(time, zone)` (the Time when clocks there show this), `start()` (its first moment in UTC).
+- TimeOfDay: `hour() minute() am_pm()` (`2:30 PM`), `plus_minutes(n)` (after midnight it goes on at 00:00), `minutes_until(t)` (below 0 for an earlier one).
 - Time: `date_in(zone) time_in(zone) plus_days(n) plus_seconds(n) seconds_until(time)`. In UTC: `date() time() hour() minute() iso() rfc2822()` (`Wed, 23 Dec 2026 14:30:00 +0000`, for feeds).
 - Compare dates and times with `<`, `==` and so on. They cannot be subtracted: use `days_until` or `seconds_until`.
-- Url: `full()` is the whole address as Text, for places outside of this site: `url.to("/posts/{id}").full()`. For pages of this site it starts with the setting `OP_URL`, like `https://example.com`.
+- Url: `full()` is the whole address as Text, for places outside of this site: `url.to("/posts/{id}").full()`. For pages of this site it starts with what the server has in `OP_URL`, like `https://example.com`. Without that, it only works on the server itself.
 
 Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. Keep a `zone: Zone` in the User table, and let people choose: `<select name="zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
 
@@ -179,6 +180,7 @@ fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task where .
 | `db.read` | `db.one` `db.all` `db.count` `db.sum` `db.avg` `db.min` `db.max` `db.group` |
 | `db.write` | `db.insert` `db.update` `db.delete` |
 | `auth` | `auth.login` `auth.logout` `password.hash` |
+| `secrets` | Reading a `SecretKey` from `settings` |
 | `clock` `random` `log` | `time.now()`, `random.token()`, `log.info(text)` |
 
 ## Tables
@@ -193,7 +195,7 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `[]`, `Status.Open`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`.
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")` or `zone("UTC")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`.
 
 A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
@@ -290,7 +292,7 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 - Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
 - JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every Text and list in it needs `max`. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
 - In JSON, sent or received, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates, choices and languages look as they do everywhere.
-- GET routes cannot use `db.write` or `auth`. Use a POST route and a form.
+- GET routes cannot use `db.write` or `auth`. Use a POST route and a form. A form needs no secret token, because the server refuses what other sites make a browser send. Other programs can post to the same routes.
 - Every way through a route ends in a reply:
 
 | Reply | |
@@ -405,6 +407,55 @@ route POST "/logout" access signed_in(user) uses auth { auth.logout() return red
 
 For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`.
 
+## Settings and secret keys
+
+What differs from one server to another does not go in the code, and neither does a key that nobody may see. Declare it, and the server has to give it:
+
+```
+settings {
+  shop_name: Text = "My shop"   // APP_SHOP_NAME on the server
+  support: Email                // APP_SUPPORT. The program does not start without it
+  notice: Text?                 // `none` if the server does not set it
+  link_key: SecretKey
+  job_key: SecretKey min 32
+}
+```
+
+- Read one as `settings.shop_name`, anywhere. It never changes while the program runs.
+- The types are `Text`, `Int`, `Float`, `Decimal<2>`, `Bool`, `Email`, `Date`, `TimeOfDay`, `Zone`, `Language`, an enum, and `SecretKey`. `min` and `max` work as in a form, but here Text can do without.
+- On the server the name is `APP_` and then the name in capitals. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
+- `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
+- For a server, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, and `OP_URL` when it gives out whole addresses. HTTPS comes from a proxy in front of it.
+- A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter.
+
+A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. It cannot be shown, logged, saved, sent or compared with `==`, and it is never optional and has no default. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one:
+
+```
+// Sign something. Only this program can make this link, and anyone who has it can read one note.
+route GET "/notes/{id: Id<Note>}/share" access signed_in(user) uses db.read, secrets {
+  let note = db.one(Note where .id == id and .owner == user.id)?
+  let sig = settings.link_key.sign("read note {note.id}")
+  return page("Share", <main><a href="/shared/{note.id}?sig={sig}">The link to give away</a></main>)
+}
+// Check what was signed.
+route GET "/shared/{id: Id<Note>}" access public query { sig: Text max 64 } uses db.read, secrets {
+  if not settings.link_key.verify("read note {id}", query.sig) { return forbidden() }
+  let note = db.one(Note any_owner where .id == id)?
+  return page(note.title, <main><h1>{note.title}</h1></main>)
+}
+// Let another program in, which has the same key and sends it as a form field.
+route POST "/jobs/report" access public form { key: Secret } uses db.read, secrets {
+  if not settings.job_key.equals(form.key) { return forbidden() }
+  return json(db.count(Note any_owner))
+}
+```
+
+- The text to sign is written in place, and the same in `sign` and `verify`: first what it is for, and then every value that nobody may change. Whatever is not in there can be changed by anyone who has the link.
+- A signature stays good. To let it end, sign the last day too, as in `"read note {id} until {query.until}"`, and also check `query.until >= time.now().date()`.
+- Another key makes all earlier signatures useless, and so do other words in the text.
+- Use each key for one thing. A program that sends you a key also knows it, so it could sign links with it.
+- Only programs written in OPlang can check a signature, and only with the same key. A key for another service has no use yet, because a program cannot call other servers.
+
 ## Habits from other languages that do not work here
 
 Every line on the left is refused. Write the right side.
@@ -448,6 +499,7 @@ Every line on the left is refused. Write the right side.
 | `let l = [1] + [2]` | `let l = [1].concat([2])` |
 | `let n = db.count(Note .views)` | `let n = db.sum(Note .views where .owner == user.id)` |
 | `import "notes"` | `// all files are already one program` |
+| `let name = process.env.SHOP_NAME` | `let name = settings.shop_name` |
 
 Also: `${x}` is a dollar sign followed by the value, so write `{x}`. There is no `try`, `null`, `class`, `async`, `await` or `while`.
 
@@ -466,10 +518,11 @@ A test holds nothing but `assert` lines. They can only call functions without ef
 `{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
 
 ```ebnf
-program   = { table | type | enum | fn | route | style | test } ;
+program   = { table | type | enum | settings | fn | route | style | test } ;
 table     = "table" Name [ "owned" "by" name ] "{" { field | ( "index" | "unique" ) columns } "}" ;
 type      = "type" Name "{" { field } "}" ;
 enum      = "enum" Name "{" { Name } "}" ;
+settings  = "settings" "{" { field } "}" ;
 field     = name ":" kind { limit | "unique" | "cascade" | "=" expr } ;
 limit     = ( "min" | "max" ) [ "-" ] ( int | float ) ;
 kind      = ( Name | "Id" "<" Name ">" | "Decimal" "<" int ">" | "Map" "<" kind "," kind ">" | "[" kind { limit } "]" ) [ "?" ] ;

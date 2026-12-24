@@ -1,5 +1,5 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import concurrent.futures, glob, html, http.client, json, re, socket, subprocess, sys, time, urllib.parse as U
+import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, re, socket, subprocess, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, token
 
@@ -401,6 +401,31 @@ check("only where it is asked for", '<html lang="en">' in feat("GET", "/prefs")[
 csp = r.getheader("content-security-policy")
 check("forms may lead to the sites that the program names", "form-action 'self' http: https: https://example.com https://pay.example.com;" in csp and "media-src 'self' https:" in csp, csp)
 check("and to no others", "form-action 'self';" in notes("GET", "/login")[2].getheader("content-security-policy"))
+
+# ---- settings, and keys that nobody sees ----
+check("settings from the server, and defaults for the rest", json.loads(feat("GET", "/settings")[1]) == {"motto": "As it <comes>", "owner": "rich@example.com", "helper": "help@example.com", "banner": None, "rows": 3, "rate": -0.5,
+    "fee": "1.50", "open": True, "since": "2026-01-31", "noon": "12:00", "home": "Europe/Paris", "speaks": "nl", "mood": "Loud"}, feat("GET", "/settings")[1])
+check("a setting is escaped like all text", '<main title="As it &lt;comes&gt;">As it &lt;comes&gt;!</main>' in feat("GET", "/motto")[1])
+check("a setting in a query", feat("GET", "/first")[1] == sql("select least(count(*), 3) from item where size < 3", FEATURES), feat("GET", "/first"))
+check("a setting in an access rule", [feat("GET", "/owner", cookie=c)[0] for c in (rich, tom)] == [200, 403])
+LINKS, JOBS = os.environ["APP_LINK_KEY"], os.environ["APP_JOB_KEY"]
+def signed(key, *pieces):  # fixed words and values, in turn
+    return hmac.new(key.encode(), b"".join(bytes([i % 2]) + len(p.encode()).to_bytes(8, "big") + p.encode() for i, p in enumerate(pieces)), hashlib.sha256).hexdigest()
+def enter(name, day, sig, door="enter"): return feat("GET", f"/{door}/{U.quote(name, safe='')}/{day}?" + U.urlencode({"sig": sig}))[:2]
+def ticket(name, day): return feat("GET", f"/tickets/{U.quote(name, safe='')}/{day}")[1]
+sig = ticket("Zo\u00eb & co", "2026-05-01")
+check("a signature is what others calculate too", sig == signed(LINKS, "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"), sig)
+check("a signed link opens", enter("Zo\u00eb & co", "2026-05-01", sig) == (200, "Welcome, Zo\u00eb & co"))
+wrong = [enter("Zoe & co", "2026-05-01", sig), enter("Zo\u00eb & co", "2026-05-02", sig), enter("x", "2026-05-01", ticket("y", "2026-05-01"))] + [enter("Zo\u00eb & co", "2026-05-01", s) for s in (sig[:-1], sig + "0", sig.upper(), "", " " + sig, "0" * 64, signed(JOBS, "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"))]
+check("and nothing else does", {s for s, _ in wrong} == {403}, wrong)
+# The words around a value cannot be part of it, or the other way around.
+sig = ticket("x on 2026-05-01", "2026-05-02")
+check("a value does not pass for words", enter("x", "2026-05-01", sig)[0] == enter("x on 2026-05-01 on 2026-05-02", "2026-05-02", sig)[0] == 403)
+check("a signature is only good for one thing", enter("a", "2026-05-01", ticket("a", "2026-05-01"), "leave") == (200, "false") and enter("a", "2026-05-01", signed(LINKS, "way out for ", "a", " on ", "2026-05-01"), "leave") == (200, "true"))
+check("a key that another program sends", [feat("POST", "/jobs", {"key": k})[0] for k in (JOBS, JOBS[:-1], JOBS + "x", LINKS, "", JOBS.upper(), JOBS + "\0")] == [200, 403, 403, 403, 403, 403, 400])
+check("also in JSON", [feat("POST", "/jobs.json", js={"key": k})[1] for k in (JOBS, LINKS)] == ["true", "false"])
+said = open(f"/tmp/t{FEATURES}.log").read()
+check("the log has the settings that a program writes there, and no key", "the job of rich@example.com ran" in said and LINKS not in said and JOBS not in said, said[-300:])
 
 # ---- errors, for people and for programs ----
 s, t, r = feat("GET", "/nowhere")

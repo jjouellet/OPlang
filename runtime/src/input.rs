@@ -165,14 +165,9 @@ pub fn in_bool(s: &str) -> Result<bool, Bad> {
 }
 pub fn in_email<'a>(arena: &'a Bump, s: &str) -> Result<&'a str, Bad> {
     let mut o = Buf::with_capacity_in(s.len(), arena);
-    s.trim().chars().flat_map(char::to_lowercase).for_each(|c| o.push(c));
+    parse::small(s).for_each(|c| o.push(c));
     let s = o.into_bump_str();
-    let ok = s.len() <= 254
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"',;:\\()[]".contains(c))
-        && s.split_once('@').is_some_and(|(a, b)| {
-            !a.is_empty() && !b.contains('@') && b.contains('.') && !b.starts_with('.') && !b.ends_with('.')
-        });
-    if ok { Ok(s) } else { Err(bad("must be a valid email address")) }
+    if parse::email(s) { Ok(s) } else { Err(bad("must be a valid email address")) }
 }
 pub fn in_date(s: &str) -> Result<Date, Bad> {
     parse_date(s).ok_or_else(|| bad("must be a date, like 2026-01-31"))

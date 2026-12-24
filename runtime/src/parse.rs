@@ -66,6 +66,19 @@ pub fn known(zones: bool) -> (String, String) {
     (format!("op_{}_{hash:016x}", if zones { "zones" } else { "languages" }), keys)
 }
 
+/// An address the way it is kept: without spaces around it, in small letters.
+pub fn small(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.trim().chars().flat_map(char::to_lowercase)
+}
+/// Whether that is an email address.
+pub fn email(s: &str) -> bool {
+    s.len() <= 254
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"',;:\\()[]".contains(c))
+        && s.split_once('@').is_some_and(|(a, b)| {
+            !a.is_empty() && !b.contains('@') && b.contains('.') && !b.starts_with('.') && !b.ends_with('.')
+        })
+}
+
 /// What a form sends for a Bool. A ticked box sends `on`, if it has no value.
 pub fn yes_or_no(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {

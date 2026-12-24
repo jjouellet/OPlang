@@ -1,0 +1,57 @@
+// What the server sets, and keys that only it knows. Driven by tests/live.py
+// and tests/limits.py. tests/live.sh sets the ones without a default.
+enum Mood { Quiet, Loud }
+settings {
+  motto: Text min 2 max 40 = "As it <comes>"
+  owner: Email
+  helper: Email = "Help@Example.com"
+  banner: Text? max 40
+  rows: Int min 1 max 9 = 3
+  rate: Float = -0.5
+  fee: Decimal<2> min 0 max 10 = 1.5
+  open: Bool = true
+  since: Date = date("2026-01-31")
+  noon: TimeOfDay = time_of_day("12:00")
+  home: Zone = zone("Europe/Paris")
+  speaks: Language = language("nl")
+  mood: Mood = Mood.Loud
+}
+settings { link_key: SecretKey job_key: SecretKey min 20 max 80 }
+type Said {
+  motto: Text owner: Email helper: Email banner: Text? rows: Int rate: Float fee: Decimal<2> open: Bool
+  since: Date noon: TimeOfDay home: Zone speaks: Language mood: Mood
+}
+route GET "/settings" access public {
+  return json(Said {
+    motto: settings.motto, owner: settings.owner, helper: settings.helper, banner: settings.banner, rows: settings.rows, rate: settings.rate, fee: settings.fee,
+    open: settings.open, since: settings.since, noon: settings.noon, home: settings.home, speaks: settings.speaks, mood: settings.mood
+  })
+}
+route GET "/motto" access public { return page(settings.motto, <main title={settings.motto}>{shout(settings.motto)}</main>) }
+fn shout(text: Text) -> Text { return if settings.mood == Mood.Loud { "{text}!" } else { text } }
+route GET "/first" access public uses db.read { return json([i.name for i in db.all(Item where .size < settings.rows order .id limit settings.rows)].len()) }
+route GET "/owner" access signed_in(user) when user.email == settings.owner { return json("yes") }
+
+// ---- signed links ----
+fn ticket(key: SecretKey, name: Text, day: Date) -> Text { return key.sign("ticket for {name} on {day}") }
+route GET "/tickets/{name: Text}/{day: Text}" access public uses secrets { return plain_text(ticket(settings.link_key, name, day.to_date()?)) }
+route GET "/enter/{name: Text}/{day: Text}" access public query { sig: Text max 99 } uses secrets {
+  if not settings.link_key.verify("ticket for {name} on {day.to_date()?}", query.sig) { return forbidden() }
+  return plain_text("Welcome, {name}")
+}
+route GET "/leave/{name: Text}/{day: Text}" access public query { sig: Text max 99 } uses secrets {
+  return json(settings.link_key.verify("way out for {name} on {day.to_date()?}", query.sig))
+}
+
+// ---- a key that another program sends ----
+route POST "/jobs" access public form { key: Secret } uses secrets, log {
+  if not settings.job_key.equals(form.key) { return forbidden() }
+  log.info("the job of {settings.owner} ran")
+  return json("done")
+}
+route POST "/jobs.json" access public body { key: Secret } uses secrets { return json(settings.job_key.equals(body.key)) }
+
+test "settings have their defaults in a test" {
+  assert shout("a") == "a!" and settings.motto.len() == 13 and settings.banner == none
+  assert settings.helper == "help@example.com" and settings.fee == 1.50 and settings.since.month() == 1
+}

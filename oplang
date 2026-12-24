@@ -9,6 +9,17 @@ if [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' opla
   echo "Building the toolchain (needed once per version)..." >&2
   docker build -q --target oplang --label "oplang.sources=$want" -t oplang "$here" >/dev/null
 fi
-tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-t)
-exec docker run --rm -i "${tty[@]}" --init --network host -u "$(id -u):$(id -g)" -v "$PWD":/work \
+# Keys in `.env` must not end up in the repository. Only git knows about that.
+if [ "${1:-}" = run ]; then
+  at=${2:-.}; [ -d "$at" ] || at=$(dirname "$at")
+  if [ -f "$at/.env" ]; then
+    # 1 means no. Everything else: there is no git here, or no repository.
+    git -C "$at" -c core.fsmonitor=false check-ignore -q .env 2>/dev/null && said=0 || said=$?
+    if [ $said = 1 ]; then echo "Note: git does not ignore $at/.env, so the keys in it can end up in the repository. Add a line .env to .gitignore. If git has the file already, git rm --cached takes it out." >&2; fi
+  fi
+fi
+more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
+# The settings of the program itself.
+for name in $(compgen -e APP_); do more+=(-e "$name"); done
+exec docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work \
   -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL oplang "$@"

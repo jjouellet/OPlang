@@ -1,7 +1,7 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
 use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
-use crate::{Buf, Ctx, Kind, Pool, Reply, Stop, Table, ToJson};
+use crate::{Buf, Ctx, Kind, Pool, Reply, Settings, Stop, Table, ToJson};
 use bumpalo::Bump;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
@@ -59,6 +59,8 @@ pub trait App: 'static {
     const FULL: bool = false;
     /// How many patterns it looks for in text.
     const PATTERNS: usize = 0;
+    /// Gives its settings their values.
+    fn settings(_: &Settings) {}
     fn handle<'a>(cx: &'a Ctx<'a>) -> impl Future<Output = Result<Reply<'a>, Stop>>;
     /// The program's own page for errors, if it has one.
     fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
@@ -557,6 +559,11 @@ fn run<A: App>() -> Result<(), String> {
         println!("This program has no tables, so there is nothing to do.");
         return Ok(());
     }
+    if command == "serve" {
+        let all = Settings::new(std::env::vars_os());
+        A::settings(&all);
+        all.done()?;
+    }
     let main = rt()?;
     // Database connections. Without a database there is nothing to divide.
     let mut allowed = usize::MAX;
@@ -668,6 +675,8 @@ fn run<A: App>() -> Result<(), String> {
 
 fn test<A: App>() -> Result<(), String> {
     std::panic::set_hook(Box::new(|_| {}));
+    // Only the defaults, so that a test gives the same on every computer.
+    A::settings(&Settings::new([]));
     let tests = A::tests();
     let mut failed = 0;
     for (name, f) in &tests {

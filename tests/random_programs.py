@@ -7,7 +7,7 @@ mistakes prove that all of this would be noticed. No program is run, tests/live.
   ./test random [seconds] [seed]   only this, with new programs each time
 
 What is new in the language belongs in `Writer` too. Not in there yet: owned tables,
-accounts, forms on a page, and values of the type Secret."""
+accounts, and forms on a page."""
 import glob, json, os, random, re, shlex, shutil, subprocess, sys, time
 from multiprocessing import Pool
 
@@ -29,6 +29,10 @@ table Item {
 table Part { name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
 type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
+settings {
+  size: Int max 9 = 3 share: Float min 0 max 1 = 0.5 shop: Text max 90 = "x" fee: Decimal<2> = -1.5 since: Date = date("2026-01-31") noon: TimeOfDay = time_of_day("12:00")
+  home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32
+}
 route GET "/find" access public query Find { return json(query.q) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
 route GET "/docs/{n: Int}" access public { return json(n) }
@@ -41,6 +45,7 @@ LINE = {"name": "Text", "price": "Decimal<2>", "tags": "[Text]", "note": "Text?"
 INPUTS = {"a": "Int", "b": "Text max 90", "c": "Decimal<2>", "d": "Date", "e": "Zone", "f": "[Color] max 3", "g": "[Text max 9] max 9", "h": "Text? max 9",
           "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4>", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool", "q": "[Email] max 9", "r": "Email?",
           "s": "Language", "t": "[Language] max 9"}
+SETTINGS = {"size": "Int", "share": "Float", "shop": "Text", "fee": "Decimal<2>", "since": "Date", "noon": "TimeOfDay", "home": "Zone", "speaks": "Language", "main": "Color", "open": "Bool", "mail": "Email", "last": "Date?", "motto": "Text?"}
 BASE = ["Int", "Float", "Bool", "Text", "Decimal<2>", "Decimal<4>", "Date", "Time", "TimeOfDay", "Zone", "Language", "Color"]
 KEYS = ["Int", "Text", "Bool", "Date", "Time", "TimeOfDay", "Zone", "Language", "Color", "Decimal<2>"]
 ORDERED = ["Int", "Float", "Text", "Decimal<2>", "Date", "Time", "TimeOfDay"]
@@ -60,7 +65,7 @@ class Writer:
     says that its place already tells the type, so that `[]`, `{}` and `none` are fine there."""
     def __init__(s, r):
         s.r, s.names, s.functions = r, 0, []
-        s.scope = []  # every name that can be used here, with its type
+        s.scope = [(f"settings.{n}", t) for n, t in SETTINGS.items()] if r.random() < .5 else []  # every name that can be used here, with its type
     def name(s):
         s.names += 1
         return f"v{s.names}"
@@ -343,8 +348,15 @@ class Writer:
             return f"""<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
     {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul>"""
         return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
+    def signed(s):
+        """Signs something, and checks it. The key can come from a function or a list."""
+        words = lambda: "".join(s.r.choice(["", "for ", "\\{", " \u00e9 "]) + f"{{{s.e(s.r.choice([t for t in BASE if t not in ('Bool', 'Time')]), 1)}}}" for _ in range(s.r.randrange(4)))
+        key = lambda: s.r.choice(["settings.link_key", "(if settings.open { settings.link_key } else { settings.job_key })", "([settings.link_key, settings.job_key].first() ?? settings.job_key)"])
+        parts = [f'let k = {key()}', f'let sig = {key()}.sign("a{words()}")', f'let found = [x for x in [k, settings.job_key] if x.verify("b{words()}", {s.e("Text", 1)})].len()',
+                 f'let same = {{"x": k.equals(form.x)}}']
+        return f'route POST "/signed" access public form {{ x: Secret }} uses secrets {{\n  ' + "\n  ".join(parts) + f'\n  return if k.verify("a{words()}", sig) {{ json(same) }} else {{ json([found]) }}\n}}'
     def program(s):
-        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page()]
+        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed()]
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)

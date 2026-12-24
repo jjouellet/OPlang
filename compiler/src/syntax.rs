@@ -33,7 +33,10 @@ pub enum Ty {
     Html,
     Xml,
     Reply,
+    /// What a visitor types that nobody may see, like a password.
     Secret,
+    /// A key that only the server knows. Only a setting is one.
+    SecretKey,
     Password,
     Id(String),
     /// A table row or a declared `type`.
@@ -276,6 +279,8 @@ pub type Enum = (String, Span, Vec<(String, Span)>);
 pub struct Program {
     pub tables: Vec<Table>,
     pub enums: Vec<Enum>,
+    /// What the server has to say when the program starts.
+    pub settings: Vec<Column>,
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Expr>)>,
@@ -294,7 +299,7 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 7] = ["table", "type", "enum", "fn", "route", "style", "test"];
+const ITEMS: [&str; 8] = ["table", "type", "enum", "settings", "fn", "route", "style", "test"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
     "table", "type", "enum", "fn", "route", "where",
@@ -531,7 +536,7 @@ impl<'s> Parser<'s> {
             T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
             _ => {
                 let f = self.found();
-                return self.fail(format!("Expected table, type, enum, fn, route, style or test, found {f}."));
+                return self.fail(format!("Expected table, type, enum, settings, fn, route, style or test, found {f}."));
             }
         };
         self.next();
@@ -561,6 +566,7 @@ impl<'s> Parser<'s> {
                 }
                 p.enums.push((name, s, v));
             }
+            "settings" => p.settings.extend(self.columns(None)?),
             "fn" => {
                 let (name, s) = self.cased(false, "a function name")?;
                 self.expect("(")?;
@@ -722,6 +728,7 @@ impl<'s> Parser<'s> {
                     "Xml" => Ty::Xml,
                     "Reply" => Ty::Reply,
                     "Secret" => Ty::Secret,
+                    "SecretKey" => Ty::SecretKey,
                     "Password" => Ty::Password,
                     "SignedIn" => Ty::SignedIn,
                     "Id" => {
@@ -757,7 +764,7 @@ impl<'s> Parser<'s> {
                             ("i64", "Int"), ("bool", "Bool"), ("boolean", "Bool"), ("Boolean", "Bool"), ("float", "Float"),
                             ("DateTime", "Time"), ("LocalTime", "TimeOfDay"), ("TimeZone", "Zone"), ("Timezone", "Zone"), ("Locale", "Language"), ("Lang", "Language"), ("XML", "Xml"),
                             ("Money", "Decimal<2>"), ("Currency", "Decimal<2>"), ("decimal", "Decimal<2>"), ("Numeric", "Decimal<2>"),
-                            ("Page", "Reply"), ("Response", "Reply")];
+                            ("Page", "Reply"), ("Response", "Reply"), ("ApiKey", "SecretKey"), ("Key", "SecretKey")];
                         let other = known.iter().find(|k| k.0 == n);
                         let json = ["Json", "JSON", "Object", "Any"].contains(&n.as_str());
                         if other.is_none() && !json || p.declares(&n) {

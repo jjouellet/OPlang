@@ -42,6 +42,11 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | Database | Postgres first. Queries are checked against the schema at compile time | Bad queries fail before they ship |
 | Input | Forms, addresses and JSON are read into declared types. A wrong kind, a missing or repeated field, or too much of anything is refused before the route runs | Nobody has to remember to check |
 | Stored lists and JSON | Have a declared type too. The database gets a rule made from that type, and keeps out what the program could not read, whoever writes it | One bad row would break every page that lists it |
+| Changing part of them | `set .tags = .tags.concat([x])` and `set .address.city = x` are changes that the database makes itself, to what it has at that moment. For anything else there is `lock` | Load, change and save loses what someone else saved in between, and no test with one visitor shows it |
+| Patterns in text | Written in place, and checked by the compiler with the library that later runs them. That library never tries again from an earlier place. The size of a pattern times the length of a text has a limit | Elsewhere, one odd text can keep a pattern busy for years |
+| Languages | How 94 languages write dates, numbers and amounts is part of the runtime, taken from the Unicode CLDR and compared with what browsers make of it | The answer must not depend on the server |
+| Fixed files | The folder `public` becomes part of the program. Every address in a page or style is checked, and gets the version of its file | One file to put on a server, no path that leads elsewhere, and browsers can keep everything until it changes |
+| What went wrong | The same message as a page for people, which a program can design itself, and as JSON for other programs | Each can read it, and nobody has to write it twice |
 | Money | `Decimal<2>` is exact, and how many decimals it has is part of the type. Rounding is always written out, and dividing says how many decimals to keep | Floats lose cents, and hidden rounding is where sums go wrong |
 | Time | A moment has no zone. Showing it, or reading a day and a time, always names one. The rules of all zones are built into the program | "Which day is it?" has no answer without a zone, and the answer must not depend on the server |
 | Order of text | By character, in the program and in the columns that it makes. Columns that were there before keep the order of their database | A sorted list must not depend on how the server was set up |
@@ -58,6 +63,9 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | Missing permission checks | Every route must declare access |
 | Reading or changing other people's data | Queries on owned tables, and on `User`, must limit themselves to the signed-in user, or say `any_owner` |
 | Forged requests from other sites | Refused by the server. GET routes cannot change anything |
+| Links that lead people astray | `redirect` cannot leave the site. Leaving it is another function, with the site written in place or a checked `Url`, and `oplang explain` lists every one. No value in a path changes where it goes: an empty one, `.` or `..` becomes `%00`, which is never found. Browsers get a list of the sites that a form may end up at |
+| A made-up name for the server | Whole addresses, as in feeds, start with the setting `OP_URL`, and never with what a request says |
+| Files that should not be public | Only what is in `public` when the program is built. Links to elsewhere, parts of the program and hidden files stay out. Scripts in drawings and in web pages from there do not run |
 | Runaway requests | No recursion or `while`, plus limits on loops, memory, rows, time and body size. A loop is stopped after 100 million turns, or after 5 seconds without a pause |
 | Slow or vanishing clients | Clients that take their answer too slowly are dropped, sooner when memory runs short. Password hashing is capped even when the client hangs up |
 | One visitor, or a crowd, taking everything | Connections, waiting answers and uploads, pages being made, and password hashing each get a fixed share of the memory. One address gets at most a quarter of the connections and of the line for hashing. A request that does not fit is told "busy" at once |
@@ -99,6 +107,5 @@ If it misses on security or speed, the design changes before we add features.
 
 ## Open questions
 
-- License.
 - How browser interactivity works: generated JavaScript, WebAssembly or both.
 - How long-lived connections fit the per-request memory model.

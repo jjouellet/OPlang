@@ -26,8 +26,25 @@ fn menu(who: SignedIn?) -> Html {
   </nav>
 }
 
+fn frame(who: SignedIn?, body: Html) -> Html {
+  return <main>{menu(who)}{body}</main>
+}
+
 fn layout(title: Text, who: SignedIn?, body: Html) -> Reply {
-  return page(title, <main>{menu(who)}{body}</main>)
+  return page(title, frame(who, body), PageInfo { feed: url.to("/feed.xml") })
+}
+
+// The text of a post, on its page and in the feed
+fn post_body(post: Post) -> Html {
+  return <div class="body">{post.body}</div>
+}
+
+// What people see when something goes wrong
+fn error_page(status: Int, message: Text) -> Reply {
+  return page("Error {status}", <main>
+    <h1>{message}</h1>
+    <p><a href="/">Back to the posts</a></p>
+  </main>)
 }
 
 fn post_fields(title: Text, slug: Text, body: Text) -> Html {
@@ -44,11 +61,11 @@ fn status_label(s: Status) -> Text {
 }
 
 fn slug_ok(s: Text) -> Bool {
-  return not s.is_empty() and s == s.lower() and not (s contains " ") and not (s contains "/")
+  return s.matches("[a-z0-9]+(-[a-z0-9]+)*")
 }
 
 fn page_offset(p: Int) -> Int {
-  return (p.max(1) - 1) * 10
+  return (p - 1) * 10
 }
 
 fn set_status(id: Id<Post>, owner: SignedIn, s: Status) -> Int uses db.write {

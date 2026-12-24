@@ -25,10 +25,13 @@ pub enum Ty {
     Date,
     TimeOfDay,
     Zone,
+    /// A language that people read, like Dutch.
+    Language,
     /// An exact number, with how many decimals it has.
     Decimal(u32),
     Url,
     Html,
+    Xml,
     Reply,
     Secret,
     Password,
@@ -94,6 +97,8 @@ pub enum E {
     If(Box<Cond>, Box<Expr>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
     Html(Vec<Node>),
+    /// The same marks, where XML is expected.
+    Xml(Vec<Node>),
     Db(String, Box<Query>),
 }
 /// `x in list`, or `key, value in table`.
@@ -127,10 +132,22 @@ pub struct Query {
     pub into: Option<(String, Span)>,
     pub filter: Option<Expr>,
     pub fields: Vec<(String, Span, Expr)>,
+    /// `set .address.city = "Ghent"`, which changes one value in a column.
+    pub paths: Vec<Path>,
+    /// Where it says `set`.
+    pub set: Option<Span>,
     pub order: Vec<(String, Span, bool)>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    /// `lock` keeps others from changing these rows until this request is done.
+    pub lock: Option<Span>,
     pub end: usize,
+}
+#[derive(Debug, Clone)]
+pub struct Path {
+    /// The column first, then the fields inside it. Two or more.
+    pub names: Vec<(String, Span)>,
+    pub value: Expr,
 }
 #[derive(Debug, Clone)]
 pub enum Attr {
@@ -195,13 +212,29 @@ pub struct Func {
 #[derive(Debug, Clone)]
 pub enum Seg {
     Lit(String),
+    /// A list of Text takes all that is left of the path.
     Param(String, Span, Ty),
+}
+impl Seg {
+    pub fn is_rest(&self) -> bool {
+        matches!(self, Seg::Param(_, _, Ty::List(_)))
+    }
 }
 #[derive(Debug, Clone)]
 pub enum Access {
     /// The name, if any, is an optional: `none` for people not signed in.
     Public(Option<(String, Span)>),
     SignedIn(String, Span, Option<Expr>),
+}
+/// What a route takes besides its path.
+#[derive(Debug, Clone)]
+pub struct Takes {
+    /// `form`, `query` or `body`.
+    pub kind: String,
+    pub s: Span,
+    pub cols: Vec<Column>,
+    /// The `type` that has these fields, if they are not written in the route.
+    pub of: Option<(String, Span)>,
 }
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -210,8 +243,7 @@ pub struct Route {
     pub segs: Vec<Seg>,
     pub s: Span,
     pub access: Option<Access>,
-    /// ("form" | "query" | "body", its fields)
-    pub input: Option<(String, Span, Vec<Column>)>,
+    pub input: Option<Takes>,
     pub uses: Uses,
     pub body: Vec<Stmt>,
     pub end: Span,
@@ -245,7 +277,8 @@ pub struct Program {
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Expr>)>,
-    pub style: String,
+    /// Where the text of each `style` block is.
+    pub styles: Vec<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -264,7 +297,7 @@ const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
     "table", "type", "enum", "fn", "route", "where",
 ];
-const VOID: [&str; 6] = ["br", "hr", "img", "input", "col", "wbr"];
+pub const VOID: [&str; 8] = ["br", "hr", "img", "input", "col", "wbr", "source", "track"];
 const MAX_DEPTH: usize = 100;
 const MAX_CHAIN: usize = 500;
 /// In one `[x for a in b for x in a]`.
@@ -280,13 +313,15 @@ pub struct Parser<'s> {
     at: Span,
     prev: usize,
     depth: usize,
+    /// Whether elements are XML here.
+    xml: bool,
     pub diags: Vec<Diag>,
 }
 type P<T> = Result<T, ()>;
 
 impl<'s> Parser<'s> {
     pub fn new(src: &'s str) -> Self {
-        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, diags: vec![] }
+        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, xml: false, diags: vec![] }
     }
 
     fn rest(&self) -> &'s str {
@@ -468,6 +503,7 @@ impl<'s> Parser<'s> {
             if self.item(&mut p).is_err() {
                 // Carry on at the next line that starts an item.
                 self.depth = 0;
+                self.xml = false;
                 let from = self.at.0.max(self.prev);
                 let next = self.src[from..].match_indices('\n').map(|(i, _)| from + i + 1).find(|&i| {
                     ITEMS.iter().any(|k| self.src[i..].strip_prefix(k).is_some_and(|r| r.starts_with([' ', '\n'])))
@@ -528,7 +564,7 @@ impl<'s> Parser<'s> {
                 }
                 let ret = if self.eat("->") { self.ty()? } else { Ty::Unit };
                 let uses = self.uses()?;
-                let (body, end) = self.body()?;
+                let (body, end) = self.with_xml(is_xml(&ret), |p| p.body())?;
                 p.funcs.push(Func { name, s, params, ret, uses, body, end });
             }
             "route" => {
@@ -543,8 +579,7 @@ impl<'s> Parser<'s> {
                 let Some(n) = self.src[from..].find("\"\"\"") else {
                     return self.fail("This style block has no closing `\"\"\"`.");
                 };
-                p.style.push_str(self.src[from..from + n].trim());
-                p.style.push('\n');
+                p.styles.push((from, from + n));
                 self.pos = from + n + 3;
                 self.next();
             }
@@ -670,8 +705,10 @@ impl<'s> Parser<'s> {
                     "Date" => Ty::Date,
                     "TimeOfDay" => Ty::TimeOfDay,
                     "Zone" => Ty::Zone,
+                    "Language" => Ty::Language,
                     "Url" => Ty::Url,
                     "Html" => Ty::Html,
+                    "Xml" => Ty::Xml,
                     "Reply" => Ty::Reply,
                     "Secret" => Ty::Secret,
                     "Password" => Ty::Password,
@@ -707,7 +744,7 @@ impl<'s> Parser<'s> {
                     _ => {
                         let known = [("String", "Text"), ("string", "Text"), ("str", "Text"), ("int", "Int"), ("number", "Int"),
                             ("i64", "Int"), ("bool", "Bool"), ("boolean", "Bool"), ("Boolean", "Bool"), ("float", "Float"),
-                            ("DateTime", "Time"), ("LocalTime", "TimeOfDay"), ("TimeZone", "Zone"), ("Timezone", "Zone"),
+                            ("DateTime", "Time"), ("LocalTime", "TimeOfDay"), ("TimeZone", "Zone"), ("Timezone", "Zone"), ("Locale", "Language"), ("Lang", "Language"), ("XML", "Xml"),
                             ("Money", "Decimal<2>"), ("Currency", "Decimal<2>"), ("decimal", "Decimal<2>"), ("Numeric", "Decimal<2>"),
                             ("Page", "Reply"), ("Response", "Reply")];
                         let other = known.iter().find(|k| k.0 == n);
@@ -862,11 +899,13 @@ impl<'s> Parser<'s> {
             } else if self.is("uses") {
                 uses = self.uses()?;
             } else if self.is("form") || self.is("query") || self.is("body") {
-                let (kind, ks) = self.ident("")?;
+                let (kind, s) = self.ident("")?;
                 if input.is_some() {
-                    self.diag("OP001", "A route has one input: form, query or body.", ks, None, None);
+                    self.diag("OP001", "A route has one input: form, query or body.", s, None, None);
                 }
-                input = Some((kind, ks, self.columns(None)?));
+                let of = if self.is("{") { None } else { Some(self.cased(true, "`{` or a type name")?) };
+                let cols = if of.is_some() { vec![] } else { self.columns(None)? };
+                input = Some(Takes { kind, s, cols, of });
             } else {
                 break;
             }
@@ -913,7 +952,8 @@ impl<'s> Parser<'s> {
             let (name, s) = self.cased(false, "a name")?;
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
             self.expect("=")?;
-            return Ok(Stmt::Let { name, s, ty, e: self.expr()?, var });
+            let e = self.with_xml(ty.as_ref().is_some_and(is_xml), |p| p.expr())?;
+            return Ok(Stmt::Let { name, s, ty, e, var });
         }
         if self.eat("if") {
             return self.if_stmt();
@@ -1027,7 +1067,7 @@ impl<'s> Parser<'s> {
             } else if same_line && self.eat("?") {
                 e = Expr { s: (at, self.prev), k: E::Try(Box::new(e)) };
             } else if same_line && self.eat("(") {
-                let args = self.list_until(")")?;
+                let args = self.with_xml(matches!(&e.k, E::Name(n) if n == "xml"), |p| p.list_until(")"))?;
                 e = Expr { s: (at, self.prev), k: E::Call(Box::new(e), args) };
             } else if same_line && self.is("[") {
                 let line = self.src[self.at.0..].lines().next().unwrap_or("");
@@ -1137,7 +1177,7 @@ impl<'s> Parser<'s> {
                 self.pos = at.0;
                 let nodes = self.element()?;
                 self.next();
-                E::Html(nodes)
+                if self.xml { E::Xml(nodes) } else { E::Html(nodes) }
             }
             T::Id(n) => match n.as_str() {
                 "true" | "false" => {
@@ -1242,7 +1282,7 @@ impl<'s> Parser<'s> {
     fn query(&mut self, name: String) -> P<E> {
         self.expect("(")?;
         let (table, ts) = self.cased(true, "a table name")?;
-        let mut q = Query { table, ts, any_owner: None, of: None, into: None, filter: None, fields: vec![], order: vec![], limit: None, offset: None, end: 0 };
+        let mut q = Query { table, ts, any_owner: None, of: None, into: None, filter: None, fields: vec![], paths: vec![], set: None, order: vec![], limit: None, offset: None, lock: None, end: 0 };
         let at = self.at;
         if self.eat("any_owner") {
             q.any_owner = Some(at);
@@ -1259,12 +1299,22 @@ impl<'s> Parser<'s> {
         if self.eat("where") {
             q.filter = Some(self.expr()?);
         }
+        let at = self.at;
         if self.eat("set") {
+            q.set = Some(at);
             loop {
                 self.expect(".")?;
-                let (n, s) = self.ident("a column name")?;
+                let mut names = vec![self.ident("a column name")?];
+                while self.eat(".") {
+                    names.push(self.ident("a field name")?);
+                }
                 self.expect("=")?;
-                q.fields.push((n, s, self.expr()?));
+                let value = self.expr()?;
+                if names.len() > 1 {
+                    q.paths.push(Path { names, value });
+                } else if let Some((n, s)) = names.pop() {
+                    q.fields.push((n, s, value));
+                }
                 if !self.eat(",") {
                     break;
                 }
@@ -1281,8 +1331,21 @@ impl<'s> Parser<'s> {
             q.offset = Some(self.expr()?);
         }
         q.end = self.prev;
+        let at = self.at;
+        if self.eat("lock") {
+            q.lock = Some(at);
+        }
         self.expect(")")?;
         Ok(E::Db(name, Box::new(q)))
+    }
+
+    /// Runs `f` where elements are XML, if `on`.
+    fn with_xml<X>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> P<X>) -> P<X> {
+        let old = self.xml;
+        self.xml |= on;
+        let r = f(self);
+        self.xml = old;
+        r
     }
 
     /// Reads a string. On entry `tok` is the opening quote; on exit `pos` is
@@ -1290,6 +1353,15 @@ impl<'s> Parser<'s> {
     fn string(&mut self) -> P<Vec<Part>> {
         let start = self.at.0;
         self.pos = self.at.1;
+        if let Some(text) = self.src[start..].strip_prefix("\"\"\"") {
+            let Some(n) = text.find("\"\"\"") else { return self.fail("This text has no closing `\"\"\"`.") };
+            // More quotes than three belong to the text.
+            let n = n + text[n + 3..].bytes().take_while(|b| *b == b'"').count();
+            self.pos = start + n + 6;
+            self.at = (start, self.pos);
+            let text = as_written(&text[..n]);
+            return Ok(if text.is_empty() { vec![] } else { vec![Part::Lit(text)] });
+        }
         let mut parts = vec![];
         let mut lit = String::new();
         loop {
@@ -1340,7 +1412,8 @@ impl<'s> Parser<'s> {
     }
     fn raw_name(&mut self) -> &'s str {
         let r = self.rest();
-        let n = r.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(r.len());
+        let xml = self.xml;
+        let n = r.find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && !(xml && "_.:".contains(c))).unwrap_or(r.len());
         self.pos += n;
         &r[..n]
     }
@@ -1387,7 +1460,7 @@ impl<'s> Parser<'s> {
                 }
                 attrs.push((n, ns, v));
             }
-            if VOID.contains(&name.as_str()) {
+            if !p.xml && VOID.contains(&name.as_str()) {
                 return Ok(vec![Node::Elem { name, s, attrs, kids: vec![] }]);
             }
             let mut kids = vec![];
@@ -1398,6 +1471,11 @@ impl<'s> Parser<'s> {
                 };
                 p.pos += n;
                 if let Some(t) = tidy(&r[..n]) {
+                    if let Some(name) = p.xml.then(|| foreign(&t)).flatten() {
+                        let from = p.pos - n;
+                        let help = "Write the character itself. XML only has `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&apos;`.";
+                        p.diag("OP501", format!("XML does not know `{name}`."), (from, p.pos), Some(help), None);
+                    }
                     kids.push(Node::Text(t));
                 }
                 let r = p.rest();
@@ -1470,6 +1548,30 @@ impl<'s> Parser<'s> {
         }
         Ok(out)
     }
+}
+
+fn is_xml(t: &Ty) -> bool {
+    match t {
+        Ty::Xml => true,
+        Ty::Opt(t) | Ty::List(t) => is_xml(t),
+        _ => false,
+    }
+}
+/// The first name like `&nbsp;` that only HTML has.
+fn foreign(text: &str) -> Option<String> {
+    let names = text.split('&').skip(1).filter_map(|t| t.split_once(';')).map(|t| t.0);
+    let mut names = names.filter(|n| !n.starts_with('#') && !["amp", "lt", "gt", "quot", "apos"].contains(n));
+    names.next().map(|n| format!("&{n};"))
+}
+/// Text between three quotes: without the line breaks right after the first and
+/// before the last ones, and without the spaces that all lines start with.
+fn as_written(s: &str) -> String {
+    let Some((_, body)) = s.split_once('\n').filter(|(first, _)| first.trim().is_empty()) else { return s.into() };
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    lines.pop_if(|l| l.trim().is_empty());
+    let indent = |l: &&str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let least = lines.iter().filter(|l| !l.trim().is_empty()).map(indent).min().unwrap_or(0);
+    lines.iter().map(|l| l.get(least..).unwrap_or("")).collect::<Vec<_>>().join("\n")
 }
 
 /// Same whitespace rule as JSX: line breaks and indentation disappear, spaces

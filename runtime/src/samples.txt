@@ -1,0 +1,846 @@
+af	date	2024-01-01	Maandag 01 Januarie 2024	01 Januarie 2024	2024-01-01	Januarie	Maandag
+af	date	2024-07-03	Woensdag 03 Julie 2024	03 Julie 2024	2024-07-03	Julie	Woensdag
+af	time	00:00	00:00
+af	time	12:08	12:08
+af	number	0	0	0
+af	number	10000	0	10 000
+af	money	0	0	AUD	A$0
+af	money	-12.34	2	USD	-USD 12,34
+af	money	12346	0	JPY	JP¥12 346
+ar	date	2024-02-07	الأربعاء، 7 فبراير 2024	7 فبراير 2024	7‏/2‏/2024	فبراير	الأربعاء
+ar	date	2024-08-09	الجمعة، 9 أغسطس 2024	9 أغسطس 2024	9‏/8‏/2024	أغسطس	الجمعة
+ar	time	04:19	4:19 ص
+ar	time	16:27	4:27 م
+ar	number	1.00	2	1.00
+ar	number	10000.00	2	10,000.00
+ar	money	0.05	2	USD	‏0.05 US$
+ar	money	10000	0	JPY	‏10,000 JP¥
+ar	money	-98765432	0	EUR	‏‎-98,765,432 €
+az	date	2024-03-15	15 mart 2024, cümə	15 mart 2024	15.03.24	mart	cümə
+az	date	2024-09-15	15 sentyabr 2024, bazar	15 sentyabr 2024	15.09.24	sentyabr	bazar
+az	time	08:38	08:38
+az	time	20:46	20:46
+az	number	0	0	0
+az	number	-100000	0	-100.000
+az	money	1000	0	JPY	1.000 JP¥
+az	money	123457	0	EUR	123.457 €
+az	money	1.00	2	CHF	1,00 CHF
+be	date	2024-04-21	нядзеля, 21 красавіка 2024 г.	21 красавіка 2024 г.	21.04.24	красавік	нядзеля
+be	date	2024-10-22	аўторак, 22 кастрычніка 2024 г.	22 кастрычніка 2024 г.	22.10.24	кастрычнік	аўторак
+be	time	12:57	12:57
+be	time	01:03	01:03
+be	number	12.50	2	12,50
+be	number	123456.70	2	123 456,70
+be	money	12346	0	EUR	12 346 €
+be	money	1234567890.12	2	CHF	1 234 567 890,12 CHF
+be	money	-12.34	2	XAF	-12,34 FCFA
+bg	date	2024-05-28	вторник, 28 май 2024 г.	28 май 2024 г.	28.05.24 г.	май	вторник
+bg	date	2024-11-28	четвъртък, 28 ноември 2024 г.	28 ноември 2024 г.	28.11.24 г.	ноември	четвъртък
+bg	time	17:16	17:16
+bg	time	05:22	5:22
+bg	number	1000	0	1000
+bg	number	-98765432	0	-98 765 432
+bg	money	1234567.89	2	CHF	1 234 567,89 CHF
+bg	money	0.05	2	DJF	0,05 DJF
+bg	money	10000	0	USD	10 000 щ.д.
+bn	date	2024-07-04	বৃহস্পতিবার, 4 জুলাই, 2024	4 জুলাই, 2024	4/7/24	জুলাই	বৃহস্পতিবার
+bn	date	2024-01-04	বৃহস্পতিবার, 4 জানুয়ারি, 2024	4 জানুয়ারি, 2024	4/1/24	জানুয়ারি	বৃহস্পতিবার
+bn	time	21:35	9:35 PM
+bn	time	09:41	9:41 AM
+bn	number	1000.00	2	1,000.00
+bn	number	1234567890.12	2	1,23,45,67,890.12
+bn	money	1.00	2	MDL	1.00 MDL
+bn	money	1000	0	USD	1,000 US$
+bn	money	-100000.00	2	JPY	-1,00,000.00 JP¥
+bs	date	2024-08-10	subota, 10. august 2024.	10. august 2024.	10. 8. 2024.	august	subota
+bs	date	2024-02-10	subota, 10. februar 2024.	10. februar 2024.	10. 2. 2024.	februar	subota
+bs	time	01:52	01:52
+bs	time	14:00	14:00
+bs	number	10000	0	10.000
+bs	number	1	0	1
+bs	money	-12	0	USD	-12 USD
+bs	money	10000.00	2	JPY	10.000,00 ¥
+bs	money	1234567890.12	2	EUR	1.234.567.890,12 €
+ca	date	2024-09-16	dilluns, 16 de setembre del 2024	16 de setembre del 2024	16/9/24	setembre	dilluns
+ca	date	2024-03-18	dilluns, 18 de març del 2024	18 de març del 2024	18/3/24	març	dilluns
+ca	time	06:11	6:11
+ca	time	18:19	18:19
+ca	number	10000.00	2	10.000,00
+ca	number	-1.00	2	-1,00
+ca	money	-1234.50	2	JPY	-1.234,50 ¥
+ca	money	1234567.89	2	EUR	1.234.567,89 €
+ca	money	0	0	CHF	0 CHF
+cs	date	2024-10-23	středa 23. října 2024	23. října 2024	23.10.24	říjen	středa
+cs	date	2024-04-24	středa 24. dubna 2024	24. dubna 2024	24.04.24	duben	středa
+cs	time	10:30	10:30
+cs	time	22:38	22:38
+cs	number	-100000	0	-100 000
+cs	number	13	0	13
+cs	money	-100000.00	2	EUR	-100 000,00 €
+cs	money	1	0	CHF	1 CHF
+cs	money	1000	0	JMD	1 000 JMD
+cy	date	2024-11-29	Dydd Gwener, 29 Tachwedd 2024	29 Tachwedd 2024	29/11/24	Tachwedd	Dydd Gwener
+cy	date	2024-05-31	Dydd Gwener, 31 Mai 2024	31 Mai 2024	31/05/24	Mai	Dydd Gwener
+cy	time	14:49	14:49
+cy	time	02:55	02:55
+cy	number	123456.70	2	123,456.70
+cy	number	-12.34	2	-12.34
+cy	money	1234567890	0	CHF	CHF 1,234,567,890
+cy	money	-12	0	RSD	-RSD 12
+cy	money	10000.00	2	USD	US$10,000.00
+da	date	2024-01-05	fredag den 5. januar 2024	5. januar 2024	05.01.2024	januar	fredag
+da	date	2024-07-07	søndag den 7. juli 2024	7. juli 2024	07.07.2024	juli	søndag
+da	time	19:08	19.08
+da	time	07:14	07.14
+da	number	-98765432	0	-98.765.432
+da	number	1000	0	1.000
+da	money	0	0	ZWL	0 ZWL
+da	money	-1234.50	2	USD	-1.234,50 US$
+da	money	1234568	0	JPY	1.234.568 JP¥
+de	date	2024-02-11	Sonntag, 11. Februar 2024	11. Februar 2024	11.02.24	Februar	Sonntag
+de	date	2024-08-13	Dienstag, 13. August 2024	13. August 2024	13.08.24	August	Dienstag
+de	time	23:27	23:27
+de	time	11:33	11:33
+de	number	1234567890.12	2	1.234.567.890,12
+de	number	-1234.50	2	-1.234,50
+de	money	999.99	2	USD	999,99 $
+de	money	-100000	0	JPY	-100.000 ¥
+de	money	1	0	EUR	1 €
+de-AT	date	2024-03-19	Dienstag, 19. März 2024	19. März 2024	19.03.24	März	Dienstag
+de-AT	date	2024-09-19	Donnerstag, 19. September 2024	19. September 2024	19.09.24	September	Donnerstag
+de-AT	time	03:44	03:44
+de-AT	time	15:52	15:52
+de-AT	number	1	0	1
+de-AT	number	10000	0	10 000
+de-AT	money	10000	0	JPY	¥ 10.000
+de-AT	money	1234567890	0	EUR	€ 1.234.567.890
+de-AT	money	12.50	2	CHF	CHF 12,50
+de-CH	date	2024-04-25	Donnerstag, 25. April 2024	25. April 2024	25.04.24	April	Donnerstag
+de-CH	date	2024-10-26	Samstag, 26. Oktober 2024	26. Oktober 2024	26.10.24	Oktober	Samstag
+de-CH	time	08:03	08:03
+de-CH	time	20:11	20:11
+de-CH	number	-1.00	2	-1.00
+de-CH	number	12345.67	2	12'345.67
+de-CH	money	1234568	0	EUR	EUR 1'234'568
+de-CH	money	-1.00	2	CHF	CHF-1.00
+de-CH	money	-1234.50	2	UGX	UGX-1'234.50
+el	date	2024-06-01	Σάββατο 1 Ιουνίου 2024	1 Ιουνίου 2024	1/6/24	Ιουνίου	Σάββατο
+el	date	2024-12-02	Δευτέρα 2 Δεκεμβρίου 2024	2 Δεκεμβρίου 2024	2/12/24	Δεκεμβρίου	Δευτέρα
+el	time	12:22	12:22 μ.μ.
+el	time	00:28	12:28 π.μ.
+el	number	13	0	13
+el	number	123457	0	123.457
+el	money	0.00	2	CHF	0,00 CHF
+el	money	999.99	2	CLP	999,99 CLP
+el	money	-100000	0	USD	-100.000 $
+en	date	2024-07-08	Monday, July 8, 2024	July 8, 2024	7/8/24	July	Monday
+en	date	2024-01-08	Monday, January 8, 2024	January 8, 2024	1/8/24	January	Monday
+en	time	16:41	4:41 PM
+en	time	04:47	4:47 AM
+en	number	-12.34	2	-12.34
+en	number	1234567.89	2	1,234,567.89
+en	money	12.50	2	KZT	KZT 12.50
+en	money	10000	0	USD	$10,000
+en	money	-98765432.10	2	JPY	-¥98,765,432.10
+en-AU	date	2024-08-14	Wednesday, 14 August 2024	14 August 2024	14/8/24	August	Wednesday
+en-AU	date	2024-02-14	Wednesday, 14 February 2024	14 February 2024	14/2/24	February	Wednesday
+en-AU	time	21:00	9:00 pm
+en-AU	time	09:06	9:06 am
+en-AU	number	1000	0	1,000
+en-AU	number	1234567890	0	1,234,567,890
+en-AU	money	-1235	0	USD	-USD 1,235
+en-AU	money	123456.70	2	JPY	JPY 123,456.70
+en-AU	money	-1.00	2	EUR	-EUR 1.00
+en-CA	date	2024-09-20	Friday, September 20, 2024	September 20, 2024	2024-09-20	September	Friday
+en-CA	date	2024-03-22	Friday, March 22, 2024	March 22, 2024	2024-03-22	March	Friday
+en-CA	time	01:17	1:17 a.m.
+en-CA	time	13:25	1:25 p.m.
+en-CA	number	-1234.50	2	-1,234.50
+en-CA	number	0.00	2	0.00
+en-CA	money	12345.67	2	JPY	JP¥12,345.67
+en-CA	money	0.00	2	EUR	€0.00
+en-CA	money	1000	0	CHF	CHF 1,000
+en-GB	date	2024-10-27	Sunday, 27 October 2024	27 October 2024	27/10/2024	October	Sunday
+en-GB	date	2024-04-28	Sunday, 28 April 2024	28 April 2024	28/04/2024	April	Sunday
+en-GB	time	05:36	05:36
+en-GB	time	17:44	17:44
+en-GB	number	10000	0	10,000
+en-GB	number	-1	0	-1
+en-GB	money	-98765432.10	2	EUR	-€98,765,432.10
+en-GB	money	13	0	CHF	CHF 13
+en-GB	money	10000	0	HTG	HTG 10,000
+en-IE	date	2024-12-03	Tuesday 3 December 2024	3 December 2024	03/12/2024	December	Tuesday
+en-IE	date	2024-06-04	Tuesday 4 June 2024	4 June 2024	04/06/2024	June	Tuesday
+en-IE	time	09:55	09:55
+en-IE	time	22:03	22:03
+en-IE	number	12345.67	2	12,345.67
+en-IE	number	0.05	2	0.05
+en-IE	money	-1	0	CHF	-CHF 1
+en-IE	money	-1235	0	PEN	-PEN 1,235
+en-IE	money	123456.70	2	USD	US$123,456.70
+en-IN	date	2024-01-09	Tuesday, 9 January 2024	9 January 2024	09/01/24	January	Tuesday
+en-IN	date	2024-07-11	Thursday, 11 July 2024	11 July 2024	11/07/24	July	Thursday
+en-IN	time	14:14	2:14 pm
+en-IN	time	02:20	2:20 am
+en-IN	number	123457	0	1,23,457
+en-IN	number	-12	0	-12
+en-IN	money	1000	0	XDR	XDR 1,000
+en-IN	money	12345.67	2	USD	$12,345.67
+en-IN	money	0	0	JPY	JP¥0
+en-NZ	date	2024-02-15	Thursday, 15 February 2024	15 February 2024	15/02/2024	February	Thursday
+en-NZ	date	2024-08-17	Saturday, 17 August 2024	17 August 2024	17/08/2024	August	Saturday
+en-NZ	time	18:33	6:33 pm
+en-NZ	time	06:39	6:39 am
+en-NZ	number	1234567.89	2	1,234,567.89
+en-NZ	number	999.99	2	999.99
+en-NZ	money	9999.99	2	USD	US$9,999.99
+en-NZ	money	-98765432	0	JPY	-JP¥98,765,432
+en-NZ	money	13	0	EUR	€13
+en-ZA	date	2024-03-23	Saturday, 23 March 2024	23 March 2024	2024/03/23	March	Saturday
+en-ZA	date	2024-09-23	Monday, 23 September 2024	23 September 2024	2024/09/23	September	Monday
+en-ZA	time	22:52	22:52
+en-ZA	time	10:58	10:58
+en-ZA	number	1234567890	0	1 234 567 890
+en-ZA	number	-1235	0	-1 235
+en-ZA	money	123457	0	JPY	JP¥123 457
+en-ZA	money	-1	0	EUR	-€1
+en-ZA	money	1000.00	2	CHF	CHF 1 000,00
+es	date	2024-04-29	lunes, 29 de abril de 2024	29 de abril de 2024	29/4/24	abril	lunes
+es	date	2024-10-30	miércoles, 30 de octubre de 2024	30 de octubre de 2024	30/10/24	octubre	miércoles
+es	time	03:09	3:09
+es	time	15:17	15:17
+es	number	0.00	2	0,00
+es	number	9999.99	2	9999,99
+es	money	0	0	EUR	0 €
+es	money	-12.34	2	CHF	-12,34 CHF
+es	money	12345.67	2	TMT	12.345,67 TMT
+es-AR	date	2024-06-05	miércoles, 5 de junio de 2024	5 de junio de 2024	5/6/24	junio	miércoles
+es-AR	date	2024-12-06	viernes, 6 de diciembre de 2024	6 de diciembre de 2024	6/12/24	diciembre	viernes
+es-AR	time	07:28	7:28 a. m.
+es-AR	time	19:36	7:36 p. m.
+es-AR	number	-1	0	-1
+es-AR	number	12346	0	12.346
+es-AR	money	0.05	2	CHF	CHF 0,05
+es-AR	money	9999.99	2	BSD	BSD 9.999,99
+es-AR	money	-98765432	0	USD	-US$ 98.765.432
+es-MX	date	2024-07-12	viernes, 12 de julio de 2024	12 de julio de 2024	12/07/24	julio	viernes
+es-MX	date	2024-01-12	viernes, 12 de enero de 2024	12 de enero de 2024	12/01/24	enero	viernes
+es-MX	time	11:47	11:47 a.m.
+es-MX	time	23:55	11:55 p.m.
+es-MX	number	0.05	2	0.05
+es-MX	number	-100000.00	2	-100,000.00
+es-MX	money	1000.00	2	KES	KES 1,000.00
+es-MX	money	123457	0	USD	USD 123,457
+es-MX	money	1.00	2	JPY	JPY 1.00
+es-US	date	2024-08-18	domingo, 18 de agosto de 2024	18 de agosto de 2024	18/8/2024	agosto	domingo
+es-US	date	2024-02-18	domingo, 18 de febrero de 2024	18 de febrero de 2024	18/2/2024	febrero	domingo
+es-US	time	16:06	4:06 p.m.
+es-US	time	04:12	4:12 a.m.
+es-US	number	-12	0	-12
+es-US	number	1234568	0	1,234,568
+es-US	money	12346	0	USD	$12,346
+es-US	money	1234567890.12	2	JPY	¥1,234,567,890.12
+es-US	money	-12.34	2	EUR	-EUR 12.34
+et	date	2024-09-24	teisipäev, 24. september 2024	24. september 2024	24.09.24	september	teisipäev
+et	date	2024-03-26	teisipäev, 26. märts 2024	26. märts 2024	26.03.24	märts	teisipäev
+et	time	20:25	20:25
+et	time	08:31	08:31
+et	number	999.99	2	999,99
+et	number	-98765432.10	2	−98 765 432,10
+et	money	1234567.89	2	JPY	1 234 567,89 ¥
+et	money	0.05	2	EUR	0,05 €
+et	money	10000	0	CHF	10 000 CHF
+eu	date	2024-10-31	2024(e)ko urriaren 31(a), osteguna	2024(e)ko urriaren 31(a)	24/10/31	urria	osteguna
+eu	date	2024-05-02	2024(e)ko maiatzaren 2(a), osteguna	2024(e)ko maiatzaren 2(a)	24/5/2	maiatza	osteguna
+eu	time	00:42	00:42
+eu	time	12:50	12:50
+eu	number	-1235	0	−1.235
+eu	number	0	0	0
+eu	money	1.00	2	EUR	1,00 €
+eu	money	1000	0	CHF	1.000 CHF
+eu	money	123457	0	GIP	123.457 GIP
+fa	date	2024-12-07	شنبه 7 دسامبر 2024	7 دسامبر 2024	2024/12/7	دسامبر	شنبه
+fa	date	2024-06-08	شنبه 8 ژوئن 2024	8 ژوئن 2024	2024/6/8	ژوئن	شنبه
+fa	time	05:01	5:01
+fa	time	17:09	17:09
+fa	number	9999.99	2	9,999.99
+fa	number	1.00	2	1.00
+fa	money	-12	0	CHF	‎−‎CHF 12
+fa	money	12346	0	NAD	‎NAD 12,346
+fa	money	1234567890.12	2	USD	‎$ 1,234,567,890.12
+fi	date	2024-01-13	lauantai 13. tammikuuta 2024	13. tammikuuta 2024	13.1.2024	tammikuu	lauantai
+fi	date	2024-07-15	maanantai 15. heinäkuuta 2024	15. heinäkuuta 2024	15.7.2024	heinäkuu	maanantai
+fi	time	09:20	9.20
+fi	time	21:28	21.28
+fi	number	12346	0	12 346
+fi	number	0	0	0
+fi	money	10000	0	UZS	10 000 UZS
+fi	money	1234567.89	2	USD	1 234 567,89 $
+fi	money	0	0	JPY	0 ¥
+fil	date	2024-02-19	Lunes, Pebrero 19, 2024	Pebrero 19, 2024	2/19/24	Pebrero	Lunes
+fil	date	2024-08-21	Miyerkules, Agosto 21, 2024	Agosto 21, 2024	8/21/24	Agosto	Miyerkules
+fil	time	13:39	1:39 PM
+fil	time	01:45	1:45 AM
+fil	number	-100000.00	2	-100,000.00
+fil	number	12.50	2	12.50
+fil	money	-100000.00	2	USD	-$100,000.00
+fil	money	1	0	JPY	¥1
+fil	money	1000	0	EUR	€1,000
+fr	date	2024-03-27	mercredi 27 mars 2024	27 mars 2024	27/03/2024	mars	mercredi
+fr	date	2024-09-27	vendredi 27 septembre 2024	27 septembre 2024	27/09/2024	septembre	vendredi
+fr	time	17:58	17:58
+fr	time	06:04	06:04
+fr	number	1234568	0	1 234 568
+fr	number	1000	0	1 000
+fr	money	1234567890	0	JPY	1 234 567 890 JPY
+fr	money	-12	0	EUR	-12 €
+fr	money	10000.00	2	CHF	10 000,00 CHF
+fr-BE	date	2024-05-03	vendredi 3 mai 2024	3 mai 2024	3/05/24	mai	vendredi
+fr-BE	date	2024-11-03	dimanche 3 novembre 2024	3 novembre 2024	3/11/24	novembre	dimanche
+fr-BE	time	22:17	22:17
+fr-BE	time	10:23	10:23
+fr-BE	number	-98765432.10	2	-98 765 432,10
+fr-BE	number	1000.00	2	1 000,00
+fr-BE	money	0	0	EUR	0 €
+fr-BE	money	-1234.50	2	CHF	-1 234,50 CHF
+fr-BE	money	1234567.89	2	SRD	1 234 567,89 $SR
+fr-CA	date	2024-06-09	dimanche 9 juin 2024	9 juin 2024	2024-06-09	juin	dimanche
+fr-CA	date	2024-12-10	mardi 10 décembre 2024	10 décembre 2024	2024-12-10	décembre	mardi
+fr-CA	time	02:34	02 h 34
+fr-CA	time	14:42	14 h 42
+fr-CA	number	0	0	0
+fr-CA	number	10000	0	10 000
+fr-CA	money	999.99	2	CHF	999,99 CHF
+fr-CA	money	-100000.00	2	BDT	-100 000,00 BDT
+fr-CA	money	1	0	USD	1 $ US
+fr-CH	date	2024-07-16	mardi, 16 juillet 2024	16 juillet 2024	16.07.24	juillet	mardi
+fr-CH	date	2024-01-16	mardi, 16 janvier 2024	16 janvier 2024	16.01.24	janvier	mardi
+fr-CH	time	06:53	06:53
+fr-CH	time	19:01	19:01
+fr-CH	number	1.00	2	1,00
+fr-CH	number	10000.00	2	10 000,00
+fr-CH	money	10000.00	2	ILS	10 000.00 ₪
+fr-CH	money	1234567890	0	USD	1 234 567 890 $US
+fr-CH	money	12.50	2	JPY	12.50 JPY
+ga	date	2024-08-22	Déardaoin 22 Lúnasa 2024	22 Lúnasa 2024	22/8/24	Lúnasa	Déardaoin
+ga	date	2024-02-22	Déardaoin 22 Feabhra 2024	22 Feabhra 2024	22/2/24	Feabhra	Déardaoin
+ga	time	11:12	11:12
+ga	time	23:20	23:20
+ga	number	0	0	0
+ga	number	-100000	0	-100,000
+ga	money	1234568	0	USD	$1,234,568
+ga	money	-1.00	2	JPY	-¥1.00
+ga	money	-1234.50	2	EUR	-€1,234.50
+gl	date	2024-09-28	sábado, 28 de setembro de 2024	28 de setembro de 2024	28/09/24	setembro	sábado
+gl	date	2024-03-30	sábado, 30 de marzo de 2024	30 de marzo de 2024	30/03/24	marzo	sábado
+gl	time	15:31	15:31
+gl	time	03:37	03:37
+gl	number	12.50	2	12,50
+gl	number	123456.70	2	123.456,70
+gl	money	0.00	2	JPY	0,00 JP¥
+gl	money	999.99	2	EUR	999,99 €
+gl	money	-100000	0	CHF	-100.000 CHF
+gu	date	2024-11-04	સોમવાર, 4 નવેમ્બર, 2024	4 નવેમ્બર, 2024	4/11/24	નવેમ્બર	સોમવાર
+gu	date	2024-05-06	સોમવાર, 6 મે, 2024	6 મે, 2024	6/5/24	મે	સોમવાર
+gu	time	19:50	07:50 PM
+gu	time	07:56	07:56 AM
+gu	number	1000	0	1,000
+gu	number	-98765432	0	-9,87,65,432
+gu	money	12.50	2	EUR	€12.50
+gu	money	10000	0	CHF	CHF 10,000
+gu	money	1234567890	0	ERN	ERN 1,23,45,67,890
+he	date	2024-12-11	יום רביעי, 11 בדצמבר 2024	11 בדצמבר 2024	11.12.2024	דצמבר	יום רביעי
+he	date	2024-06-12	יום רביעי, 12 ביוני 2024	12 ביוני 2024	12.6.2024	יוני	יום רביעי
+he	time	00:07	0:07
+he	time	12:15	12:15
+he	number	1000.00	2	1,000.00
+he	number	1234567890.12	2	1,234,567,890.12
+he	money	-1235	0	CHF	‏‎-1,235 ‏CHF
+he	money	1234568	0	MOP	‏1,234,568 ‏MOP
+he	money	-1.00	2	USD	‏‎-1.00 ‏$
+hi	date	2024-01-17	बुधवार, 17 जनवरी 2024	17 जनवरी 2024	17/1/24	जनवरी	बुधवार
+hi	date	2024-07-19	शुक्रवार, 19 जुलाई 2024	19 जुलाई 2024	19/7/24	जुलाई	शुक्रवार
+hi	time	04:26	4:26 am
+hi	time	16:34	4:34 pm
+hi	number	10000	0	10,000
+hi	number	1	0	1
+hi	money	-100000	0	TRY	-TRY 1,00,000
+hi	money	0.00	2	USD	$0.00
+hi	money	1000	0	JPY	JP¥1,000
+hr	date	2024-02-23	petak, 23. veljače 2024.	23. veljače 2024.	23. 02. 2024.	veljača	petak
+hr	date	2024-08-25	nedjelja, 25. kolovoza 2024.	25. kolovoza 2024.	25. 08. 2024.	kolovoz	nedjelja
+hr	time	08:45	08:45
+hr	time	20:53	20:53
+hr	number	10000.00	2	10.000,00
+hr	number	-1.00	2	−1,00
+hr	money	-98765432.10	2	USD	−98.765.432,10 USD
+hr	money	13	0	JPY	13 JPY
+hr	money	10000	0	EUR	10.000 €
+hu	date	2024-03-31	2024. március 31., vasárnap	2024. március 31.	2024. 03. 31.	március	vasárnap
+hu	date	2024-10-01	2024. október 1., kedd	2024. október 1.	2024. 10. 01.	október	kedd
+hu	time	13:04	13:04
+hu	time	01:10	1:10
+hu	number	-100000	0	-100 000
+hu	number	13	0	13
+hu	money	-1	0	JPY	-1 ¥
+hu	money	-1235	0	EUR	-1235 EUR
+hu	money	123456.70	2	CHF	123 456,70 CHF
+hy	date	2024-05-07	2024 թ. մայիսի 7, երեքշաբթի	07 մայիսի, 2024 թ.	07.05.24	մայիս	երեքշաբթի
+hy	date	2024-11-07	2024 թ. նոյեմբերի 7, հինգշաբթի	07 նոյեմբերի, 2024 թ.	07.11.24	նոյեմբեր	հինգշաբթի
+hy	time	17:23	17:23
+hy	time	05:29	05:29
+hy	number	123456.70	2	123 456,70
+hy	number	-12.34	2	-12,34
+hy	money	1000	0	EUR	1000 €
+hy	money	12345.67	2	CHF	12 345,67 CHF
+hy	money	0.00	2	ETB	0,00 ETB
+id	date	2024-06-13	Kamis, 13 Juni 2024	13 Juni 2024	13/06/24	Juni	Kamis
+id	date	2024-12-14	Sabtu, 14 Desember 2024	14 Desember 2024	14/12/24	Desember	Sabtu
+id	time	21:42	21.42
+id	time	09:48	09.48
+id	number	-98765432	0	-98.765.432
+id	number	1000	0	1.000
+id	money	9999.99	2	CHF	CHF 9.999,99
+id	money	-98765432.10	2	ANG	-ANG 98.765.432,10
+id	money	13	0	USD	US$13
+is	date	2024-07-20	laugardagur, 20. júlí 2024	20. júlí 2024	20.7.2024	júlí	laugardagur
+is	date	2024-01-20	laugardagur, 20. janúar 2024	20. janúar 2024	20.1.2024	janúar	laugardagur
+is	time	01:59	01:59
+is	time	14:07	14:07
+is	number	1234567890.12	2	1.234.567.890,12
+is	number	-1234.50	2	-1.234,50
+is	money	123456.70	2	GTQ	123.456,70 GTQ
+is	money	-1	0	USD	-1 USD
+is	money	1000.00	2	JPY	1.000,00 JP¥
+it	date	2024-08-26	lunedì 26 agosto 2024	26 agosto 2024	26/08/24	agosto	lunedì
+it	date	2024-02-26	lunedì 26 febbraio 2024	26 febbraio 2024	26/02/24	febbraio	lunedì
+it	time	06:18	06:18
+it	time	18:26	18:26
+it	number	1	0	1
+it	number	10000	0	10.000
+it	money	0	0	USD	0 USD
+it	money	-12.34	2	JPY	-12,34 JPY
+it	money	12345.67	2	EUR	12.345,67 €
+it-CH	date	2024-10-02	mercoledì, 2 ottobre 2024	2 ottobre 2024	02.10.24	ottobre	mercoledì
+it-CH	date	2024-04-03	mercoledì, 3 aprile 2024	3 aprile 2024	03.04.24	aprile	mercoledì
+it-CH	time	10:37	10:37
+it-CH	time	22:45	22:45
+it-CH	number	-1.00	2	-1.00
+it-CH	number	12345.67	2	12'345.67
+it-CH	money	0.05	2	JPY	JPY 0.05
+it-CH	money	9999.99	2	EUR	€ 9999.99
+it-CH	money	-98765432	0	CHF	CHF-98'765'432
+ja	date	2024-11-08	2024年11月8日金曜日	2024年11月8日	2024/11/08	11月	金曜日
+ja	date	2024-05-10	2024年5月10日金曜日	2024年5月10日	2024/05/10	5月	金曜日
+ja	time	14:56	14:56
+ja	time	03:02	3:02
+ja	number	13	0	13
+ja	number	123457	0	123,457
+ja	money	1000.00	2	EUR	€1,000.00
+ja	money	123457	0	CHF	CHF 123,457
+ja	money	-1	0	SDG	-SDG 1
+ka	date	2024-12-15	კვირა, 15 დეკემბერი, 2024	15 დეკემბერი, 2024	15.12.24	დეკემბერი	კვირა
+ka	date	2024-06-16	კვირა, 16 ივნისი, 2024	16 ივნისი, 2024	16.06.24	ივნისი	კვირა
+ka	time	19:15	19:15
+ka	time	07:21	07:21
+ka	number	-12.34	2	-12,34
+ka	number	1234567.89	2	1 234 567,89
+ka	money	12346	0	CHF	12 346 CHF
+ka	money	0	0	AOA	0 AOA
+ka	money	-12.34	2	USD	-12,34 US$
+kk	date	2024-01-21	2024 ж. 21 қаңтар, жексенбі	2024 ж. 21 қаңтар	21.01.24	Қаңтар	жексенбі
+kk	date	2024-07-23	2024 ж. 23 шілде, сейсенбі	2024 ж. 23 шілде	23.07.24	Шілде	сейсенбі
+kk	time	23:34	23:34
+kk	time	11:40	11:40
+kk	number	1000	0	1 000
+kk	number	1234567890	0	1 234 567 890
+kk	money	-98765432	0	SVC	-98 765 432 SVC
+kk	money	0.05	2	USD	0,05 $
+kk	money	10000	0	JPY	10 000 JP¥
+km	date	2024-02-27	អង្គារ 27 កុម្ភៈ 2024	27 កុម្ភៈ 2024	27/2/24	កុម្ភៈ	អង្គារ
+km	date	2024-08-29	ព្រហស្បតិ៍ 29 សីហា 2024	29 សីហា 2024	29/8/24	សីហា	ព្រហស្បតិ៍
+km	time	03:51	3:51 AM
+km	time	15:59	3:59 PM
+km	number	-1234.50	2	-1,234.50
+km	number	0.00	2	0.00
+km	money	1.00	2	USD	1.00$
+km	money	1000	0	JPY	1,000 JP¥
+km	money	123457	0	EUR	123,457€
+kn	date	2024-04-04	ಗುರುವಾರ, ಏಪ್ರಿಲ್ 4, 2024	ಏಪ್ರಿಲ್ 4, 2024	4/4/24	ಏಪ್ರಿಲ್	ಗುರುವಾರ
+kn	date	2024-10-05	ಶನಿವಾರ, ಅಕ್ಟೋಬರ್ 5, 2024	ಅಕ್ಟೋಬರ್ 5, 2024	5/10/24	ಅಕ್ಟೋಬರ್	ಶನಿವಾರ
+kn	time	08:10	08:10 AM
+kn	time	20:18	08:18 PM
+kn	number	10000	0	10,000
+kn	number	-1	0	-1
+kn	money	-12	0	JPY	-JP¥12
+kn	money	12346	0	EUR	€12,346
+kn	money	1234567890.12	2	CHF	CHF 1,234,567,890.12
+ko	date	2024-05-11	2024년 5월 11일 토요일	2024년 5월 11일	24. 5. 11.	5월	토요일
+ko	date	2024-11-11	2024년 11월 11일 월요일	2024년 11월 11일	24. 11. 11.	11월	월요일
+ko	time	12:29	PM 12:29
+ko	time	00:35	AM 12:35
+ko	number	12345.67	2	12,345.67
+ko	number	0.05	2	0.05
+ko	money	10000	0	EUR	€10,000
+ko	money	1234567.89	2	CHF	CHF 1,234,567.89
+ko	money	0.05	2	CVE	CVE 0.05
+ky	date	2024-06-17	2024-ж., 17-июнь, дүйшөмбү	2024-ж., 17-июнь	17/6/24	Июнь	дүйшөмбү
+ky	date	2024-12-18	2024-ж., 18-декабрь, шаршемби	2024-ж., 18-декабрь	18/12/24	Декабрь	шаршемби
+ky	time	16:48	16:48
+ky	time	04:54	04:54
+ky	number	123457	0	123 457
+ky	number	-12	0	-12
+ky	money	-100000.00	2	CHF	-100 000,00 CHF
+ky	money	1.00	2	LYD	1,00 LYD
+ky	money	1000	0	USD	1 000 USD
+lo	date	2024-07-24	ວັນພຸດ, 24 ກໍລະກົດ 2024	24 ກໍລະກົດ 2024	24/7/2024	ກໍລະກົດ	ວັນພຸດ
+lo	date	2024-01-24	ວັນພຸດ, 24 ມັງກອນ 2024	24 ມັງກອນ 2024	24/1/2024	ມັງກອນ	ວັນພຸດ
+lo	time	21:07	21:07
+lo	time	09:13	9:13
+lo	number	1234567.89	2	1.234.567,89
+lo	number	999.99	2	999,99
+lo	money	1234567890.12	2	FJD	FJD 1.234.567.890,12
+lo	money	-12	0	USD	US$-12
+lo	money	10000.00	2	JPY	JP¥10.000,00
+lt	date	2024-08-30	2024 m. rugpjūčio 30 d., penktadienis	2024 m. rugpjūčio 30 d.	2024-08-30	rugpjūtis	penktadienis
+lt	date	2024-03-01	2024 m. kovo 1 d., penktadienis	2024 m. kovo 1 d.	2024-03-01	kovas	penktadienis
+lt	time	01:24	01:24
+lt	time	13:32	13:32
+lt	number	1234567890	0	1 234 567 890
+lt	number	-1235	0	−1 235
+lt	money	0	0	USD	0 USD
+lt	money	-1234.50	2	JPY	−1 234,50 JPY
+lt	money	1234567.89	2	EUR	1 234 567,89 €
+lv	date	2024-10-06	svētdiena, 2024. gada 6. oktobris	2024. gada 6. oktobris	06.10.24	oktobris	Svētdiena
+lv	date	2024-04-07	svētdiena, 2024. gada 7. aprīlis	2024. gada 7. aprīlis	07.04.24	aprīlis	Svētdiena
+lv	time	05:43	05:43
+lv	time	17:51	17:51
+lv	number	0.00	2	0,00
+lv	number	9999.99	2	9999,99
+lv	money	999.99	2	JPY	999,99 ¥
+lv	money	-100000.00	2	EUR	-100 000,00 €
+lv	money	1	0	CHF	1 CHF
+mk	date	2024-11-12	вторник, 12 ноември 2024 г.	12 ноември 2024 г.	12.11.2024 г.	ноември	вторник
+mk	date	2024-05-14	вторник, 14 мај 2024 г.	14 мај 2024 г.	14.5.2024 г.	мај	вторник
+mk	time	10:02	10:02
+mk	time	22:10	22:10
+mk	number	-1	0	-1
+mk	number	12346	0	12.346
+mk	money	10000.00	2	EUR	10.000,00 €
+mk	money	1234567890	0	CHF	1.234.567.890 CHF
+mk	money	-12	0	QAR	-12 QAR
+ml	date	2024-12-19	2024 ഡിസംബർ 19, വ്യാഴാഴ്‌ച	2024 ഡിസംബർ 19	19/12/24	ഡിസംബർ	വ്യാഴാഴ്‌ച
+ml	date	2024-06-20	2024 ജൂൺ 20, വ്യാഴാഴ്‌ച	2024 ജൂൺ 20	20/6/24	ജൂൺ	വ്യാഴാഴ്‌ച
+ml	time	14:21	2:21 PM
+ml	time	02:27	2:27 AM
+ml	number	0.05	2	0.05
+ml	number	-100000.00	2	-1,00,000.00
+ml	money	1234568	0	CHF	CHF 1,234,568
+ml	money	0	0	ZMW	ZMW 0
+ml	money	-1234.50	2	USD	-$1,234.50
+mn	date	2024-01-25	2024 оны нэгдүгээр сарын 25, пүрэв гараг	2024 оны нэгдүгээр сарын 25	2024.01.25	Нэгдүгээр сар	Пүрэв
+mn	date	2024-07-27	2024 оны долоодугаар сарын 27, бямба гараг	2024 оны долоодугаар сарын 27	2024.07.27	Долоодугаар сар	Бямба
+mn	time	18:40	18:40
+mn	time	06:46	06:46
+mn	number	-12	0	-12
+mn	number	1234568	0	1,234,568
+mn	money	1	0	FKP	FKP 1
+mn	money	999.99	2	USD	$ 999.99
+mn	money	-100000	0	JPY	-JP¥ 100,000
+mr	date	2024-03-02	शनिवार, 2 मार्च, 2024	2 मार्च, 2024	2/3/24	मार्च	शनिवार
+mr	date	2024-09-02	सोमवार, 2 सप्टेंबर, 2024	2 सप्टेंबर, 2024	2/9/24	सप्टेंबर	सोमवार
+mr	time	22:59	10:59 PM
+mr	time	11:05	11:05 AM
+mr	number	999.99	2	999.99
+mr	number	-98765432.10	2	-9,87,65,432.10
+mr	money	12.50	2	USD	$12.50
+mr	money	10000	0	JPY	JP¥10,000
+mr	money	1234567890	0	EUR	€1,234,567,890
+ms	date	2024-04-08	Isnin, 8 April 2024	8 April 2024	8/04/24	April	Isnin
+ms	date	2024-10-09	Rabu, 9 Oktober 2024	9 Oktober 2024	9/10/24	Oktober	Rabu
+ms	time	03:16	3:16 PG
+ms	time	15:24	3:24 PTG
+ms	number	-1235	0	-1,235
+ms	number	0	0	0
+ms	money	-1235	0	JPY	-JP¥1,235
+ms	money	1234568	0	EUR	€1,234,568
+ms	money	-1.00	2	CHF	-CHF 1.00
+my	date	2024-05-15	2024 မေ 15 ဗုဒ္ဓဟူး	2024 မေ 15	15/5/24	မေ	ဗုဒ္ဓဟူး
+my	date	2024-11-15	2024 နိုဝင်ဘာ 15 သောကြာ	2024 နိုဝင်ဘာ 15	15/11/24	နိုဝင်ဘာ	သောကြာ
+my	time	07:35	7:35
+my	time	19:43	19:43
+my	number	9999.99	2	9,999.99
+my	number	1.00	2	1.00
+my	money	-100000	0	EUR	-100,000 €
+my	money	0.00	2	CHF	0.00 CHF
+my	money	999.99	2	CDF	999.99 CDF
+nb	date	2024-06-21	fredag 21. juni 2024	21. juni 2024	21.06.2024	juni	fredag
+nb	date	2024-12-22	søndag 22. desember 2024	22. desember 2024	22.12.2024	desember	søndag
+nb	time	11:54	11:54
+nb	time	00:00	00:00
+nb	number	12346	0	12 346
+nb	number	0	0	0
+nb	money	-98765432.10	2	CHF	−98 765 432,10 CHF
+nb	money	12.50	2	KWD	12,50 KWD
+nb	money	10000	0	USD	10 000 USD
+ne	date	2024-07-28	2024 जुलाई 28, आइतबार	2024 जुलाई 28	24/7/28	जुलाई	आइतबार
+ne	date	2024-01-28	2024 जनवरी 28, आइतबार	2024 जनवरी 28	24/1/28	जनवरी	आइतबार
+ne	time	16:13	16:13
+ne	time	04:19	04:19
+ne	number	-100000.00	2	-1,00,000.00
+ne	number	12.50	2	12.50
+ne	money	-1.00	2	SHP	-SHP 1.00
+ne	money	-1235	0	USD	-US$ 1,235
+ne	money	123456.70	2	JPY	JP¥ 1,23,456.70
+nl	date	2024-09-03	dinsdag 3 september 2024	3 september 2024	03-09-2024	september	dinsdag
+nl	date	2024-03-05	dinsdag 5 maart 2024	5 maart 2024	05-03-2024	maart	dinsdag
+nl	time	20:32	20:32
+nl	time	08:38	08:38
+nl	number	1234568	0	1.234.568
+nl	number	1000	0	1.000
+nl	money	1000	0	USD	US$ 1.000
+nl	money	12345.67	2	JPY	JP¥ 12.345,67
+nl	money	0.00	2	EUR	€ 0,00
+nl-BE	date	2024-10-10	donderdag 10 oktober 2024	10 oktober 2024	10/10/2024	oktober	donderdag
+nl-BE	date	2024-04-11	donderdag 11 april 2024	11 april 2024	11/04/2024	april	donderdag
+nl-BE	time	00:49	00:49
+nl-BE	time	12:57	12:57
+nl-BE	number	-98765432.10	2	-98.765.432,10
+nl-BE	number	1000.00	2	1.000,00
+nl-BE	money	9999.99	2	JPY	JP¥ 9.999,99
+nl-BE	money	-98765432.10	2	EUR	€ -98.765.432,10
+nl-BE	money	13	0	CHF	CHF 13
+nn	date	2024-11-16	laurdag 16. november 2024	16. november 2024	16.11.2024	november	laurdag
+nn	date	2024-05-18	laurdag 18. mai 2024	18. mai 2024	18.05.2024	mai	laurdag
+nn	time	05:08	05:08
+nn	time	17:16	17:16
+nn	number	0	0	0
+nn	number	10000	0	10 000
+nn	money	123456.70	2	EUR	123 456,70 €
+nn	money	-1	0	CHF	−1 CHF
+nn	money	-1235	0	OMR	−1 235 OMR
+pa	date	2024-12-23	ਸੋਮਵਾਰ, 23 ਦਸੰਬਰ 2024	23 ਦਸੰਬਰ 2024	23/12/24	ਦਸੰਬਰ	ਸੋਮਵਾਰ
+pa	date	2024-06-24	ਸੋਮਵਾਰ, 24 ਜੂਨ 2024	24 ਜੂਨ 2024	24/6/24	ਜੂਨ	ਸੋਮਵਾਰ
+pa	time	09:27	9:27 AM
+pa	time	21:35	9:35 PM
+pa	number	1.00	2	1.00
+pa	number	10000.00	2	10,000.00
+pa	money	0	0	CHF	CHF 0
+pa	money	1000	0	XCD	EC$1,000
+pa	money	12345.67	2	USD	US$12,345.67
+pl	date	2024-01-29	poniedziałek, 29 stycznia 2024	29 stycznia 2024	29.01.2024	styczeń	poniedziałek
+pl	date	2024-07-31	środa, 31 lipca 2024	31 lipca 2024	31.07.2024	lipiec	środa
+pl	time	13:46	13:46
+pl	time	01:52	01:52
+pl	number	0	0	0
+pl	number	-100000	0	-100 000
+pl	money	13	0	DKK	13 DKK
+pl	money	9999.99	2	USD	9999,99 USD
+pl	money	-98765432	0	JPY	-98 765 432 JPY
+pt	date	2024-03-06	quarta-feira, 6 de março de 2024	6 de março de 2024	06/03/2024	março	quarta-feira
+pt	date	2024-09-06	sexta-feira, 6 de setembro de 2024	6 de setembro de 2024	06/09/2024	setembro	sexta-feira
+pt	time	18:05	18:05
+pt	time	06:11	06:11
+pt	number	12.50	2	12,50
+pt	number	123456.70	2	123.456,70
+pt	money	1000.00	2	USD	US$ 1.000,00
+pt	money	123457	0	JPY	JP¥ 123.457
+pt	money	-1	0	EUR	-€ 1
+pt-PT	date	2024-04-12	sexta-feira, 12 de abril de 2024	12 de abril de 2024	12/04/24	abril	sexta-feira
+pt-PT	date	2024-10-13	domingo, 13 de outubro de 2024	13 de outubro de 2024	13/10/24	outubro	domingo
+pt-PT	time	22:24	22:24
+pt-PT	time	10:30	10:30
+pt-PT	number	1000	0	1000
+pt-PT	number	-98765432	0	-98 765 432
+pt-PT	money	12346	0	JPY	12 346 JP¥
+pt-PT	money	0	0	EUR	0 €
+pt-PT	money	-12.34	2	CHF	-12,34 CHF
+ro	date	2024-05-19	duminică, 19 mai 2024	19 mai 2024	19.05.2024	mai	duminică
+ro	date	2024-11-19	marți, 19 noiembrie 2024	19 noiembrie 2024	19.11.2024	noiembrie	marți
+ro	time	02:41	02:41
+ro	time	14:49	14:49
+ro	number	1000.00	2	1.000,00
+ro	number	1234567890.12	2	1.234.567.890,12
+ro	money	-98765432	0	EUR	-98.765.432 EUR
+ro	money	0.05	2	CHF	0,05 CHF
+ro	money	9999.99	2	BOB	9.999,99 BOB
+ru	date	2024-06-25	вторник, 25 июня 2024 г.	25 июня 2024 г.	25.06.2024	июнь	вторник
+ru	date	2024-12-26	четверг, 26 декабря 2024 г.	26 декабря 2024 г.	26.12.2024	декабрь	четверг
+ru	time	07:00	07:00
+ru	time	19:08	19:08
+ru	number	10000	0	10 000
+ru	number	1	0	1
+ru	money	1.00	2	CHF	1,00 CHF
+ru	money	1000.00	2	JOD	1 000,00 JOD
+ru	money	123457	0	USD	123 457 $
+si	date	2024-08-01	2024 නිකිණි 1, බ්‍රහස්පතින්දා	2024 නිකිණි 1	2024-08-01	නිකිණි	බ්‍රහස්පතින්දා
+si	date	2024-02-01	2024 නවම් 1, බ්‍රහස්පතින්දා	2024 නවම් 1	2024-02-01	නවම්	බ්‍රහස්පතින්දා
+si	time	11:19	11.19
+si	time	23:27	23.27
+si	number	10000.00	2	10,000.00
+si	number	-1.00	2	-1.00
+si	money	-12.34	2	RUB	-RUB 12.34
+si	money	12346	0	USD	US$12,346
+si	money	1234567890.12	2	JPY	JP¥1,234,567,890.12
+sk	date	2024-09-07	sobota 7. septembra 2024	7. septembra 2024	7. 9. 2024	september	sobota
+sk	date	2024-03-09	sobota 9. marca 2024	9. marca 2024	9. 3. 2024	marec	sobota
+sk	time	15:38	15:38
+sk	time	03:44	3:44
+sk	number	-100000	0	-100 000
+sk	number	13	0	13
+sk	money	10000	0	USD	10 000 USD
+sk	money	1234567.89	2	JPY	1 234 567,89 JPY
+sk	money	0.05	2	EUR	0,05 €
+sl	date	2024-10-14	ponedeljek, 14. oktober 2024	14. oktober 2024	14. 10. 2024	oktober	ponedeljek
+sl	date	2024-04-15	ponedeljek, 15. april 2024	15. april 2024	15. 4. 2024	april	ponedeljek
+sl	time	19:57	19:57
+sl	time	08:03	08:03
+sl	number	123456.70	2	123.456,70
+sl	number	-12.34	2	−12,34
+sl	money	-100000.00	2	JPY	−100.000,00 ¥
+sl	money	1.00	2	EUR	1,00 €
+sl	money	1000	0	CHF	1000 CHF
+sq	date	2024-11-20	e mërkurë, 20 nëntor 2024	20 nëntor 2024	20.11.24	nëntor	e mërkurë
+sq	date	2024-05-22	e mërkurë, 22 maj 2024	22 maj 2024	22.5.24	maj	e mërkurë
+sq	time	00:14	12:14 p.d.
+sq	time	12:22	12:22 m.d.
+sq	number	-98765432	0	-98 765 432
+sq	number	1000	0	1000
+sq	money	1234567890.12	2	EUR	1 234 567 890,12 €
+sq	money	-12	0	CHF	-12 CHF
+sq	money	12346	0	MYR	12 346 MYR
+sr	date	2024-12-27	петак, 27. децембар 2024.	27. децембар 2024.	27. 12. 2024.	децембар	петак
+sr	date	2024-06-28	петак, 28. јун 2024.	28. јун 2024.	28. 6. 2024.	јун	петак
+sr	time	04:33	04:33
+sr	time	16:41	16:41
+sr	number	1234567890.12	2	1.234.567.890,12
+sr	number	-1234.50	2	-1.234,50
+sr	money	0	0	CHF	0 CHF
+sr	money	10000	0	USD	10.000 US$
+sr	money	1234567.89	2	USD	1.234.567,89 US$
+sv	date	2024-02-02	fredag 2 februari 2024	2 februari 2024	2024-02-02	februari	fredag
+sv	date	2024-08-04	söndag 4 augusti 2024	4 augusti 2024	2024-08-04	augusti	söndag
+sv	time	08:52	08:52
+sv	time	21:00	21:00
+sv	number	1	0	1
+sv	number	10000	0	10 000
+sv	money	1000	0	CNY	1 000 CNY
+sv	money	-100000.00	2	USD	−100 000,00 US$
+sv	money	1	0	JPY	1 JPY
+sw	date	2024-03-10	Jumapili, 10 Machi 2024	10 Machi 2024	10/03/2024	Machi	Jumapili
+sw	date	2024-09-10	Jumanne, 10 Septemba 2024	10 Septemba 2024	10/09/2024	Septemba	Jumanne
+sw	time	13:11	13:11
+sw	time	01:17	01:17
+sw	number	-1.00	2	-1.00
+sw	number	12345.67	2	12,345.67
+sw	money	10000.00	2	USD	US$ 10,000.00
+sw	money	1234567890	0	JPY	JP¥ 1,234,567,890
+sw	money	-12	0	EUR	-€ 12
+ta	date	2024-04-16	செவ்வாய், 16 ஏப்ரல், 2024	16 ஏப்ரல், 2024	16/4/24	ஏப்ரல்	செவ்வாய்
+ta	date	2024-10-17	வியாழன், 17 அக்டோபர், 2024	17 அக்டோபர், 2024	17/10/24	அக்டோபர்	வியாழன்
+ta	time	17:30	5:30 PM
+ta	time	05:36	5:36 AM
+ta	number	13	0	13
+ta	number	123457	0	1,23,457
+ta	money	1234568	0	JPY	¥12,34,568
+ta	money	0	0	EUR	€0
+ta	money	-1234.50	2	CHF	-CHF 1,234.50
+te	date	2024-05-23	23, మే 2024, గురువారం	23 మే, 2024	23-05-24	మే	గురువారం
+te	date	2024-11-23	23, నవంబర్ 2024, శనివారం	23 నవంబర్, 2024	23-11-24	నవంబర్	శనివారం
+te	time	21:49	9:49 PM
+te	time	09:55	9:55 AM
+te	number	-12.34	2	-12.34
+te	number	1234567.89	2	12,34,567.89
+te	money	1	0	EUR	€1
+te	money	999.99	2	CHF	CHF 999.99
+te	money	-100000.00	2	BAM	-BAM 1,00,000.00
+th	date	2024-06-29	วันเสาร์ที่ 29 มิถุนายน ค.ศ. 2024	29 มิถุนายน ค.ศ. 2024	29/6/24	มิถุนายน	วันเสาร์
+th	date	2024-12-30	วันจันทร์ที่ 30 ธันวาคม ค.ศ. 2024	30 ธันวาคม ค.ศ. 2024	30/12/24	ธันวาคม	วันจันทร์
+th	time	02:06	02:06
+th	time	14:14	14:14
+th	number	1000	0	1,000
+th	number	1234567890	0	1,234,567,890
+th	money	12.50	2	CHF	CHF 12.50
+th	money	10000.00	2	HUF	HUF 10,000.00
+th	money	1234567890	0	USD	US$1,234,567,890
+tr	date	2024-08-05	5 Ağustos 2024 Pazartesi	5 Ağustos 2024	5.08.2024	Ağustos	Pazartesi
+tr	date	2024-02-05	5 Şubat 2024 Pazartesi	5 Şubat 2024	5.02.2024	Şubat	Pazartesi
+tr	time	06:25	06:25
+tr	time	18:33	18:33
+tr	number	-1234.50	2	-1.234,50
+tr	number	0.00	2	0,00
+tr	money	-1234.50	2	PGK	-PGK 1.234,50
+tr	money	1234568	0	USD	$1.234.568
+tr	money	-1.00	2	JPY	-¥1,00
+uk	date	2024-09-11	середа, 11 вересня 2024 р.	11 вересня 2024 р.	11.09.24	вересень	середа
+uk	date	2024-03-13	середа, 13 березня 2024 р.	13 березня 2024 р.	13.03.24	березень	середа
+uk	time	10:44	10:44
+uk	time	22:52	22:52
+uk	number	10000	0	10 000
+uk	number	-1	0	-1
+uk	money	-100000	0	USD	-100 000 USD
+uk	money	0.00	2	JPY	0,00 ¥
+uk	money	999.99	2	EUR	999,99 EUR
+ur	date	2024-10-18	جمعہ، 18 اکتوبر، 2024	18 اکتوبر، 2024	18/10/24	اکتوبر	جمعہ
+ur	date	2024-04-19	جمعہ، 19 اپریل، 2024	19 اپریل، 2024	19/4/24	اپریل	جمعہ
+ur	time	15:03	3:03 PM
+ur	time	03:09	3:09 AM
+ur	number	12345.67	2	12,345.67
+ur	number	0.05	2	0.05
+ur	money	-98765432.10	2	JPY	‎-JP¥98,765,432.10
+ur	money	12.50	2	EUR	€12.50
+ur	money	10000	0	CHF	CHF 10,000
+uz	date	2024-11-24	yakshanba, 24-noyabr, 2024	24-noyabr, 2024	24/11/24	Noyabr	yakshanba
+uz	date	2024-05-26	yakshanba, 26-may, 2024	26-may, 2024	26/05/24	May	yakshanba
+uz	time	19:22	19:22
+uz	time	07:28	07:28
+uz	number	123457	0	123 457
+uz	number	-12	0	-12
+uz	money	-1.00	2	EUR	-1,00 €
+uz	money	-1235	0	CHF	-1 235 CHF
+uz	money	1234568	0	MMK	1 234 568 MMK
+vi	date	2024-12-31	Thứ Ba, 31 tháng 12, 2024	31 tháng 12, 2024	31/12/24	Tháng 12	Thứ Ba
+vi	date	2024-07-02	Thứ Ba, 2 tháng 7, 2024	2 tháng 7, 2024	2/7/24	Tháng 7	Thứ Ba
+vi	time	23:41	23:41
+vi	time	11:47	11:47
+vi	number	1234567.89	2	1.234.567,89
+vi	number	999.99	2	999,99
+vi	money	1000	0	CHF	1.000 CHF
+vi	money	-100000	0	TND	-100.000 TND
+vi	money	0.00	2	USD	0,00 US$
+zh	date	2024-02-06	2024年2月6日星期二	2024年2月6日	2024/2/6	二月	星期二
+zh	date	2024-08-08	2024年8月8日星期四	2024年8月8日	2024/8/8	八月	星期四
+zh	time	03:58	03:58
+zh	time	16:06	16:06
+zh	number	1234567890	0	1,234,567,890
+zh	number	-1235	0	-1,235
+zh	money	10000	0	BTN	BTN 10,000
+zh	money	-98765432.10	2	USD	-US$98,765,432.10
+zh	money	13	0	JPY	JP¥13
+zh-HK	date	2024-03-14	2024年3月14日星期四	2024年3月14日	14/3/2024	3月	星期四
+zh-HK	date	2024-09-14	2024年9月14日星期六	2024年9月14日	14/9/2024	9月	星期六
+zh-HK	time	08:17	上午8:17
+zh-HK	time	20:25	下午8:25
+zh-HK	number	0.00	2	0.00
+zh-HK	number	9999.99	2	9,999.99
+zh-HK	money	123456.70	2	USD	US$123,456.70
+zh-HK	money	-1	0	JPY	-¥1
+zh-HK	money	-1235	0	EUR	-€1,235
+zh-TW	date	2024-04-20	2024年4月20日 星期六	2024年4月20日	2024/4/20	4月	星期六
+zh-TW	date	2024-10-21	2024年10月21日 星期一	2024年10月21日	2024/10/21	10月	星期一
+zh-TW	time	12:36	中午12:36
+zh-TW	time	00:42	凌晨12:42
+zh-TW	number	-1	0	-1
+zh-TW	number	12346	0	12,346
+zh-TW	money	0	0	JPY	¥0
+zh-TW	money	1000	0	EUR	€1,000
+zh-TW	money	12345.67	2	CHF	CHF 12,345.67
+zu	date	2024-05-27	UMsombuluko, Meyi 27, 2024	Meyi 27, 2024	5/27/24	Meyi	UMsombuluko
+zu	date	2024-11-27	ULwesithathu, Novemba 27, 2024	Novemba 27, 2024	11/27/24	Novemba	ULwesithathu
+zu	time	16:55	16:55
+zu	time	05:01	05:01
+zu	number	0.05	2	0.05
+zu	number	-100000.00	2	-100,000.00
+zu	money	13	0	EUR	€13
+zu	money	9999.99	2	CHF	CHF 9,999.99
+zu	money	-98765432.10	2	ALL	-ALL 98,765,432.10

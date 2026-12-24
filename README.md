@@ -42,6 +42,7 @@ The program that `build` makes is all a server needs, next to Postgres. Run it w
 | Setting | |
 | --- | --- |
 | `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name` |
+| `OP_URL` | What people type to get there, such as `https://example.com`. Feeds, sitemaps and shared links need it, because they hold whole addresses |
 | `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080` |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows |
@@ -56,7 +57,7 @@ To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplan
 - Text put into a page, an address or a query without being made safe
 - A password shown, logged, compared or sent
 - Code that uses the database, clock or log without declaring it
-- A link or form that leads to a route that does not exist, or that lacks a field which the route needs
+- A link, form or picture that leads to a route or file that does not exist, or a form that lacks a field which the route needs
 - A link that changes data
 - A database read inside a loop, or one that could load a whole table
 
@@ -81,8 +82,12 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 `.opl` files → the OPlang compiler checks them → Rust → one native program.
 
-- `compiler/` has no dependencies.
+- `compiler/` uses one library, for patterns in text (`regex`), so that it can check them the way they will run.
 - `runtime/` is the web server, database access and sign-in that every program is built with.
 - [SPEC.md](SPEC.md) explains the design, what it protects against and the known gaps.
 
 Missing so far: browser scripts, file uploads, calling other services, packages, and databases other than Postgres.
+
+## License
+
+Copyright 2026 the OPlang authors. OPlang is free software under the [Apache License 2.0](LICENSE). How dates and amounts look in each language comes from the Unicode CLDR, which has [a license of its own](LICENSE-UNICODE).

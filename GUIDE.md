@@ -52,6 +52,7 @@ route POST "/tasks"
 ## Files
 
 - All `.opl` files in the folder are one program. There are no imports. Names are global.
+- Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
 - Top-level items: `table`, `type`, `enum`, `fn`, `route`, `style`, `test`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
 
@@ -66,12 +67,13 @@ route POST "/tasks"
 | `Date` | A calendar day, like a birthday or a due date. Shown and read as `2026-01-31` |
 | `TimeOfDay` | What a clock shows: `14:30`, or `14:30:15` |
 | `Zone` | A time zone, shown and read as `Europe/Paris` |
+| `Language` | A language that people read, shown and read as `nl` or `en-GB` |
 | `Id<Table>` | Every table has `id` automatically. Ids of different tables do not mix |
 | `T?` | Optional. The empty value is `none` |
 | `[T]` | List |
 | `Map<K, V>` | Lookup table, with one value for each key |
-| `Html` `Reply` | Markup, and what a route returns |
-| `Url` | From `url.parse(text)`, which gives `Url?` |
+| `Html` `Xml` `Reply` | Markup, XML, and what a route returns |
+| `Url` | An address, from `url.to("/tasks")` for a page of this site, or from `url.parse(text)`, which gives `Url?` |
 | `Secret` | Password input. Can only go to `password.hash` or `auth.login` |
 | `Password` | A stored hash. Cannot be shown, compared or sent |
 | `SignedIn` | The user from an `access` line. Has all User fields |
@@ -99,11 +101,12 @@ return value
 
 ## Expressions
 
-- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing an Int or a Decimal by zero ends the request with status 500, so check first. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
+- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing an Int or a Decimal by zero ends the request with status 500, and so does a result that is too large, so check first and give numbers in input a `max`. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
 - Text: `"Hello {name}, {n + 1}"`. Escapes: `\n \t \" \\ \{ \}`.
-- Fixed days, times and zones: `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")`. The compiler checks that they exist.
+- Between three quotes, text is exactly what is written, without escapes or values: `"""\d{4} "x" {y}"""`. If it starts on a new line, that line break and the indentation are left out.
+- Fixed days, times, zones and languages: `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")`, `language("nl")`. The compiler checks that they exist.
 - `text contains part` (exact case), `item in list`
-- Optionals: `x ?? default`. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard.
+- Optionals: `x ?? default`. `x?` gives the value or stops: in a route it answers 404, in a function returning an optional it returns `none`. `x?` alone on a line is a guard. There is no `a?.b ?? c` as in other languages, because without an `a` it stops at the `?`.
 - `if c { a } else { b }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice, each of them once, with `else` last.
 - `[f(x) for x in list if cond]` builds a list. `[1, 2]` is a list.
 - `[l.sku for o in orders for l in o.lines]` goes through lists in lists. Build long lists this way, not with `concat` in a loop, because that copies the whole list every time.
@@ -112,19 +115,48 @@ return value
 - `key in table`, `table.get(key)` (optional). A lookup table keeps the order in which its keys were added. A key can be a choice, an id, a text, a date and so on, but not a Float.
 
 Methods:
-- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t)`, and `to_int() to_decimal(2) to_date() to_time_of_day() to_zone()`, which give optionals.
-- List: `len() is_empty() first() last() get(i) take(n) concat(list)`, `has_any(list) has_all(list)` (whether some or all of those values are in it), `join(t)` on `[Text]`, `sum()` on numbers, `min() max()` on numbers, text, dates and times. `first`, `last`, `get`, `min` and `max` give optionals. There is no `list[i]`.
+- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t)`, and `to_int() to_decimal(2) to_date() to_time_of_day() to_zone() to_language()`, which give optionals. For patterns, see below.
+- List: `len() is_empty() first() last() get(i) take(n) concat(list) without(value)`, `has_any(list) has_all(list)` (whether some or all of those values are in it), `join(t)` on `[Text]`, `sum()` on numbers, `min() max()` on numbers, text, dates and times. `first`, `last`, `get`, `min` and `max` give optionals. There is no `list[i]`.
 - Map: `get(key) len() is_empty() keys() values()`.
 - Int: `to_float() to_decimal(2) with_commas()` (`1,234,567`), `min(n) max(n)`. Float: `round() to_decimal(2) min(n) max(n)`. Optional: `is_some() is_none()`.
 - Decimal: `round(2) divide(b, 2) to_float() with_commas() min(n) max(n)`, and `round(0).to_int()`.
 - Date: `year() month() day() weekday()` (Monday is 1, Sunday is 7), `month_name() weekday_name()` (in English), `plus_days(n) plus_months(n)` (January 31 plus one month is the last day of February), `days_until(date)`, `at(time, zone)` (the Time when clocks there show this), `start()` (its first moment in UTC).
 - TimeOfDay: `hour() minute() am_pm()` (`2:30 PM`), `plus_minutes(n)` (after midnight it goes on at 00:00), `minutes_until(t)`.
-- Time: `date_in(zone) time_in(zone) plus_days(n) plus_seconds(n) seconds_until(time)`. In UTC: `date() time() hour() minute() iso()`.
+- Time: `date_in(zone) time_in(zone) plus_days(n) plus_seconds(n) seconds_until(time)`. In UTC: `date() time() hour() minute() iso() rfc2822()` (`Wed, 23 Dec 2026 14:30:00 +0000`, for feeds).
 - Compare dates and times with `<`, `==` and so on. They cannot be subtracted: use `days_until` or `seconds_until`.
+- Url: `full()` is the whole address as Text, for places outside of this site: `url.to("/posts/{id}").full()`. For pages of this site it starts with the setting `OP_URL`, like `https://example.com`.
 
 Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. Keep a `zone: Zone` in the User table, and let people choose: `<select name="zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
 
-Exact numbers: a number in the code is a Decimal where one is needed (`price * 1.21`, `price > 0`, `Item { price: 9.90 }`), and an Int can multiply one (`price * count`).
+Languages: dates and numbers are written differently in each. These methods take a `Language`:
+
+| With `let l = language("nl")` | |
+| --- | --- |
+| `d.full(l)` `d.long(l)` `d.short(l)` | `woensdag 23 december 2026`, `23 december 2026`, `23-12-2026` |
+| `d.month_name(l)` `d.weekday_name(l)` | `december`, `woensdag` |
+| `t.short(l)`, for a TimeOfDay | `14:30`, and `2:30 PM` for `en` |
+| `n.format(l)` `n.money("EUR", l)`, for an Int or a Decimal | `1.234,50`, `€ 1.234,50` |
+| `l.name()` | `Nederlands`, the name in that language itself |
+
+An amount keeps the decimals of its number, so an Int has none. All of this is written as browsers do it, so some of the spaces in there are ones where a line cannot break. In a test, compare with `n.money("EUR", l).replace_matches("""\s""", " ")`.
+
+There are 94 languages, most without a country: `"nl-NL".to_language()` gives `nl`. Give the page its language too, with `PageInfo`. The words on your pages are not translated for you. To let people choose, name the ones that you have: `{for l in [language("en"), language("nl")] { <option value={l} selected={l == user.lang}>{l.name()}</option> }}`.
+
+Patterns (regular expressions) are written in place, best between three quotes:
+
+```
+fn is_code(t: Text) -> Bool { return t.matches("""[A-Z]{2}-[0-9]{4}""") }           // the whole text has to fit
+fn first_number(t: Text) -> Text? { return t.find("[0-9]+") }                       // the first part that fits
+fn hashtags(t: Text) -> [Text] { return t.find_all("""#\w+""") }                    // all of them
+fn year_and_month(t: Text) -> [Text]? { return t.groups("([0-9]+)-([0-9]+)") }      // what is in the parentheses, in the first place that fits
+fn one_space(t: Text) -> Text { return t.replace_matches("""\s+""", " ") }          // the new text is plain, so `$1` means nothing
+```
+
+- There is no looking ahead or back, and no `\1`, because such patterns can run forever. `(?i)` at the start ignores upper and lower case.
+- `\d`, `\w` and `\s` stand for the digits, letters and spaces of all languages. For codes and addresses, write `[0-9]` and `[a-z0-9_]`.
+- For a fixed text, use `contains`, `starts_with`, `split` or `replace`.
+
+Exact numbers: a number in the code is a Decimal where one is needed (`price * 1.21`, `price > 0`, `Item { price: 9.90 }`), and an Int can multiply one (`price * count`). Where nothing asks for one, `5.00` is a Float: write `let price: Decimal<2> = 5.00`.
 
 - `+ - *` lose nothing, so a product has the decimals of both sides: `Decimal<2>` times `Decimal<4>` gives `Decimal<6>`. Where fewer are expected, round: `(price * rate).round(2)`. Halves go away from zero.
 - There is no `/`, because the result may never end. `a.divide(b, 2)` says how many decimals to keep.
@@ -158,9 +190,9 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `[]`, `Status.Open` or `zone("UTC")`, `now` for Time, `today` for Date in UTC). Only columns have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`.
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `[]`, `Status.Open`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`.
 
-A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are saved and loaded as a whole. Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
+A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
 `index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index. `index .tags` makes looking in a list fast.
 
@@ -187,11 +219,22 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 - There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
 - An insert into a table with a `unique` column or line gives `none` if the value or combination is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
-- A value outside the `min` or `max` of its column is not saved, and answered with 400. Give the form the same limits, so that the message names the field.
+- A value outside the `min` or `max` of its column is not saved, and answered with 400, also when it is one too many for a stored list. Give the form the same limits, so that the message says what is wrong.
 - **Owned tables:** every query on a table `owned by owner` must include `.owner == user.id`, where `user` comes from the route's `access` line (or a `SignedIn` parameter). When crossing accounts is the point, such as public posts or sharing, write `any_owner` after the table name: `db.all(Post any_owner where .status == Status.Open limit 50)`. People review every `any_owner`, so use it only when needed.
 - **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
 - Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
 - Everything a non-GET route does is one transaction. It is undone if the route crashes or answers with an error.
+- **Two people at once:** do not load a value, change it and save it, because what someone else saved in between gets lost. Let the update itself do it:
+
+```
+db.update(Post where .id == id set .views = .views + 1)
+db.update(Post where .id == id set .tags = .tags.concat([tag]))                   // adds to a list
+db.update(Post where .id == id set .tags = .tags.without(tag))                    // takes out every value like this
+db.update(Post where .id == id set .address.city = city, .address.note = none)    // fields inside a stored `type`
+```
+
+  The other fields stay as they are. Where the record around a field is `none`, nothing changes. In a list of records, one record cannot be reached like this.
+- When a new value needs more than that, load the row with `lock`, at the very end: `let p = db.one(Post where .id == id lock)?`. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value.
 
 ### Totals
 
@@ -226,18 +269,46 @@ route POST "/posts/{id: Id<Post>}/edit"
 { ... }
 ```
 
+- When routes take the same fields, declare them once as a `type`, and write its name instead: `form PostInput`, and also `query` and `body`. Then `form` is a `PostInput`, so a function can check it. A table does not work there, because people could fill in every column.
+
+```
+type PostInput { title: Text min 1 max 200, body: Text max 10_000 }
+fn problem(p: PostInput) -> Text? { return if p.title.lower() contains "spam" { "No spam." } else { none } }
+route POST "/posts" access signed_in(user) form PostInput uses db.write { ... }
+route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput uses db.write { ... }
+```
+
 - For a day, use a `Date` field and `<input type="date" name="due"/>`. For a time, `TimeOfDay` and `type="time"`. For money, `Decimal<2>` and `type="number" step="0.01"`.
 - For several choices, use a list: `colors: [Color] max 3`, or `tags: [Text max 20] min 1 max 5`. It takes every input with that name, like `{for c in Color.all() { <input type="checkbox" name="colors" value={c} checked={c in chosen}/> }}` or a `<select name="colors" multiple>`. Nothing chosen gives an empty list.
-- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment.
+- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
 - `access` is required: `public`, `public(visitor)`, `signed_in(user)`, or `signed_in(user) when condition`.
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
 - Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
 - JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every Text and list in it needs `max`. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
-- In JSON, sent or received, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates and choices look as they do everywhere.
+- In JSON, sent or received, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates, choices and languages look as they do everywhere.
 - GET routes cannot use `db.write` or `auth`. Use a POST route and a form.
-- Every path ends in a reply: `page(title, html)`, `redirect("/path/{id}")`, `json(value)`, `not_found()`, `forbidden()`, `bad_request(text)`.
-- `json` cannot send rows that contain a `Password`. Build a `type` with the fields to send.
-- An error is a status with a short HTML page, also for a program that asks for JSON: 400 for bad input, 401 signed out, 403 not allowed, 404 not found, 409 taken.
+- Every way through a route ends in a reply:
+
+| Reply | |
+| --- | --- |
+| `page(title, html)` | A web page. It can have a third value, see Pages for search engines |
+| `json(value)` | Not for rows that contain a `Password`. Build a `type` with the fields to send |
+| `plain_text(text)` | For `/robots.txt` and such |
+| `xml(<urlset>...</urlset>)` | See XML |
+| `redirect("/posts/{id}")` | To a page of this site, such as after a form |
+| `moved("/new/{id}")` | The same, for a page that has another address from now on. Can also be a whole address, `https://...` |
+| `redirect_outside("https://pay.example.com/{id}")` | To another site. The part before the first single `/` is written in place, or it is a `Url`. With a `Url` that a visitor gave, your site sends people anywhere, so only do that if it is the point |
+| `not_found()` `forbidden()` `bad_request(text)` | 404, 403 and 400 |
+| `with_status(201, json(post))` | Any of these with another status, except the redirects. 204 sends no content |
+
+- An error is a status with a short message: 400 for bad input, 401 signed out, 403 not allowed, 404 not found, 409 taken, 500 for a mistake in the program. Browsers get a page. Programs that do not ask for `text/html` get JSON: `{"error":"Not found.","status":404}`.
+- To give that page the look of your site, write this function. It is used by itself for every error, so do not call it. It cannot have `uses`, and does not know who is signed in.
+
+```
+fn error_page(status: Int, message: Text) -> Reply {
+  return page("Error {status}", <main><h1>{message}</h1><a href="/tasks">Back to your tasks</a></main>)
+}
+```
 
 ## HTML
 
@@ -254,17 +325,58 @@ Written in place, like JSX. `<>...</>` groups elements.
 
 - Directly inside a block, another `for`, `if` or value takes no braces of its own, like in the last line. To put a value next to something else there, group them: `<>{n} <b>x</b></>`.
 
-- `{value}` takes Text, numbers, an Id, Date, TimeOfDay, Zone, an enum or Html. It is always escaped.
+- `{value}` takes Text, numbers, an Id, Date, TimeOfDay, Zone, Language, an enum or Html. It is always escaped.
 - A true or false attribute: `checked={is_on}`, or just `required`. Close empty elements: `<br/>`, `<input name="q"/>`.
-- Addresses start with a fixed path, and the route must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
-- Every `{value}` inside an address is encoded for you, also after `?`: `href="/?q={search}&page={n}"` is right for any text. A list is repeated: `href="/items?tag={tags}"` becomes `/items?tag=a&tag=b`, and an empty one is read as empty. Only names in that route's `query` can be used, and the required ones must be there. Do not encode or replace anything yourself. The address must be written where it is used: a `Text` variable or parameter cannot be an `href`, `action` or `redirect`. To share form fields between pages, put the inputs in a function and write each `<form>` in place.
+- Addresses start with a fixed path, and the route or file must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
+- Every `{value}` inside an address is encoded for you, also after `?`: `href="/?q={search}&page={n}"` is right for any text. A list is repeated: `href="/items?tag={tags}"` becomes `/items?tag=a&tag=b`, and an empty one is read as empty. Only names in that route's `query` can be used, and the required ones must be there. Do not encode or replace anything yourself. In a path, a value that is empty, `.` or `..` becomes `%00`, which is never found, so no value can lead to another page or site than the one you wrote. The address must be written where it is used: a `Text` variable or parameter cannot be an `href`, `action` or `redirect`. A `Url` can be an `href`, `src` or `cite`. To share form fields between pages, put the inputs in a function and write each `<form>` in place.
 - A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `Secret` needs `type="password"`.
-- Not available: scripts, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
+- Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
+- Not available: scripts, frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
+
+### Pages for search engines
+
+```
+return page(post.title, <article>...</article>, PageInfo {
+  description: post.summary,                  // under a search result, and next to a shared link
+  image: url.to("/photos/{post.photo}.jpg"),  // next to a shared link
+  language: language("nl"),                   // of this page. Without it, `en`
+  address: url.to("/posts/{post.slug}"),      // the main one, if the page has several
+  feed: url.to("/feed.xml"),                  // RSS
+  hidden: post.draft                          // `true` keeps search engines away
+})
+```
+
+Leave out what you do not need. For values that every page shares, make the `PageInfo` in your layout function.
+
+### XML
+
+Inside `xml(...)`, in a function that returns `Xml` and after `let x: Xml =`, elements are XML. Every name is fine, also `<media:title>`, and every element is closed. There is one element around everything. Values are escaped, and `Html` in there becomes text. Feeds want that for the text of an item, because their readers take it for HTML. It has to come from a function that returns `Html`: an element written inside `xml(...)` is XML, also between braces.
+
+```
+route GET "/sitemap.xml" access public uses db.read {
+  let posts = db.all(Post any_owner where .status == Status.Open limit 10_000)
+  return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    {for p in posts { <url><loc>{url.to("/posts/{p.slug}").full()}</loc></url> }}
+  </urlset>)
+}
+```
+
+For the times, RSS wants `.rfc2822()`, and sitemaps and Atom want `.iso()`.
+
+## Files for everyone
+
+Everything in the folder `public` becomes part of the program, and anyone can open it: `public/img/logo.png` is at `/img/logo.png`.
+
+- Use it like any address: `<img src="/img/logo.png" alt="Logo"/>`, `href="/manual.pdf"`, `url.to("/img/logo.png")`, or `url("/img/back.jpg")` in a style. The compiler checks that the file exists. Browsers keep it until it changes.
+- An address can have a value in it, like `src="/flags/{country.code}.svg"`, as long as some file fits. A file wins from a route with a parameter.
+- `favicon.svg`, `favicon.png` or `favicon.ico`, directly in `public`, is the icon of every page.
+- Names have letters without accents, digits, `-`, `_` and `.`, and no spaces. Files that start with a dot are left out, except in a folder `.well-known`. All files together can be 100 MB.
+- Pictures, video and sound can also have an `https://` address. Styles and fonts cannot, so put a font in `public`: `@font-face { font-family: "Inter"; src: url("/inter.woff2") }`.
 
 ## Accounts
 
-Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes.
+Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page in a browser, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes.
 
 ```
 route GET "/login" access public {
@@ -314,11 +426,15 @@ Every line on the left is refused. Write the right side.
 | `let d: Date = "2026-01-31"` | `let d = date("2026-01-31")` |
 | `let each = 100.to_decimal(2) / 3` | `let each = 100.to_decimal(2).divide(3, 2)` |
 | `let s = "{time.now()}"` | `let s = time.now().iso()` |
+| `let t = notes.first()?.tag ?? "none"` | `let t = if let n = notes.first() { n.tag ?? "none" } else { "none" }` |
 | `let n = db.count(Note where owner == user.id)` | `let n = db.count(Note where .owner == user.id)` |
 | `let n = db.all(Note where .owner == user.id)` | `let n = db.all(Note where .owner == user.id limit 100)` |
 | `let n = db.one(Note where .owner == user.id).title` | `let n = db.one(Note where .owner == user.id)?.title` |
 | `db.insert(Tag { name: "a" })` | `if let t = db.insert(Tag { name: "a" }) { log.info(t.name) }` |
 | `let to = "/login" return redirect(to)` | `return redirect("/login")` |
+| `return redirect("https://example.com/")` | `return redirect_outside("https://example.com/")` |
+| `return json({"error": "Gone"}, 410)` | `return with_status(410, json({"error": "Gone"}))` |
+| `if form.title.matches(/a+/) { return not_found() }` | `if form.title.matches("a+") { return not_found() }` |
 | `let h = <p className="a">x</p>` | `let h = <p class="a">x</p>` |
 | `let h = <button onclick="go()">x</button>` | `let h = <form method="post" action="/save"><button>x</button></form>` |
 | `let h = <p>{form.on}</p>` | `let h = <p>{if form.on { "yes" } else { "no" }}</p>` |
@@ -356,9 +472,9 @@ columns   = "." name [ "desc" ] { "," "." name [ "desc" ] } ;
 fn        = "fn" name "(" [ name ":" kind { "," name ":" kind } ] ")" [ "->" kind ] [ uses ] block ;
 uses      = "uses" effect { "," effect } ;
 route     = "route" METHOD path { access | input | uses } block ;
-path      = '"' { "/" ( text | "{" name ":" kind "}" ) } '"' ;
+path      = '"' { "/" ( text | "{" name ":" kind "}" ) } '"' ;            (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
 access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] ) ;
-input     = ( "query" | "form" | "body" ) "{" { field } "}" ;
+input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
 test      = "test" string "{" { "assert" expr } "}" ;
 
@@ -387,19 +503,21 @@ value     = int | float | string | "true" | "false" | "none" | name | Name "." N
           | Name "{" [ name ":" expr { "," name ":" expr } ] "}"
           | "if" cond "{" expr "}" "else" ( "{" expr "}" | value )
           | "match" expr "{" { ( Name "." Name | "else" ) "=>" expr } "}"
-          | query | html ;
+          | query | html | xml ;
 key       = expr [ "desc" ] ;
-string    = '"' { text | "{" expr "}" } '"' ;
+string    = '"' { text | "{" expr "}" } '"' | '"""' text '"""' ;
 
 (* the parts of a query come in this order *)
 query     = "db." name "(" Name [ "any_owner" ] [ expr ] [ [ "into" Name ] "{" name ":" expr { "," name ":" expr } "}" ]
-            [ "where" expr ] [ "set" "." name "=" expr { "," "." name "=" expr } ]
-            [ "order" columns ] [ "limit" expr ] [ "offset" expr ] ")" ;
+            [ "where" expr ] [ "set" change { "," change } ]
+            [ "order" columns ] [ "limit" expr ] [ "offset" expr ] [ "lock" ] ")" ;
+change    = "." name { "." name } "=" expr ;
 (* inside where, set, into and totals, a value can also be a column: "." name *)
 
 html      = "<" tag { attr } ">" { content } "</" tag ">" | "<" tag { attr } "/>" | "<>" { content } "</>" ;
 attr      = attrname [ "=" ( string | "{" expr "}" ) ] ;
 content   = text | html | "{" node "}" ;
+xml       = html ;     (* inside xml(...), in a function that returns Xml, and after `let x: Xml =`. Names can also have `:`, `.` and `_` *)
 node      = "for" turns "{" { html | node } "}"
           | "if" cond "{" { html | node } "}" [ "else" ( "{" { html | node } "}" | node ) ]
           | expr ;

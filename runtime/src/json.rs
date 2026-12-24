@@ -1,6 +1,6 @@
 //! JSON: written from any value, and read straight into the types of a program.
 use crate::input::{at, bad, in_email, in_time_of_day, positive, too_many, Bad};
-use crate::{parse, Buf, Choice, Ctx, Date, DbRow, Decimal, List, Put, Reply, Stop, Time, TimeOfDay, Url, Zone};
+use crate::{parse, Buf, Choice, Ctx, Date, DbRow, Decimal, Kind, Language, List, Put, Reply, Stop, Time, TimeOfDay, Url, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
 use std::error::Error;
@@ -16,7 +16,7 @@ pub trait ToJson {
 pub fn json<'a, T: ToJson>(cx: &Ctx<'a>, v: T) -> Reply<'a> {
     let mut o = cx.buf();
     v.json(&mut o, false);
-    Reply::Json(o.into_bump_str())
+    Reply { status: 200, kind: Kind::Json, text: o.into_bump_str() }
 }
 
 impl ToJson for &str {
@@ -97,6 +97,11 @@ impl ToJson for TimeOfDay {
     }
 }
 impl ToJson for Zone {
+    fn json(&self, o: &mut Buf, _: bool) {
+        quoted(self, o)
+    }
+}
+impl ToJson for Language {
     fn json(&self, o: &mut Buf, _: bool) {
         quoted(self, o)
     }

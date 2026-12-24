@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 ROUNDS=${ROUNDS:-5} SECS=${SECS:-2} CONNS=${CONNS:-64}
-export DATABASE_URL=postgres://postgres:bench@127.0.0.1:55439/postgres
+export DATABASE_URL=postgres://postgres:bench@127.0.0.1:19439/postgres
 [ $# -gt 0 ] || set -- oplang oplang-plain hand axum axum-tuned node
 declare -A bin=([oplang]=/t/bench-oplang/release/app [oplang-plain]=/t/bench-plain/release/app [hand]=/t/hand/release/hand [axum]=/t/axum/release/typical [axum-tuned]=/t/axum/release/tuned)
 docker build -q --target dev -t oplang-dev . >/dev/null
@@ -22,11 +22,11 @@ docker run --rm --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t oplang-dev ba
 stop() { docker rm -f opbench-pg opbench-dev opbench-node >/dev/null 2>&1 || true; }
 trap stop EXIT; stop
 docker run -d --name opbench-pg --network host --cpuset-cpus 4-7,12-15 -m 2g -e POSTGRES_PASSWORD=bench \
-  postgres:17-alpine -p 55439 -c listen_addresses=127.0.0.1 -c shared_buffers=256MB >/dev/null
+  postgres:17-alpine -p 19439 -c listen_addresses=127.0.0.1 -c shared_buffers=256MB >/dev/null
 docker run -d --name opbench-dev --network host -m 3g -v oplang-target:/t:ro -v "$PWD":/w:ro -e DATABASE_URL oplang-dev sleep 900 >/dev/null
 in_dev() { docker exec "$@"; }
-until docker exec opbench-pg psql -h 127.0.0.1 -p 55439 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done
-docker exec opbench-pg psql -p 55439 -U postgres -qc "
+timeout 60 bash -c "until docker exec opbench-pg psql -h 127.0.0.1 -p 19439 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done" || { echo "The database did not start."; exit 1; }
+docker exec opbench-pg psql -p 19439 -U postgres -qc "
   create table note (id bigint generated always as identity primary key, title text not null, body text not null);
   insert into note (title, body) select 'Note ' || i || ' & more', repeat('Some text with <b>markup</b> in it. ', 6) from generate_series(1, 10000) i;
   analyze note;"

@@ -1,5 +1,6 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import concurrent.futures, glob, json, re, socket, subprocess, sys, time, urllib.parse as U
+import concurrent.futures, glob, html, http.client, json, re, socket, subprocess, sys, time, urllib.parse as U
+from xml.etree import ElementTree
 from client import ask, check, finish, psql, token
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
@@ -213,6 +214,7 @@ check("columns with different orders, and changed while the server runs", pairs 
 check("runaway loop stopped", feat("GET", "/spin?n=1000000")[0] == 500)
 check("memory limit", feat("GET", "/memory?n=100000000")[0] == 500)
 check("normal loop fine", feat("GET", "/spin?n=100")[0] == 200)
+check("a part of a path is never empty", feat("GET", "/echo/")[0] == 404)
 check("path decoding", json.loads(feat("GET", "/echo/a%2Fb%20%C3%A9")[1]) == "a/b é")
 
 # ---- dates and totals ----
@@ -346,6 +348,174 @@ for field, value in [("amount", ["1", "2"]), ("kind", ["Big", "Big"]), ("all", [
     s, t, _ = save(**{field: value})
     check(f"refused: {field} twice", s == 400 and f"{field} is given twice." in t, (s, t))
 
+# ---- fixed files ----
+PUBLIC = "tests/features/public"
+def body(path): return open(PUBLIC + path, "rb").read().decode("latin-1")
+def fetch(path, method="GET", **h):
+    """Without decoding, and as a program: not every file is text."""
+    c = http.client.HTTPConnection("127.0.0.1", FEATURES, timeout=9)
+    c.request(method, path, headers={k.replace("_", "-"): v for k, v in h.items()}); r = c.getresponse(); b = r.read().decode("latin-1"); c.close()
+    return r.status, b, r
+for path, kind in {"/img/logo.png": "image/png", "/clip.mp4": "video/mp4", "/favicon.svg": "image/svg+xml", "/about.html": "text/html; charset=utf-8", "/own.woff2": "font/woff2", "/.well-known/security.txt": "text/plain; charset=utf-8"}.items():
+    s, b, r = fetch(path); tag = r.getheader("etag")
+    check(f"file {path}", (s, b, r.getheader("content-type"), r.getheader("x-content-type-options"), r.getheader("cache-control")) == (200, body(path), kind, "nosniff", "public, no-cache") and tag, (s, b[:50], r.getheaders()))
+    check(f"{path} is not sent twice", fetch(path, If_None_Match=tag)[:2] == (304, "") and fetch(path, If_None_Match='"0"')[0] == 200)
+    check(f"HEAD {path}", (lambda s, b, r: (s, b, r.getheader("content-length")))(*fetch(path, "HEAD")) == (200, "", str(len(body(path)))))
+s, page, r = feat("GET", "/site")
+versions = dict(re.findall(r'(?<=[" ])(/[\w./-]+)\?v=([0-9a-f]+)', page))
+check("pages name the version of a file", set(versions) == {"/img/logo.png", "/img/logo-2x.png", "/clip.mp4", "/favicon.svg", "/_op/style.css"}, versions)
+forever = [fetch(f"{p}?v={v}")[2].getheader("cache-control") for p, v in versions.items()] + [fetch(f"{p}?v=0")[2].getheader("cache-control") for p in ("/clip.mp4", "/_op/style.css")]
+check("which browsers may keep", forever == ["public, max-age=31536000, immutable"] * 5 + ["public, no-cache"] * 2, forever)
+css = fetch("/_op/style.css")[1]
+check("so do styles", re.search(r"src: url\(/own\.woff2\?v=[0-9a-f]+\)", css) and f'url("/img/logo.png?v={versions["/img/logo.png"]}")' in css, css)
+clip = body("/clip.mp4")
+def piece(asked, **h): s, b, r = fetch("/clip.mp4", Range=asked, **h); return s, b, r.getheader("content-range")
+check("parts of a video", [piece("bytes=0-4"), piece("bytes=9995-"), piece("bytes=-3"), piece("bytes=5-99999")] ==
+    [(206, "01234", "bytes 0-4/10000"), (206, "56789", "bytes 9995-9999/10000"), (206, "789", "bytes 9997-9999/10000"), (206, clip[5:], "bytes 5-9999/10000")], piece("bytes=9995-"))
+check("parts that are not there", piece("bytes=10000-") == (416, "", "bytes */10000") and [piece(r) for r in ("bytes=9-5", "bytes=0-1,5-6", "x")] == [(200, clip, None)] * 3, piece("bytes=10000-"))
+check("nobody keeps that answer", fetch(f"/clip.mp4?v={versions['/clip.mp4']}", Range="bytes=10000-")[2].getheader("cache-control") == "private, no-store")
+check("no old and new parts together", piece("bytes=0-4", If_Range='"0"')[0] == 200 and piece("bytes=0-4", If_Range=f'"{versions["/clip.mp4"]}"')[0] == 206)
+odd = {p: feat("GET", p)[0] for p in ["/.hidden", "/public/clip.mp4", "/img/../clip.mp4", "/img/%2e%2e/clip.mp4", "/../Cargo.toml", "/img/", "/img", "/CLIP.mp4", "/clip.mp4/", "//clip.mp4", "/%2ehidden", "/clip.mp4%00", "/..%2f..%2fsrc/main.rs"]}
+check("nothing else is a file", set(odd.values()) == {404}, odd)
+check("a file wins over a route with a parameter", feat("GET", "/img/other.png")[1] == '"no file other.png"')
+check("files are only read", [feat(m, "/clip.mp4", {})[0] for m in ("POST", "PUT", "DELETE")] == [404] * 3)
+policy = lambda p: fetch(p)[2].getheader("content-security-policy")
+check("no scripts in files", "default-src 'none'" in policy("/about.html") and "script" not in policy("/about.html") and "sandbox" in policy("/favicon.svg"), policy("/favicon.svg"))
+
+# ---- what search engines and shared links show ----
+want = ['<html lang="ar" dir="rtl">', "<title>Site &amp; &lt;more&gt;</title>", '<meta name="description" content="All &quot;kinds&quot; of &lt;things&gt;">', '<link rel="canonical" href="https://shop.example/site">',
+    f'<meta property="og:image" content="https://shop.example/img/logo.png?v={versions["/img/logo.png"]}">', '<meta name="robots" content="noindex">', '<link rel="alternate" type="application/rss+xml" href="/feed.xml?text=a&amp;more=b">',
+    '<link rel="icon" href="/favicon.svg?v=', '<a href="/img/logo.png">', '<a href="/files/a%20b/c%2Fd/%C3%A9?v=1">', "<video controls src=", '<track src="/plain" kind="captions" srclang="en"></video>']
+check("page information", [w for w in want if w not in page] == [], [w for w in want if w not in page])
+check("only where it is asked for", '<html lang="en">' in feat("GET", "/prefs")[1] and not re.search("og:|canonical|robots|alternate", feat("GET", "/prefs")[1]))
+csp = r.getheader("content-security-policy")
+check("forms may lead to the sites that the program names", "form-action 'self' http: https: https://example.com https://pay.example.com;" in csp and "media-src 'self' https:" in csp, csp)
+check("and to no others", "form-action 'self';" in notes("GET", "/login")[2].getheader("content-security-policy"))
+
+# ---- errors, for people and for programs ----
+s, t, r = feat("GET", "/nowhere")
+check("a page of its own for errors", s == 404 and '<main class="sorry"><h1>404</h1><p>Not found.</p></main>' in t and "/_op/style.css" in t and "no-store" in r.getheader("cache-control"), (s, t))
+def plain(*a, headers={}, **k): return feat(*a, headers={"Accept": "*/*", **headers}, **k)
+s, t, r = plain("GET", "/nowhere")
+check("JSON for programs", (s, json.loads(t), r.getheader("content-type")) == (404, {"error": "Not found.", "status": 404}, "application/json"), (s, t))
+wrong = lambda ask, **f: ask("POST", "/wrong", f)[:2]
+check("with the text of the program", wrong(plain, why='no "<b>"') == (410, r'{"error":"no \"\u003cb\u003e\"","status":410}') and "<p>no &quot;&lt;b&gt;&quot;</p>" in wrong(feat, why='no "<b>"')[1], wrong(plain, why='no "<b>"'))
+check("an answer with the status of an error", wrong(feat, why="x", own="on") == (418, '"x"'))
+s, t = wrong(feat, why="break the page")
+check("a broken page for errors is replaced", s == 410 and t.endswith("<title>Error</title><p>break the page"), (s, t))
+check("errors undo the work", "wrong" not in json.loads(feat("GET", "/items/all")[1]))
+early = {"another site": plain("POST", "/wrong", {"why": "x"}, headers={"Origin": "https://evil.example"}), "too large": plain("POST", "/wrong", raw="why=" + "x" * (2 << 20)), "crash": plain("GET", "/never?n=0"), "input": plain("POST", "/wrong", {}), "signed out": plain("GET", "/sales?from=2026-01-01")}
+check("also early and late ones", {k: (s, json.loads(t)["status"]) for k, (s, t, _) in early.items()} == {"another site": (403, 403), "too large": (413, 413), "crash": (500, 500), "input": (400, 400), "signed out": (401, 401)}, {k: v[:2] for k, v in early.items()})
+s, t, r = ask(NOTES, "GET", "/", headers={"Accept": "application/json"})
+check("programs are not sent to the sign-in page", s == 401 and json.loads(t)["error"] == "You need to sign in." and notes("GET", "/")[0] == 303, (s, t))
+check("without a page of its own, a short one", notes("GET", "/nowhere", cookie=ann)[1].endswith("<p>Not found."))
+
+# ---- answers of every kind ----
+def leads(*a, **k): s, t, r = feat(*a, **k); return s, r.getheader("location")
+s, t, r = feat("GET", "/plain")
+check("plain text", (s, t, r.getheader("content-type")) == (200, 'a & <b> "c" é', "text/plain; charset=utf-8"), (s, t))
+text = "a & <b> \"c\" 'd' ]]> é\x01\x0b\t😀"
+s, t, r = feat("GET", "/feed.xml?" + U.urlencode({"text": text}))
+clean, x = text.replace("\x01", "").replace("\x0b", ""), ElementTree.fromstring(t.encode())
+channel, inside = x[0], "{http://purl.org/rss/1.0/modules/content/}encoded"
+check("XML that others can read", r.getheader("content-type") == "application/xml; charset=utf-8" and t.startswith('<?xml version="1.0" encoding="UTF-8"?>\n<rss ') and channel.get("title") == clean.replace("\t", " ") + "!" and
+    [(i.get("n"), i[0].text) for i in channel.findall("item")] == [("1", clean), ("2", clean)] and channel[-1].tag == "last", t)
+check("with a page inside, as text", (lambda h: h.startswith("<p title=\"a &amp; &lt;b&gt; &quot;c&quot;") and h.endswith("<br></p>"))(channel.find(inside).text), channel.find(inside).text)
+check("full addresses and times for feeds", channel.find("link").text == "https://shop.example/files/" + U.quote(text, safe="") + "/x" and channel.find("when").text == "Sat, 05 Dec 2026 13:03:07 +0000", t)
+s, t, _ = feat("POST", "/made", {"name": "made"}); made = json.loads(t)
+s2, t2, r2 = feat("DELETE", f"/made/{made}")
+check("other good statuses", s == 201 and (s2, t2, r2.getheader("content-type")) == (204, "", None) and "made" not in json.loads(feat("GET", "/items/all")[1]), (s, t, s2, t2))
+with socket.create_connection(("127.0.0.1", FEATURES), 5) as c:
+    c.sendall(f"DELETE /made/{made} HTTP/1.1\r\nHost: x\r\n\r\nHEAD /clip.mp4 HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    several = b""
+    while b'"c"' not in several and (b := c.recv(65536)): several += b
+check("answers without content do not mix with the next one", [a[:3] for a in several.split(b"HTTP/1.1 ")] == [b"", b"204", b"200", b"200"], several)
+check("addresses that changed for good", [leads("GET", "/moved/a/b%20c"), leads("HEAD", "/moved/x"), leads("GET", "/moved/away"), leads("POST", "/moved", {})] == [(301, "/files/a/b%20c?v=2"), (301, "/files/x?v=2"), (301, "https://example.com/new?a=1&b=2"), (303, "/site")], leads("GET", "/moved/a/b%20c"))
+check("other sites", [leads("GET", "/away?to=" + U.quote(u, safe="")) for u in ("https://example.com/a?b=é#c", "http://a.b")] == [(303, "https://example.com/a?b=%C3%A9#c"), (303, "http://a.b")] and
+    leads("POST", "/away", {"id": "../x?y=1#z @é"}) == (303, "https://pay.example.com/start/..%2Fx%3Fy%3D1%23z%20%40%C3%A9?id=..%2Fx%3Fy%3D1%23z%20%40%C3%A9"), leads("POST", "/away", {"id": "../x?y=1#z @é"}))
+check("only real addresses", [leads("GET", "/away?to=" + U.quote(u, safe="")) for u in ("javascript:alert(1)", "//evil.example", "https://a.b/\r\nSet-Cookie: x=1", "data:text/html,x")] == [(404, None)] * 4)
+
+def astray(**q): return leads("GET", "/astray?" + U.urlencode(q, doseq=True))
+odd = [astray(a="", b="evil.example"), astray(a="..", b="x"), astray(a=".", b="%2e%2e"), astray(a="a/b", b="\\c"), astray(a="x", b="...", all=["a", "..", "b"]), astray(a="x", b="y", all=["."]), astray(a="x", b="...")]
+check("no value leads to another site or page", odd == [(303, "/%00/evil.example/both"), (303, "/%00/x/both"), (303, "/%00/%252e%252e/both"), (303, "/a%2Fb/%5Cc/both"), (301, "/files/a/%00/b?v=1"), (301, "/files/%00?v=1"), (303, "/x/.../both")], odd)
+check("there is nothing where it leads", [feat("GET", p)[0] for p in ("/%00/evil.example/both", "/files/a/%00/b", "/files/%00", "/x/.../both")] == [404] * 3 + [200])
+def links(a, b): return re.findall(r'(?:href|action)="([^"]*)"|<button>([^<]*)', re.search("<main>.*</main>", feat("GET", "/links?" + U.urlencode({"a": a, "b": b}))[1], re.S).group())
+odd = [[x or y for x, y in links(a, b)] for a, b in ((".", ".."), ("", ""))]
+check("nor one in a page", odd == [["/%00/%00/both#.", "/img/%00#..", "https://example.com/%00/%00?..", "/shops/%00", "https://shop.example/%00/%00/both"], ["/%00/%00/both#", "/img/%00#..", "https://example.com//?", "/shops/%00", "https://shop.example/%00/%00/both"]], odd)
+
+# ---- paths ----
+paths = {p: feat("GET", p)[:2] for p in ["/files/a", "/files/a/b%2Fc/%C3%A9?v=7", "/files/a/edit", "/files/a/b/edit", "/files/new/edit", "/files/new/a/b", "/files/new"]}
+several = lambda *p, v="0": (200, json.dumps({"path": p, "v": [v]}, ensure_ascii=False, separators=(",", ":")))
+check("all the rest of a path", list(paths.values()) == [several("a"), several("a", "b/c", "é", v="7"), (200, '"edit a"'), several("a", "b", "edit"), (200, "1"), (200, "2"), several("new")], paths)
+check("which cannot have empty parts", [feat("GET", p)[0] for p in ("/files", "/files/", "/files//a", "/files/a/", "/files/a//b", "/files/%00", "/files/%ff")] == [404] * 7)
+check("a very long path", feat("GET", "/files" + "/a" * 5000)[0] == 200)
+
+# ---- fields for several routes ----
+part = {"name": "ab", "size": 5, "tags": ["x", "y"], "note": None}
+ways = [feat("GET", "/parts?" + U.urlencode({"name": "ab", "size": 5, "tags": ["x", "y"]}, doseq=True)), feat("POST", "/parts", part | {"note": ""}), feat("POST", "/parts/7", part | {"note": ""}), feat("PUT", "/parts", js=part)]
+check("one set of fields, for forms, addresses and JSON", [(s, json.loads(t)) for s, t, _ in ways] == [(200, part)] * 4, [w[:2] for w in ways])
+limits = [feat("POST", "/parts", part | {"note": "", **c})[:2] for c in ({"name": "a"}, {"size": 0}, {"size": 101}, {"tags": ["x"] * 3})]
+check("with the same limits", [s for s, _ in limits] == [400] * 4 and all(w in t for w, (_, t) in zip(["name must be at least 2", "size must be at least 1", "ab is too big", "tags can have at most 2"], limits)), limits)
+check("in JSON too", plain("PUT", "/parts", js=part | {"note": "x" * 10})[1] == '{"error":"note must be at most 9 characters.","status":400}', plain("PUT", "/parts", js=part | {"note": "x" * 10})[1])
+
+# ---- changes inside stored values ----
+spot = {"city": "Ghent", "n": 0, "note": None, "inner": {"x": "1.00", "more": [1, 2]}}
+shelf = json.loads(feat("POST", "/shelves", js={"base": spot, "spot": spot})[1])["id"]
+def change(what, on=None, **f): return feat("POST", f"/shelves/{on or shelf}/{what}", f)[:2]
+def now(on=None): return json.loads(feat("GET", f"/shelves/{on or shelf}")[1])
+with concurrent.futures.ThreadPoolExecutor(24) as ex:
+    adds = list(ex.map(lambda n: change("add", tag=f"t{n}"), range(48)))
+    after = now()
+    check("nothing gets lost when many add to a list", adds == [(200, "1")] * 48 and sorted(after["tags"]) == sorted(m["city"] for m in after["marks"]) == sorted(f"t{n}" for n in range(48)) and after["kinds"] == ["Big"] * 48, after["tags"])
+    drops = list(ex.map(lambda n: change("drop", tag=f"t{n}"), range(47)))
+    after = now()
+    check("or take from it", (after["tags"], after["marks"]) == (["t47"], [{"city": "t47", "n": 3, "note": None, "inner": {"x": "1.50", "more": [1]}}]), after)
+    sql(f"""update shelf set marks = marks || '[{{"city": "old", "n": 3, "inner": {{"x": 1.5, "more": [1], "why": 1}}, "color": "red"}}]' where id = {shelf}""", FEATURES)
+    check("also what an older version or another program stored", len(now()["marks"]) == 2 and change("drop", tag="old") == (200, "1") and [m["city"] for m in now()["marks"]] == ["t47"], now()["marks"])
+    both = []
+    for n in range(12):
+        list(ex.map(lambda f: f(), [lambda: change("city", city=f"c{n}"), lambda: change("n", n=n, x=n), lambda: change("note", note=f"n{n}")]))
+        both.append(now()["base"])
+    check("or change two values of one column", both == [{"city": f"c{n}", "n": n, "note": f"n{n}", "inner": {"x": f"{n}.00", "more": [1, 2]}} for n in range(12)], both)
+    check("the rest of it stays", now()["spot"] == {"city": "c11", "n": 0, "note": None, "inner": {"x": "11.00", "more": [11]}}, now()["spot"])
+    counts = list(ex.map(lambda _: change("count"), range(40)))
+    check("rows that are locked wait their turn", counts == [(200, "1")] * 40 and now()["base"]["n"] == 51, now()["base"])
+check("an empty value stays in its place", change("note", note="") == (200, "1") and now()["base"]["note"] is None and now()["base"]["city"] == "c11", now()["base"])
+none = json.loads(feat("POST", "/shelves", js={"base": spot | {"inner": None}})[1])["id"]
+check("nothing appears where there was nothing", [change("city", none, city="x"), change("n", none, n=5, x=5)] == [(200, "1")] * 2 and now(none)["spot"] is None and now(none)["base"] == {"city": "x", "n": 5, "note": None, "inner": None}, now(none))
+kept = now()
+for what, f, why in [("add", {"tag": "toolong"}, "tags[0] must be at most 6 characters."), ("city", {"city": "0123456789"}, "base.city must be at most 9 characters."), ("n", {"n": -1, "x": 0}, "base.n must be at least 0."), ("note", {"note": "123456"}, "base.note must be at most 5 characters.")]:
+    s, t = change(what, **f)
+    check(f"refused: {why}", s == 400 and why in t, (s, t))
+full = [change("add", tag=f"f{n}")[0] for n in range(14)]
+check("the message says which column is full", "The value for kinds is too large or not allowed." in change("add", tag="more")[1], change("add", tag="more"))
+check("one list that is full keeps the others as they are", full == [200] * 12 + [400] * 2 and [len(now()[k]) for k in ("kinds", "tags", "marks")] == [60, 13, 13], full)
+check("and nothing else changed", now()["base"] == kept["base"])
+
+check("no record is not an empty record", feat("POST", "/drawers")[1] == "1" and [json.loads(feat("GET", "/drawers")[1])[-1][k] for k in ("gaps", "blanks")] == [[{"wide": {"cm": None}}, {"wide": {"cm": 1}}], []], feat("GET", "/drawers")[1])
+
+# ---- languages ----
+check("a few languages", feat("POST", "/speaks", {"langs": ["nl", "pt-BR-x-y"]})[:2] == (200, '["Nederlands","Português"]'), feat("POST", "/speaks", {"langs": ["nl", "pt-BR-x-y"]})[:2])
+start = time.time(); s, t, _ = feat("POST", "/speaks", {"langs": ["nl" + "-a" * 19] * 22_000}); took = time.time() - start
+check("thousands of languages cost no time", s == 400 and "langs can have at most 3 values" in t and took < 2, (s, t, took))
+s, t, _ = feat("POST", "/readers", js={"lang": "NL-nl", "more": ["pt-BR", "zh-Hant-TW"], "maybe": "en-us"})
+check("languages in JSON and in columns", (s, {k: v for k, v in json.loads(t).items() if k != "id"}) == (200, {"lang": "nl", "more": ["pt", "zh-TW"], "maybe": "en"}), t)
+check("in addresses, queries and keys", [json.loads(feat("GET", "/readers?l=" + l)[1]) for l in ("nl", "pt", "pt-PT")] == [{"of": {k: 1}, "all": ["Nederlands", "Português europeu"]} for k in ("nl", "pt", "pt-PT")], feat("GET", "/readers?l=nl")[1])
+check("unknown ones refused", "l must be a language, like en" in feat("GET", "/readers?l=xx")[1] and feat("POST", "/readers", js={"lang": "", "more": []})[0] == 400 and not sql("update reader set lang = 'xx' returning id", FEATURES) and not sql("update reader set more = '{nl,xx}' returning id", FEATURES))
+def written(l): return re.search(r"<p.*</p>", feat("GET", f"/written?day=2026-12-05&amount=-1234567.5&l={l}")[1]).group()
+space = "\u00a0"
+check("dates and amounts for readers", [written(l) for l in ("nl", "en-GB", "ja", "fr")] == [
+    f'<p lang="nl" title="nl">5 december 2026 | €{space}-1.234.567,50 | Nederlands</p>', '<p lang="en-GB" title="en-GB">5 December 2026 | -€1,234,567.50 | British English</p>',
+    '<p lang="ja" title="ja">2026年12月5日 | -€1,234,567.50 | 日本語</p>', f'<p lang="fr" title="fr">5 décembre 2026 | -1\u202f234\u202f567,50{space}€ | Français</p>'], [written(l) for l in ("nl", "en-GB", "ja", "fr")])
+check("right to left", '<html lang="he" dir="rtl">' in feat("GET", "/written?day=2026-12-05&amount=1&l=he")[1])
+
+# ---- patterns ----
+def search(text): a = time.time(); s, t, _ = feat("POST", "/find", {"text": text}); return s, t, time.time() - a
+s, t, took = search("Mail ann@example.com, bob@b.org! or @x. " * 5000)
+check("patterns in a long text", (s, json.loads(t)) == (200, {"all": 10000, "end": 0}) and took < 2, (s, t, took))
+s, t, took = search("a" * 400_000)
+check("a text that others would choke on", (s, json.loads(t)) == (200, {"all": 0, "end": 0}) and took < 2, (s, t, took))
+
 with concurrent.futures.ThreadPoolExecutor(32) as ex:
     done = list(ex.map(lambda _: feat("POST", f"/bump/{one['id']}", {})[0], range(400)))
 size = json.loads(feat("GET", f"/items/{one['id']}")[1])["size"]
@@ -398,6 +568,7 @@ tries = [("publish", {}), ("edit", {"title": "x", "slug": "zz", "body": ""}), ("
 check("cannot touch another's post", [blog("POST", f"/my/posts/{posts[0]}/{x}", f, carl)[0] for x, f in tries] == [404] * 3)
 for i in posts: blog("POST", f"/my/posts/{i}/publish", {}, wendy)
 s, t, _ = blog("GET", "/posts/p0")
+t0 = t
 check("public post", s == 200 and "wendy" in t and "wendy@" not in t and "<script" not in t, t)
 check("menu follows sign-in", "Sign out" in blog("GET", "/", cookie=wendy)[1] and "Sign out" not in blog("GET", "/")[1])
 links = lambda t: t.count('href="/posts/')
@@ -406,5 +577,11 @@ more = re.findall(r'href="([^"]*)">Next', t)
 check("first page of a search", links(t) == 10 and len(more) == 1, t)
 check("next page of a search", more and links(blog("GET", more[0].replace("&amp;", "&"))[1]) == 2, more)
 check("blog api", len(json.loads(blog("GET", "/api/posts")[1])) == 12)
+check("pages that are far away", [blog("GET", f"/?page={n}")[0] for n in (1, 2, 90_000, 0, 10**18)] == [200, 200, 200, 400, 400])
+feed, site_map = (ElementTree.fromstring(blog("GET", p)[1]) for p in ("/feed.xml", "/sitemap.xml"))
+check("blog feed", [i.findtext("link") for i in feed.iter("item")] == [f"https://shop.example/posts/p{i}" for i in reversed(range(12))] and feed.find(".//item/description").text == f'<div class="body">{html.escape(xss).replace("&#x27;", "&#39;")}</div>', blog("GET", "/feed.xml")[1])
+check("blog site map", len(site_map) == 13 and "Sitemap: https://shop.example/sitemap.xml" in blog("GET", "/robots.txt")[1])
+check("blog post for search engines", '<link rel="canonical" href="https://shop.example/posts/p0">' in t0 and '<meta name="description" content="' in t0 and "/feed.xml" in t0, t0)
+check("blog errors", [(s, "Back to the posts" in t) for s, t, _ in (blog("GET", "/posts/nothing"), blog("POST", "/my/posts", {"title": "x", "slug": "No Way", "body": ""}, wendy))] == [(404, True), (400, True)])
 
 finish("live checks")

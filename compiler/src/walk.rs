@@ -85,10 +85,11 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
             expr(e, f);
             arms.iter().for_each(|a| expr(&a.2, f));
         }
-        E::Html(n) => nodes(n, f),
+        E::Html(n) | E::Xml(n) => nodes(n, f),
         E::Db(_, q) => {
             q.of.iter().chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr(e, f));
             q.fields.iter().for_each(|x| expr(&x.2, f));
+            q.paths.iter().for_each(|p| expr(&p.value, f));
         }
     }
 }

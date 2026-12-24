@@ -1,6 +1,7 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
 use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Shares, MEMORY, PROXIES, SMALL};
-use crate::{Ctx, Pool, Reply, Stop, Table};
+use crate::file::{self, File, Part};
+use crate::{Buf, Ctx, Kind, Pool, Reply, Stop, Table, ToJson};
 use bumpalo::Bump;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
@@ -46,10 +47,21 @@ pub trait App: 'static {
     const TABLES: &'static [Table];
     /// Whether a query works out the day in a time zone.
     const ZONES: bool;
-    const STYLE: &'static str;
+    /// All its styles, as one file.
+    const STYLE: File = File { path: "/_op/style.css", kind: "text/css; charset=utf-8", version: "", data: b"" };
     /// Where to send people who need to sign in, if the app has such a page.
     const LOGIN: Option<&'static str>;
+    /// The files in the folder `public`, in the order of their paths.
+    const FILES: &'static [File] = &[];
+    /// What browsers may do on a page of this site.
+    const POLICY: &'static str = "default-src 'none'; style-src 'self'; img-src 'self' https:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+    /// Whether some address is written in full, as in a feed.
+    const FULL: bool = false;
     fn handle<'a>(cx: &'a Ctx<'a>) -> impl Future<Output = Result<Reply<'a>, Stop>>;
+    /// The program's own page for errors, if it has one.
+    fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
+        None
+    }
     /// Runs the program's tests. Returns (name, failure).
     fn tests() -> Vec<Test>;
 }
@@ -62,6 +74,10 @@ pub struct Req {
 impl Req {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.parts.headers.get(name)?.to_str().ok()
+    }
+    /// Whether a person sees the answer. All browsers ask for a page like this.
+    fn person(&self) -> bool {
+        self.header("accept").is_some_and(|a| a.contains("text/html"))
     }
     /// Browsers say where a request came from. Refuse writes from other sites.
     fn cross_site(&self) -> bool {
@@ -131,18 +147,19 @@ impl Body for Answer {
     }
 }
 
-const SECURITY: [(HeaderName, &str); 4] = [
-    (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'self'; img-src 'self' https:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+const SECURITY: [(HeaderName, &str); 3] = [
     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     (header::REFERRER_POLICY, "strict-origin-when-cross-origin"),
     (HeaderName::from_static("cross-origin-opener-policy"), "same-origin"),
 ];
+const NEVER: HeaderValue = HeaderValue::from_static("private, no-store");
 
-fn respond(status: u16, kind: &'static str, body: Bytes) -> Out {
+fn respond(status: u16, kind: &'static str, policy: &'static str, body: Bytes) -> Out {
     let mut r = Response::new(Answer(body));
     *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
     for (k, v) in SECURITY {
         h.insert(k, HeaderValue::from_static(v));
     }
@@ -150,23 +167,84 @@ fn respond(status: u16, kind: &'static str, body: Bytes) -> Out {
 }
 
 const HTML: &str = "text/html; charset=utf-8";
+const JSON: &str = "application/json";
 
-fn error_page(status: u16, message: &str) -> Out {
+/// Says what went wrong: to programs as JSON, and to people as a page, which
+/// the program can have written itself.
+fn failed<A: App>(req: &Req, pool: &Rc<Pool>, status: u16, message: &str) -> Out {
+    let mut out = if !req.person() {
+        let arena = Bump::new();
+        let mut o = Buf::new_in(&arena);
+        o.push_str("{\"error\":");
+        message.json(&mut o, false);
+        let _ = std::fmt::Write::write_fmt(&mut o, format_args!(",\"status\":{status}}}"));
+        respond(status, JSON, A::POLICY, Bytes::copy_from_slice(o.as_bytes()))
+    } else {
+        own_page::<A>(req, pool, status, message).unwrap_or_else(|| {
+            let arena = Bump::new();
+            let mut o = Buf::new_in(&arena);
+            o.push_str("<!doctype html><meta charset=\"utf-8\"><title>Error</title><p>");
+            crate::esc(&mut o, message);
+            respond(status, HTML, A::POLICY, Bytes::copy_from_slice(o.as_bytes()))
+        })
+    };
+    out.headers_mut().insert(header::CACHE_CONTROL, NEVER);
+    out
+}
+/// Has an arena of its own, because the one of the request can be full.
+fn own_page<A: App>(req: &Req, pool: &Rc<Pool>, status: u16, message: &str) -> Option<Out> {
+    if status == 503 || tight() {
+        return None;
+    }
     let arena = Bump::new();
-    let mut o = crate::Buf::new_in(&arena);
-    o.push_str("<!doctype html><meta charset=\"utf-8\"><title>Error</title><p>");
-    crate::esc(&mut o, message);
-    respond(status, HTML, Bytes::copy_from_slice(o.as_bytes()))
+    arena.set_allocation_limit(Some(MAX_ARENA));
+    let cx = Ctx::new(&arena, req, pool);
+    let message = arena.alloc_str(message);
+    let page = catch_unwind(AssertUnwindSafe(|| A::error_page(&cx, status.into(), message))).ok()??;
+    let text = outgoing(page.text).filter(|_| page.kind == Kind::Page)?;
+    Some(respond(status, HTML, A::POLICY, text))
 }
 
-fn redirect(to: &str) -> Out {
-    let mut r = respond(303, HTML, Bytes::new());
-    match HeaderValue::from_str(to) {
-        Ok(v) => {
-            r.headers_mut().insert(header::LOCATION, v);
-            r
+fn redirect<A: App>(status: u16, to: &str) -> Option<Out> {
+    // `end_path` keeps this from happening. It would be another site.
+    let to = HeaderValue::from_str(to).ok().filter(|_| !to.starts_with("//"))?;
+    let mut r = respond(status, HTML, A::POLICY, Bytes::new());
+    r.headers_mut().insert(header::LOCATION, to);
+    Some(r)
+}
+
+/// Sends a file, or the part of it that was asked for.
+fn send<A: App>(f: &'static File, parts: &Parts) -> Out {
+    let policy = file::policy(f.kind, A::POLICY);
+    let whole = |status: u16, data: &'static [u8]| respond(status, f.kind, policy, Bytes::from_static(data));
+    let mut keep = file::keep(f, parts.uri.query());
+    let mut out = match file::part(f, parts.method == Method::GET, &parts.headers) {
+        Part::All => whole(200, f.data),
+        Part::Same => whole(304, &[]),
+        Part::Some(r) => {
+            let mut out = whole(206, &f.data[r.clone()]);
+            place(&mut out, format!("bytes {}-{}/{}", r.start, r.end - 1, f.data.len()));
+            out
         }
-        Err(_) => error_page(500, "Something went wrong."),
+        Part::Beyond => {
+            let mut out = whole(416, &[]);
+            place(&mut out, format!("bytes */{}", f.data.len()));
+            // Or a cache in front of the server could give everyone this answer.
+            keep = NEVER;
+            out
+        }
+    };
+    let h = out.headers_mut();
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(header::CACHE_CONTROL, keep);
+    if let Ok(tag) = HeaderValue::from_str(&file::tag(f)) {
+        h.insert(header::ETAG, tag);
+    }
+    out
+}
+fn place(out: &mut Out, text: String) {
+    if let Ok(v) = HeaderValue::from_str(&text) {
+        out.headers_mut().insert(header::CONTENT_RANGE, v);
     }
 }
 
@@ -186,6 +264,7 @@ async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, f: impl Future<Output = Resul
 }
 
 const BUSY: &str = "The server is busy. Try again soon.";
+const WRONG: &str = "Something went wrong.";
 
 /// Reads what a request sends. Fails with the status and text to answer.
 async fn receive(body: Incoming, held: &mut Held) -> Result<Bytes, (u16, &'static str)> {
@@ -202,23 +281,22 @@ async fn receive(body: Incoming, held: &mut Held) -> Result<Bytes, (u16, &'stati
 
 async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
     let (parts, body) = req.into_parts();
-    if parts.uri.path() == "/_op/style.css" {
-        let mut r = respond(200, "text/css; charset=utf-8", Bytes::from_static(A::STYLE.as_bytes()));
-        let forever = HeaderValue::from_static("public, max-age=31536000, immutable");
-        r.headers_mut().insert(header::CACHE_CONTROL, forever);
-        return r;
-    }
     let writes = parts.method != Method::GET && parts.method != Method::HEAD;
+    let style: &'static File = const { &A::STYLE };
+    let file = Some(style).filter(|f| f.path == parts.uri.path()).or_else(|| file::find(A::FILES, parts.uri.path()));
+    if let Some(f) = file.filter(|_| !writes) {
+        return send::<A>(f, &parts);
+    }
     let mut req = Req { parts, body: Bytes::new(), ip };
     let mut held = Held::default();
     if writes {
         if req.cross_site() {
-            return error_page(403, "This request came from another site.");
+            return failed::<A>(&req, &w.pool, 403, "This request came from another site.");
         }
         match timeout(BODY_TIME, receive(body, &mut held)).await {
             Ok(Ok(b)) => req.body = b,
-            Ok(Err((status, why))) => return error_page(status, why),
-            Err(_) => return error_page(408, "The request took too long."),
+            Ok(Err((status, why))) => return failed::<A>(&req, &w.pool, status, why),
+            Err(_) => return failed::<A>(&req, &w.pool, 408, "The request took too long."),
         }
     }
     if tight() {
@@ -243,15 +321,15 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut held = Held::default();
     let mut result = guarded(cx, &mut held, A::handle(cx)).await;
     let mut text = Bytes::new();
-    if let Ok(Reply::Page(s) | Reply::Json(s)) = &result {
+    if let Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) = &result {
         // Before the commit, so that refusing to answer also undoes the work.
-        match outgoing(s) {
+        match outgoing(t) {
             Some(b) => text = b,
             None => result = Err(Stop::Busy),
         }
     }
     let tx = cx.tx.borrow_mut().take();
-    let mut ok = matches!(result, Ok(Reply::Page(_) | Reply::Json(_) | Reply::Redirect(_)));
+    let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
     if let Some(tx) = tx {
         // Commit before answering, so success is never reported for lost work.
         if ok {
@@ -261,26 +339,39 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             }
         }
     }
+    let failed = |status: u16, message: &str| failed::<A>(cx.req, cx.pool, status, message);
+    let page = |status: u16, kind: &'static str| match status {
+        204 => {
+            let mut out = respond(204, kind, A::POLICY, Bytes::new());
+            out.headers_mut().remove(header::CONTENT_TYPE);
+            out
+        }
+        _ => respond(status, kind, A::POLICY, text),
+    };
     let mut out = match result {
-        Ok(Reply::Page(_)) => respond(200, HTML, text),
-        Ok(Reply::Json(_)) => respond(200, "application/json", text),
-        Ok(Reply::Redirect(to)) => redirect(to),
-        Ok(Reply::Error(code, m)) => error_page(code, m),
-        Err(Stop::NotFound) => error_page(404, "Not found."),
-        Err(Stop::Forbidden) => error_page(403, "You do not have access to this."),
-        Err(Stop::Conflict) => error_page(409, "This conflicts with a change that already happened."),
+        Ok(Reply { status, kind, text: t }) => match kind {
+            Kind::Page => page(status, HTML),
+            Kind::Json => page(status, JSON),
+            Kind::Text => page(status, "text/plain; charset=utf-8"),
+            Kind::Xml => page(status, "application/xml; charset=utf-8"),
+            Kind::Redirect => redirect::<A>(status, t).unwrap_or_else(|| failed(500, WRONG)),
+            Kind::Error => failed(status, t),
+        },
+        Err(Stop::NotFound) => failed(404, "Not found."),
+        Err(Stop::Forbidden) => failed(403, "You do not have access to this."),
+        Err(Stop::Conflict) => failed(409, "This conflicts with a change that already happened."),
         Err(Stop::Busy) => {
             eprintln!("[busy] {} {}", cx.method(), cx.req.parts.uri.path().escape_debug());
-            error_page(503, BUSY)
+            failed(503, BUSY)
         }
-        Err(Stop::Invalid(m)) => error_page(400, &m),
-        Err(Stop::SignIn) => match A::LOGIN {
-            Some(to) if *cx.method() == Method::GET => redirect(to),
-            _ => error_page(401, "You need to sign in."),
-        },
+        Err(Stop::Invalid(m)) => failed(400, &m),
+        Err(Stop::SignIn) => {
+            let login = A::LOGIN.filter(|_| *cx.method() == Method::GET && cx.req.person());
+            login.and_then(|to| redirect::<A>(303, to)).unwrap_or_else(|| failed(401, "You need to sign in."))
+        }
         Err(Stop::Internal(m)) => {
             eprintln!("[error] {} {}: {}", cx.method(), cx.req.parts.uri.path().escape_debug(), m.escape_debug());
-            error_page(500, "Something went wrong.")
+            failed(500, WRONG)
         }
     };
     let h = out.headers_mut();
@@ -290,12 +381,12 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=2592000"));
     }
     if cx.private.get() || !ok {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        h.insert(header::CACHE_CONTROL, NEVER);
     }
     if let (true, Some(c)) = (ok, cx.cookie.borrow_mut().take()) {
         if let Ok(v) = HeaderValue::from_str(&c) {
             h.insert(header::SET_COOKIE, v);
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+            h.insert(header::CACHE_CONTROL, NEVER);
         }
     }
     out
@@ -494,6 +585,16 @@ fn run<A: App>() -> Result<(), String> {
         return Err(format!("unknown command `{command}`. Use serve, migrate or test."));
     }
     let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, setting("PORT", 8080)?);
+    let site = match std::env::var("OP_URL") {
+        Ok(given) => crate::reply::site(&given).ok_or("OP_URL must be the address of this site and nothing more, like https://example.com")?,
+        Err(_) => {
+            if A::FULL {
+                eprintln!("[note] OP_URL is not set, so full addresses start with http://{addr}. Set it to what people type, like https://example.com.");
+            }
+            format!("http://{addr}")
+        }
+    };
+    let _ = crate::reply::SITE.set(site);
     MEMORY.store(setting("OP_MEMORY_MB", memory() >> 20)?.saturating_mul(1 << 20), Relaxed);
     // The rest is for other programs that use the database.
     let room = (allowed / 4 * 3).max(2);
@@ -559,15 +660,10 @@ fn run<A: App>() -> Result<(), String> {
 
 fn test<A: App>() -> Result<(), String> {
     std::panic::set_hook(Box::new(|_| {}));
-    let (parts, _) = Request::new(()).into_parts();
-    let req = Req { parts, body: Bytes::new(), ip: IpAddr::from([127, 0, 0, 1]) };
-    let pool = Pool::new(tokio_postgres::Config::new(), 1, 0, 1);
     let tests = A::tests();
     let mut failed = 0;
     for (name, f) in &tests {
-        let arena = Bump::new();
-        let cx = Ctx::new(&arena, &req, &pool);
-        let r = catch_unwind(AssertUnwindSafe(|| f(&cx))).unwrap_or_else(|_| Err("crashed".into()));
+        let r = catch_unwind(AssertUnwindSafe(|| crate::alone(f))).unwrap_or_else(|_| Err("crashed".into()));
         match r {
             Ok(()) => println!("pass  {name}"),
             Err(e) => {

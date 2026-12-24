@@ -1,7 +1,7 @@
 // Public pages
 
-route GET "/" access public(visitor) query { q: Text? max 100, page: Int? } uses db.read {
-  let p = (query.page ?? 1).max(1)
+route GET "/" access public(visitor) query { q: Text? max 100, page: Int? min 1 max 100_000 } uses db.read {
+  let p = query.page ?? 1
   let search = query.q ?? ""
   let found = if let term = query.q {
     db.all(Post any_owner where .status == Status.Published and (.title contains term or .body contains term) order .created desc, .id desc limit 11 offset page_offset(p))
@@ -32,11 +32,16 @@ route GET "/" access public(visitor) query { q: Text? max 100, page: Int? } uses
 route GET "/posts/{slug: Text}" access public(visitor) uses db.read {
   let post = db.one(Post any_owner where .slug == slug and .status == Status.Published)?
   let author = db.one(User any_owner where .id == post.author)?
-  return layout(post.title, visitor, <article>
+  let body = <article>
     <h1>{post.title}</h1>
-    <p><small>By {author.name} on {post.created.date()}</small></p>
-    <div class="body">{post.body}</div>
-  </article>)
+    <p><small>By {author.name} on {post.created.date().long(language("en"))}</small></p>
+    {post_body(post)}
+  </article>
+  return page(post.title, frame(visitor, body), PageInfo {
+    description: post.body.first(160),
+    address: url.to("/posts/{post.slug}"),
+    feed: url.to("/feed.xml")
+  })
 }
 
 route GET "/login" access public(visitor) {
@@ -78,6 +83,40 @@ route GET "/api/posts" access public uses db.read {
   return json(db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 100))
 }
 
+// For feed readers and search engines
+
+route GET "/feed.xml" access public uses db.read {
+  let posts = db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 20)
+  return xml(<rss version="2.0">
+    <channel>
+      <title>Posts</title>
+      <link>{url.to("/").full()}</link>
+      <description>The newest posts</description>
+      {for post in posts {
+        <item>
+          <title>{post.title}</title>
+          <link>{url.to("/posts/{post.slug}").full()}</link>
+          <guid>{url.to("/posts/{post.slug}").full()}</guid>
+          <pubDate>{post.created.rfc2822()}</pubDate>
+          <description>{post_body(post)}</description>
+        </item>
+      }}
+    </channel>
+  </rss>)
+}
+
+route GET "/sitemap.xml" access public uses db.read {
+  let posts = db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 10_000)
+  return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <url><loc>{url.to("/").full()}</loc></url>
+    {for post in posts { <url><loc>{url.to("/posts/{post.slug}").full()}</loc></url> }}
+  </urlset>)
+}
+
+route GET "/robots.txt" access public {
+  return plain_text("User-agent: *\nDisallow: /my/\nSitemap: {url.to("/sitemap.xml").full()}\n")
+}
+
 // Private pages: only the author sees and changes their posts
 
 route GET "/my/posts" access signed_in(user) uses db.read {
@@ -106,8 +145,8 @@ route GET "/my/posts/new" access signed_in(user) {
   return layout("New post", user, <form method="post" action="/my/posts">{post_fields("", "", "")}</form>)
 }
 
-route POST "/my/posts" access signed_in(user) form { title: Text min 1 max 200, slug: Text min 1 max 80, body: Text max 10_000 } uses db.write {
-  if not slug_ok(form.slug) { return bad_request("The address may not contain spaces, slashes or capitals.") }
+route POST "/my/posts" access signed_in(user) form PostInput uses db.write {
+  if not slug_ok(form.slug) { return bad_request("The address can have small letters, digits, and single dashes between them.") }
   if let p = db.insert(Post { author: user.id, title: form.title, slug: form.slug, body: form.body }) {
     return redirect("/my/posts/{p.id}/edit")
   }
@@ -119,8 +158,8 @@ route GET "/my/posts/{id: Id<Post>}/edit" access signed_in(user) uses db.read {
   return layout("Edit post", user, <form method="post" action="/my/posts/{post.id}/edit">{post_fields(post.title, post.slug, post.body)}</form>)
 }
 
-route POST "/my/posts/{id: Id<Post>}/edit" access signed_in(user) form { title: Text min 1 max 200, slug: Text min 1 max 80, body: Text max 10_000 } uses db.read, db.write {
-  if not slug_ok(form.slug) { return bad_request("The address may not contain spaces, slashes or capitals.") }
+route POST "/my/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput uses db.read, db.write {
+  if not slug_ok(form.slug) { return bad_request("The address can have small letters, digits, and single dashes between them.") }
   if let other = db.one(Post any_owner where .slug == form.slug) {
     if other.id != id { return bad_request("That address is already used.") }
   }

@@ -2,8 +2,8 @@
 # The part of record.sh that runs in the container. The recording goes to stdout.
 set -eu
 exec 3>&1 1>&2
-export PGHOST=127.0.0.1 PGPORT=55440 PGUSER=postgres PGPASSWORD=record
-until psql -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done
+export PGHOST=127.0.0.1 PGPORT=19440 PGUSER=postgres PGPASSWORD=record
+timeout 60 bash -c "until psql -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done" || { echo "The database did not start."; exit 1; }
 build() { cp -r examples/$1 /tmp/$1; OP_RECORDING=/tmp/rec CARGO_TARGET_DIR=/t/record-$1 oplang build /tmp/$1 -o /tmp/$1-app; }
 build tracker & a=$!
 build blog & b=$!
@@ -13,7 +13,7 @@ rm -rf /tmp/rec
 start() { # app, port
   base=http://127.0.0.1:$2 jar=/tmp/$1.jar
   psql -qc "create database $1"
-  export DATABASE_URL=postgres://postgres:record@127.0.0.1:55440/$1
+  export DATABASE_URL=postgres://postgres:record@127.0.0.1:19440/$1
   /tmp/$1-app migrate
   PORT=$2 OP_THREADS=1 /tmp/$1-app serve & server=$!
   sleep 1
@@ -50,7 +50,7 @@ psql -q $DATABASE_URL -v w="$words" <<'Q'
 insert into post (author, title, slug, body, status) select 1, 'Post ' || i, 'post-' || i, repeat(:'w', 1 + i % 30), 'Published' from generate_series(1, 60) i;
 analyze;
 Q
-for p in / "/?q=post&page=2" /posts/post-9 /api/posts /my/posts /my/posts/7/edit /my/posts/new; do visit "$p"; done
+for p in / "/?q=post&page=2" /posts/post-9 /api/posts /feed.xml /favicon.svg /my/posts /my/posts/7/edit /my/posts/new; do visit "$p"; done
 visit "/my/posts/5/edit" "title=Changed&slug=post-5&body=Other+words"
 stop
 $(rustc --print sysroot)/lib/rustlib/*/bin/llvm-profdata merge -sparse -o /tmp/out.profdata /tmp/rec/*.profraw

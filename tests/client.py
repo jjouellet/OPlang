@@ -12,7 +12,7 @@ def check(name, ok, detail=""):
             print("FAIL", name, str(detail)[:300], flush=True)
 
 def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=None, timeout=40):
-    h, body = dict(headers), raw
+    h, body = {"Accept": "text/html", **headers}, raw  # like a browser
     if form is not None:
         body = U.urlencode(form, doseq=True); h.setdefault("Content-Type", "application/x-www-form-urlencoded")
     if js is not None:

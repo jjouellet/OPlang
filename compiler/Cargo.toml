@@ -2,8 +2,15 @@
 name = "oplang"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Compiler for OPlang, a language and web framework for AI to write"
 publish = false
+
+[dependencies]
+# Checks patterns the way the runtime uses them, so keep the features the same.
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-gencat", "unicode-perl"] }
+# Counts how much work a pattern can be.
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-case", "unicode-gencat", "unicode-perl"] }
 
 [profile.dev]
 debug = 0

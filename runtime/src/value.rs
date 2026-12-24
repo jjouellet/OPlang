@@ -1,5 +1,5 @@
 //! Values: text, HTML, URLs, secrets, choices, and what can be done with lists.
-use crate::{Buf, Ctx, Date, List, Reply, Time, TimeOfDay, Zone};
+use crate::{Buf, Ctx, Date, Language, List, Time, TimeOfDay, Zone};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::ops::Add;
@@ -45,6 +45,10 @@ pub fn esc(o: &mut Buf, s: &str) {
     }
     o.push_str(&s[from..]);
 }
+/// The same for XML, which cannot hold most control characters at all.
+pub fn esc_xml(o: &mut Buf, s: &str) {
+    s.split(|c| matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')).for_each(|p| esc(o, p));
+}
 
 pub(crate) fn percent(o: &mut Buf, s: &str) {
     for b in s.bytes() {
@@ -62,6 +66,9 @@ pub trait Put {
     fn html(&self, o: &mut Buf) {
         self.text(o)
     }
+    fn xml(&self, o: &mut Buf) {
+        self.text(o)
+    }
     fn url(&self, o: &mut Buf) {
         self.text(o)
     }
@@ -72,6 +79,9 @@ impl Put for &str {
     }
     fn html(&self, o: &mut Buf) {
         esc(o, self)
+    }
+    fn xml(&self, o: &mut Buf) {
+        esc_xml(o, self)
     }
     fn url(&self, o: &mut Buf) {
         percent(o, self)
@@ -106,17 +116,28 @@ pub fn put_all<T: Put>(o: &mut Buf, l: &[T], next: &str) {
         v.url(o);
     }
 }
-
-pub fn page<'a>(cx: &Ctx<'a>, style: &str, title: &str, body: Html) -> Reply<'a> {
-    let mut o = Buf::with_capacity_in(body.0.len() + 512, cx.arena);
-    o.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>");
-    esc(&mut o, title);
-    o.push_str("</title>");
-    o.push_str(style);
-    o.push_str("</head><body>");
-    o.push_str(body.0);
-    o.push_str("</body></html>");
-    Reply::Page(o.into_bump_str())
+/// The list without any `x`.
+pub fn without<'a, T: Copy + PartialEq>(cx: &Ctx<'a>, l: &[T], x: T) -> &'a [T] {
+    let mut out = cx.list();
+    out.extend(l.iter().copied().filter(|i| *i != x));
+    out.into_bump_slice()
+}
+/// The parts of a path, with a `/` between them.
+pub fn put_path(o: &mut Buf, parts: &[&str]) {
+    put_all(o, parts, "/")
+}
+/// Checks the path that starts at `at`, now that its values are filled in. An
+/// empty part can make `//x`, which browsers take for another site, and with
+/// `..` they go to another page than the program names. Those cannot be written
+/// in any other way, so they become `%00`, where nothing is.
+pub fn end_path(o: &mut Buf, at: usize, here: bool) {
+    let astray = |p: &str| p == "." || p == ".." || (here && p.is_empty());
+    if o[at..].split('/').skip(1).any(astray) {
+        let parts: Vec<_> = o[at..].split('/').enumerate().map(|(i, p)| if i > 0 && astray(p) { "%00" } else { p }).collect();
+        let path = parts.join("/");
+        o.truncate(at);
+        o.push_str(&path);
+    }
 }
 
 // ---- text helpers -----------------------------------------------------------
@@ -217,7 +238,7 @@ pub trait Order {
 macro_rules! ord {
     ($($t:ty),*) => { $(impl Order for $t { fn order(&self, o: &Self) -> Ordering { self.cmp(o) } })* };
 }
-ord!(i64, bool, &str, Time, Date, TimeOfDay, Zone);
+ord!(i64, bool, &str, Time, Date, TimeOfDay, Zone, Language);
 impl<T: Choice> Order for T {
     fn order(&self, o: &Self) -> Ordering {
         self.name().cmp(o.name())
@@ -251,4 +272,29 @@ pub fn lowest<T: Order + Copy>(l: &[T]) -> Option<T> {
 }
 pub fn highest<T: Order + Copy>(l: &[T]) -> Option<T> {
     l.iter().copied().max_by(|a, b| a.order(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bump;
+
+    #[test]
+    fn values_do_not_change_where_an_address_leads() {
+        let b = Bump::new();
+        let end = |path: &str, here: bool| {
+            let before = "<a href=\"//x/../\"><a href=\"";
+            let mut o = Buf::from_str_in(before, &b);
+            o.push_str(path);
+            end_path(&mut o, before.len(), here);
+            o.strip_prefix(before).map(String::from).unwrap()
+        };
+        for (path, to) in [("//evil.example/a", "/%00/evil.example/a"), ("/", "/%00"), ("/a/", "/a/%00"), ("///", "/%00/%00/%00"), ("/../b", "/%00/b"), ("/a/./..", "/a/%00/%00")] {
+            assert_eq!(end(path, true), to);
+        }
+        for fine in ["/a/b", "/.../..a/b../.c", "/%252E/%2F."] {
+            assert_eq!(end(fine, true), fine);
+        }
+        assert_eq!(end("https://a.example//b/../", false), "https://a.example//b/%00/");
+    }
 }

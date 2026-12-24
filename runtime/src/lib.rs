@@ -7,11 +7,16 @@
 mod auth;
 mod db;
 mod decimal;
+mod file;
 mod input;
 mod json;
+mod language;
 mod limits;
 mod map;
 mod parse;
+#[cfg(feature = "patterns")]
+mod pattern;
+mod reply;
 mod server;
 mod time;
 mod value;
@@ -21,10 +26,15 @@ pub use bumpalo::collections::String as Buf;
 pub use bumpalo::collections::Vec as List;
 pub use db::*;
 pub use decimal::*;
+pub use file::File;
 pub use hyper::Method;
 pub use input::*;
 pub use json::*;
+pub use language::*;
 pub use map::*;
+#[cfg(feature = "patterns")]
+pub use pattern::*;
+pub use reply::*;
 pub use server::*;
 pub use time::*;
 pub use tokio_postgres::Row as DbRow;
@@ -89,6 +99,14 @@ impl<'a> Ctx<'a> {
             self.look(left);
         }
     }
+    /// Before something that can take this many steps at once.
+    #[cfg(feature = "patterns")]
+    pub(crate) fn search(&self, steps: usize) {
+        self.tick();
+        if steps > 1000 {
+            self.look(self.budget.get());
+        }
+    }
     #[cold]
     fn look(&self, left: u64) {
         if left == 0 {
@@ -132,6 +150,16 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Runs something that needs a request, without a server.
+pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
+    let (parts, _) = hyper::Request::new(()).into_parts();
+    let req = Req { parts, body: Default::default(), ip: [127, 0, 0, 1].into() };
+    let (arena, pool) = (Bump::new(), Pool::new(tokio_postgres::Config::new(), 1, 0, 1));
+    f(&Ctx::new(&arena, &req, &pool))
+}
+#[cfg(test)]
+pub(crate) use alone as testing;
+
 /// Why a request ended early. Only `Invalid` text is ever shown to the client.
 #[derive(Debug)]
 pub enum Stop {
@@ -142,12 +170,4 @@ pub enum Stop {
     Busy,
     Invalid(String),
     Internal(String),
-}
-
-#[derive(Clone, Copy)]
-pub enum Reply<'a> {
-    Page(&'a str),
-    Json(&'a str),
-    Redirect(&'a str),
-    Error(u16, &'a str),
 }

@@ -2,7 +2,12 @@
 name = "oplang-rt"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
+
+[features]
+# Only for programs that use them, because the library is a large one.
+patterns = ["dep:regex"]
 
 [dependencies]
 argon2 = "0.5"
@@ -14,6 +19,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 itoa = "1"
+regex = { version = "1", optional = true, default-features = false, features = ["std", "perf", "unicode-case", "unicode-gencat", "unicode-perl"] }
 rlimit = "0.12"
 sha2 = "0.10"
 socket2 = "0.6"

@@ -8,11 +8,33 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
 pub(crate) const EFFECTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
-const BUILT_IN: [&str; 18] = [
-    "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Url", "Html", "Reply", "Secret",
-    "Password", "SignedIn", "Id", "Map",
+const BUILT_IN: [&str; 21] = [
+    "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Language", "Url", "Html", "Xml",
+    "Reply", "Secret", "Password", "SignedIn", "Id", "Map", "PageInfo",
+];
+/// The functions that every program has.
+const FUNCTIONS: [&str; 15] = [
+    "page", "json", "plain_text", "xml", "redirect", "redirect_outside", "moved", "with_status", "not_found", "forbidden",
+    "bad_request", "date", "time_of_day", "zone", "language",
 ];
 const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
+
+/// A file in the folder `public`, which is part of the program.
+#[derive(Clone)]
+pub struct Public {
+    /// Its address, like `/logo.png`.
+    pub path: String,
+    pub kind: &'static str,
+    /// Changes with the content.
+    pub version: String,
+    pub size: u64,
+}
+/// The Rust for a program, and what that needs.
+#[derive(Default)]
+pub struct Made {
+    pub rust: String,
+    pub patterns: bool,
+}
 
 #[derive(Clone)]
 struct Var {
@@ -31,12 +53,23 @@ enum Ret {
 pub(crate) struct Gen<'p> {
     pub p: &'p Program,
     src: &'p str,
+    files: &'p [Public],
     pub diags: Vec<Diag>,
     pub queries: Vec<String>,
+    /// Patterns in text, and whether each has to fit the whole text.
+    patterns: Vec<(String, bool, u64)>,
     /// Types that `db.group` fills from the database.
     pub grouped: HashSet<String>,
     /// Types that are read from JSON, and whether that is for a column.
     readable: BTreeSet<(String, bool)>,
+    /// Types that a route takes, and as what.
+    taken: BTreeSet<(String, String)>,
+    /// Other sites that a form can end up at.
+    leaves: BTreeSet<String>,
+    /// Whether an address is written in full.
+    full: bool,
+    /// Whether elements are XML here.
+    xml: bool,
     scopes: Vec<Vec<Var>>,
     /// Effects used by the function being checked, and where first.
     used: BTreeMap<&'static str, Span>,
@@ -78,8 +111,8 @@ pub(crate) fn rust(t: &Ty) -> String {
         Ty::Decimal(n) => format!("Decimal<{n}>"),
         Ty::Bool => "bool".into(),
         Ty::Text | Ty::Email => "&'a str".into(),
-        Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone => format!("{t:?}"),
-        Ty::Url | Ty::Html | Ty::Reply | Ty::Secret | Ty::Password => format!("{t:?}<'a>"),
+        Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language => format!("{t:?}"),
+        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password => format!("{t:?}<'a>"),
         Ty::Row(n) => format!("T_{n}<'a>"),
         Ty::SignedIn => "T_User<'a>".into(),
         Ty::Enum(n) => format!("E_{n}"),
@@ -98,7 +131,7 @@ pub(crate) fn bare(t: &Ty) -> &Ty {
 /// Types that a column or a form field can hold in one piece.
 fn plain(t: &Ty) -> bool {
     use Ty::*;
-    matches!(t, Int | Float | Decimal(_) | Bool | Text | Email | Date | TimeOfDay | Zone | Id(_) | Enum(_) | Err)
+    matches!(t, Int | Float | Decimal(_) | Bool | Text | Email | Date | TimeOfDay | Zone | Language | Id(_) | Enum(_) | Err)
 }
 /// Whether part of the type is still open, as in `none` or `[]`.
 fn unclear(t: &Ty) -> bool {
@@ -178,14 +211,18 @@ pub(crate) struct Fixed {
     pub rust: String,
     pub sql: String,
 }
-/// Reads `date("2026-01-31")`, `time_of_day("14:30")` or `zone("Europe/Paris")`.
-/// Fails with the name, if it is that of a time zone we do not have.
+/// Reads `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")` or
+/// `language("nl")`. Fails with the name, if it is one we do not have.
 pub(crate) fn fixed<'e>(what: &str, args: &'e [Expr]) -> Result<Fixed, Option<(&'e str, Span)>> {
     let [Expr { k: E::Str(parts), s }] = args else { return Err(None) };
     let [Part::Lit(text)] = &parts[..] else { return Err(None) };
     let (ty, rust) = match what {
         "date" => (Ty::Date, format!("Date({})", parse::date(text).ok_or(None)?)),
         "time_of_day" => (Ty::TimeOfDay, format!("TimeOfDay::seconds({})", parse::time_of_day(text).ok_or(None)?)),
+        "language" => match parse::languages().position(|l| l == text) {
+            Some(n) => (Ty::Language, format!("Language({n})")),
+            None => return Err(Some((text, *s))),
+        },
         _ if parse::zones().any(|z| z == (text, text)) => (Ty::Zone, format!("const {{ Zone::known({text:?}) }}")),
         _ => return Err(Some((text, *s))),
     };
@@ -222,15 +259,17 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-const ELEMENTS: &str = " a abbr address article aside b blockquote br button caption cite code col colgroup dd del details dfn div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small span strong sub summary sup table tbody td textarea tfoot th thead time tr u ul var wbr ";
-const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label ";
+const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details dfn div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
+const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media ";
+/// Attributes that hold an address.
+const ADDRESSES: [&str; 5] = ["href", "src", "action", "cite", "poster"];
 
 impl<'p> Gen<'p> {
     pub fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) -> &mut Diag {
         self.diags.push(Diag { code, msg: msg.into(), span, help: None, edit: None });
         self.diags.last_mut().unwrap()
     }
-    fn unknown(&mut self, code: &'static str, what: &str, name: &str, span: Span, known: &[String]) {
+    pub fn unknown(&mut self, code: &'static str, what: &str, name: &str, span: Span, known: &[String]) {
         let best = known.iter().map(|k| (distance(name, k), k)).filter(|(d, _)| *d <= 2.min(name.len() / 2 + 1)).min();
         let best = best.map(|b| b.1.clone());
         let d = self.err(code, format!("There is no {what} `{name}`."), span);
@@ -322,7 +361,8 @@ impl<'p> Gen<'p> {
             let single = matches!(kind, "form" | "query");
             let ok = match item {
                 Ty::Row(n) => kind == "type" || self.table(n).is_none_or(|t| !t.stored && !single),
-                _ if kind == "type" => !matches!(base, Ty::Secret | Ty::Password | Ty::Reply | Ty::SignedIn),
+                Ty::Secret if kind == "type" => !list,
+                _ if kind == "type" => !matches!(base, Ty::Password | Ty::Reply | Ty::SignedIn),
                 Ty::Id(_) if list => !table,
                 Ty::Bool if list => !single,
                 Ty::Time => !single,
@@ -494,7 +534,8 @@ impl<'p> Gen<'p> {
             if !names.insert(n.clone()) {
                 self.err("OP102", format!("`{n}` is declared twice."), s);
             }
-            if BUILT_IN.contains(&n.as_str()) {
+            // Ours is not written anywhere.
+            if BUILT_IN.contains(&n.as_str()) && s != (0, 0) {
                 self.err("OP102", format!("`{n}` is built in. Pick a different name."), s);
             }
         }
@@ -563,9 +604,13 @@ impl<'p> Gen<'p> {
         }
         let mut fns = HashSet::new();
         for f in &p.funcs {
-            let builtin = ["page", "redirect", "json", "not_found", "forbidden", "bad_request", "range", "date", "time_of_day", "zone"].contains(&f.name.as_str());
-            if !fns.insert(&f.name) || builtin {
+            if !fns.insert(&f.name) || FUNCTIONS.contains(&f.name.as_str()) || f.name == "range" {
                 self.err("OP102", format!("`{}` already exists.", f.name), f.s);
+            }
+            let sig: Vec<&Ty> = f.params.iter().map(|p| &p.2).collect();
+            if f.name == "error_page" && (sig != [&Ty::Int, &Ty::Text] || f.ret != Ty::Reply || !f.uses.names.is_empty()) {
+                self.err("OP103", "`error_page` shows what went wrong, so it takes that and uses nothing else.", f.s).help =
+                    Some("Write `fn error_page(status: Int, message: Text) -> Reply { ... }`, without `uses`.".into());
             }
             for (_, s, t) in &f.params {
                 self.check_type(t, *s);
@@ -682,6 +727,7 @@ impl<'p> Gen<'p> {
                 (format!("if {c}"), y)
             }
             Cond::Let(n, s, e) => {
+                self.too_late(e, "`if let`");
                 let (t, c) = self.expr(e, None);
                 let inner = match t {
                     Ty::Opt(t) if *t != Ty::Never => *t,
@@ -918,8 +964,11 @@ impl<'p> Gen<'p> {
                     (Ty::Opt(g), t) if **g == *t => Some("Use `if let`, `?` or `?? default` to handle `none`.".into()),
                     (Ty::Secret, _) => Some("A Secret can only go to `password.hash` or `auth.login`.".into()),
                     (Ty::Text, Ty::Html) => Some("Put the text in an element, like `<p>{text}</p>`.".into()),
+                    (Ty::Text | Ty::Html, Ty::Xml) => Some("Write the elements inside `xml(...)`, or in a function that returns Xml.".into()),
+                    (Ty::Xml, Ty::Reply) => Some("Use `xml(...)`.".into()),
+                    (Ty::Xml, Ty::Html) => Some("Elements inside `xml(...)` are XML. Make the page in a function that returns Html.".into()),
                     (Ty::Text, Ty::Email) => Some("Declare it as `Email` where it comes in, like `form { email: Email }`. Then it is checked, and in lower case.".into()),
-                    (Ty::Text, Ty::Url) => Some("Use `url.parse(text)`, which returns `Url?`.".into()),
+                    (Ty::Text, Ty::Url) => Some("Use `url.to(\"/notes/{id}\")` for a page of this site, or `url.parse(text)`, which returns `Url?`.".into()),
                     (Ty::Html, Ty::Reply) => Some("Use `page(title, html)`.".into()),
                     (Ty::Row(u), Ty::SignedIn) if u == "User" => Some("Only the user from the route's `access` line is SignedIn.".into()),
                     (Ty::Int | Ty::Decimal(_), Ty::Float) => Some("Use `.to_float()`.".into()),
@@ -930,6 +979,8 @@ impl<'p> Gen<'p> {
                     (Ty::Text, Ty::Date) => Some("Use `date(\"2026-01-31\")` for a fixed day, or `text.to_date()`, which returns `Date?`.".into()),
                     (Ty::Text, Ty::TimeOfDay) => Some("Use `time_of_day(\"14:30\")` for a fixed time, or `text.to_time_of_day()`, which returns `TimeOfDay?`.".into()),
                     (Ty::Text, Ty::Zone) => Some("Use `zone(\"Europe/Paris\")`, or let people choose: `time.zones()` has all of them.".into()),
+                    (Ty::Text, Ty::Language) => Some("Use `language(\"nl\")` for a fixed one, or `text.to_language()`, which returns `Language?`.".into()),
+                    (Ty::Url, Ty::Text) => Some("Use `.full()` for the whole address.".into()),
                     (g, Ty::Text) if plain(g) => Some("Put it in a string: `\"{value}\"`.".into()),
                     _ => None,
                 };
@@ -975,7 +1026,8 @@ impl<'p> Gen<'p> {
             Ty::Secret | Ty::Password => ("OP302", "Secrets can never be shown, logged or sent."),
             Ty::Opt(_) => ("OP105", "Give it a default with `?? \"\"`, or use `if let`."),
             Ty::Time => ("OP105", "Use `.date_in(zone)` and `.time_in(zone)`, or `.date()` and `.iso()` for UTC."),
-            Ty::Url => ("OP105", "A Url goes in an attribute, like `href={link}`."),
+            Ty::Url => ("OP105", "A Url goes in an attribute, like `href={link}`. As text, use `.full()`."),
+            Ty::Xml => ("OP105", "Xml only goes inside other Xml."),
             Ty::List(_) => ("OP105", "Use `for`, or `.join(\", \")` on a list of text."),
             Ty::Map(..) => ("OP105", "Use `for key, value in table`, or `table.get(key)`."),
             _ => ("OP105", "Show one of its fields instead."),
@@ -1030,7 +1082,8 @@ impl<'p> Gen<'p> {
                 (*t, format!("(match {c} {{ Some(v) => v, None => {bail} }})"))
             }
             E::Neg(x) => {
-                let (t, c) = self.expr(x, want);
+                // Where it may be `none`, a number is still just a number.
+                let (t, c) = self.expr(x, want.map(bare));
                 if !matches!(t, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Err) {
                     self.err("OP105", format!("Cannot negate {}.", show(&t)), e.s);
                 }
@@ -1053,12 +1106,17 @@ impl<'p> Gen<'p> {
                 (t, format!("({c} {{ {y} }} else {{ {n} }})"))
             }
             E::Match(on, arms) => self.matches(on, arms, want, e.s),
-            E::Html(nodes) => {
+            E::Html(nodes) | E::Xml(nodes) => {
                 let o = self.tmp();
                 let (mut c, mut lit) = (String::new(), String::new());
+                let xml = matches!(e.k, E::Xml(_));
+                let old = std::mem::replace(&mut self.xml, xml);
                 self.nodes(nodes, &o, &mut c, &mut lit);
+                self.xml = old;
                 flush(&o, &mut c, &mut lit);
-                (Ty::Html, format!("{{ let mut {o} = cx.buf(); {c} Html({o}.into_bump_str()) }}"))
+                let t = if xml { Ty::Xml } else { Ty::Html };
+                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}({o}.into_bump_str()) }}");
+                (t, code)
             }
             E::Db(op, q) => self.db(op, q, e.s),
         }
@@ -1112,7 +1170,7 @@ impl<'p> Gen<'p> {
             E::Neg(e) => self.written_out(e),
             E::Str(parts) => parts.iter().all(|p| matches!(p, Part::Lit(_))),
             E::Field(b, ..) => matches!(&b.k, E::Name(n) if self.p.enums.iter().any(|e| e.0 == *n)),
-            E::Call(f, _) => matches!(&f.k, E::Name(n) if ["date", "time_of_day", "zone"].contains(&n.as_str())),
+            E::Call(f, _) => matches!(&f.k, E::Name(n) if ["date", "time_of_day", "zone", "language"].contains(&n.as_str())),
             _ => false,
         }
     }
@@ -1326,7 +1384,7 @@ impl<'p> Gen<'p> {
             },
             Ty::Input(i) => {
                 let input = self.p.routes[*i].input.as_ref().unwrap();
-                (false, &input.2[..], input.0.clone())
+                (false, &input.cols[..], input.kind.clone())
             }
             Ty::Err => return (Ty::Err, c),
             _ => {
@@ -1353,6 +1411,20 @@ impl<'p> Gen<'p> {
         (Ty::Err, c)
     }
 
+    /// `a?.b ?? c` gives `c` in other languages when there is no `a`. Here the
+    /// `?` has stopped by then, so what takes care of `none` after it never does.
+    fn too_late(&mut self, e: &Expr, what: &str) {
+        let mut at = e;
+        while let E::Field(b, ..) | E::Call(b, _) = &at.k {
+            if let E::Try(x) = &b.k {
+                let d = self.err("OP105", format!("When there is nothing here, `?` stops at once, and {what} never sees it."), x.s);
+                d.help = Some("Take one step at a time: `if let a = x { a.y ?? z } else { z }`. If it should stop, do that on a line of its own: `let a = x?`.".into());
+                return;
+            }
+            at = b;
+        }
+    }
+
     fn bin(&mut self, op: Op, a: &'p Expr, b: &'p Expr, want: Option<&Ty>, s: Span) -> Typed {
         if let Op::And | Op::Or = op {
             let (x, y) = (self.want(a, &Ty::Bool), self.want(b, &Ty::Bool));
@@ -1363,6 +1435,7 @@ impl<'p> Gen<'p> {
             return (Ty::Bool, format!("({x}).contains({y})"));
         }
         if op == Op::Else {
+            self.too_late(a, "`??`");
             let (t, x) = self.expr(a, None);
             if !self.clear(&t, a.s) {
                 return (Ty::Err, x);
@@ -1383,6 +1456,7 @@ impl<'p> Gen<'p> {
             return self.within(a, b);
         }
         if let (Op::Eq | Op::Ne, Some(x)) = (op, if let E::None = b.k { Some(a) } else if let E::None = a.k { Some(b) } else { None }) {
+            self.too_late(x, "this comparison");
             let (t, c) = self.expr(x, None);
             if self.clear(&t, x.s) && !matches!(t, Ty::Opt(_) | Ty::Err) {
                 self.err("OP105", format!("This is {}, which is never `none`.", show(&t)), s);
@@ -1507,7 +1581,7 @@ impl<'p> Gen<'p> {
     /// What keeps two values of this type from being compared, if anything.
     fn no_equal(&self, t: &Ty) -> Option<Ty> {
         self.part(t, &mut HashSet::new(), &|t| match t {
-            Ty::Secret | Ty::Password | Ty::Html | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit => Some(t.clone()),
+            Ty::Secret | Ty::Password | Ty::Html | Ty::Xml | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit => Some(t.clone()),
             _ => None,
         })
     }
@@ -1587,6 +1661,11 @@ impl<'p> Gen<'p> {
             }
         };
         if let Some(f) = self.p.funcs.iter().find(|f| f.name == *n) {
+            if n == "error_page" {
+                // Its page would go out with status 200.
+                self.err("OP105", "`error_page` runs by itself when something goes wrong.", s).help =
+                    Some("Return `not_found()`, `forbidden()`, `bad_request(text)`, or `with_status(410, bad_request(text))`. All of them show it.".into());
+            }
             let sig: Vec<Ty> = f.params.iter().map(|p| p.2.clone()).collect();
             let a = self.args(n, &sig, a, s).unwrap_or_default();
             for e in EFFECTS {
@@ -1598,9 +1677,12 @@ impl<'p> Gen<'p> {
             let a: String = a.iter().map(|a| format!(", {a}")).collect();
             return (f.ret.clone(), format!("f_{n}(cx{a}){wait}"));
         }
+        let three = [Ty::Text, Ty::Html, Ty::Row("PageInfo".into())];
         let sig: &[Ty] = match n.as_str() {
+            "page" if a.len() == 3 => &three,
             "page" => &[Ty::Text, Ty::Html],
-            "bad_request" => &[Ty::Text],
+            "bad_request" | "plain_text" => &[Ty::Text],
+            "xml" => &[Ty::Xml],
             "not_found" | "forbidden" => &[],
             "range" => {
                 self.err("OP105", "`range` only works as the source of a loop.", s);
@@ -1620,19 +1702,38 @@ impl<'p> Gen<'p> {
                 }
                 return (Ty::Reply, format!("rt::json(cx, {v})"));
             }
-            "redirect" => {
-                let [Expr { k: E::Str(parts), s: ps }] = a else {
-                    self.err("OP307", "`redirect` takes a path written in place, like `redirect(\"/notes/{id}\")`.", s);
+            "redirect" | "moved" | "redirect_outside" => return (Ty::Reply, self.redirect(n, a, s)),
+            "with_status" => {
+                let [Expr { k: E::Int(status), s: ss }, r] = a else {
+                    self.err("OP105", "`with_status` takes a number written in place and a reply, like `with_status(201, json(note))`.", s);
                     return bad;
                 };
-                let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
-                self.link(parts, *ps, "GET", "redirect", &o, &mut c, &mut lit);
-                flush(&o, &mut c, &mut lit);
-                return (Ty::Reply, format!("{{ let mut {o} = cx.buf(); {c} Reply::Redirect({o}.into_bump_str()) }}"));
+                if !matches!(status, 200..=204 | 206..=299 | 400..=599) {
+                    self.err("OP105", format!("A reply cannot have the status {status}."), *ss).help =
+                        Some("Use 200 to 299, or 400 to 599 for what went wrong. `redirect` and `moved` have 303 and 301.".into());
+                }
+                if matches!(&r.k, E::Call(f, _) if matches!(&f.k, E::Name(n) if ["redirect", "moved", "redirect_outside"].contains(&n.as_str()))) {
+                    self.err("OP105", "A redirect has a status of its own.", r.s).help = Some("`redirect` is 303. `moved` is 301, for addresses that changed for good.".into());
+                }
+                return (Ty::Reply, format!("rt::with_status({status}, {})", self.want(r, &Ty::Reply)));
             }
-            "date" | "time_of_day" | "zone" => {
+            "date" | "time_of_day" | "zone" | "language" => {
                 return match fixed(n, a) {
                     Ok(f) => (f.ty, f.rust),
+                    Err(Some((name, s))) if n == "language" => {
+                        let known: Vec<_> = parse::languages().map(String::from).collect();
+                        match parse::language(name).map(|n| &known[usize::from(n)]) {
+                            Some(like) => {
+                                let d = self.err("OP105", format!("`{name}` is written `{like}` here."), s);
+                                d.edit = Some((s, format!("\"{like}\"")));
+                            }
+                            None => {
+                                self.unknown("OP105", "language", name, s, &known);
+                                self.diags.last_mut().unwrap().edit.iter_mut().for_each(|e| e.1 = format!("\"{}\"", e.1));
+                            }
+                        }
+                        bad
+                    }
                     Err(Some((name, s))) => {
                         let known: Vec<_> = parse::zones().map(|z| z.0.to_string()).collect();
                         match parse::zones().find(|z| z.0 == name) {
@@ -1652,6 +1753,7 @@ impl<'p> Gen<'p> {
                         let like = match n.as_str() {
                             "date" => "a day that exists, like `date(\"2026-01-31\")`",
                             "zone" => "a name, like `zone(\"Europe/Paris\")`",
+                            "language" => "a name, like `language(\"nl\")` or `language(\"pt-PT\")`",
                             _ => "a time, like `time_of_day(\"14:30\")`",
                         };
                         self.err("OP105", format!("`{n}` takes {like}."), s).help = Some(format!("For text from somewhere else, use `text.to_{n}()`, which may be `none`."));
@@ -1660,21 +1762,92 @@ impl<'p> Gen<'p> {
                 };
             }
             _ => {
-                let known: Vec<_> = self.p.funcs.iter().map(|f| f.name.clone())
-                    .chain(["page", "json", "redirect", "not_found", "forbidden", "bad_request", "date", "time_of_day", "zone"].map(String::from)).collect();
+                let known: Vec<_> = self.p.funcs.iter().map(|f| f.name.clone()).chain(FUNCTIONS.map(String::from)).collect();
                 self.unknown("OP101", "function", n, c.s, &known);
                 a.iter().for_each(|e| drop(self.expr(e, None)));
                 return bad;
             }
         };
+        if let ("xml", [Expr { k: E::Xml(nodes), s }]) = (n.as_str(), a) {
+            if !matches!(&nodes[..], [Node::Elem { .. }]) {
+                self.err("OP501", "XML has one element with everything else inside.", *s);
+            }
+        }
         let Some(a) = self.args(n, sig, a, s) else { return bad };
         let code = match n.as_str() {
-            "page" => format!("rt::page(cx, STYLE_TAG, {}, {})", a[0], a[1]),
-            "bad_request" => format!("Reply::Error(400, {})", a[0]),
-            "not_found" => "Reply::Error(404, \"Not found.\")".into(),
-            _ => "Reply::Error(403, \"You do not have access to this.\")".into(),
+            "page" if a.len() == 3 => {
+                self.full = true;
+                let all: String = PAGE_INFO.iter().map(|(n, _)| format!("{n}: p.c_{n}, ")).collect();
+                format!("{{ let p = {}; rt::page_about(cx, HEAD, {}, {}, PageInfo {{ {all}}}) }}", a[2], a[0], a[1])
+            }
+            "page" => format!("rt::page(cx, HEAD, {}, {})", a[0], a[1]),
+            "plain_text" => format!("rt::plain_text({})", a[0]),
+            "xml" => format!("rt::xml(cx, {})", a[0]),
+            "bad_request" => format!("rt::error(400, {})", a[0]),
+            "not_found" => "rt::error(404, \"Not found.\")".into(),
+            _ => "rt::error(403, \"You do not have access to this.\")".into(),
         };
         (Ty::Reply, code)
+    }
+
+    /// `redirect` stays on this site, `redirect_outside` leaves it, and `moved`
+    /// says that an address has changed for good.
+    fn redirect(&mut self, n: &str, a: &'p [Expr], s: Span) -> String {
+        let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
+        let (parts, ps) = match a {
+            [Expr { k: E::Str(parts), s }] => (parts, *s),
+            [e] if n == "redirect_outside" => {
+                // The address can be anything, and so can a form that leads here.
+                self.leaves.extend(["http:".into(), "https:".into()]);
+                return format!("rt::redirect_to(cx, {})", self.want(e, &Ty::Url));
+            }
+            _ => {
+                let like = if n == "redirect_outside" { "an address, like `redirect_outside(\"https://example.com/pay/{id}\")`, or a Url" } else { "a path written in place, like `redirect(\"/notes/{id}\")`" };
+                self.err("OP307", format!("`{n}` takes {like}."), s);
+                return String::new();
+            }
+        };
+        let web = matches!(parts.first(), Some(Part::Lit(l)) if l.starts_with("http"));
+        if n == "redirect_outside" || (n == "moved" && web) {
+            self.outside(n, parts, ps, &o, &mut c, &mut lit);
+        } else {
+            self.link(parts, ps, "GET", "redirect", &o, &mut c, &mut lit);
+        }
+        flush(&o, &mut c, &mut lit);
+        let make = if n == "moved" { "rt::moved(cx, " } else { "rt::redirect(" };
+        format!("{{ let mut {o} = cx.buf(); {c} {make}{o}.into_bump_str()) }}")
+    }
+    /// An address on another site. Values can choose the page, but not the site.
+    fn outside(&mut self, n: &str, parts: &'p [Part], s: Span, o: &str, c: &mut String, lit: &mut String) {
+        let first = if let Some(Part::Lit(l)) = parts.first() { l.as_str() } else { "" };
+        if let Some(to) = site(first, parts.len() == 1) {
+            self.leaves.insert(to.into());
+        } else {
+            self.err("OP307", format!("`{n}` needs the whole address of another site, like \"https://example.com/pay/{{id}}\"."), s).help =
+                Some("The part before the first `/` is written in place. An address that comes from data is a Url: `url.parse(text)`.".into());
+        }
+        let mut path = AddressPath::new(true, false, lit);
+        for p in parts {
+            match p {
+                Part::Lit(l) => {
+                    self.plain_address(l, s);
+                    path.fixed(l, true, o, c, lit);
+                }
+                Part::Ex(e) => {
+                    let (t, v) = self.expr(e, None);
+                    if self.printable(&t, e.s, "an address") {
+                        path.value(&t, o, c, lit);
+                        _ = writeln!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}");
+                    }
+                }
+            }
+        }
+        path.end(o, c, lit);
+    }
+    fn plain_address(&mut self, l: &str, s: Span) {
+        if l.chars().any(|c| c.is_control() || c == ' ' || !c.is_ascii()) {
+            self.err("OP504", "An address can only contain plain characters without spaces.", s);
+        }
     }
 
     /// The part of a type that has no JSON form, if any.
@@ -1682,12 +1855,22 @@ impl<'p> Gen<'p> {
         self.part(t, &mut HashSet::new(), &|t| match t {
             // The key of a JSON object is always there.
             Ty::Map(k, _) if matches!(**k, Ty::Opt(_)) => Some((**k).clone()),
-            Ty::Secret | Ty::Password | Ty::Html | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
+            Ty::Secret | Ty::Password | Ty::Html | Ty::Xml | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
             _ => None,
         })
     }
 
     fn namespace(&mut self, ns: &str, m: &str, a: &'p [Expr], s: Span) -> Typed {
+        if (ns, m) == ("url", "to") {
+            let [Expr { k: E::Str(parts), s: ps }] = a else {
+                self.err("OP105", "`url.to` takes a path written in place, like `url.to(\"/notes/{id}\")`.", s).help = Some("For text from somewhere else, use `url.parse(text)`.".into());
+                return (Ty::Err, String::new());
+            };
+            let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
+            self.link(parts, *ps, "GET", "address", &o, &mut c, &mut lit);
+            flush(&o, &mut c, &mut lit);
+            return (Ty::Url, format!("{{ let mut {o} = cx.buf(); {c} rt::address({o}.into_bump_str()) }}"));
+        }
         let (sig, effect, ret, code): (&[Ty], _, _, _) = match (ns, m) {
             ("url", "parse") => (&[Ty::Text], None, opt(Ty::Url), "rt::parse_url({0})"),
             ("time", "now") => (&[], Some("clock"), Ty::Time, "rt::now()"),
@@ -1698,7 +1881,7 @@ impl<'p> Gen<'p> {
             ("auth", "login") => (&[Ty::Email, Ty::Secret], Some("auth"), Ty::Bool, "login"),
             ("auth", "logout") => (&[], Some("auth"), Ty::Unit, "logout"),
             _ => {
-                let known = ["url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
+                let known = ["url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
                 self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
                 return (Ty::Err, String::new());
             }
@@ -1733,6 +1916,9 @@ impl<'p> Gen<'p> {
     }
 
     fn method(&mut self, b: &'p Expr, m: &str, ms: Span, a: &'p [Expr], s: Span) -> Typed {
+        if let "is_some" | "is_none" = m {
+            self.too_late(b, &format!("`{m}`"));
+        }
         let (t, c) = self.expr(b, None);
         if !self.clear(&t, b.s) {
             a.iter().for_each(|e| drop(self.expr(e, None)));
@@ -1741,6 +1927,16 @@ impl<'p> Gen<'p> {
         let t = if t == Ty::Email { Ty::Text } else { t };
         if let Some(r) = self.places(&t, &c, m, a, s) {
             return r;
+        }
+        if t == Ty::Text {
+            if let Some(r) = self.pattern(&c, m, a, s) {
+                return r;
+            }
+        }
+        if let ("money", [Expr { k: E::Str(parts), s }, _]) = (m, a) {
+            if !matches!(&parts[..], [Part::Lit(l)] if l.len() == 3 && l.bytes().all(|b| b.is_ascii_uppercase())) && !parts.iter().any(|p| matches!(p, Part::Ex(_))) {
+                self.err("OP105", "A currency is a code of three letters, like `\"EUR\"`.", *s);
+            }
         }
         use Ty::*;
         // (name, argument types, result, Rust with {s} for the value)
@@ -1762,10 +1958,13 @@ impl<'p> Gen<'p> {
                 ("to_date", vec![], opt(Date), "rt::parse_date({s})"),
                 ("to_time_of_day", vec![], opt(TimeOfDay), "rt::parse_time_of_day({s})"),
                 ("to_zone", vec![], opt(Zone), "rt::parse_zone({s})"),
+                ("to_language", vec![], opt(Language), "rt::parse_language({s})"),
             ],
             Int => vec![
                 ("to_float", vec![], Float, "({s} as f64)"),
                 ("with_commas", vec![], Text, "rt::with_commas(cx, {s})"),
+                ("format", vec![Language], Text, "rt::format(cx, {s}, {0})"),
+                ("money", vec![Text, Language], Text, "rt::money(cx, {s}, {0}, {1})"),
                 ("min", vec![Int], Int, "({s}).min({0})"),
                 ("max", vec![Int], Int, "({s}).max({0})"),
             ],
@@ -1778,6 +1977,8 @@ impl<'p> Gen<'p> {
                 let mut v: Vec<M> = vec![
                     ("to_float", vec![], Float, "{s}.to_float()"),
                     ("with_commas", vec![], Text, "rt::with_commas(cx, {s})"),
+                    ("format", vec![Language], Text, "rt::format(cx, {s}, {0})"),
+                    ("money", vec![Text, Language], Text, "rt::money(cx, {s}, {0}, {1})"),
                     ("min", vec![t.clone()], t.clone(), "{s}.min({0})"),
                     ("max", vec![t.clone()], t.clone(), "{s}.max({0})"),
                 ];
@@ -1795,6 +1996,7 @@ impl<'p> Gen<'p> {
                 ("minute", vec![], Int, "{s}.minute()"),
                 ("seconds_until", vec![Time], Int, "{s}.seconds_until({0})"),
                 ("iso", vec![], Text, "{s}.iso(cx)"),
+                ("rfc2822", vec![], Text, "{s}.rfc2822(cx)"),
                 ("plus_days", vec![Int], Time, "{s}.plus_days({0})"),
                 ("plus_seconds", vec![Int], Time, "{s}.plus_seconds({0})"),
             ],
@@ -1805,6 +2007,11 @@ impl<'p> Gen<'p> {
                 ("weekday", vec![], Int, "{s}.weekday()"),
                 ("month_name", vec![], Text, "{s}.month_name()"),
                 ("weekday_name", vec![], Text, "{s}.weekday_name()"),
+                ("month_name", vec![Language], Text, "{s}.month_in({0})"),
+                ("weekday_name", vec![Language], Text, "{s}.weekday_in({0})"),
+                ("full", vec![Language], Text, "{s}.written(cx, {0}, 0)"),
+                ("long", vec![Language], Text, "{s}.written(cx, {0}, 1)"),
+                ("short", vec![Language], Text, "{s}.written(cx, {0}, 2)"),
                 ("at", vec![TimeOfDay, Zone], Time, "{s}.at({0}, {1})"),
                 ("plus_days", vec![Int], Date, "{s}.plus_days({0})"),
                 ("plus_months", vec![Int], Date, "{s}.plus_months({0})"),
@@ -1815,6 +2022,7 @@ impl<'p> Gen<'p> {
                 ("hour", vec![], Int, "{s}.hour()"),
                 ("minute", vec![], Int, "{s}.minute()"),
                 ("am_pm", vec![], Text, "{s}.am_pm(cx)"),
+                ("short", vec![Language], Text, "{s}.written(cx, {0})"),
                 ("plus_minutes", vec![Int], TimeOfDay, "{s}.plus_minutes({0})"),
                 ("minutes_until", vec![TimeOfDay], Int, "{s}.minutes_until({0})"),
             ],
@@ -1841,6 +2049,7 @@ impl<'p> Gen<'p> {
                 if self.no_equal(i).is_none() {
                     v.push(("has_any", vec![t.clone()], Bool, "rt::has_any(cx, {s}, {0})"));
                     v.push(("has_all", vec![t.clone()], Bool, "rt::has_all(cx, {s}, {0})"));
+                    v.push(("without", vec![(**i).clone()], t.clone(), "rt::without(cx, {s}, {0})"));
                 }
                 v
             }
@@ -1856,9 +2065,14 @@ impl<'p> Gen<'p> {
                 ]
             }
             Opt(_) => vec![("is_some", vec![], Bool, "{s}.is_some()"), ("is_none", vec![], Bool, "{s}.is_none()")],
+            Language => vec![("name", vec![], Text, "{s}.name()")],
+            Url => vec![("full", vec![], Text, "rt::full(cx, {s})")],
             _ => vec![],
         };
-        let Some((_, sig, ret, code)) = all.iter().find(|x| x.0 == m) else {
+        self.full |= t == Url && m == "full";
+        // Some have a second form, which takes a language.
+        let found = all.iter().find(|x| x.0 == m && x.1.len() == a.len()).or(all.iter().find(|x| x.0 == m));
+        let Some((_, sig, ret, code)) = found else {
             if t != Err {
                 let more: &[&str] = match t {
                     Int | Float | Text => &["to_decimal"],
@@ -1874,6 +2088,9 @@ impl<'p> Gen<'p> {
                 } else if matches!((&t, m), (List(_), "group" | "group_by")) {
                     self.err("OP101", format!("There is no method on lists `{m}`."), ms).help =
                         Some("Build a lookup table of lists: `[x for x in list group x.kind]`.".into());
+                } else if matches!((&t, m), (Float, "money" | "format" | "divide" | "with_commas")) {
+                    self.err("OP101", format!("There is no method on Float `{m}`."), ms).help =
+                        Some("A Decimal has it: `let price: Decimal<2> = 5.00`, or `x.to_decimal(2)`.".into());
                 } else if matches!((&t, m), (Decimal(_), "to_int")) {
                     self.err("OP105", format!("{} is not a whole number.", show(&t)), ms).help = Some("Round it first: `.round(0).to_int()`.".into());
                 } else if m == "contains" || matches!((&t, m), (Map(..), "has" | "has_key" | "contains_key")) {
@@ -1949,7 +2166,52 @@ impl<'p> Gen<'p> {
         Some((Ty::Decimal(n), code))
     }
 
-    // ---- HTML ---------------------------------------------------------------
+    /// The methods that look for a pattern. That is written in place, so it is
+    /// checked here and only prepared once.
+    fn pattern(&mut self, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
+        let ret = match m {
+            "matches" => Ty::Bool,
+            "find" => opt(Ty::Text),
+            "find_all" => list(Ty::Text),
+            "groups" => opt(list(Ty::Text)),
+            "replace_matches" => Ty::Text,
+            _ => return None,
+        };
+        let text = match a.first().map(|p| &p.k) {
+            Some(E::Str(parts)) if a.len() == 1 + usize::from(m == "replace_matches") => match &parts[..] {
+                [] => Some(""),
+                [Part::Lit(l)] => Some(l.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let to: String = a.iter().skip(1).map(|e| format!(", {}", self.want(e, &Ty::Text))).collect();
+        let (Some(text), Some(p)) = (text, a.first()) else {
+            let like = if m == "replace_matches" { "replace_matches(\"[0-9]+\", \"#\")".into() } else { format!("{m}(\"[0-9]+\")") };
+            self.err("OP105", format!("`{m}` takes a pattern written in place, like `text.{like}`."), s).help = Some("To look for a text that comes from data, use `contains`, `split` or `replace`.".into());
+            return Some((ret, String::new()));
+        };
+        let whole = m == "matches";
+        let steps = match compiled(text, whole) {
+            Ok((groups, _)) if m == "groups" && groups == 0 => {
+                self.err("OP105", "`groups` gives what the parts in parentheses are, and this pattern has none.", p.s).help = Some("Write it like `\"([0-9]+)-([0-9]+)\"`, or use `find`.".into());
+                1
+            }
+            Ok((_, steps)) => steps,
+            Err((why, help)) => {
+                self.err("OP105", format!("This pattern does not work: {why}."), p.s).help = help.map(Into::into);
+                1
+            }
+        };
+        let key = (text.to_string(), whole, steps);
+        let n = self.patterns.iter().position(|p| *p == key).unwrap_or_else(|| {
+            self.patterns.push(key);
+            self.patterns.len() - 1
+        });
+        Some((ret, format!("rt::{m}(cx, {c}, &P{n}{to})")))
+    }
+
+    // ---- HTML and XML -------------------------------------------------------
 
     fn nodes(&mut self, nodes: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
         for n in nodes {
@@ -1958,10 +2220,14 @@ impl<'p> Gen<'p> {
                 Node::Ex(e) => {
                     let (t, v) = self.expr(e, None);
                     flush(o, c, lit);
-                    if t == Ty::Html {
+                    let kind = if self.xml { "xml" } else { "html" };
+                    if t == if self.xml { Ty::Xml } else { Ty::Html } {
                         _ = writeln!(c, "{{ let t = {v}; {o}.push_str(t.0); }}");
-                    } else if self.printable(&t, e.s, "a page") {
-                        _ = writeln!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}");
+                    } else if self.xml && t == Ty::Html {
+                        // Feeds take a page as text.
+                        _ = writeln!(c, "{{ let t = {v}; Put::xml(&t.0, &mut {o}); }}");
+                    } else if self.printable(&t, e.s, if self.xml { "XML" } else { "a page" }) {
+                        _ = writeln!(c, "{{ let t = {v}; Put::{kind}(&t, &mut {o}); }}");
                     }
                 }
                 Node::For(l, kids) => {
@@ -1976,6 +2242,7 @@ impl<'p> Gen<'p> {
                     let n = self.scoped(|g| g.inner(no, o));
                     _ = write!(c, "{h} {{\n{y}}} else {{\n{n}}}\n");
                 }
+                Node::Elem { name, s, attrs, kids } if self.xml => self.xml_element(name, *s, attrs, kids, o, c, lit),
                 Node::Elem { name, s, attrs, kids } => self.element(name, *s, attrs, kids, o, c, lit),
             }
         }
@@ -1987,11 +2254,43 @@ impl<'p> Gen<'p> {
         c
     }
 
+    /// XML has names of its own, and none of them have a meaning here.
+    #[allow(clippy::too_many_arguments)]
+    fn xml_element(&mut self, name: &str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
+        for (n, s) in std::iter::once((name, s)).chain(attrs.iter().map(|a| (a.0.as_str(), a.1))) {
+            let part = |p: &str| p.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+            if n.split(':').count() > 2 || !n.split(':').all(part) {
+                self.err("OP501", format!("`{n}` is not a name in XML."), s);
+            }
+        }
+        _ = write!(lit, "<{name}");
+        let mut seen = HashSet::new();
+        for (n, ns, v) in attrs {
+            if !seen.insert(n) {
+                self.err("OP102", format!("`{n}` is set twice."), *ns);
+            }
+            _ = write!(lit, " {n}=\"");
+            match v {
+                Attr::Flag => _ = self.err("OP502", format!("In XML, `{n}` needs a value."), *ns),
+                Attr::Str(parts) => self.attr_text(parts, o, c, lit),
+                Attr::Ex(e) => self.attr_value(e, o, c, lit),
+            }
+            lit.push('"');
+        }
+        if kids.is_empty() {
+            return lit.push_str("/>");
+        }
+        lit.push('>');
+        self.nodes(kids, o, c, lit);
+        _ = write!(lit, "</{name}>");
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn element(&mut self, name: &str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
         if !ELEMENTS.contains(&format!(" {name} ")) {
             let help = match name {
                 "script" => "OPlang has no scripts yet. Use links and forms.",
+                "iframe" | "embed" | "object" => "Link to it instead.",
                 "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
                 "html" | "head" | "body" | "title" | "meta" | "link" => "`page(title, body)` writes this for you.",
                 _ => "Check the spelling, or use a `div`.",
@@ -2030,7 +2329,11 @@ impl<'p> Gen<'p> {
             if !seen.insert(n) {
                 self.err("OP102", format!("`{n}` is set twice."), *ns);
             }
-            if ["href", "src", "action", "cite"].contains(&n.as_str()) {
+            if n == "srcset" {
+                self.srcset(v, *ns, lit);
+                continue;
+            }
+            if ADDRESSES.contains(&n.as_str()) {
                 _ = write!(lit, " {n}=\"");
                 match v {
                     Attr::Str(p) => self.link(p, *ns, if post { "POST" } else { "GET" }, n, o, c, lit),
@@ -2048,12 +2351,7 @@ impl<'p> Gen<'p> {
                 Attr::Flag => _ = write!(lit, " {n}"),
                 Attr::Str(parts) => {
                     _ = write!(lit, " {n}=\"");
-                    for p in parts {
-                        match p {
-                            Part::Lit(t) => lit.push_str(&escape(t)),
-                            Part::Ex(e) => self.attr_value(e, o, c, lit),
-                        }
-                    }
+                    self.attr_text(parts, o, c, lit);
                     lit.push('"');
                 }
                 Attr::Ex(e) => {
@@ -2074,7 +2372,7 @@ impl<'p> Gen<'p> {
         if name == "form" {
             self.form(attrs, post, kids, s);
         }
-        if VOID_TAGS.contains(&name) {
+        if VOID.contains(&name) {
             if !kids.is_empty() {
                 self.err("OP501", format!("<{name}> cannot contain anything."), s);
             }
@@ -2083,34 +2381,114 @@ impl<'p> Gen<'p> {
         self.nodes(kids, o, c, lit);
         _ = write!(lit, "</{name}>");
     }
+    fn attr_text(&mut self, parts: &'p [Part], o: &str, c: &mut String, lit: &mut String) {
+        for p in parts {
+            match p {
+                Part::Lit(t) => lit.push_str(&escape(t)),
+                Part::Ex(e) => self.attr_value(e, o, c, lit),
+            }
+        }
+    }
     fn attr_value(&mut self, e: &'p Expr, o: &str, c: &mut String, lit: &mut String) {
         let (t, v) = self.expr(e, None);
         if self.printable(&t, e.s, "an attribute") {
             flush(o, c, lit);
-            _ = writeln!(c, "{{ let t = {v}; Put::html(&t, &mut {o}); }}");
+            _ = writeln!(c, "{{ let t = {v}; Put::{}(&t, &mut {o}); }}", if self.xml { "xml" } else { "html" });
         }
+    }
+    /// `srcset="/small.jpg 480w, /large.jpg 1200w"`
+    fn srcset(&mut self, v: &Attr, s: Span, lit: &mut String) {
+        let Attr::Str(parts) = v else {
+            self.err("OP504", "`srcset` is written in place, like `srcset=\"/small.jpg 480w, /large.jpg 1200w\"`.", s);
+            return;
+        };
+        let [Part::Lit(all)] = &parts[..] else {
+            self.err("OP504", "`srcset` cannot have values in it.", s).help = Some("Use `src=\"/photos/{id}.jpg\"`.".into());
+            return;
+        };
+        let mut out = vec![];
+        for one in all.split(',').map(str::trim) {
+            let (address, size) = one.split_once(char::is_whitespace).map_or((one, ""), |(a, b)| (a, b.trim()));
+            let number = size.strip_suffix(['w', 'x']).is_some_and(|n| n.parse::<f64>().is_ok_and(|n| n > 0.0));
+            if !(size.is_empty() || number) {
+                self.err("OP504", format!("`{size}` is not a size. Write a width like `480w`, or `2x`."), s);
+            }
+            out.push(format!("{} {size}", self.fixed_address(address, s)).trim().to_string());
+        }
+        _ = write!(lit, " srcset=\"{}\"", escape(&out.join(", ")));
+    }
+    /// The file that a fixed address leads to, with its version. Then browsers
+    /// can keep it, and still get a new one.
+    fn versioned(&self, address: &str) -> Option<String> {
+        let (path, rest) = address.split_at(address.find(['?', '#']).unwrap_or(address.len()));
+        let f = self.files.iter().find(|f| f.path == path)?;
+        Some(if rest.starts_with('?') { address.into() } else { format!("{path}?v={}{rest}", f.version) })
+    }
+    /// Checks an address without values, and gives it as it has to be written.
+    fn fixed_address(&mut self, address: &str, s: Span) -> String {
+        self.plain_address(address, s);
+        if let Some(a) = self.versioned(address) {
+            return a;
+        }
+        if address.starts_with('/') && !address.starts_with("//") && !address.starts_with("/\\") {
+            let path = address.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+            let segs: Vec<_> = path.split('/').filter(|_| !path.is_empty()).map(|p| (p.to_string(), vec![])).collect();
+            if !self.p.routes.iter().any(|r| r.method == "GET" && goes_to(r, &segs)) {
+                self.nowhere("GET", "address", address, s);
+            }
+        } else if !address.starts_with("https://") {
+            self.err("OP504", format!("`{address}` is not a whole address."), s).help = Some("Start at the top of this site, like `/logo.png`, or with `https://`.".into());
+        }
+        address.into()
+    }
+    /// Says that an address leads to nothing.
+    fn nowhere(&mut self, method: &str, place: &str, address: &str, s: Span) {
+        let shown = if address.starts_with('/') { format!("`{method} {address}`") } else { format!("{method} route for this {place}") };
+        let page = method == "GET" && place != "action";
+        let some = |mut all: Vec<String>, empty: &str| {
+            let more = all.len().saturating_sub(30);
+            all.truncate(30);
+            if more > 0 {
+                all.push(format!("and {more} more"));
+            }
+            if all.is_empty() { empty.into() } else { all.join(", ") }
+        };
+        let routes = some(self.p.routes.iter().filter(|r| r.method == method).map(|r| r.path.clone()).collect(), "none");
+        let files = some(self.files.iter().map(|f| f.path.clone()).collect(), "none, put them in a folder with that name next to the .opl files");
+        let what = if page { "No route or file matches" } else { "No route matches" };
+        let files = if page { format!(" Files in `public`: {files}.") } else { String::new() };
+        self.err("OP503", format!("{what}: {shown}."), s).help = Some(format!("{method} routes: {routes}.{files}"));
     }
 
     /// Writes an address. Values become percent-encoded components, and a path
-    /// has to lead to a route that exists.
+    /// has to lead to a route or a file that exists.
     #[allow(clippy::too_many_arguments)]
     fn link(&mut self, parts: &'p [Part], s: Span, method: &str, place: &str, o: &str, c: &mut String, lit: &mut String) {
         let first = match parts.first() {
             Some(Part::Lit(l)) => l.as_str(),
             _ => "",
         };
+        // These do not end up in a page.
+        let raw = ["redirect", "address"].contains(&place);
+        let page = method == "GET" && place != "action";
         let only = parts.len() == 1;
         let local = first.starts_with('/') && !first.starts_with("//") && !first.starts_with("/\\");
-        let web = ["https://", "http://"].iter().find_map(|p| first.strip_prefix(p));
-        let outside = web.is_some_and(|h| only || h.contains('/')) || first.starts_with("mailto:");
-        if !(local || (first.starts_with('#') && place == "href") || (outside && ["href", "src", "cite"].contains(&place))) {
+        let web = site(first, only).is_some();
+        let outside = web || first.starts_with("mailto:");
+        if !(local || (first.starts_with('#') && place == "href") || (outside && !raw && place != "action")) {
             let d = self.err("OP504", format!("This {place} must start with a fixed path, like \"/notes/{{id}}\"."), s);
             d.help = Some(match place {
-                "redirect" | "action" => "It cannot leave this site.".into(),
+                "redirect" => "It cannot leave this site. For that, use `redirect_outside`.".into(),
+                "action" | "address" => "It cannot leave this site.".into(),
                 _ => "For an address that comes from data, use `if let link = url.parse(text)` and `href={link}`.".to_string(),
             });
         }
-        // Split the path into segments, remembering the type of each value.
+        if let Some(a) = self.versioned(first).filter(|_| only && page) {
+            lit.push_str(&if raw { a } else { escape(&a) });
+            return;
+        }
+        let mut whole = AddressPath::new(local || web, local, lit);
+        // Split the path into segments, with `\0` for each value, and its type.
         let mut segs: Vec<(String, Vec<Ty>)> = vec![Default::default()];
         let mut in_path = local;
         // Names after `?` that get a list.
@@ -2128,10 +2506,8 @@ impl<'p> Gen<'p> {
                             segs.last_mut().unwrap().0.push(ch);
                         }
                     }
-                    if l.chars().any(|c| c.is_control() || c == ' ' || !c.is_ascii()) {
-                        self.err("OP504", "An address can only contain plain characters without spaces.", s);
-                    }
-                    lit.push_str(&if place == "redirect" { l.clone() } else { escape(l) });
+                    self.plain_address(l, s);
+                    whole.fixed(l, raw, o, c, lit);
                     before = l;
                 }
                 Part::Ex(e) => {
@@ -2139,48 +2515,58 @@ impl<'p> Gen<'p> {
                     // The name of the parameter that this is the value of, like `&tag=`.
                     let name = before.rfind(['?', '&']).map(|n| &before[n + 1..]).filter(|n| !in_path && n.len() > 1 && n.find('=') == Some(n.len() - 1));
                     before = "";
+                    if in_path {
+                        segs.last_mut().unwrap().0.push('\0');
+                        segs.last_mut().unwrap().1.push(t.clone());
+                    }
                     if let Ty::List(i) = &t {
+                        if in_path && matches!(**i, Ty::Text | Ty::Email) {
+                            whole.value(&t, o, c, lit);
+                            _ = writeln!(c, "rt::put_path(&mut {o}, {v});");
+                            continue;
+                        }
                         let Some(name) = name else {
                             self.err("OP504", "A list in an address needs a name for its values.", e.s).help = Some("Write it like `/items?tag={tags}`, which becomes `tag=a&tag=b`.".into());
                             if in_path {
-                                segs.last_mut().unwrap().1.push(Ty::Err);
+                                *segs.last_mut().unwrap().1.last_mut().unwrap() = Ty::Err;
                             }
                             continue;
                         };
                         lists.push(&name[..name.len() - 1]);
                         if self.clear(&t, e.s) && self.printable(i, e.s, "an address") {
                             flush(o, c, lit);
-                            let and = if place == "redirect" { "&" } else { "&amp;" };
+                            let and = if raw { "&" } else { "&amp;" };
                             _ = writeln!(c, "rt::put_all(&mut {o}, {v}, {:?});", format!("{and}{name}"));
                         }
                         continue;
                     }
                     if self.printable(&t, e.s, "an address") {
-                        flush(o, c, lit);
+                        whole.value(&t, o, c, lit);
                         _ = writeln!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}");
-                    }
-                    if in_path {
-                        segs.last_mut().unwrap().1.push(t);
                     }
                 }
             }
         }
+        whole.end(o, c, lit);
         if !local {
             return;
         }
         // The first entry is what comes before the leading slash: nothing.
         segs.remove(0);
-        if segs.len() == 1 && segs[0].0.is_empty() && segs[0].1.is_empty() {
+        if segs.len() == 1 && segs[0].0.is_empty() {
             segs.clear();
         }
         // Fixed segments win over parameters, as they do in the server.
         if let Some(r) = self.p.routes.iter().filter(|r| r.method == method && goes_to(r, &segs)).min_by_key(|r| params(r)) {
             self.after(r, parts, &lists, place, s);
-        } else {
+        } else if !(page && self.files.iter().any(|f| could_be(&f.path, &segs))) {
+            if segs.iter().any(|(_, values)| values.iter().any(|v| matches!(v, Ty::List(_)))) {
+                self.err("OP504", "A list only fits at the end of a path that takes all the rest, like `/docs/{path: [Text]}`.", s).help =
+                    Some("For several values, write it like `/items?tag={tags}`, which becomes `tag=a&tag=b`.".into());
+                return;
+            }
             let path = self.src.get(s.0..s.1).unwrap_or("").trim_matches('"').to_string();
-            let known: Vec<_> = self.p.routes.iter().filter(|r| r.method == method).map(|r| r.path.clone()).collect();
-            let shown = if path.starts_with('/') { format!("`{method} {path}`") } else { format!("{method} route for this {place}") };
-            self.err("OP503", format!("No route matches: {shown}."), s).help = Some(format!("{method} routes: {}.", known.join(", ")));
+            self.nowhere(method, place, &path, s);
         }
     }
 
@@ -2189,7 +2575,7 @@ impl<'p> Gen<'p> {
         let address: String = parts.iter().map(|p| if let Part::Lit(l) = p { l } else { "\0" }).collect();
         let query = address.split('#').next().unwrap_or("").split_once('?').map_or("", |q| q.1);
         let names: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split('=').next().unwrap_or(p)).collect();
-        let fields = r.input.as_ref().filter(|i| i.0 == "query").map_or(&[][..], |i| &i.2);
+        let fields = r.input.as_ref().filter(|i| i.kind == "query").map_or(&[][..], |i| &i.cols);
         let route = format!("`{} {}`", r.method, r.path);
         for (i, n) in names.iter().enumerate().filter(|(_, n)| !n.contains('\0')) {
             let Some(f) = fields.iter().find(|f| f.name == *n) else {
@@ -2223,8 +2609,7 @@ impl<'p> Gen<'p> {
         let method = if post { "POST" } else { "GET" };
         let fits = self.p.routes.iter().filter(|r| {
             r.method == method
-                && r.segs.len() == segs.len()
-                && r.segs.iter().zip(&segs).all(|(a, b)| match a {
+                && along(r, &segs, |a, b| match a {
                     Seg::Lit(l) => l == b,
                     Seg::Param(..) => true,
                 })
@@ -2232,7 +2617,7 @@ impl<'p> Gen<'p> {
         // Fixed segments win over parameters, as they do in the server.
         let Some(route) = fits.min_by_key(|r| params(r)) else { return };
         let empty = vec![];
-        let (kind, fields) = route.input.as_ref().map_or(("", &empty), |i| (i.0.as_str(), &i.2));
+        let (kind, fields) = route.input.as_ref().map_or(("", &empty), |i| (i.kind.as_str(), &i.cols));
         if kind == "body" {
             self.err("OP506", "This route expects JSON, which a form cannot send.", s).help = Some("Use `form { ... }` in the route.".into());
             return;
@@ -2275,8 +2660,96 @@ impl<'p> Gen<'p> {
     }
 }
 
-const VOID_TAGS: [&str; 6] = ["br", "hr", "img", "input", "col", "wbr"];
+/// What `PageInfo` has, for the third value of `page`.
+const PAGE_INFO: [(&str, Ty); 6] =
+    [("description", Ty::Text), ("image", Ty::Url), ("language", Ty::Language), ("address", Ty::Url), ("feed", Ty::Url), ("hidden", Ty::Bool)];
 
+/// Checks a pattern the way the runtime makes it. Gives how many groups it has,
+/// and how many steps a search takes at worst for each letter. Or says what is
+/// wrong, and maybe what helps.
+fn compiled(text: &str, whole: bool) -> Result<(usize, u64), (String, Option<&'static str>)> {
+    let why = |e: String| {
+        // The first lines show the pattern again, and the last one the reason.
+        let last = e.lines().last().unwrap_or("").trim_start_matches("error: ").trim_end_matches('.');
+        (last.to_string(), None)
+    };
+    let build = |p: &str| regex::RegexBuilder::new(p).size_limit(parse::PATTERN_SIZE).build();
+    let groups = build(text).and_then(|r| if whole { build(&parse::whole(text)) } else { Ok(r) }).map_err(|e| match e {
+        regex::Error::CompiledTooBig(_) => ("it is too large".into(), Some("`\\w`, `\\d` and `.` stand for the letters and digits of all languages. `[a-z0-9_]` and `[0-9]` are much smaller.")),
+        e => why(e.to_string()),
+    })?;
+    let steps = steps(&regex_syntax::parse(text).map_err(|e| why(e.to_string()))?);
+    if steps > MOST_STEPS {
+        return Err(("it repeats too much".into(), Some("Check the length on its own, with `text.len()`.")));
+    }
+    Ok((groups.captures_len() - 1, steps))
+}
+/// Most steps for each letter. Longer texts need a pattern with fewer.
+const MOST_STEPS: u64 = 5000;
+/// One step for every part of a pattern, as often as it is repeated.
+fn steps(h: &regex_syntax::hir::Hir) -> u64 {
+    use regex_syntax::hir::HirKind::*;
+    let all = |l: &[regex_syntax::hir::Hir]| l.iter().map(steps).fold(0, u64::saturating_add);
+    1u64.saturating_add(match h.kind() {
+        Empty | Look(_) | Class(_) => 0,
+        Literal(l) => l.0.len() as u64,
+        Repetition(r) => steps(&r.sub).saturating_mul(r.max.unwrap_or(r.min).max(1).into()),
+        Capture(c) => steps(&c.sub),
+        Concat(l) | Alternation(l) => all(l),
+    })
+}
+
+/// The other site that an address leads to, like `https://example.com`. There
+/// is none if a value could still change it. `only` says that no values follow.
+fn site(first: &str, only: bool) -> Option<&str> {
+    let from = ["https://", "http://"].iter().find(|p| first.starts_with(**p))?.len();
+    let end = first[from..].find(['/', '?', '#']).map_or(first.len(), |n| from + n);
+    let clean = end > from && first[from..end].bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b));
+    (clean && (only || end < first.len())).then(|| &first[..end])
+}
+
+/// The path of an address, while it is being written.
+struct AddressPath {
+    /// Whether what comes next still belongs to it.
+    on: bool,
+    /// Whether it is one of this site.
+    here: bool,
+    /// Where it starts in `lit`, until the first value.
+    start: Option<usize>,
+    /// Whether a value in it can be empty or `..`. An id, for one, cannot.
+    open: bool,
+}
+impl AddressPath {
+    fn new(on: bool, here: bool, lit: &str) -> Self {
+        AddressPath { on, here, start: on.then_some(lit.len()), open: false }
+    }
+    /// Adds text that is written in place. The path ends at `?` or `#`.
+    fn fixed(&mut self, l: &str, raw: bool, o: &str, c: &mut String, lit: &mut String) {
+        let text = |l: &str| if raw { l.to_string() } else { escape(l) };
+        let (path, rest) = l.split_at(l.find(['?', '#']).unwrap_or(l.len()));
+        lit.push_str(&text(path));
+        if !rest.is_empty() {
+            self.end(o, c, lit);
+            lit.push_str(&text(rest));
+        }
+    }
+    /// Gets ready for a value of this type.
+    fn value(&mut self, t: &Ty, o: &str, c: &mut String, lit: &mut String) {
+        let start = self.start.take().map(|n| lit.len() - n);
+        flush(o, c, lit);
+        if let Some(n) = start {
+            _ = writeln!(c, "let {o}_at = {o}.len() - {n};");
+        }
+        self.open |= !matches!(t, Ty::Id(_) | Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language | Ty::Enum(_));
+    }
+    fn end(&mut self, o: &str, c: &mut String, lit: &mut String) {
+        self.start = None;
+        if std::mem::take(&mut self.on) && self.open {
+            flush(o, c, lit);
+            _ = writeln!(c, "rt::end_path(&mut {o}, {o}_at, {});", self.here);
+        }
+    }
+}
 fn flush(o: &str, c: &mut String, lit: &mut String) {
     if !lit.is_empty() {
         _ = writeln!(c, "{o}.push_str({lit:?});");
@@ -2284,20 +2757,49 @@ fn flush(o: &str, c: &mut String, lit: &mut String) {
     }
 }
 
-/// Which segments are parameters. Sorts fixed ones first.
-fn params(r: &Route) -> Vec<bool> {
-    r.segs.iter().map(|s| matches!(s, Seg::Param(..))).collect()
+/// How exact each segment is. Sorts fixed ones first, and those that take all
+/// the rest of a path last.
+fn params(r: &Route) -> Vec<u8> {
+    r.segs.iter().map(|s| match s {
+        Seg::Lit(_) => 0,
+        s if s.is_rest() => 2,
+        _ => 1,
+    }).collect()
 }
 
+/// Whether a path has a segment for each one in the route, and `fits` each.
+fn along<X>(r: &Route, segs: &[X], fits: impl Fn(&Seg, &X) -> bool) -> bool {
+    let n = r.segs.len();
+    let long = segs.len() == n || (segs.len() > n && r.segs.last().is_some_and(Seg::is_rest));
+    long && segs.iter().enumerate().all(|(i, s)| fits(&r.segs[i.min(n - 1)], s))
+}
 fn goes_to(r: &Route, segs: &[(String, Vec<Ty>)]) -> bool {
-    r.segs.len() == segs.len()
-        && r.segs.iter().zip(segs).all(|(r, (text, values))| match (r, values.as_slice()) {
-            (Seg::Lit(l), []) => l == text,
-            (Seg::Param(_, _, Ty::Text), _) => true,
-            (Seg::Param(_, _, Ty::Int), []) => text.parse::<i64>().is_ok(),
-            (Seg::Param(_, _, t), [v]) => text.is_empty() && (t == v || *v == Ty::Err),
-            _ => false,
-        })
+    // A list can be the whole last segment, and only where the route has one.
+    let list = |values: &[Ty]| values.iter().any(|v| matches!(v, Ty::List(_)));
+    let last = segs.iter().position(|(text, values)| list(values) && text == "\0").is_none_or(|n| n + 1 == segs.len());
+    last && along(r, segs, |r, (text, values)| match (r, values.as_slice()) {
+        (Seg::Lit(l), []) => l == text,
+        (s, _) if s.is_rest() => !list(values) || text == "\0",
+        (_, v) if list(v) => false,
+        (Seg::Param(_, _, Ty::Text), _) => true,
+        (Seg::Param(_, _, Ty::Int), []) => text.parse::<i64>().is_ok(),
+        (Seg::Param(_, _, t), [v]) => text == "\0" && (t == v || *v == Ty::Err),
+        _ => false,
+    })
+}
+/// Whether a file can be what an address leads to once it has its values.
+fn could_be(path: &str, segs: &[(String, Vec<Ty>)]) -> bool {
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    parts.len() == segs.len() && parts.iter().zip(segs).all(|(part, (text, _))| {
+        let mut fixed = text.split('\0');
+        let Some(mut rest) = part.strip_prefix(fixed.next().unwrap_or("")) else { return false };
+        let Some(end) = fixed.next_back() else { return rest.is_empty() };
+        for f in fixed {
+            let Some(n) = rest.find(f) else { return false };
+            rest = &rest[n + f.len()..];
+        }
+        rest.ends_with(end)
+    })
 }
 
 /// Whether a form or an address is refused without this field.
@@ -2413,7 +2915,14 @@ fn settle(t: &mut Ty, enums: &HashSet<String>) {
         _ => {}
     }
 }
-fn settle_all(p: &mut Program) {
+fn settle_all(p: &mut Program, src: &str) {
+    if src.contains("PageInfo") {
+        let col = |(name, ty): (&str, Ty)| Column {
+            name: name.into(), s: (0, 0), ty: opt(ty), limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None,
+        };
+        let cols = PAGE_INFO.map(col).into();
+        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, cols, indexes: vec![], uniques: vec![], stored: false });
+    }
     let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
     fn stmts(b: &mut [Stmt], e: &HashSet<String>) {
         for s in b {
@@ -2435,7 +2944,10 @@ fn settle_all(p: &mut Program) {
         stmts(&mut f.body, &enums);
     }
     for r in &mut p.routes {
-        r.input.iter_mut().flat_map(|i| &mut i.2).for_each(|c| settle(&mut c.ty, &enums));
+        if let Some(Takes { cols, of: Some((name, _)), .. }) = &mut r.input {
+            *cols = p.tables.iter().find(|t| t.name == *name && !t.stored).map_or(vec![], |t| t.cols.clone());
+        }
+        r.input.iter_mut().flat_map(|i| &mut i.cols).for_each(|c| settle(&mut c.ty, &enums));
         stmts(&mut r.body, &enums);
     }
 }
@@ -2453,6 +2965,7 @@ fn from_text(t: &Ty) -> String {
         Ty::Date => "rt::in_date".into(),
         Ty::TimeOfDay => "rt::in_time_of_day".into(),
         Ty::Zone => "rt::in_zone".into(),
+        Ty::Language => "rt::in_language".into(),
         Ty::Enum(e) => format!("rt::in_choice::<E_{e}>"),
         _ => "|s| Ok(rt::in_bool(s))".into(),
     }
@@ -2462,7 +2975,7 @@ fn from_form(c: &Column) -> String {
     let n = &c.name;
     match &c.ty {
         Ty::Bool => format!("rt::ticked(input, {n:?})?"),
-        Ty::List(t) => format!("rt::several(cx.arena, input, {n:?}, {})?", from_text(t)),
+        Ty::List(t) => format!("rt::several(cx.arena, input, {n:?}, {}, {})?", c.limits.max.as_deref().unwrap_or("i64::MAX"), from_text(t)),
         Ty::Opt(t) => format!("rt::maybe(input, {n:?}, {})?", from_text(t)),
         t => format!("rt::need(input, {n:?}, {})?", from_text(t)),
     }
@@ -2545,16 +3058,22 @@ fn structure(name: &str, cols: &[Column], id: bool, equal: bool) -> String {
     s + "}\n"
 }
 
-pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (String, Vec<Diag>) {
-    settle_all(p);
+pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> (Made, Vec<Diag>) {
+    settle_all(p, src);
     let p = &*p;
     let mut g = Gen {
         p,
         src,
+        files,
         diags: vec![],
         queries: vec![],
+        patterns: vec![],
         grouped: HashSet::new(),
         readable: BTreeSet::new(),
+        taken: BTreeSet::new(),
+        leaves: BTreeSet::new(),
+        full: false,
+        xml: false,
         scopes: vec![],
         used: BTreeMap::new(),
         loops: 0,
@@ -2637,6 +3156,9 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
     }
     out.push_str("] }\n}\n");
     out.push_str(&bodies);
+    for (i, (text, whole, steps)) in g.patterns.iter().enumerate() {
+        _ = writeln!(out, "static P{i}: LazyLock<Pattern> = LazyLock::new(|| rt::pattern({text:?}, {whole}, {steps}));");
+    }
     for (i, q) in g.queries.iter().enumerate() {
         _ = writeln!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};");
     }
@@ -2644,7 +3166,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
         let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(c, i))).collect();
         _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, {reads}}} }}\n}}\n", t.name);
     }
-    let readable: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).collect();
+    let readable: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).chain(g.taken.iter().map(|t| &t.0)).collect();
     for t in p.tables.iter().filter(|t| readable.contains(&t.name)) {
         let name = format!("T_{}", t.name);
         out.push_str(&(reader(&name, &t.cols) + &checker(&name, &t.cols)));
@@ -2652,7 +3174,7 @@ pub fn check(p: &mut Program, src: &str, place: &dyn Fn(usize) -> String) -> (St
     out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
-    (out, g.diags)
+    (Made { rust: out, patterns: !g.patterns.is_empty() }, g.diags)
 }
 
 impl<'p> Gen<'p> {
@@ -2667,11 +3189,14 @@ impl<'p> Gen<'p> {
         self.ret = Ret::Route;
         self.scopes = vec![vec![]];
         let mut params = String::new();
-        for s in &r.segs {
-            if let Seg::Param(n, s, t) = s {
+        for (i, seg) in r.segs.iter().enumerate() {
+            if let Seg::Param(n, s, t) = seg {
                 self.check_type(t, *s);
-                if !matches!(t, Ty::Id(_) | Ty::Int | Ty::Text | Ty::Err) {
-                    self.err("OP103", "A path parameter is an Id, Int or Text.", *s);
+                let rest = matches!(t, Ty::List(t) if **t == Ty::Text);
+                if rest && i + 1 < r.segs.len() {
+                    self.err("OP103", "A list takes all the rest of a path, so nothing can follow it.", *s);
+                } else if !rest && !matches!(t, Ty::Id(_) | Ty::Int | Ty::Text | Ty::Err) {
+                    self.err("OP103", "A path parameter is an Id, Int or Text, or `[Text]` for all the rest of the path.", *s);
                 }
                 let v = self.declare(n, *s, t.clone(), false);
                 _ = write!(params, ", {v}: {}", rust(t));
@@ -2705,21 +3230,40 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        if let Some((kind, s, cols)) = &r.input {
-            self.columns(cols, kind);
+        if let Some(Takes { kind, s, cols, of }) = &r.input {
+            let (ty, name) = match of {
+                None => (Ty::Input(i), format!("In{i}")),
+                Some((n, ns)) => {
+                    let known = self.table(n);
+                    if known.is_some_and(|t| t.stored) {
+                        self.err("OP403", format!("{n} is a table, so people could fill in every column of it."), *ns).help =
+                            Some("Declare a `type` with the fields that they may choose, and use that.".into());
+                    } else {
+                        self.check_type(&Ty::Row(n.clone()), *ns);
+                    }
+                    // Everything about it is an error of its own already.
+                    let t = if known.is_some_and(|t| !t.stored) { Ty::Row(n.clone()) } else { Ty::Err };
+                    (t, format!("T_{n}"))
+                }
+            };
+            // Once for each type, and not for each route that takes it.
+            if of.as_ref().is_none_or(|o| self.taken.insert((o.0.clone(), kind.clone()))) {
+                self.columns(cols, kind);
+                for c in cols.iter().filter(|c| kind == "query" && *bare(&c.ty) == Ty::Secret) {
+                    self.err("OP302", "A Secret in the address would end up in logs and history.", c.s).help = Some("Use a POST form.".into());
+                }
+            }
             if (r.method == "GET") != (kind == "query") {
                 self.err("OP103", format!("`{kind}` does not work on {}.", r.method), *s).help =
                     Some("GET routes take `query`, others take `form` or `body`.".into());
             }
-            for c in cols {
-                if kind == "query" && *bare(&c.ty) == Ty::Secret {
-                    self.err("OP302", "A Secret in the address would end up in logs and history.", c.s).help = Some("Use a POST form.".into());
+            if of.is_none() {
+                out.push_str(&(structure(&name, cols, false, false) + &checker(&name, cols)));
+                if kind == "body" {
+                    out.push_str(&reader(&name, cols));
                 }
             }
-            let name = format!("In{i}");
-            out.push_str(&(structure(&name, cols, false, false) + &checker(&name, cols)));
             let read = if kind == "body" {
-                out.push_str(&reader(&name, cols));
                 format!("cx.json_body({name}::read)?")
             } else {
                 let fields: String = cols.iter().map(|c| format!("c_{}: {}, ", c.name, from_form(c))).collect();
@@ -2729,7 +3273,7 @@ impl<'p> Gen<'p> {
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
-            self.scopes[0].push(Var { name: kind.clone(), ty: Ty::Input(i), code: v.clone(), var: false });
+            self.scopes[0].push(Var { name: kind.clone(), ty, code: v.clone(), var: false });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         body.push_str(&self.block(&r.body));
@@ -2751,7 +3295,10 @@ impl<'p> Gen<'p> {
     fn dispatch(&mut self, out: &mut String) {
         let p = self.p;
         let shape = |r: &Route| -> Vec<String> {
-            r.segs.iter().map(|s| if let Seg::Lit(l) = s { l.clone() } else { "{}".into() }).collect()
+            r.segs.iter().map(|s| match s {
+                Seg::Lit(l) => l.clone(),
+                s => if s.is_rest() { "{*}" } else { "{}" }.into(),
+            }).collect()
         };
         let mut seen = HashSet::new();
         for r in &p.routes {
@@ -2761,29 +3308,50 @@ impl<'p> Gen<'p> {
             if r.path.starts_with("/_op") {
                 self.err("OP305", "Paths starting with `/_op` are reserved.", r.s);
             }
+            if r.method == "GET" && self.files.iter().any(|f| f.path == r.path) {
+                self.err("OP305", format!("The file `public{}` already has this address.", r.path), r.s);
+            }
         }
         let mut order: Vec<usize> = (0..p.routes.len()).collect();
         // Fixed segments win over parameters, so /notes/new beats /notes/{id}.
         order.sort_by_key(|i| params(&p.routes[*i]));
-        let tag = match p.style.trim() {
+        let style = self.style();
+        let mut head = match style.as_str() {
             "" => String::new(),
-            s => {
-                let h = s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-                format!("<link rel=\"stylesheet\" href=\"/_op/style.css?v={h:x}\">")
-            }
+            s => format!("<link rel=\"stylesheet\" href=\"/_op/style.css?v={}\">", version(s.as_bytes())),
         };
+        for f in ["/favicon.ico", "/favicon.png", "/favicon.svg"].iter().filter_map(|f| self.versioned(f)) {
+            _ = write!(head, "<link rel=\"icon\" href=\"{f}\"{}>", if f.contains(".ico") { " sizes=\"32x32\"" } else { "" });
+        }
+        let files: String = self.files.iter().map(|f| {
+            format!("File {{ path: {0:?}, kind: {1:?}, version: {2:?}, data: include_bytes!({3:?}) }},\n", f.path, f.kind, f.version, format!("../../public{}", f.path))
+        }).collect();
+        // After a form, Chrome also stops redirects to sites that are not in here.
+        let form: String = self.leaves.iter().map(|l| format!(" {l}")).collect();
+        let policy = format!("default-src 'none'; style-src 'self'; img-src 'self' https:; media-src 'self' https:; font-src 'self'; form-action 'self'{form}; base-uri 'none'; frame-ancestors 'none'");
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
         let zones = self.queries.iter().any(|q| q.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
-        _ = write!(out, "const STYLE_TAG: &str = {tag:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: &'static str = {:?};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst TABLES: &'static [Table] = &[\n{}];\n", p.style.trim(), sql::schema(p));
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{}];\n", version(style.as_bytes()), self.full, sql::schema(p));
+        if p.funcs.iter().any(|f| f.name == "error_page") {
+            out.push_str("fn error_page<'a>(cx: &'a Ctx<'a>, status: i64, message: &'a str) -> Option<Reply<'a>> { Some(f_error_page(cx, status, message)) }\n");
+        }
         out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()?) {\n");
         for i in order {
             let r = &p.routes[i];
-            let (mut pat, mut parse, mut args) = (vec![], String::new(), String::new());
+            let (mut pat, mut parse, mut args, mut when) = (vec![], String::new(), String::new(), vec![]);
             for (n, s) in r.segs.iter().enumerate() {
                 match s {
                     Seg::Lit(l) => pat.push(format!("{l:?}")),
+                    s if s.is_rest() => {
+                        pat.push(format!("p{n} @ .."));
+                        when.push(format!("!p{n}.is_empty() && p{n}.iter().all(|p| !p.is_empty())"));
+                        _ = write!(args, ", p{n}");
+                    }
                     Seg::Param(_, _, t) => {
+                        if *t == Ty::Text {
+                            when.push(format!("!p{n}.is_empty()"));
+                        }
                         pat.push(format!("p{n}"));
                         if *t != Ty::Text {
                             _ = write!(parse, "let p{n}: i64 = p{n}.parse().map_err(|_| Stop::NotFound)?; ");
@@ -2792,8 +3360,48 @@ impl<'p> Gen<'p> {
                     }
                 }
             }
-            _ = writeln!(out, "(&Method::{}, [{}]) => {{ {parse}r_{i}(cx{args}).await }}", r.method, pat.join(", "));
+            let when = if when.is_empty() { String::new() } else { format!(" if {}", when.join(" && ")) };
+            _ = writeln!(out, "(&Method::{}, [{}]){when} => {{ {parse}r_{i}(cx{args}).await }}", r.method, pat.join(", "));
         }
         out.push_str("_ => Err(Stop::NotFound),\n}\n}\n");
     }
+    /// All `style` blocks together. The addresses in them have to lead somewhere.
+    fn style(&mut self) -> String {
+        let mut out = String::new();
+        for &(from, to) in &self.p.styles {
+            let mut at = from;
+            if let Some(n) = self.src[from..to].find("@import") {
+                self.err("OP504", "Browsers do not load other styles here.", (from + n, from + n + 7)).help =
+                    Some("Copy the CSS into a `style` block. For letters, put the file in the folder `public`: `@font-face { font-family: \"Inter\"; src: url(\"/inter.woff2\") }`.".into());
+            }
+            while let Some(n) = self.src[at..to].find("url(") {
+                let start = at + n + 4;
+                let rest = &self.src[start..to];
+                let inner = rest.trim_start().trim_start_matches(['"', '\'']);
+                let from = start + rest.len() - inner.len();
+                let end = from + inner.find(['"', '\'', ')', ' ', '\n']).unwrap_or(inner.len());
+                out.push_str(&self.src[at..from]);
+                let (address, s) = (&self.src[from..end], (from, end));
+                let font = self.src[at..start].rsplit('}').next().is_some_and(|b| b.contains("@font-face"));
+                if font && !address.starts_with('/') {
+                    self.err("OP504", "Browsers only load fonts from this site here.", s).help = Some("Put the file in the folder `public`, and write `url(\"/name.woff2\")`.".into());
+                } else if address.starts_with("data:") {
+                    self.err("OP504", "Browsers do not load `data:` addresses here.", s).help = Some("Put the file in the folder `public`, and write `url(\"/name.svg\")`.".into());
+                } else if !address.starts_with('#') {
+                    out.push_str(&self.fixed_address(address, s));
+                } else {
+                    out.push_str(address);
+                }
+                at = end;
+            }
+            out.push_str(self.src[at..to].trim_end());
+            out.push('\n');
+        }
+        out.trim().into()
+    }
+}
+
+/// A short text that changes with the content.
+pub fn version(data: &[u8]) -> String {
+    format!("{:x}", data.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)))
 }

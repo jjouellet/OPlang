@@ -13,6 +13,7 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use check::{Made, Public};
 use syntax::{Diag, Program};
 
 const HELP: &str = "oplang: a language and web framework for AI to write
@@ -28,17 +29,22 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 14] = [
+const RUNTIME: [(&str, &str); 19] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
+    ("src/file.rs", include_str!("../../runtime/src/file.rs")),
     ("src/input.rs", include_str!("../../runtime/src/input.rs")),
     ("src/json.rs", include_str!("../../runtime/src/json.rs")),
+    ("src/language.rs", include_str!("../../runtime/src/language.rs")),
+    ("src/languages.txt", parse::LANGUAGES),
     ("src/limits.rs", include_str!("../../runtime/src/limits.rs")),
     ("src/map.rs", include_str!("../../runtime/src/map.rs")),
     ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
+    ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
+    ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
     ("src/time.rs", include_str!("../../runtime/src/time.rs")),
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
@@ -73,6 +79,23 @@ strip = true
 overflow-checks = true
 "#;
 
+/// The parts of the runtime that only some programs need.
+const PATTERNS: &str = r#"path = "rt", features = ["patterns"] }"#;
+
+/// What browsers call each kind of file, by the end of its name.
+const KINDS: [(&str, &str); 43] = [
+    ("aac", "audio/aac"), ("avif", "image/avif"), ("bmp", "image/bmp"), ("css", "text/css; charset=utf-8"), ("csv", "text/csv; charset=utf-8"),
+    ("flac", "audio/flac"), ("gif", "image/gif"), ("gz", "application/gzip"), ("htm", "text/html; charset=utf-8"), ("html", "text/html; charset=utf-8"),
+    ("ico", "image/x-icon"), ("ics", "text/calendar; charset=utf-8"), ("jpeg", "image/jpeg"), ("jpg", "image/jpeg"), ("js", "text/javascript; charset=utf-8"),
+    ("json", "application/json"), ("m4a", "audio/mp4"), ("m4v", "video/mp4"), ("md", "text/markdown; charset=utf-8"), ("mjs", "text/javascript; charset=utf-8"),
+    ("mov", "video/quicktime"), ("mp3", "audio/mpeg"), ("mp4", "video/mp4"), ("oga", "audio/ogg"), ("ogg", "audio/ogg"), ("ogv", "video/ogg"),
+    ("opus", "audio/ogg"), ("otf", "font/otf"), ("pdf", "application/pdf"), ("png", "image/png"), ("svg", "image/svg+xml"), ("ttf", "font/ttf"),
+    ("txt", "text/plain; charset=utf-8"), ("vtt", "text/vtt; charset=utf-8"), ("wasm", "application/wasm"), ("wav", "audio/wav"), ("webm", "video/webm"),
+    ("webmanifest", "application/manifest+json"), ("webp", "image/webp"), ("woff", "font/woff"), ("woff2", "font/woff2"), ("xml", "application/xml"), ("zip", "application/zip"),
+];
+/// Most bytes in `public` together, because they become part of the program.
+const MAX_PUBLIC: u64 = 100 << 20;
+
 /// Fixes that cannot change what a program is allowed to do or what it means.
 const MECHANICAL: [&str; 3] = ["OP002", "OP203", "OP301"];
 /// How many problems are written out at once. The rest would only be noise.
@@ -85,6 +108,9 @@ struct Source {
     /// Where each line of `text` starts.
     lines: Vec<usize>,
     root: PathBuf,
+    public: Vec<Public>,
+    /// What is wrong with those.
+    problems: Vec<Diag>,
 }
 
 fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -103,10 +129,48 @@ fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Collects the files in `public`, and says which ones cannot be there.
+fn public(dir: &Path, at: &str, out: &mut Vec<Public>, wrong: &mut Vec<(PathBuf, String, &'static str)>) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let (path, name, kind) = (e.path(), e.file_name(), e.file_type()?);
+        let name = name.to_string_lossy();
+        // Others have to be there for tools, like `.DS_Store`.
+        if name.starts_with('.') && !(name == ".well-known" && at.is_empty()) {
+            continue;
+        }
+        let end = name.rsplit_once('.').map_or("", |n| n.1).to_ascii_lowercase();
+        let problem = if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b)) {
+            Some(("This name cannot be in an address.", "Use letters without accents, digits, `-`, `_` and `.`, and no spaces."))
+        } else if at.is_empty() && name.starts_with("_op") {
+            Some(("Paths starting with `/_op` are reserved.", "Give it another name."))
+        } else if !kind.is_dir() && !kind.is_file() {
+            Some(("This is not a file of its own.", "A link can lead out of the folder, to files that nobody should see. Copy the file here."))
+        } else if end == "opl" {
+            Some(("Everyone would be able to read this part of the program.", "Move it out of the folder `public`."))
+        } else {
+            None
+        };
+        let address = format!("{at}/{name}");
+        if let Some((what, help)) = problem {
+            wrong.push((path, what.into(), help));
+        } else if kind.is_dir() {
+            public(&path, &address, out, wrong)?;
+        } else {
+            let size = e.metadata()?.len();
+            let version = if size > MAX_PUBLIC { String::new() } else { check::version(&fs::read(&path)?) };
+            let kind = KINDS.iter().find(|k| k.0 == end).map_or("application/octet-stream", |k| k.1);
+            out.push(Public { path: address, kind, version, size });
+        }
+    }
+    Ok(())
+}
+
 fn load(path: &Path) -> Result<Source, String> {
     let mut paths = vec![];
     let root = if path.is_dir() {
         find(path, &mut paths).map_err(|e| format!("{}: {e}", path.display()))?;
+        paths.retain(|p| !p.starts_with(path.join("public")));
         path.to_path_buf()
     } else {
         paths.push(path.to_path_buf());
@@ -123,26 +187,49 @@ fn load(path: &Path) -> Result<Source, String> {
         text.push_str(&t);
         text.push('\n');
     }
-    Ok(Source::new(text, files, root))
+    let (dir, mut all, mut wrong) = (root.join("public"), vec![], vec![]);
+    if dir.is_symlink() {
+        wrong.push((dir.clone(), "The folder `public` cannot be a link.".into(), "Make it a folder of its own, next to the .opl files."));
+    } else if dir.is_dir() {
+        public(&dir, "", &mut all, &mut wrong).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let size: u64 = all.iter().map(|f| f.size).sum();
+    if let Some(f) = all.iter().max_by_key(|f| f.size).filter(|_| size > MAX_PUBLIC) {
+        let (all, most) = (size.div_ceil(1 << 20), MAX_PUBLIC >> 20);
+        let what = format!("The files in `public` are {all} MB together, and {most} MB is the most, because they become part of the program. This is the largest one.");
+        wrong.push((dir.join(&f.path[1..]), what, "Put large files on a server for files, and link to them with `https://`."));
+    }
+    // Each of these gets a place of its own to point at, with nothing in it.
+    wrong.sort();
+    let mut problems = vec![];
+    for (path, msg, help) in wrong {
+        let at = text.len();
+        files.push((path, at));
+        text.push('\n');
+        problems.push(Diag { code: "OP308", msg, span: (at, at), help: Some(help.into()), edit: None });
+    }
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Source { public: all, problems, ..Source::new(text, files, root) })
 }
 
-fn analyze(s: &Source) -> (Program, String, Vec<Diag>) {
+fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
     let (mut p, diags) = syntax::Parser::new(&s.text).program();
     if diags.iter().any(|d| d.code == "OP001") {
         // The rest of the program would only produce confusing follow-ups.
-        return (p, String::new(), diags);
+        return (p, Made::default(), diags);
     }
-    let (rust, more) = check::check(&mut p, &s.text, &|at| s.line(at));
+    let (made, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
     let mut all = diags;
     all.extend(more);
+    all.extend(s.problems.iter().cloned());
     all.sort_by_key(|d| d.span);
-    (p, rust, all)
+    (p, made, all)
 }
 
 impl Source {
     fn new(text: String, files: Vec<(PathBuf, usize)>, root: PathBuf) -> Self {
         let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(n, _)| n + 1)).collect();
-        Source { text, files, lines, root }
+        Source { text, files, lines, root, public: vec![], problems: vec![] }
     }
     /// (file, line, column), counting from 1.
     fn place(&self, at: usize) -> (&Path, usize, usize) {
@@ -273,7 +360,7 @@ fn recording(dir: &Path) -> Result<Option<String>, String> {
 }
 
 /// Writes the Rust project and builds it. Returns the program's path.
-fn build(s: &Source, rust: &str, release: bool) -> Result<PathBuf, String> {
+fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
     let dir = s.root.join(".oplang");
     let put = |p: PathBuf, t: &str| -> Result<(), String> {
         // Leave unchanged files alone, so cargo does not rebuild them.
@@ -284,9 +371,9 @@ fn build(s: &Source, rust: &str, release: bool) -> Result<PathBuf, String> {
         r.map_err(|e| format!("{}: {e}", p.display()))
     };
     put(dir.join(".gitignore"), "*\n")?;
-    put(dir.join("Cargo.toml"), MANIFEST)?;
+    put(dir.join("Cargo.toml"), &if made.patterns { MANIFEST.replace("path = \"rt\" }", PATTERNS) } else { MANIFEST.into() })?;
     put(dir.join("Cargo.lock"), LOCK)?;
-    put(dir.join("src/main.rs"), rust)?;
+    put(dir.join("src/main.rs"), &made.rust)?;
     for (n, t) in RUNTIME {
         put(dir.join("rt").join(n), t)?;
     }
@@ -348,14 +435,14 @@ fn run() -> Result<bool, String> {
     }
     let path = path.unwrap_or_else(|| ".".into());
     let mut s = load(&path)?;
-    let (mut p, mut rust, mut diags) = analyze(&s);
+    let (mut p, mut made, mut diags) = analyze(&s);
     if fix {
         for _ in 0..10 {
             if s.fix(&diags)? == 0 {
                 break;
             }
             s = load(&path)?;
-            (p, rust, diags) = analyze(&s);
+            (p, made, diags) = analyze(&s);
         }
     }
     if json {
@@ -372,19 +459,19 @@ fn run() -> Result<bool, String> {
     }
     match command.as_str() {
         "check" if !json => println!("No problems."),
-        "explain" => print!("{}", explain::explain(&p, &s.text, &|at| s.line(at))),
+        "explain" => print!("{}", explain::explain(&p, &s.text, &s.public, &|at| s.line(at))),
         "test" => {
-            let app = build(&s, &rust, false)?;
+            let app = build(&s, &made, false)?;
             return Ok(Command::new(app).arg("test").status().map_err(|e| e.to_string())?.success());
         }
         "build" => {
-            let app = build(&s, &rust, true)?;
+            let app = build(&s, &made, true)?;
             let to = output.unwrap_or_else(|| s.root.join(".oplang/app"));
             fs::copy(&app, &to).map_err(|e| format!("{}: {e}", to.display()))?;
             println!("Built {}", to.display());
         }
         "run" => {
-            let app = build(&s, &rust, false)?;
+            let app = build(&s, &made, false)?;
             if p.tables.iter().any(|t| t.stored) && !Command::new(&app).arg("migrate").status().map_err(|e| e.to_string())?.success() {
                 return Ok(false);
             }
@@ -539,6 +626,56 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The folder `public`: what can be in there, and what leads to it.
+    #[test]
+    fn public_files() {
+        let dir = std::env::temp_dir().join(format!("oplang-public-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["public/img", "public/.well-known", "public/.git", "sub/public"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let put = |n: &str, t: &str| fs::write(dir.join(n), t).unwrap();
+        for (n, t) in [("logo.png", "a"), ("img/a-1.jpg", "b"), ("img/a-1.JPG", "c"), ("favicon.ico", "d"), (".DS_Store", "e"), (".git/config", "f"), (".well-known/x", "g")] {
+            put(&format!("public/{n}"), t);
+        }
+        // Another folder with that name can hold a part of the program.
+        put("sub/public/b.opl", "fn b() -> Text { return \"b\" }");
+        let check = |code: &str| {
+            put("a.opl", code);
+            let s = load(&dir).unwrap();
+            let (p, made, all) = analyze(&s);
+            all.iter().for_each(|d| assert!(s.show(d).contains(&d.msg)));
+            assert!(all.is_empty() || s.json(&all).contains("\"ok\":false"));
+            (all.iter().map(|d| format!("{} {}", d.code, s.line(d.span.0).rsplit_once("public/").map_or(String::new(), |n| n.1.into())).trim().into()).collect::<Vec<String>>(), made.rust, explain::explain(&p, &s.text, &s.public, &|at| s.line(at)))
+        };
+        let (codes, rust, said) = check("fn f(n: Int, t: Text) -> Html { return <p><img src=\"/logo.png\" alt=\"\" srcset=\"/logo.png, /img/a-1.jpg 2x\"/><a href=\"/img/a-{n}.jpg\">{b()}</a><a href=\"/{t}/a-1.{t}\">x</a><a href=\"/logo.png?x=1#y\">x</a></p> }
+            style \"\"\" a { background: url('/logo.png#x') } \"\"\"
+            route GET \"/{any: Text}\" access public { return page(\"x\", <p>{f(1, any)}</p>, PageInfo { image: url.to(\"/logo.png\") }) }");
+        assert_eq!(codes, Vec::<String>::new());
+        let (logo, small) = (check::version(b"a"), check::version(b"b"));
+        for part in [format!("src=\\\"/logo.png?v={logo}\\\""), format!("/logo.png?v={logo}, /img/a-1.jpg?v={small} 2x"), format!("url('/logo.png?v={logo}#x')"), "\"/logo.png?x=1#y".into(), "rel=\\\"icon\\\" href=\\\"/favicon.ico?v=".into(), "\"/.well-known/x\", kind: \"application/octet-stream\"".into(), "\"/img/a-1.JPG\", kind: \"image/jpeg\"".into()] {
+            assert!(rust.contains(&part.replace("\"/logo.png?x", "/logo.png?x")), "{part} is not in {rust}");
+        }
+        assert!(!rust.contains("DS_Store") && !rust.contains(".git"));
+        assert!(said.contains("FILES THAT ANYONE CAN OPEN\n  /.well-known/x (1 KB)\n  /favicon.ico (1 KB)\n"), "{said}");
+
+        for (code, want) in [("route GET \"/logo.png\" access public { return not_found() }", "OP305"), ("fn f() -> Html { return <a href=\"/img/b.jpg\">x</a> }", "OP503"),
+            ("fn f(n: Int) -> Html { return <a href=\"/img/{n}.gif\">x</a> }", "OP503"), ("fn f() -> Html { return <form method=\"get\" action=\"/logo.png\"></form> }", "OP503"), ("style \"\"\" a { background: url(/no.png) } \"\"\"", "OP503")] {
+            assert_eq!(check(code).0, [want], "{code}");
+        }
+        for n in ["a b.txt", "é.txt", "secret.opl", "_op.css"] {
+            put(&format!("public/{n}"), "x");
+        }
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("public/img/link.txt")).unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("public/etc")).unwrap();
+        fs::File::create(dir.join("public/large.bin")).unwrap().set_len(MAX_PUBLIC).unwrap();
+        assert_eq!(check("").0, ["OP308 _op.css:1", "OP308 a b.txt:1", "OP308 etc:1", "OP308 img/link.txt:1", "OP308 large.bin:1", "OP308 secret.opl:1", "OP308 é.txt:1"]);
+        fs::rename(dir.join("public"), dir.join(".elsewhere")).unwrap();
+        std::os::unix::fs::symlink(".elsewhere", dir.join("public")).unwrap();
+        assert_eq!(check("").0, ["OP308"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn explains() {
         let text = "enum Color { Red, Green }
@@ -547,11 +684,14 @@ type Line { sku: Text max 8 parts: [Part] note: Text? }
 type Part { size: Int min 1 color: Color }
 type Wish { sku: Text max 7 }
 type Unused { x: Int }
-route POST \"/w\" access public body { wish: Wish? } uses db.read { return json(db.count(Shop)) }";
+route POST \"/w\" access public body { wish: Wish? } uses db.read { return json(db.count(Shop)) }
+route GET \"/go\" access public query Going { let to = url.parse(query.to)? return if query.to == \"\" { moved(\"/go?to=x\") } else { redirect_outside(to) } }
+route GET \"/old\" access public { return moved(\"https://example.com/{1}\") }
+type Going { to: Text max 9 }";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(explain::explain(&p, &s.text, &|at| s.line(at)), "DATA
+        assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)), "DATA
   Shop
     name: Text, at least 1, at most 20, no duplicates
     lines: [Line], at most 9
@@ -571,6 +711,19 @@ PAGES AND ACTIONS
     who:   anyone
     does:  reads the database
     takes: wish (Wish?)
+  GET /go
+    who:   anyone
+    does:  only shows a page
+    takes: to (Text)
+  GET /old
+    who:   anyone
+    does:  only shows a page
+
+SENDS PEOPLE TO OTHER SITES
+  GET /go (a.opl:8)
+    redirect_outside(to)
+  GET /old (a.opl:9)
+    moved(\"https://example.com/{1}\")
 
 CROSSES ACCOUNTS (worth a human look)
   nothing

@@ -193,7 +193,16 @@ def migrating():
     code, said, took = migrate(); check("and can be repeated", code == 0, (code, said, took))
     s.stop()
 
-all_of_them = [queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating]
+def own_address():
+    s = Server(FEATURES, OP_THREADS=1)
+    feed = lambda **h: s.ask("GET", "/feed.xml?text=a", headers=h)[1]
+    check("without OP_URL, the server says so", "OP_URL is not set" in s.said() and f"<link>http://127.0.0.1:{s.port}/files/a/x</link>" in feed(), (s.said(), feed()))
+    check("a request cannot choose the address of the site", "evil" not in feed(**{"Host": "evil.example", "X-Forwarded-Host": "evil.example", "Forwarded": "host=evil.example"}))
+    s.stop()
+    starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
+    check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)
+
+all_of_them = [own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating]
 def run(f):
     start = time.time()
     try: f()

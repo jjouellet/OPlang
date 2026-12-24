@@ -1,5 +1,5 @@
 //! `oplang explain`: what a program can do, in plain English.
-use crate::check::show;
+use crate::check::{show, Public};
 use crate::syntax::*;
 use std::fmt::Write;
 
@@ -46,7 +46,22 @@ fn inside<'p>(p: &'p Program, cols: &'p [Column], found: &mut Vec<&'p Table>) {
     }
 }
 
-pub fn explain(p: &Program, src: &str, place: &dyn Fn(usize) -> String) -> String {
+/// Every value in the program that `find` picks: what it is in, and its place.
+fn each<'p>(p: &'p Program, find: &dyn Fn(&'p Expr) -> bool) -> Vec<(String, &'p Expr)> {
+    let mut out = vec![];
+    let bodies = p.routes.iter().map(|r| (format!("{} {}", r.method, r.path), &r.body)).chain(p.funcs.iter().map(|f| (format!("function {}", f.name), &f.body)));
+    for (name, body) in bodies {
+        for s in body {
+            crate::walk::stmt(s, &mut |e| if find(e) { out.push((name.clone(), e)) });
+        }
+    }
+    out
+}
+
+/// Most files that are listed by name.
+const SHOWN: usize = 50;
+
+pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> String {
     let mut out = String::from("DATA\n");
     for t in p.tables.iter().filter(|t| t.stored) {
         let who = t.owner.as_ref().map_or(String::new(), |(o, _)| format!(" (each belongs to its `{o}`)"));
@@ -59,7 +74,7 @@ pub fn explain(p: &Program, src: &str, place: &dyn Fn(usize) -> String) -> Strin
     }
     let mut parts = vec![];
     p.tables.iter().filter(|t| t.stored).for_each(|t| inside(p, &t.cols, &mut parts));
-    p.routes.iter().filter_map(|r| r.input.as_ref()).for_each(|i| inside(p, &i.2, &mut parts));
+    p.routes.iter().filter_map(|r| r.input.as_ref()).for_each(|i| inside(p, &i.cols, &mut parts));
     for t in parts {
         _ = writeln!(out, "  {} (inside a column or a request)", t.name);
         t.cols.iter().for_each(|c| out.push_str(&field(c)));
@@ -75,29 +90,43 @@ pub fn explain(p: &Program, src: &str, place: &dyn Fn(usize) -> String) -> Strin
         _ = writeln!(out, "    who:   {who}");
         let does: Vec<_> = r.uses.names.iter().map(|e| effect(&e.0)).collect();
         _ = writeln!(out, "    does:  {}", if does.is_empty() { "only shows a page".into() } else { does.join(", ") });
-        if let Some((_, _, cols)) = &r.input {
-            let f: Vec<_> = cols.iter().map(|c| format!("{} ({})", c.name, show(&c.ty))).collect();
+        if let Some(takes) = &r.input {
+            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", c.name, show(&c.ty))).collect();
             _ = writeln!(out, "    takes: {}", f.join(", "));
         }
     }
-    out.push_str("\nCROSSES ACCOUNTS (worth a human look)\n");
-    let mut none = true;
-    let bodies = p.routes.iter().map(|r| (format!("{} {}", r.method, r.path), &r.body)).chain(p.funcs.iter().map(|f| (format!("function {}", f.name), &f.body)));
-    for (name, body) in bodies {
-        for s in body {
-            crate::walk::stmt(s, &mut |e| {
-                if let E::Db(_, q) = &e.k {
-                    if let Some(a) = q.any_owner {
-                        none = false;
-                        let text: Vec<_> = src[e.s.0..e.s.1].split_whitespace().collect();
-                        _ = writeln!(out, "  {name} ({})\n    {}", place(a.0), text.join(" "));
-                    }
-                }
-            });
+    if !files.is_empty() {
+        out.push_str("\nFILES THAT ANYONE CAN OPEN\n");
+        for f in files.iter().take(SHOWN) {
+            _ = writeln!(out, "  {} ({} KB)", f.path, f.size.div_ceil(1024));
+        }
+        if files.len() > SHOWN {
+            _ = writeln!(out, "  and {} more", files.len() - SHOWN);
         }
     }
-    if none {
+    let show = |out: &mut String, all: Vec<(String, &Expr)>| {
+        for (name, e) in all {
+            let text: Vec<_> = src[e.s.0..e.s.1].split_whitespace().collect();
+            _ = writeln!(out, "  {name} ({})\n    {}", place(e.s.0), text.join(" "));
+        }
+    };
+    let away = each(p, &|e| match &e.k {
+        E::Call(f, a) => match &f.k {
+            E::Name(n) if n == "redirect_outside" => true,
+            E::Name(n) if n == "moved" => matches!(a.first(), Some(Expr { k: E::Str(parts), .. }) if matches!(parts.first(), Some(Part::Lit(l)) if l.starts_with("http"))),
+            _ => false,
+        },
+        _ => false,
+    });
+    if !away.is_empty() {
+        out.push_str("\nSENDS PEOPLE TO OTHER SITES\n");
+        show(&mut out, away);
+    }
+    out.push_str("\nCROSSES ACCOUNTS (worth a human look)\n");
+    let all = each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some()));
+    if all.is_empty() {
         out.push_str("  nothing\n");
     }
+    show(&mut out, all);
     out
 }

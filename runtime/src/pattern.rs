@@ -1,0 +1,116 @@
+//! Patterns in text. The library never goes back in the text to try again, so
+//! the time for a search only grows with the pattern times the text.
+use crate::{parse, Ctx};
+use regex::Regex;
+pub use std::sync::LazyLock;
+
+pub struct Pattern {
+    regex: Regex,
+    /// Most steps for each letter of a text.
+    steps: usize,
+}
+/// Most steps for one search, which cannot be stopped halfway. Measured at up
+/// to 10 nanoseconds each, so this is about two seconds.
+const MOST_STEPS: usize = 200_000_000;
+
+/// A pattern that the compiler has checked in the same way, and counted the
+/// steps of. `whole` means that it has to fit the whole text.
+pub fn pattern(p: &str, whole: bool, steps: usize) -> Pattern {
+    let p = if whole { parse::whole(p) } else { p.into() };
+    let regex = regex::RegexBuilder::new(&p).size_limit(parse::PATTERN_SIZE).build().expect("the compiler has checked this pattern");
+    Pattern { regex, steps }
+}
+impl Pattern {
+    /// Before each search through this many letters.
+    fn start(&self, cx: &Ctx, letters: usize) {
+        let steps = letters.saturating_mul(self.steps);
+        assert!(steps <= MOST_STEPS, "a text of {letters} bytes is too long for a pattern of {} steps", self.steps);
+        cx.search(steps);
+    }
+    /// Every search can look through all of the rest, only to end where it began.
+    fn each<'s>(&self, cx: &Ctx, s: &'s str, mut f: impl FnMut(regex::Match<'s>)) {
+        self.start(cx, s.len());
+        for m in self.regex.find_iter(s) {
+            let end = m.end();
+            f(m);
+            self.start(cx, s.len() - end);
+        }
+    }
+}
+
+pub fn matches(cx: &Ctx, s: &str, p: &Pattern) -> bool {
+    p.start(cx, s.len());
+    p.regex.is_match(s)
+}
+/// The first part that fits.
+pub fn find<'a>(cx: &Ctx<'a>, s: &'a str, p: &Pattern) -> Option<&'a str> {
+    p.start(cx, s.len());
+    p.regex.find(s).map(|m| m.as_str())
+}
+pub fn find_all<'a>(cx: &Ctx<'a>, s: &'a str, p: &Pattern) -> &'a [&'a str] {
+    let mut l = cx.list();
+    p.each(cx, s, |m| l.push(m.as_str()));
+    l.into_bump_slice()
+}
+pub fn replace_matches<'a>(cx: &Ctx<'a>, s: &str, p: &Pattern, to: &str) -> &'a str {
+    let (mut o, mut last) = (cx.buf(), 0);
+    p.each(cx, s, |m| {
+        o.push_str(&s[last..m.start()]);
+        o.push_str(to);
+        last = m.end();
+    });
+    o.push_str(&s[last..]);
+    o.into_bump_str()
+}
+/// What the parts in parentheses are in the first place that fits. Empty for
+/// one that is not used there.
+pub fn groups<'a>(cx: &Ctx<'a>, s: &'a str, p: &Pattern) -> Option<&'a [&'a str]> {
+    p.start(cx, s.len());
+    let found = p.regex.captures(s)?;
+    let mut l = cx.list();
+    l.extend((1..found.len()).map(|n| found.get(n).map_or("", |m| m.as_str())));
+    Some(l.into_bump_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn finds_what_fits() {
+        crate::testing(|cx| {
+            let of = |p: &str| pattern(p, false, 9);
+            let sku = pattern("[A-Z]{2}-[0-9]+", true, 9);
+            for (s, fits) in [("AB-12", true), ("AB-12x", false), ("xAB-12", false), ("AB-12\n", false), ("\nAB-12", false), ("", false)] {
+                assert_eq!(matches(cx, s, &sku), fits, "{s:?}");
+            }
+            // The whole text also counts for a choice, and in lines.
+            assert!(!matches(cx, "ab", &pattern("a|b", true, 9)) && !matches(cx, "a\nb", &pattern("(?m)^a$", true, 9)));
+            assert_eq!(find(cx, "tel 06-123 of 07-4", &of("[0-9]+-[0-9]+")), Some("06-123"));
+            assert_eq!(find_all(cx, "één, twee  drie", &of(r"\w+")), ["één", "twee", "drie"]);
+            assert_eq!(find_all(cx, "ab", &of("x*")), ["", "", ""]);
+            assert_eq!(replace_matches(cx, "a  b\t c", &of(r"\s+"), "$0 "), "a$0 b$0 c");
+            assert_eq!(groups(cx, "op 2026-12-23", &of("([0-9]{4})-([0-9]{2})(x)?")), Some(&["2026", "12", ""][..]));
+            assert!(groups(cx, "niets", &of("([0-9])")).is_none());
+        });
+    }
+
+    /// Patterns and texts that take others minutes, or forever.
+    #[test]
+    fn ends_soon() {
+        let long = "a".repeat(1 << 20);
+        for (p, s) in [("(a+)+$", format!("{long}!")), ("(a|aa)+b", long.clone()), ("(.*)(.*)(.*)(.*)(.*)x", long.clone()), (r"(\w+\s?)+:", long.clone()), ("(a?){30}(a{30})z", long.clone())] {
+            let start = Instant::now();
+            crate::testing(|cx| assert!(find(cx, &s, &pattern(p, false, 99)).is_none()));
+            assert!(start.elapsed() < Duration::from_secs(5), "{p} took {:?}", start.elapsed());
+        }
+        // Every search goes to the end, and there is one for every letter.
+        let start = Instant::now();
+        let stopped = std::panic::catch_unwind(|| crate::testing(|cx| find_all(cx, &long, &pattern("a*z|a", false, 5)).len()));
+        assert!(stopped.is_err() && start.elapsed() < Duration::from_secs(9), "took {:?}", start.elapsed());
+        // One that would take too long does not start.
+        let stopped = std::panic::catch_unwind(|| crate::testing(|cx| matches(cx, &long, &pattern("a", false, 200))));
+        assert!(stopped.is_err());
+    }
+}

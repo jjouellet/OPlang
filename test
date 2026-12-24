@@ -5,10 +5,11 @@
 set -eu
 cd "$(dirname "$0")"
 docker build -q --target dev -t oplang-dev . >/dev/null
+# These ports are below the ones that Linux gives to outgoing connections.
 trap 'docker rm -f oplang-test-db >/dev/null 2>&1' EXIT
 docker rm -f oplang-test-db >/dev/null 2>&1 || true
 docker run -d --name oplang-test-db --network host --cpus 2 -m 1g -e POSTGRES_PASSWORD=test \
-  postgres:17-alpine -p 55438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
+  postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
 inside() { docker run --rm --init --network host --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
 if [ "${1:-}" = random ]; then
   inside python3 tests/random_programs.py "${2:-60}" "${3:-$RANDOM}"
@@ -16,7 +17,7 @@ if [ "${1:-}" = random ]; then
 fi
 inside bash -c '
   unit() { # folder, build folder: its own tests, and no warnings
-    cd $1 && export CARGO_TARGET_DIR=/t/$2 && cargo test --quiet --locked && cargo clippy --quiet --locked --all-targets -- -D warnings
+    cd $1 && export CARGO_TARGET_DIR=/t/$2 && cargo test --quiet --locked --all-features && cargo clippy --quiet --locked --all-targets --all-features -- -D warnings
   }
   (unit compiler c) & a=$!
   (unit runtime rt) & b=$!

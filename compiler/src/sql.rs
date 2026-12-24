@@ -89,7 +89,7 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
             [Part::Lit(s)] => format!("'{}'", s.replace('\'', "''")),
             _ => return None,
         },
-        (E::Call(f, args), Ty::Date | Ty::TimeOfDay | Ty::Zone) => match &f.k {
+        (E::Call(f, args), Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language) => match &f.k {
             E::Name(n) => fixed(n, args).ok().filter(|f| f.ty == *t)?.sql,
             _ => return None,
         },
@@ -104,6 +104,9 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
 /// Every name of a time zone that the program can read.
 fn zones(between: &str) -> String {
     parse::zones().map(|z| z.0).collect::<Vec<_>>().join(between)
+}
+fn languages(between: &str) -> String {
+    parse::languages().collect::<Vec<_>>().join(between)
 }
 /// The names of an enum's choices, as SQL.
 fn choices(p: &Program, name: &str) -> String {
@@ -134,9 +137,12 @@ pub fn check(p: &Program, c: &Column) -> Option<Option<String>> {
         min.for_each(|n| _ = write!(path, " && @.size() >= {n}"));
         max.for_each(|n| _ = write!(path, " && @.size() <= {n}"));
         let empty = if let Ty::Opt(_) = c.ty { format!("{q} IS NULL OR ") } else { String::new() };
-        let test = match path.contains("$zones") {
-            false => format!("({q} @? 'strict $ ? ({path})')"),
-            true => format!("jsonb_path_exists({q}, 'strict $ ? ({path})', '{{\"zones\":[\"{}\"]}}', true)", zones("\",\"")),
+        // Lists that the condition looks in.
+        let lists = [("zones", zones("\",\"")), ("languages", languages("\",\""))].into_iter().filter(|(n, _)| path.contains(&format!("${n}[")));
+        let lists: Vec<_> = lists.map(|(n, all)| format!("\"{n}\":[\"{all}\"]")).collect();
+        let test = match lists.is_empty() {
+            true => format!("({q} @? 'strict $ ? ({path})')"),
+            false => format!("jsonb_path_exists({q}, 'strict $ ? ({path})', '{{{}}}', true)", lists.join(",")),
         };
         return Some(Some(format!("{empty}{test} IS TRUE")));
     }
@@ -150,12 +156,14 @@ pub fn check(p: &Program, c: &Column) -> Option<Option<String>> {
     match base {
         Ty::Enum(n) => checks.push(format!("{q} IN ({})", choices(p, n))),
         Ty::Zone => checks.push(format!("{q} = ANY ('{{{}}}'::text[])", zones(","))),
+        Ty::Language => checks.push(format!("{q} = ANY ('{{{}}}'::text[])", languages(","))),
         Ty::List(t) => {
             checks.push(format!("array_position({q}, NULL) IS NULL"));
             checks.extend(unusual(t).iter().map(|test| format!("{test} ALL({q})")));
             match &**t {
                 Ty::Enum(n) => checks.push(format!("{q} <@ ARRAY[{}]::text[]", choices(p, n))),
                 Ty::Zone => checks.push(format!("{q} <@ '{{{}}}'::text[]", zones(","))),
+                Ty::Language => checks.push(format!("{q} <@ '{{{}}}'::text[]", languages(","))),
                 Ty::Int | Ty::Float | Ty::Decimal(_) => {
                     checks.extend(c.items.min.iter().map(|n| format!("{n} <= ALL({q})")));
                     checks.extend(c.items.max.iter().map(|n| format!("{n} >= ALL({q})")));
@@ -218,6 +226,7 @@ fn shape(p: &Program, t: &Ty, at: &str, out: &mut String) -> Option<()> {
         Ty::Date => _ = write!(out, " && {at} like_regex \"^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$\" && !({at} starts with \"0000\") && exists({at} ? (@.datetime().type() == \"date\"))"),
         Ty::TimeOfDay => _ = write!(out, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{{1,6}})?)?$\""),
         Ty::Zone => _ = write!(out, " && {at} == $zones[*]"),
+        Ty::Language => _ = write!(out, " && {at} == $languages[*]"),
         Ty::Enum(n) => {
             let all: Vec<_> = p.enums.iter().filter(|e| e.0 == *n).flat_map(|e| &e.2).map(|v| format!("{at} == \"{}\"", v.0)).collect();
             _ = write!(out, " && ({})", all.join(" || "));
@@ -225,6 +234,37 @@ fn shape(p: &Program, t: &Ty, at: &str, out: &mut String) -> Option<()> {
         _ => {}
     }
     Some(())
+}
+
+/// SQL for the JSON `x`, written in one way for everything that the program
+/// reads as the same value. Others may have written `1.5` for our `"1.50"`,
+/// `14:30:00` for `14:30`, or fields that we do not know. A field that is
+/// `none` can also be missing, which `jsonb_strip_nulls` takes care of.
+fn plainly(p: &Program, t: &Ty, x: &str, depth: usize) -> String {
+    match t {
+        Ty::Opt(t) => plainly(p, t, x, depth),
+        Ty::Decimal(_) => format!("to_jsonb(({x} #>> '{{}}')::numeric)"),
+        Ty::TimeOfDay => format!("to_jsonb(({x} #>> '{{}}')::time)"),
+        Ty::List(t) => {
+            let (y, n) = (format!("y{depth}"), format!("n{depth}"));
+            match plainly(p, t, &y, depth + 1) {
+                same if same == y => x.into(),
+                each => format!(
+                    "CASE jsonb_typeof({x}) WHEN 'array' THEN (SELECT coalesce(jsonb_agg({each} ORDER BY {n}), '[]') FROM jsonb_array_elements({x}) WITH ORDINALITY AS l{depth}({y}, {n})) END"
+                ),
+            }
+        }
+        Ty::Row(name) => {
+            let fields: Vec<_> = p.tables.iter().filter(|t| t.name == *name).flat_map(|t| &t.cols).collect();
+            let field = |c: &&Column| format!("'{}', {}", c.name, plainly(p, &c.ty, &format!("{x}->'{}'", c.name), depth));
+            // A function takes 100 values at most.
+            let parts: Vec<_> = fields.chunks(50).map(|f| format!("jsonb_build_object({})", f.iter().map(field).collect::<Vec<_>>().join(", "))).collect();
+            let all = if parts.is_empty() { "jsonb_build_object()".into() } else { parts.join(" || ") };
+            // A record without anything in it is not the same as no record.
+            format!("CASE jsonb_typeof({x}) WHEN 'object' THEN {all} END")
+        }
+        _ => x.into(),
+    }
 }
 
 pub fn schema(p: &Program) -> String {
@@ -283,6 +323,14 @@ fn takes(to: &Ty, from: &Ty) -> bool {
     let optional = |t: &Ty| matches!(t, Ty::Opt(_));
     let fewer = matches!((bare(from), bare(to)), (Ty::Decimal(n), Ty::Decimal(m)) if n <= m);
     *from == Ty::Err || (also(bare(from), bare(to)) || fewer) && (optional(to) || !optional(from))
+}
+
+/// Rust for the value `v` of the field `n`, that refuses it outside its limits.
+fn within(n: &str, t: &Ty, limit: Option<String>, v: String) -> String {
+    match limit {
+        Some(l) => format!("{{ let v: {} = {v}; rt::at({n:?}, {l})?; v }}", rust(t)),
+        None => v,
+    }
 }
 
 fn has_col(e: &Expr) -> bool {
@@ -361,8 +409,11 @@ impl<'p> Gen<'p> {
                 self.computed(t, x, m, args, ps, e.s)
             }
             _ => {
-                self.err("OP401", "This cannot run inside a query.", e.s).help =
-                    Some("Compare a column with a value, like `.title == name`.".into());
+                let changes = matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "concat" || m == "without"));
+                self.err("OP401", "This cannot run inside a query.", e.s).help = Some(match changes {
+                    true => "In `set`, a list can change itself, with values from outside of the query: `.tags = .tags.concat([tag])` or `.tags = .tags.without(tag)`.".into(),
+                    false => "Compare a column with a value, like `.title == name`.".into(),
+                });
                 (Ty::Err, String::new())
             }
         }
@@ -605,7 +656,7 @@ impl<'p> Gen<'p> {
         let (mut cols, mut keys) = (vec![], vec![]);
         for c in &to.cols {
             let base = bare(&c.ty);
-            if matches!(base, Ty::List(_) | Ty::Map(..) | Ty::Row(_) | Ty::Url | Ty::Html) {
+            if matches!(base, Ty::List(_) | Ty::Map(..) | Ty::Row(_) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password) {
                 self.err("OP105", format!("`db.group` cannot fill `{}`, which is {}.", c.name, show(&c.ty)), *ns);
                 continue;
             }
@@ -651,6 +702,73 @@ impl<'p> Gen<'p> {
         Some((to, cols, keys))
     }
 
+    /// `.tags.concat([x])` and `.tags.without(x)`, as the new value of `.tags`.
+    /// The database changes the list that it has at that moment, so nothing gets
+    /// lost that others add at the same time. `None` if it is something else.
+    fn changed(&mut self, c: &'p Column, e: &'p Expr, ps: &mut Params) -> Option<String> {
+        let (E::Call(f, args), Ty::List(item)) = (&e.k, &c.ty) else { return None };
+        let (E::Field(on, m, _), [x]) = (&f.k, &args[..]) else { return None };
+        if !(m == "concat" || m == "without") || has_col(x) {
+            return None;
+        }
+        let old = match &on.k {
+            E::Col(n) if *n == c.name => format!("\"{n}\""),
+            _ => self.changed(c, on, ps)?,
+        };
+        if m == "concat" {
+            let v = self.want(x, &c.ty);
+            // The database looks at the size of the whole list, but not at that
+            // of each text in it.
+            let new = ps.add(&c.ty, &within(&c.name, &c.ty, limit(&c.ty, &Limits::default(), &c.items, "v"), v));
+            return Some(format!("({old} || {new})"));
+        }
+        let v = self.want(x, item);
+        if !is_json(item) {
+            return Some(format!("array_remove({old}, {})", ps.add(item, &v)));
+        }
+        ps.0.push(format!("rt::save::<{}>(cx, {v})", rust(item)));
+        let [x, v] = ["x".into(), format!("${}::jsonb", ps.0.len())].map(|x| format!("jsonb_strip_nulls({})", plainly(self.p, item, &x, 0)));
+        Some(format!("(SELECT coalesce(jsonb_agg(x ORDER BY n), '[]') FROM jsonb_array_elements({old}) WITH ORDINALITY AS l(x, n) WHERE {x} IS DISTINCT FROM {v})"))
+    }
+
+    /// The field that `.address.city` leads to. Every step before it has to be
+    /// one record.
+    fn inside(&mut self, t: &'p Table, names: &'p [(String, Span)]) -> Option<&'p Column> {
+        let (mut of, mut found) = (t, None);
+        for (i, (n, s)) in names.iter().enumerate() {
+            let Some(c) = of.cols.iter().find(|c| c.name == *n) else {
+                if i == 0 {
+                    // Only `id` is a column without being declared.
+                    let ty = self.column(t, n, *s);
+                    if ty != Ty::Err {
+                        self.err("OP105", format!("`.{n}` is {}, which has no fields.", show(&ty)), *s);
+                    }
+                } else {
+                    let known: Vec<_> = of.cols.iter().map(|c| c.name.clone()).collect();
+                    self.unknown("OP101", &format!("field on {}", of.name), n, *s, &known);
+                }
+                return None;
+            };
+            found = Some(c);
+            if i + 1 == names.len() {
+                break;
+            }
+            match bare(&c.ty) {
+                Ty::Row(r) => of = self.table(r)?,
+                Ty::Err => return None,
+                ty => {
+                    let (msg, help) = match ty {
+                        Ty::List(_) => (format!("`.{n}` is a list, so this could be about any value in it."), "Load the row with `lock`, and set the whole list: `db.one(Order where .id == id lock)`."),
+                        ty => (format!("`.{n}` is {}, which has no fields.", show(ty)), ""),
+                    };
+                    self.err("OP105", msg, *s).help = Some(help.into()).filter(|h: &String| !h.is_empty());
+                    return None;
+                }
+            }
+        }
+        found
+    }
+
     pub fn db(&mut self, op: &str, q: &'p Query, s: Span) -> (Ty, String) {
         let bad = (Ty::Err, String::new());
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
@@ -675,8 +793,14 @@ impl<'p> Gen<'p> {
             }
         };
         need(insert && q.filter.is_some(), "has no `where`", self);
-        need(update && q.fields.is_empty(), "needs `set .column = value`", self);
-        need(!update && !insert && !group && !q.fields.is_empty(), "cannot set columns", self);
+        need(update && q.set.is_none(), "needs `set .column = value`", self);
+        need(!update && q.set.is_some(), "has no `set`", self);
+        need(!insert && !group && q.set.is_none() && !q.fields.is_empty(), "takes no values in braces", self);
+        need(!all && !one && q.lock.is_some(), "has no `lock`", self);
+        if let Some(s) = q.lock {
+            // Others have to wait, which a page that anyone can link to must not cause.
+            self.use_effect("db.write", s);
+        }
         need(!group && q.into.is_some(), "has no `into`", self);
         need(!total && q.of.is_some(), "does not take a column", self);
         if total && q.of.is_none() {
@@ -740,7 +864,10 @@ impl<'p> Gen<'p> {
         let mut sets = vec![];
         for (n, fs, e) in q.fields.iter().filter(|_| !group) {
             let Some(c) = t.cols.iter().find(|c| c.name == *n) else { continue };
-            let v = if update && has_col(e) {
+            let changed = if update { self.changed(c, e, &mut ps) } else { None };
+            let v = if let Some(v) = changed {
+                v
+            } else if update && has_col(e) {
                 let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, false);
                 if !takes(&c.ty, &ty) {
                     let d = self.err("OP105", format!("`{n}` is {}, this is {}.", show(&c.ty), show(&ty)), *fs);
@@ -752,14 +879,36 @@ impl<'p> Gen<'p> {
             } else {
                 let v = self.want(e, &c.ty);
                 // A value that is too long gets a clear message instead of a database error.
-                let v = match limit(&c.ty, &c.limits, &c.items, "v") {
-                    Some(l) => format!("{{ let v: {} = {v}; rt::at({n:?}, {l})?; v }}", rust(&c.ty)),
-                    None => v,
-                };
-                ps.add(&c.ty, &v)
+                ps.add(&c.ty, &within(n, &c.ty, limit(&c.ty, &c.limits, &c.items, "v"), v))
             };
             sets.push((n, v));
         }
+        let mut parts: Vec<(&String, String)> = vec![];
+        for (i, p) in q.paths.iter().enumerate().filter(|_| update) {
+            let (column, at) = &p.names[0];
+            let same = |o: &Path| o.names.iter().zip(&p.names).all(|(a, b)| a.0 == b.0);
+            if q.paths[..i].iter().any(same) || q.fields.iter().any(|f| f.0 == *column) {
+                self.err("OP102", "This is set twice.", (at.0, p.names.last().unwrap().1.1));
+            }
+            let Some(f) = self.inside(t, &p.names) else {
+                self.quiet(|g| g.expr(&p.value, None));
+                continue;
+            };
+            if has_col(&p.value) {
+                self.err("OP401", "A query cannot look inside JSON, so this takes no columns.", p.value.s).help =
+                    Some("Load the row with `lock`, calculate the new value, and set it: `db.one(Page where .id == id lock)`.".into());
+                continue;
+            }
+            let v = self.want(&p.value, &f.ty);
+            let limit = p.names[1..p.names.len() - 1].iter().rev().fold(limit(&f.ty, &f.limits, &f.items, "v").map(|l| format!("rt::at({:?}, {l})", f.name)), |l, n| l.map(|l| format!("rt::at({:?}, {l})", n.0)));
+            // `none` is written as JSON, because a NULL would clear the column.
+            ps.0.push(format!("rt::save::<{}>(cx, {})", rust(&f.ty), within(column, &f.ty, limit, v)));
+            let path: Vec<_> = p.names[1..].iter().map(|n| format!("\"{}\"", n.0)).collect();
+            let old = parts.iter().position(|p| p.0 == column);
+            let now = old.map_or(format!("\"{column}\""), |n| parts.remove(n).1);
+            parts.push((column, format!("jsonb_set({now}, '{{{}}}', ${}::jsonb)", path.join(","), ps.0.len())));
+        }
+        sets.extend(parts);
         let mut sql;
         let (mut result, mut by) = (Ty::Err, String::new());
         let mut sort_by = t;
@@ -830,6 +979,9 @@ impl<'p> Gen<'p> {
                     _ => write!(sql, " OFFSET greatest({v}, 0)"),
                 };
             }
+        }
+        if q.lock.is_some() {
+            sql.push_str(" FOR UPDATE");
         }
         // A new password signs that person out everywhere.
         let password = update && t.name == "User" && t.cols.iter().any(|c| c.ty == Ty::Password && q.fields.iter().any(|f| f.0 == c.name));

@@ -1,0 +1,190 @@
+// Files, what search engines see, answers of every kind, catch-all paths, shared
+// fields, changes inside stored values, languages and patterns.
+// Driven by tests/live.py, like the rest of this folder.
+
+style """
+  @font-face { font-family: Own; src: url(/own.woff2) }
+  .sorry { background: url("/img/logo.png") no-repeat }
+"""
+
+// ---- files and pages ----
+route GET "/site" access public {
+  return page("Site & <more>", <main>
+    <img src="/img/logo.png" alt="Logo" srcset="/img/logo.png, /img/logo-2x.png 2x"/>
+    <video controls src="/clip.mp4" poster="/img/logo.png"><track src="/plain" kind="captions" srclang="en"/></video>
+    <a href="/img/{"logo"}.png">x</a> <a href="/files/{["a b", "c/d", "é"]}?v=1">y</a>
+  </main>, PageInfo {
+    description: "All \"kinds\" of <things>", image: url.to("/img/logo.png"), language: language("ar"),
+    address: url.to("/site"), feed: url.to("/feed.xml?text=a&more=b"), hidden: true
+  })
+}
+// The file has the same address, and wins.
+route GET "/img/{name: Text}" access public { return json("no file {name}") }
+route GET "/plain" access public { return plain_text("a & <b> \"c\" é") }
+
+// Shown for everything that goes wrong. It can go wrong too.
+fn error_page(status: Int, message: Text) -> Reply {
+  let odd = if message == "break the page" { status / (status - status) } else { 0 }
+  return page("Sorry {status}", <main class="sorry"><h1>{status}</h1><p>{message}</p>{if odd > 0 { <b>{odd}</b> }}</main>)
+}
+
+// ---- answers ----
+route POST "/wrong" access public form { why: Text max 99, own: Bool } uses db.write {
+  db.insert(Item { name: "wrong" })?
+  return if form.own { with_status(418, json(form.why)) } else { with_status(410, bad_request(form.why)) }
+}
+route POST "/made" access public form { name: Text max 20 } uses db.write {
+  let i = db.insert(Item { name: form.name })?
+  return with_status(201, json(i.id))
+}
+route DELETE "/made/{id: Id<Item>}" access public uses db.write {
+  db.delete(Item where .id == id)
+  return with_status(204, plain_text("never sent"))
+}
+route GET "/moved/{path: [Text]}" access public { return moved("/files/{path}?v=2") }
+route GET "/moved/away" access public { return moved("https://example.com/new?a=1&b=2") }
+route POST "/moved" access public { return moved("/site") }
+route GET "/away" access public query { to: Text max 200 } { return redirect_outside(url.parse(query.to)?) }
+route POST "/away" access public form { id: Text max 50 } { return redirect_outside("https://pay.example.com/start/{form.id}?id={form.id}") }
+fn part(text: Text) -> Html { return <p title={text}>{text}<br/></p> }
+fn entry(n: Int, text: Text) -> Xml { return <item n={n}><title>{text}</title></item> }
+route GET "/feed.xml" access public query { text: Text max 99, more: Text? max 9 } {
+  let last: Xml = <last/>
+  return xml(<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+    <channel title="{query.text}!">
+      <link>{url.to("/files/{[query.text, "x"]}").full()}</link>
+      {for n in range(1, 3) { entry(n, query.text) }}
+      <when>{date("2026-12-05").at(time_of_day("14:03:07"), zone("Europe/Brussels")).rfc2822()}</when>
+      <content:encoded>{part(query.text)}</content:encoded>
+      {last}
+    </channel>
+  </rss>)
+}
+
+// ---- paths ----
+route GET "/files/{path: [Text]}" access public query { v: Int? } { return json({"path": path, "v": ["{query.v ?? 0}"]}) }
+route GET "/files/{one: Text}/edit" access public { return json("edit {one}") }
+route GET "/files/new/{path: [Text]}" access public { return json(path.len()) }
+
+// Values that would lead to another site or page, if they stood there as they are.
+route GET "/{first: Text}/{second: Text}/both" access public { return json("{first} and {second}") }
+route GET "/astray" access public query { a: Text max 50, b: Text max 50, all: [Text max 50] max 9 } {
+  return if query.all.is_empty() { redirect("/{query.a}/{query.b}/both") } else { moved("/files/{query.all}?v=1") }
+}
+route GET "/links" access public query { a: Text max 50, b: Text max 50 } {
+  return page("x", <main>
+    <a href="/{query.a}/{query.b}/both#{query.a}">a</a> <a href="/img/.{query.a}#..">b</a> <a href="https://example.com/{query.a}/{query.b}?{query.b}">c</a>
+    <form method="post" action="/shops/{query.b}"><button>{url.to("/{query.a}/{query.b}/both").full()}</button></form>
+  </main>)
+}
+route POST "/shops/{name: Text}" access public { return json("shop {name}") }
+
+// ---- fields for several routes ----
+type PartInput { name: Text min 2 max 9 size: Int min 1 tags: [Text max 5] max 2 note: Text? max 9 }
+fn refused(p: PartInput) -> Text? { return if p.size > 100 { "{p.name} is too big." } else { none } }
+fn answer(p: PartInput) -> Reply { return if let why = refused(p) { bad_request(why) } else { json(p) } }
+route GET "/parts" access public query PartInput { return answer(query) }
+route POST "/parts" access public form PartInput { return answer(form) }
+route POST "/parts/{n: Int}" access public form PartInput { return if n > 0 { answer(form) } else { not_found() } }
+route PUT "/parts" access public body PartInput { return answer(body) }
+
+// ---- changes inside stored values ----
+table Shelf {
+  tags: [Text max 6] max 60 = []
+  kinds: [Kind] max 60 = []
+  marks: [Spot] max 60 = []
+  spot: Spot?
+  base: Spot
+}
+type Spot { city: Text max 9 n: Int min 0 note: Text? max 5 inner: Inner? }
+type Inner { x: Decimal<2> more: [Int] max 9 }
+fn mark(tag: Text) -> Spot { return Spot { city: tag, n: tag.len(), inner: Inner { x: 1.5, more: [1] } } }
+route POST "/shelves" access public body { base: Spot, spot: Spot? } uses db.write { return json(db.insert(Shelf { base: body.base, spot: body.spot })) }
+route GET "/shelves/{id: Id<Shelf>}" access public uses db.read { return json(db.one(Shelf where .id == id)?) }
+route POST "/shelves/{id: Id<Shelf>}/add" access public form { tag: Text max 9 } uses db.write {
+  return json(db.update(Shelf where .id == id set .tags = .tags.concat([form.tag]), .kinds = .kinds.concat([Kind.Big, Kind.Small]).without(Kind.Small), .marks = .marks.concat([mark(form.tag)])))
+}
+route POST "/shelves/{id: Id<Shelf>}/drop" access public form { tag: Text max 9 } uses db.write {
+  return json(db.update(Shelf where .id == id set .tags = .tags.without(form.tag), .marks = .marks.without(mark(form.tag))))
+}
+route POST "/shelves/{id: Id<Shelf>}/city" access public form { city: Text max 20 } uses db.write {
+  return json(db.update(Shelf where .id == id set .base.city = form.city, .spot.city = form.city))
+}
+route POST "/shelves/{id: Id<Shelf>}/n" access public form { n: Int, x: Decimal<2> } uses db.write {
+  return json(db.update(Shelf where .id == id set .base.n = form.n, .base.inner.x = form.x, .spot.inner = Inner { x: form.x, more: [form.n] }))
+}
+route POST "/shelves/{id: Id<Shelf>}/note" access public form { note: Text? max 20 } uses db.write {
+  return json(db.update(Shelf where .id == id set .base.note = form.note))
+}
+route POST "/shelves/{id: Id<Shelf>}/count" access public uses db.read, db.write {
+  let s = db.one(Shelf where .id == id lock)?
+  return json(db.update(Shelf where .id == id set .base.n = s.base.n + 1))
+}
+
+// A record without anything in it is not the same as no record.
+table Drawer { gaps: [Gap] max 9 blanks: [Blank] max 9 }
+type Gap { wide: Wide? }
+type Wide { cm: Int? }
+type Blank { }
+route POST "/drawers" access public uses db.write {
+  let d = db.insert(Drawer { gaps: [Gap { wide: Wide {} }, Gap {}, Gap { wide: Wide { cm: 1 } }, Gap {}], blanks: [Blank {}, Blank {}] })
+  return json(db.update(Drawer where .id == d.id set .gaps = .gaps.without(Gap {}), .blanks = .blanks.without(Blank {})))
+}
+route GET "/drawers" access public uses db.read { return json(db.all(Drawer limit 9)) }
+
+// ---- languages ----
+route POST "/speaks" access public form { langs: [Language] max 3 } { return json([l.name() for l in form.langs]) }
+table Reader { lang: Language = language("pt-PT") more: [Language] max 3 = [] maybe: Language? }
+type Tongue { of: Map<Language, Int> all: [Text] }
+route POST "/readers" access public body { lang: Language, more: [Language] max 3, maybe: Language? } uses db.write {
+  db.insert(Reader {})
+  return json(db.insert(Reader { lang: body.lang, more: body.more, maybe: body.maybe }))
+}
+route GET "/readers" access public query { l: Language } uses db.read {
+  let n = db.count(Reader where .lang == query.l or .maybe == query.l or query.l in .more)
+  return json(Tongue { of: {query.l: n}, all: [r.lang.name() for r in db.all(Reader order .lang limit 9)] })
+}
+route GET "/written" access public query { l: Text max 20, day: Date, amount: Decimal<2> } {
+  let l = query.l.to_language()?
+  return page("x", <p lang={l} title="{l}">{query.day.long(l)} | {query.amount.money("EUR", l)} | {l.name()}</p>, PageInfo { language: l })
+}
+fn nl() -> Language { return language("nl") }
+test "languages" {
+  assert date("2026-12-05").full(nl()) == "zaterdag 5 december 2026" and date("2026-12-05").short(nl()) == "05-12-2026"
+  assert date("2026-03-01").long(language("de")) == "1. März 2026" and date("2026-03-01").month_name(language("fr")) == "mars"
+  assert date("2026-03-01").weekday_name(language("es")) == "domingo" and date("2026-03-01").weekday_name() == "Sunday"
+  assert time_of_day("14:05").short(language("en")) == "2:05 PM" and time_of_day("14:05").short(nl()) == "14:05"
+  assert 1234567.format(language("de")) == "1.234.567" and ("-1234.5".to_decimal(2) ?? 0).format(nl()) == "-1.234,50"
+  assert 1234.5.to_decimal(2).money("EUR", language("de")).replace_matches("""\s""", " ") == "1.234,50 €" and 5.money("USD", language("en")) == "$5" and 5.to_decimal(2).money("USD", language("en")) == "$5.00"
+  assert "pt-BR".to_language() == "pt".to_language() and "NL-be".to_language() == language("nl-BE") and "xx".to_language() == none
+  assert nl().name() == "Nederlands" and "{nl()}" == "nl" and nl() in [language("en"), language("nl")]
+}
+
+// ---- patterns, and text as it is written ----
+route POST "/find" access public form { text: Text max 500_000 } {
+  return json({"all": form.text.find_all("""[\w.]+@[\w.]+\.[a-z]{2,9}""").len(), "end": if form.text.matches("""(\w+\s?)+!""") { 1 } else { 0 }})
+}
+test "patterns" {
+  assert "AB-12".matches("""[A-Z]{2}-\d+""") and not "AB-12 ".matches("""[A-Z]{2}-\d+""") and not "xAB-12".matches("[A-Z]+-[0-9]+")
+  assert "call 06-123 or 07-4".find("""\d+-\d+""") == "06-123" and "none".find("[0-9]") == none
+  assert "a1b22c333".find_all("[0-9]+").join(",") == "1,22,333" and "x".find_all("[0-9]") == []
+  assert ("on 2026-12-05".groups("""(\d{4})-(\d{2})(-x)?""") ?? []) == ["2026", "12", ""] and "x".groups("(y)") == none
+  assert "a  b \t c".replace_matches("""\s+""", " ") == "a b c" and "a1".replace_matches("[0-9]", "$0") == "a$0"
+  assert "Ünï".matches("""\w+""") and not "Ünï".matches("[a-zA-Z]+") and "ABC".matches("(?i)abc")
+}
+test "text as it is written" {
+  assert """\d{2} "x" {y}""" == "\\d\{2\} \"x\" \{y\}" and """"a" b"""" == "\"a\" b\""
+  assert """
+    one
+      two
+
+    three
+  """ == "one\n  two\n\nthree"
+}
+test "lists without a value" {
+  assert [1, 2, 1, 3].without(1) == [2, 3] and ["a"].without("b") == ["a"] and [Kind.Big].without(Kind.Big).is_empty()
+  assert [mark("a"), mark("b")].without(mark("a")) == [mark("b")]
+}
+test "full addresses" {
+  assert url.to("/files/{["a b", "c"]}?v=3").full().ends_with("/files/a%20b/c?v=3") and url.to("/site").full().starts_with("http")
+}

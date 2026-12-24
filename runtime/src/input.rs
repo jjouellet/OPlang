@@ -1,6 +1,6 @@
 //! What visitors send, turned into the types of the program. What does not fit
 //! is refused with a message that says where it is.
-use crate::{parse, parse_date, parse_time_of_day, parse_zone, Buf, Choice, Ctx, Date, Decimal, List, Secret, Stop, TimeOfDay, Zone};
+use crate::{parse, parse_date, parse_language, parse_time_of_day, parse_zone, Buf, Choice, Ctx, Date, Decimal, Language, List, Secret, Stop, TimeOfDay, Zone};
 use bumpalo::Bump;
 use std::fmt;
 
@@ -122,10 +122,14 @@ pub fn maybe<'a, T>(f: Fields<'a>, name: &str, read: impl FnOnce(&'a str) -> Res
 pub fn ticked(f: Fields, name: &str) -> Result<bool, Bad> {
     at(name, field(f, name)).map(|v| v.is_some_and(in_bool))
 }
-/// Every value with this name, except the empty ones.
-pub fn several<'a, T>(arena: &'a Bump, f: Fields<'a>, name: &str, read: impl Fn(&'a str) -> Result<T, Bad>) -> Result<&'a [T], Bad> {
+/// Every value with this name, except the empty ones. Stops at the first one
+/// too many, before it does work for thousands.
+pub fn several<'a, T>(arena: &'a Bump, f: Fields<'a>, name: &str, max: i64, read: impl Fn(&'a str) -> Result<T, Bad>) -> Result<&'a [T], Bad> {
     let mut out = List::new_in(arena);
     for (_, v) in f.iter().filter(|(k, v)| *k == name && filled(v)) {
+        if out.len() as i64 >= max {
+            return Err(too_many(max).inside(name));
+        }
         out.push(read(v).map_err(|b| b.nth(out.len()).inside(name))?);
     }
     Ok(out.into_bump_slice())
@@ -178,6 +182,9 @@ pub fn in_time_of_day(s: &str) -> Result<TimeOfDay, Bad> {
 }
 pub fn in_zone(s: &str) -> Result<Zone, Bad> {
     parse_zone(s).ok_or_else(|| bad("must be a time zone, like Europe/Paris"))
+}
+pub fn in_language(s: &str) -> Result<Language, Bad> {
+    parse_language(s).ok_or_else(|| bad("must be a language, like en"))
 }
 pub fn in_choice<T: Choice>(s: &str) -> Result<T, Bad> {
     T::parse(s).ok_or_else(|| bad("is not one of the choices"))

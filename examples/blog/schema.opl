@@ -17,3 +17,10 @@ table Post owned by author {
   created: Time = now
   index .status, .created desc
 }
+
+// What a writer fills in for a new post, and to change one
+type PostInput {
+  title: Text min 1 max 200
+  slug: Text min 1 max 80
+  body: Text max 10_000
+}

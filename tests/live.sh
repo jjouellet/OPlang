@@ -3,9 +3,9 @@
 # Runs inside the toolchain container; see ./oplang.
 set -eu
 cd "$(dirname "$0")/.."
-export PGHOST=127.0.0.1 PGPORT=${PGPORT:-55438} PGUSER=postgres PGPASSWORD=test
+export PGHOST=127.0.0.1 PGPORT=${PGPORT:-19438} PGUSER=postgres PGPASSWORD=test
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
-until psql -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done
+timeout 60 bash -c "until psql -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done" || { echo "The test database did not start."; exit 1; }
 base=${CARGO_TARGET_DIR:-$PWD/.target}
 prepare() { # app, name: separate build folders, so both can build at once
   export CARGO_TARGET_DIR=$base-$2
@@ -24,7 +24,7 @@ for port in 19201 19202 19203 19204; do
   export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/$db
   /tmp/$db serve 2>/dev/null && { echo "FAIL served an empty database"; exit 1; }
   /tmp/$db migrate && /tmp/$db migrate >/dev/null
-  PORT=$port OP_THREADS=2 OP_STALL_SECONDS=2 /tmp/$db serve 2>/tmp/$db.log &
+  PORT=$port OP_THREADS=2 OP_STALL_SECONDS=2 OP_URL=https://shop.example/ /tmp/$db serve 2>/tmp/$db.log &
 done
 sleep 1
 expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', got '$2'"; exit 1; }; }

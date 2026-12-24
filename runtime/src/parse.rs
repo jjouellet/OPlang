@@ -1,6 +1,9 @@
 //! Reads dates, times and exact numbers from text. The compiler uses this file
 //! too, for values that are written in code, so both agree on what is valid.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 /// Time zones, one on each line. First the ones to choose from. After an empty
 /// line come others that work, with the name to use instead if theirs is old.
 pub const ZONES: &str = include_str!("zones.txt");
@@ -8,6 +11,47 @@ pub const ZONES: &str = include_str!("zones.txt");
 /// Every name that works, with the zone it stands for.
 pub fn zones() -> impl Iterator<Item = (&'static str, &'static str)> {
     ZONES.lines().filter(|l| !l.is_empty()).map(|l| l.split_once(' ').unwrap_or((l, l)))
+}
+
+/// Languages, one on each line, in the order of their names. See languages.mjs.
+pub const LANGUAGES: &str = include_str!("languages.txt");
+
+pub fn language_lines() -> impl Iterator<Item = &'static str> {
+    LANGUAGES.lines().filter(|l| !l.starts_with('#'))
+}
+/// Their names, like `nl` and `pt-PT`.
+pub fn languages() -> impl Iterator<Item = &'static str> {
+    language_lines().filter_map(|l| l.split('\t').next())
+}
+/// Which one of them a name stands for. If it says more than we know, that is
+/// left out: `nl-NL` is `nl`.
+pub fn language(s: &str) -> Option<u16> {
+    static ALL: LazyLock<HashMap<String, u16>> = LazyLock::new(|| languages().map(str::to_ascii_lowercase).zip(0..).collect());
+    let s = s.trim();
+    if s.len() > 40 {
+        return None;
+    }
+    let mut s = s.to_ascii_lowercase().replace('_', "-");
+    if s.split('-').any(|p| p == "hant") {
+        s = "zh-tw".into();
+    } else if s.split('-').next() == Some("no") {
+        s = "nb".into();
+    }
+    loop {
+        if let Some(n) = ALL.get(&s) {
+            return Some(*n);
+        }
+        s.truncate(s.rfind('-')?);
+    }
+}
+
+/// Most memory that one pattern may take once it is ready to use.
+#[allow(dead_code, reason = "not every program has patterns")]
+pub const PATTERN_SIZE: usize = 4 << 20;
+/// A pattern that has to fit the whole text, not just a part.
+#[allow(dead_code, reason = "not every program has patterns")]
+pub fn whole(p: &str) -> String {
+    format!(r"\A(?:{p})\z")
 }
 
 /// Days since 1970-01-01. Takes exactly `2026-01-31`, and only days that exist.

@@ -9,6 +9,30 @@ route GET "/login" access public { return not_found() }
 route GET "/notes/{id: Id<Note>}" access public { return not_found() }
 route POST "/save" access public form { title: Text max 9, pin: Secret } { return redirect("/login") }
 
+//# ok stopping first, and then a value for nothing
+table Spot { name: Text max 9 note: Text? max 9 }
+fn a(l: [Text]) -> Text? { return l.first()?.lower() }
+route GET "/x/{id: Id<Spot>}" access public uses db.read {
+  let s = db.one(Spot where .id == id)?
+  let other = if let o = db.one(Spot where .name == "x") { o.note ?? "none" } else { "none" }
+  return page("x", <p title={other}>{s.note ?? "none"} {(db.one(Spot where .name == "y") ?? s).note ?? "none"} {db.one(Spot where .name == "z")?.name.upper()}</p>)
+}
+//# OP105 a default after `?`, which never gets that far
+type Home { city: Text? max 9 }
+fn f(h: Home?) -> Text? { return h?.city ?? "nowhere" }
+//# OP105 the same, some steps later
+fn f(l: [Text]) -> Text? { return l.first()?.trim().split(",").first() ?? "nothing" }
+//# OP105 `if let` after `?`
+type Home { city: Text? max 9 }
+route POST "/x" access public body { home: Home? } { return if let c = body.home?.city { json(c) } else { json("nowhere") } }
+//# OP105 comparing with `none` after `?`
+type Home { city: Text? max 9 }
+route POST "/x" access public body { home: Home? } { return json(body.home?.city == none) }
+//# OP105 `is_none` after `?`
+type Home { city: Text? max 9 }
+route POST "/x" access public body { home: Home? } { return json(body.home?.city.is_none()) }
+//# OP101 an amount that is a Float
+fn f() -> Text { let coffee = 5.00 return coffee.money("EUR", language("en")) }
 //# OP300 a route must say who may use it
 route GET "/x" { return not_found() }
 //# OP301 reading notes without limiting to the user
@@ -789,3 +813,368 @@ route GET "/x" access public uses db.read { return json(db.count(Note any_owner 
 //# OP105 a minus in front of a column that may be none
 table Item { n: Int? }
 route GET "/x" access public uses db.read { return json(db.sum(Item -.n)) }
+//# ok answers of every kind
+fn info() -> PageInfo { return PageInfo { description: "x", language: language("nl"), address: url.to("/login") } }
+fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{message}</p>, info()) }
+fn entry(t: Tag) -> Xml { return <url id={t.id}><loc>{url.to("/x?of={t.name}").full()}</loc><last-seen/></url> }
+fn part() -> Html { return <p class="a">b<br/>&nbsp;</p> }
+route GET "/x" access public query { of: Text? max 9 } { return page("x", <p>x</p>, PageInfo { image: url.to("/login"), feed: url.to("/map"), hidden: true }) }
+route GET "/robots.txt" access public { return plain_text("Sitemap: {url.to("/map").full()}") }
+route GET "/map" access public uses db.read {
+  let tags = db.all(Tag limit 9)
+  let empty: Xml = <none/>
+  return xml(<a:urlset xmlns:a="http://www.sitemaps.org/schemas/sitemap/0.9" n="{tags.len()}">{for t in tags { entry(t) }}{part()}{empty} &amp; &#233;</a:urlset>)
+}
+route POST "/made" access public { return with_status(201, json(1)) }
+route DELETE "/made" access public { return with_status(204, plain_text("")) }
+route GET "/gone" access public { return with_status(410, bad_request("Gone.")) }
+route GET "/old/{id: Id<Note>}" access public { return moved("/notes/{id}") }
+route GET "/older" access public { return moved("https://example.com/x") }
+route POST "/pay" access public form { id: Text max 9 } { return redirect_outside("https://pay.example.com:8443/{form.id}?a={form.id}") }
+route GET "/go" access public query { to: Text max 99 } { return redirect_outside(url.parse(query.to)?) }
+//# OP102 a type that is built in
+type PageInfo { a: Text }
+type Language { a: Text }
+//# OP102 a function that is built in
+fn moved() -> Int { return 1 }
+//# OP103 an error page that needs more than it gets
+fn error_page(message: Text) -> Reply { return page("x", <p>{message}</p>) }
+//# OP103 an error page that is only a part
+fn error_page(status: Int, message: Text) -> Html { return <p>{status} {message}</p> }
+//# OP103 an error page that can itself go wrong
+fn error_page(status: Int, message: Text) -> Reply uses db.read { return page("x", <p>{message} {status} {db.count(Tag)}</p>) }
+//# OP105 an error page as an answer
+fn error_page(status: Int, message: Text) -> Reply { return page("x", <p>{message} {status}</p>) }
+route GET "/x" access public { return error_page(404, "No such thing.") }
+//# OP105 a page as XML
+fn part() -> Html { return <p>x</p> }
+route GET "/x" access public { return xml(part()) }
+//# OP105 text as XML
+route GET "/x" access public { return xml("<a/>") }
+//# OP105 XML as an answer
+fn all() -> Xml { return <a/> }
+route GET "/x" access public { return all() }
+//# OP105 XML in a page
+fn all() -> Xml { return <a/> }
+fn f() -> Html { return <p>{all()}</p> }
+//# OP105 XML where a page is needed
+fn show(h: Html) -> Html { return <p>{h}</p> }
+route GET "/x" access public { return xml(<a>{show(<b>x</b>)}</a>) }
+//# OP501 XML with two elements at the top
+route GET "/x" access public { return xml(<><a/><b/></>) }
+//# OP501 a name that XML does not allow
+route GET "/x" access public { return xml(<a><b:c:d/></a>) }
+//# OP501 a mark that only HTML has
+route GET "/x" access public { return xml(<a>b&nbsp;c</a>) }
+//# OP502 an attribute without a value in XML
+route GET "/x" access public { return xml(<a checked/>) }
+//# OP102 an attribute that is there twice in XML
+route GET "/x" access public { return xml(<a b="1" b="2"/>) }
+//# OP302 a secret in XML
+route POST "/x" access public form { p: Secret } { return xml(<a>{form.p}</a>) }
+//# OP105 a status that is not written out
+route GET "/x" access public query { n: Int } { return with_status(query.n, json(1)) }
+//# OP105 a status that needs more than a number
+route GET "/x" access public { return with_status(304, json(1)) }
+//# OP105 a status that sends no content and still wants some
+route GET "/x" access public { return with_status(205, json(1)) }
+//# OP105 a redirect with another status
+route GET "/x" access public { return with_status(307, redirect("/login")) }
+//# OP105 a redirect with the status of an error
+route GET "/x" access public { return with_status(404, redirect("/login")) }
+//# OP105 a status for something that is no answer
+route GET "/x" access public { return with_status(201, "made") }
+//# OP307 moved to a path from a variable
+route GET "/x" access public { let to = "/login" return moved(to) }
+//# OP503 moved to nothing
+route GET "/x" access public { return moved("/nowhere") }
+//# OP504 a redirect to another site by accident
+route GET "/x" access public { return redirect("https://example.com/") }
+//# OP307 leaving for a page of this site
+route GET "/x" access public { return redirect_outside("/login") }
+//# OP307 a site that a value chooses
+route GET "/x" access public query { h: Text max 9 } { return redirect_outside("https://{query.h}/x") }
+//# OP307 a site that a value can make longer
+route GET "/x" access public query { h: Text max 9 } { return redirect_outside("https://example.com{query.h}") }
+//# OP307 a name and password in front of the site
+route GET "/x" access public query { h: Text max 9 } { return redirect_outside("https://example.com@evil.example/{query.h}") }
+//# OP105 an address of text, to another site
+route GET "/x" access public query { to: Text max 99 } { return redirect_outside(query.to) }
+//# OP504 spaces in an address of another site
+route GET "/x" access public { return redirect_outside("https://example.com/a b") }
+//# OP302 a secret sent to another site
+route POST "/x" access public form { p: Secret } { return redirect_outside("https://example.com/{form.p}") }
+//# OP503 the address of nothing
+fn f() -> Url { return url.to("/nowhere") }
+//# OP105 the address of a path from a variable
+fn f(to: Text) -> Url { return url.to(to) }
+//# OP504 the address of another site
+fn f() -> Url { return url.to("https://example.com/") }
+//# OP105 an address as text
+fn f() -> Text { return url.to("/login") }
+//# OP105 an address written on a page
+fn f() -> Html { return <p>{url.to("/login")}</p> }
+//# OP101 a field that page information does not have
+route GET "/x" access public { return page("x", <p>x</p>, PageInfo { keywords: "a" }) }
+//# OP105 page information with text for an address
+route GET "/x" access public { return page("x", <p>x</p>, PageInfo { image: "/login" }) }
+//# ok languages everywhere
+table Text_in { l: Language = language("nl") more: [Language] = [] maybe: Language? }
+type Choice { l: Language all: [Language] max 3 }
+route GET "/x" access public query { l: Language, more: [Language] max 3 } uses db.read {
+  let d = date("2026-12-31")
+  let names = {l: l.name() for l in query.more}
+  return json([d.full(query.l), d.long(query.l), d.short(query.l), d.month_name(query.l), d.weekday_name(query.l), d.month_name(), d.weekday_name(),
+    time_of_day("14:30").short(query.l), 1234.format(query.l), 1.5.to_decimal(2).format(query.l), 5.money("EUR", query.l), 5.to_decimal(2).money("JPY", query.l),
+    "{query.l}", if "nl".to_language() == query.l { "a" } else { "b" }, "{names.len()}", "{db.count(Text_in where .l == query.l or .maybe == language("pt-PT") or .more.has_any(query.more))}"])
+}
+route POST "/x" access public body Choice { return json(body) }
+fn f(l: Language) -> Html { return <p lang={l}>{l}</p> }
+//# OP105 text as a language
+fn f() -> Language { return "nl" }
+//# OP105 a language that does not exist
+fn f() -> Language { return language("dutch") }
+//# OP105 a language in another spelling
+fn f() -> Language { return language("nl-NL") }
+//# OP105 a language that is not written out
+fn f(t: Text) -> Language { return language(t) }
+//# OP105 an amount without a currency
+fn f(l: Language) -> Text { return 5.money(l) }
+//# OP105 a currency that is not a code
+fn f(l: Language) -> Text { return 5.money("euro", l) }
+//# OP105 a date in a language of text
+fn f(d: Date) -> Text { return d.long("nl") }
+//# OP105 a date without its language
+fn f(d: Date) -> Text { return d.long() }
+//# ok patterns in text
+fn f(t: Text) -> Bool { return t.matches("[A-Z]\{2\}-[0-9]+") and t.matches("""\d{4}-\d{2}""") and t.find("""(a+)+$""").is_none() }
+fn g(t: Text) -> [Text] { return (t.groups("""([0-9]+)-([a-z]*)""") ?? []).concat(t.find_all("""\w{3,20}""")) }
+fn h(t: Text) -> Text { return t.replace_matches("""\s+""", " ") }
+//# OP105 a pattern that is not written out
+fn f(t: Text, p: Text) -> Bool { return t.matches(p) }
+//# OP105 a pattern with a value in it
+fn f(t: Text, p: Text) -> Bool { return t.matches("{p}+") }
+//# OP105 a pattern that is broken
+fn f(t: Text) -> Bool { return t.matches("(a") }
+//# OP105 a pattern that looks back
+fn f(t: Text) -> Bool { return t.matches("""(a)\1""") }
+//# OP105 a pattern that looks ahead
+fn f(t: Text) -> Bool { return t.matches("(?=a)b") }
+//# OP105 a pattern that takes too much memory
+fn f(t: Text) -> Bool { return t.matches("""\w{900}""") }
+//# OP105 a pattern that repeats too much
+fn f(t: Text) -> Bool { return t.matches("""([a-c]{90}){90}""") }
+//# OP105 parts of a pattern without parts
+fn f(t: Text) -> [Text]? { return t.groups("[0-9]+") }
+//# OP101 a pattern on something that is not text
+fn f(n: Int) -> Bool { return n.matches("[0-9]+") }
+//# ok text as it is written
+fn f() -> Text {
+  return """
+    a {b} "c" \n
+      d
+  """
+}
+fn g() -> Bool { return """a""" == "a" and """""" == "" and """"a"""" == "\"a\"" }
+//# OP001 text as it is written that never ends
+fn f() -> Text { return """a" }
+//# ok every address of a catch-all path
+route GET "/docs/{path: [Text]}" access public query { v: Int? } { return json(path) }
+route GET "/docs/{one: Text}/edit" access public { return json(one) }
+fn f(all: [Text], one: Text) -> Html {
+  return <p><a href="/docs/a">1</a><a href="/docs/a/b/{one}/c">2</a><a href="/docs/{all}">3</a><a href="/docs/a/{all}?v=1#x">4</a><a href="/docs/a/edit">5</a></p>
+}
+//# OP103 something after the rest of a path
+route GET "/docs/{path: [Text]}/edit" access public { return json(path) }
+//# OP103 the rest of a path as numbers
+route GET "/docs/{path: [Int]}" access public { return json(path) }
+//# OP305 two routes for all the rest
+route GET "/docs/{path: [Text]}" access public { return json(path) }
+route GET "/docs/{all: [Text]}" access public { return json(all) }
+//# OP503 nothing after the start of a catch-all path
+route GET "/docs/{path: [Text]}" access public { return json(path) }
+fn f() -> Html { return <a href="/docs">x</a> }
+//# OP504 a list for one part of a path
+route GET "/tag/{name: Text}" access public { return json(name) }
+fn f(all: [Text]) -> Html { return <a href="/tag/{all}">x</a> }
+//# OP504 a list in the middle of a path
+route GET "/docs/{path: [Text]}" access public { return json(path) }
+fn f(all: [Text]) -> Html { return <a href="/docs/{all}/x">x</a> }
+//# OP504 a list next to text in a path
+route GET "/docs/{path: [Text]}" access public { return json(path) }
+fn f(all: [Text]) -> Html { return <a href="/docs/a{all}">x</a> }
+//# OP504 a list of numbers in a path
+route GET "/docs/{path: [Text]}" access public { return json(path) }
+fn f(all: [Int]) -> Html { return <a href="/docs/{all}">x</a> }
+//# ok fields for more than one route
+type Entry { title: Text min 1 max 200 tag: Text? max 9 on: Bool pin: Secret? }
+type Found { q: Text? max 9 page: Int? min 1 }
+type Sent { title: Text max 9 parts: [Part] max 5 }
+type Part { n: Int }
+fn wrong(e: Entry) -> Text? { return if e.title == "x" { "no" } else { none } }
+fn fields(e: Entry?) -> Html { return if let old = e { <input name="title" value={old.title}/> } else { <input name="title"/> } }
+route GET "/add" access public query Found { return page("x", <form method="post" action="/add">{fields(none)}<input type="checkbox" name="on"/></form>) }
+route POST "/add" access public form Entry uses db.write {
+  if let w = wrong(form) { return bad_request(w) }
+  if let t = db.insert(Tag { name: form.title }) { return json(t.id) }
+  return redirect("/add?q={form.tag ?? ""}")
+}
+route POST "/edit/{id: Id<Tag>}" access public form Entry uses db.write { return json(db.update(Tag where .id == id set .name = form.title)) }
+route GET "/list" access public query Found { return json(query.q) }
+route POST "/api" access public body Sent { return json(body) }
+//# OP403 all columns of a table as fields
+route POST "/x" access public form Tag { return json(form.name) }
+//# OP101 fields of a type that is not there
+route POST "/x" access public form Entry { return redirect("/login") }
+//# OP306 fields without a limit
+type Entry { title: Text }
+route POST "/x" access public form Entry { return json(form.title) }
+//# OP103 a field that a form cannot have
+type Entry { part: Card }
+route POST "/x" access public form Entry { return json(form.part) }
+//# OP302 a secret in the address, from a type
+type Entry { p: Secret }
+route GET "/x" access public query Entry { return redirect("/login") }
+//# OP506 a form that lacks a field of the type
+type Entry { title: Text max 9 }
+route POST "/x" access public form Entry { return json(form.title) }
+fn f() -> Html { return <form method="post" action="/x"><input name="name"/></form> }
+//# ok changing one value
+table Shop {
+  tags: [Text max 9] max 5 = [] nums: [Int] = [] kinds: [Status] = [] cards: [Line] = [] spot: Spot? place: Spot name: Text unique
+}
+type Line { sku: Text max 9 n: Int }
+type Spot { city: Text max 9 inner: Inner more: Inner? lines: [Line] }
+type Inner { x: Int note: Text? max 5 }
+route POST "/x/{id: Id<Shop>}" access public form { tag: Text max 9 } uses db.write {
+  db.update(Shop where .id == id set .tags = .tags.concat([form.tag]), .nums = .nums.without(5), .kinds = .kinds.concat([Status.Open]).without(Status.Done))
+  db.update(Shop where .id == id set .cards = .cards.concat([Line { sku: form.tag, n: 1 }]).without(Line { sku: "a", n: 2 }))
+  db.update(Shop where .id == id set .spot.city = form.tag, .spot.inner.x = 5, .place.inner.note = none, .place.more = none, .place.lines = [], .name = "x")
+  return redirect("/login")
+}
+//# OP401 a change to another list
+table Shop { tags: [Text] = [] more: [Text] = [] }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .tags = .more.concat(["a"]))) }
+//# OP401 a list with a column added to it
+table Shop { tags: [Text] = [] name: Text }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .tags = .tags.concat([.name]))) }
+//# OP401 a change to a list outside of set
+table Shop { tags: [Text] = [] }
+route GET "/x" access public uses db.read { return json(db.count(Shop where .tags.concat(["a"]) == .tags)) }
+//# OP401 a change to a list in an insert
+table Shop { tags: [Text] = [] }
+route POST "/x" access public uses db.write { return json(db.insert(Shop { tags: .tags.concat(["a"]) })) }
+//# OP105 the wrong kind added to a list
+table Shop { tags: [Text] = [] }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .tags = .tags.concat([5]))) }
+//# OP105 the wrong kind taken from a list
+table Shop { tags: [Text] = [] }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .tags = .tags.without(["a"]))) }
+//# OP101 a field that stored JSON does not have
+table Shop { spot: Card }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spot.name = "a")) }
+//# OP401 a column that is not there, with a field
+table Shop { spot: Card }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spots.title = "a")) }
+//# OP105 a field of something without fields
+route POST "/x/{id: Id<Tag>}" access public uses db.write { return json(db.update(Tag where .id == id set .name.first = "a")) }
+//# OP105 a field of a list
+table Shop { spots: [Card] = [] }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spots.title = "a")) }
+//# OP105 the wrong kind for a field
+table Shop { spot: Card }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spot.title = 5)) }
+//# OP401 a field from a column
+table Shop { spot: Card name: Text }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spot.title = .name)) }
+//# OP102 one field set twice
+table Shop { spot: Card }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spot.title = "a", .spot.title = "b")) }
+//# OP102 a field and the whole at once
+table Shop { spot: Card }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spot.title = "a", .spot = Card { title: "b" })) }
+//# OP102 a field and what is around it at once
+table Shop { spot: Deep }
+type Deep { card: Card }
+route POST "/x/{id: Id<Shop>}" access public uses db.write { return json(db.update(Shop where .id == id set .spot.card = Card { title: "b" }, .spot.card.title = "a")) }
+//# OP301 a field of someone else's row
+table Own owned by who { who: Id<User> spot: Card }
+route POST "/x/{id: Id<Own>}" access signed_in(user) uses db.write { return json(db.update(Own where .id == id set .spot.title = "{user.name}")) }
+//# ok rows that nobody else may change for now
+route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.read, db.write {
+  let n = db.one(Note where .id == id and .owner == user.id lock)?
+  let all = db.all(Tag where .name > "a" order .id limit 5 offset 1 lock)
+  db.update(Note where .id == n.id and .owner == user.id set .views = n.views + all.len())
+  return redirect("/login")
+}
+//# OP202 locking rows without saying so
+route POST "/x" access public uses db.read { return json(db.one(Tag where .name == "a" lock)) }
+//# OP303 locking rows from a link
+route GET "/x" access public uses db.read, db.write { return json(db.one(Tag where .name == "a" lock)) }
+//# OP401 locking a number
+route POST "/x" access public uses db.read, db.write { return json(db.count(Tag lock)) }
+//# ok video, sound and pictures in sizes
+fn f() -> Html {
+  return <main>
+    <video controls muted loop autoplay playsinline preload="none" poster="https://example.com/a.jpg" width="640"><source src="https://example.com/a.webm" type="video/webm"/><track src="/login" kind="captions" srclang="en" label="English" default/></video>
+    <audio controls src="https://example.com/a.mp3"></audio>
+    <picture><source srcset="https://example.com/a.avif 1x, https://example.com/b.avif 2x" type="image/avif" media="(min-width: 600px)"/><img src="https://example.com/a.jpg" alt="A" srcset="https://example.com/a.jpg 480w" sizes="100vw"/></picture>
+    <a href="https://example.com/a.pdf" download hreflang="nl">x</a>
+  </main>
+}
+//# OP504 sizes of a picture that depend on a value
+fn f(n: Int) -> Html { return <img src="https://example.com/a.jpg" alt="A" srcset="https://example.com/{n}.jpg 2x"/> }
+//# OP504 a size that is no size
+fn f() -> Html { return <img src="https://example.com/a.jpg" alt="A" srcset="https://example.com/a.jpg big"/> }
+//# OP503 a picture in sizes that is not there
+fn f() -> Html { return <img src="https://example.com/a.jpg" alt="A" srcset="/a.jpg 2x"/> }
+//# OP503 a video that is not there
+fn f() -> Html { return <video src="/a.mp4"></video> }
+//# OP001 something in a source
+fn f() -> Html { return <video><source src="https://example.com/a.mp4">x</source></video> }
+//# OP501 another site in a frame
+fn f() -> Html { return <iframe src="https://example.com/"></iframe> }
+//# ok a style with pictures
+style """
+  a { background: url(https://example.com/a.png) } b { background: url("#x") } c { mask: url( '/login' ) }
+"""
+//# OP503 a style with a picture that is not there
+style """ a { background: url("/a.png") } """
+//# OP504 a style with a picture inside
+style """ a { background: url(data:image/png;base64,AAAA) } """
+//# OP504 a style with half an address
+style """ a { background: url(a.png) } """
+//# OP504 a style from another site
+style """ @import url("https://fonts.googleapis.com/css2?family=Inter"); """
+//# OP504 letters from another site
+style """ a { color: red } @font-face { font-family: X; src: local("X"), url(https://example.com/x.woff2) } """
+//# OP105 a field of an id
+route POST "/x/{id: Id<Tag>}" access public uses db.write { return json(db.update(Tag where .id == id set .id.x = 1)) }
+//# OP105 a field of an id, next to something that is right
+route POST "/x/{id: Id<Tag>}" access public uses db.write { return json(db.update(Tag where .id == id set .name = "a", .id.name = "b")) }
+//# OP401 a new row with `set`
+table Shop { spot: Card }
+route POST "/x" access public uses db.write { return json(db.insert(Shop { spot: Card { title: "a" } } set .spot.title = "b")) }
+//# OP401 an update without `set`
+route POST "/x/{id: Id<Tag>}" access public uses db.write { return json(db.update(Tag { name: "a" } where .id == id)) }
+//# OP401 totals with `set`
+type Per { n: Int m: Int? }
+route GET "/x" access public uses db.read { return json(db.group(Tag into Per { n: count() } set .m = count())) }
+//# OP105 OP105 OP105 totals into a type with things that no total can be
+type Per { n: Int a: Xml? b: Secret? c: Html? }
+route GET "/x" access public uses db.read { return json(db.group(Tag into Per { n: count() }).len()) }
+//# OP504 a link to a site that a value chooses
+fn f(t: Text) -> Html { return <a href="https:///{t}">x</a> }
+//# OP504 a link to a site that a value can make longer
+fn f(t: Text) -> Html { return <a href="https://example.com{t}">x</a> }
+//# OP504 a link to no site
+fn f() -> Html { return <a href="https://">x</a> }
+//# OP504 a link with a name before the site
+fn f() -> Html { return <a href="https://bank.example@evil.example/">x</a> }
+//# ok links to other sites with values
+fn f(t: Text) -> Html {
+  return <p><a href="https://a_b.example.com:8080/{t}/x">x</a> <a href="http://example.com?q={t}">y</a> <a href="https://example.com#{t}">z</a> <a href="mailto:{t}">m</a></p>
+}
+//# ok the opposite of a choice, where `none` is possible too
+fn f(s: Status) -> Int? { return -(match s { Status.Open => 1, else => 2 }) }
+fn g(b: Bool) -> Decimal<2>? { return -(if b { 1.5 } else { 2 }) }

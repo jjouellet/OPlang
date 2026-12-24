@@ -181,7 +181,7 @@ route GET "/sales/totals" access signed_in(user) query { item: Text max 20 } use
   })
 }
 
-fn moved(t: Text, months: Int, days: Int) -> Text? { return "{t.to_date()?.plus_months(months).plus_days(days)}" }
+fn shifted(t: Text, months: Int, days: Int) -> Text? { return "{t.to_date()?.plus_months(months).plus_days(days)}" }
 fn parts(t: Text) -> Text? { let d = t.to_date()? return "{d.year()}/{d.month()}/{d.day()}/{d.weekday()}" }
 fn apart(a: Text, b: Text) -> [Int]? { return [a.to_date()?.days_until(b.to_date()?), a.to_date()?.start().seconds_until(b.to_date()?.start())] }
 fn after(t: Text, seconds: Int) -> Text? { let m = t.to_date()?.start().plus_seconds(seconds) return "{m.iso()} {m.date()} {m.hour()}:{m.minute()}" }
@@ -190,10 +190,10 @@ test "dates" {
   assert read("2024-02-29") and not read("2026-02-29") and not read("1900-02-29") and read("2000-02-29")
   assert not read("2026-1-1") and not read("2026-13-01") and not read("2026-00-10") and not read("2026-01-00") and not read("2026-04-31")
   assert not read("0000-01-01") and not read("+026-01-01") and not read("") and not read("2026-01-01x") and not read("2026é01-1")
-  assert moved("0001-01-01", 0, 0) == "0001-01-01" and moved("9999-12-31", 0, 0) == "9999-12-31"
+  assert shifted("0001-01-01", 0, 0) == "0001-01-01" and shifted("9999-12-31", 0, 0) == "9999-12-31"
   assert parts("2026-12-23") == "2026/12/23/3" and parts("1969-12-28") == "1969/12/28/7" and parts("1970-01-01") == "1970/1/1/4"
-  assert moved("2026-01-31", 1, 0) == "2026-02-28" and moved("2024-01-31", 1, 0) == "2024-02-29" and moved("2026-12-31", 0, 1) == "2027-01-01"
-  assert moved("2026-01-15", -1, 0) == "2025-12-15" and moved("2026-11-30", 15, 0) == "2028-02-29" and moved("2000-01-01", 0, -1) == "1999-12-31"
+  assert shifted("2026-01-31", 1, 0) == "2026-02-28" and shifted("2024-01-31", 1, 0) == "2024-02-29" and shifted("2026-12-31", 0, 1) == "2027-01-01"
+  assert shifted("2026-01-15", -1, 0) == "2025-12-15" and shifted("2026-11-30", 15, 0) == "2028-02-29" and shifted("2000-01-01", 0, -1) == "1999-12-31"
   assert (apart("2026-12-23", "2027-01-01") ?? []).first() == 9 and (apart("2000-01-01", "2400-01-01") ?? []).first() == 146_097
   assert (apart("2024-03-01", "2024-02-28") ?? []).last() == -172_800
   assert after("2026-12-23", 90_065) == "2026-12-24T01:01:05Z 2026-12-24 1:1" and after("1960-05-06", -1) == "1960-05-05T23:59:59Z 1960-05-05 23:59"

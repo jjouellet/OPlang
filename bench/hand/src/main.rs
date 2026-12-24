@@ -22,7 +22,6 @@ struct Hand;
 impl App for Hand {
     const TABLES: &'static [Table] = &[Table { name: "note", columns: &[COL, Column { name: "body", ..COL }], indexes: &[], uniques: &[], inserts: false }];
     const ZONES: bool = false;
-    const STYLE: &'static str = "";
     const LOGIN: Option<&'static str> = None;
     async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {
         match (cx.method(), cx.path()?) {

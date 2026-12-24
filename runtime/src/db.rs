@@ -1,7 +1,7 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
 use crate::limits::Held;
-use crate::{parse_zone, Choice, Ctx, Date, Decimal, List, Stop, Time, TimeOfDay, Zone};
+use crate::{parse_language, parse_zone, Choice, Ctx, Date, Decimal, Language, List, Stop, Time, TimeOfDay, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
 use std::cell::{Cell, RefCell};
@@ -245,11 +245,22 @@ impl Drop for Tx {
     }
 }
 
+/// The column of a value that the database refused. The rules that `migrate`
+/// makes are called `op_ck_<hash>_<table>_<column>`, unless that was too long.
+fn column_of(e: &tokio_postgres::Error) -> Option<&str> {
+    let d = e.as_db_error()?;
+    let rule = d.constraint().filter(|n| n.len() < 63 && n.starts_with("op_ck_"))?;
+    rule.get(23..)?.strip_prefix(d.table()?)?.strip_prefix('_')
+}
+
 impl From<tokio_postgres::Error> for Stop {
     fn from(e: tokio_postgres::Error) -> Stop {
         match e.code().map(|c| c.code()) {
             Some("23505" | "40001" | "40P01") => Stop::Conflict,
-            Some("23514" | "22003") => Stop::Invalid("A value is not allowed.".into()),
+            Some("23514" | "22003") => Stop::Invalid(match column_of(&e) {
+                Some(column) => format!("The value for {column} is too large or not allowed."),
+                None => "A value is too large or not allowed.".into(),
+            }),
             Some("23503") => Stop::Invalid("This refers to something that does not exist or is still in use.".into()),
             // Too many connections, or it is just starting.
             Some("53300" | "57P03") => {
@@ -392,6 +403,16 @@ impl<'a> Col<'a> for Zone {
     }
     fn write(self, _: &'a Bump) -> &'static str {
         self.name()
+    }
+}
+impl<'a> Col<'a> for Language {
+    type Raw<'r> = &'r str;
+    type Out = &'static str;
+    fn read(_: &'a Bump, raw: &str) -> Self {
+        parse_language(raw).expect("unknown language in the database")
+    }
+    fn write(self, _: &'a Bump) -> &'static str {
+        self.tag()
     }
 }
 impl<'a, T: Choice> Col<'a> for T {

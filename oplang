@@ -4,14 +4,20 @@
 set -eu
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # Rebuild whenever the compiler's sources differ from the ones in the image.
-want=$(cd "$here" && find Dockerfile GUIDE.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32)
+want=$(cd "$here" && find Dockerfile GUIDE.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32)
 if [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' oplang 2>/dev/null)" != "$want" ]; then
   echo "Building the toolchain (needed once per version)..." >&2
   docker build -q --target oplang --label "oplang.sources=$want" -t oplang "$here" >/dev/null
 fi
+# The folder that `run` is about. As in the compiler, options can be anywhere.
+folder() {
+  shift; at=.
+  for a; do case $a in -*) ;; *) at=$a ;; esac; done
+  [ -d "$at" ] || at=$(dirname "$at")
+}
 # Keys in `.env` must not end up in the repository. Only git knows about that.
 if [ "${1:-}" = run ]; then
-  at=${2:-.}; [ -d "$at" ] || at=$(dirname "$at")
+  folder "$@"
   if [ -f "$at/.env" ]; then
     # 1 means no. Everything else: there is no git here, or no repository.
     git -C "$at" -c core.fsmonitor=false check-ignore -q .env 2>/dev/null && said=0 || said=$?

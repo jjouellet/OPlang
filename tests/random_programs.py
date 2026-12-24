@@ -52,6 +52,8 @@ ORDERED = ["Int", "Float", "Text", "Decimal<2>", "Date", "Time", "TimeOfDay"]
 TYPES = BASE + ["[Int]", "[Text]", "[Color]", "[Decimal<2>]", "Line", "[Line]", "[[Int]]", "Map<Text, Int>", "Map<Date, [Text]>", "Map<Color, [Line]>", "Int?", "Text?", "Date?", "Line?", "[Int]?"]
 # The shortest way to write a value of each type.
 PATTERNS = ['"a"', '"""\\d+"""', '"""(?i)[a-z_]{2,9}\\b"""', '"^(a|b)*$"', '"""(\\w+)\\s(\\w+)?"""', '"[A-Z]\\{3\\}(-)"', '"""(é|"){1,3}"""']
+# Languages and emoji are written with some characters that nobody sees.
+ENDS = ["", " é", "&", " \U0001f469\u200d\U0001f4bb\u200f"]
 PLAIN = {"Int": ["0", "1", "7", "1_000", "(-3)"], "Float": ["0.5", "2.0", "(-1.25)"], "Bool": ["true", "false"], "Text": ['"a"', '""', '"x {1 + 1} y"', '"\\{é\\}"', '"""a {b} "c" \\n"""', '"""\n    a\n      é\n  """'],
          "Decimal<2>": ["1.to_decimal(2)", "2.5.to_decimal(2)"], "Decimal<4>": ["1.to_decimal(4)", "0.0625.to_decimal(4)"], "Date": ['date("2026-01-31")', 'date("2024-02-29")'],
          "TimeOfDay": ['time_of_day("14:30")', 'time_of_day("23:59:59")'], "Zone": ['zone("UTC")', 'zone("Asia/Tokyo")'], "Language": ['language("nl")', 'language("zh-TW")'], "Color": ["Color.Red", "Color.Blue"], "Time": ['date("2026-03-01").start()']}
@@ -148,7 +150,7 @@ class Writer:
     def text(s, d):
         shown = s.r.choice(["Int", "Float", "Text", "Decimal<2>", "Date", "TimeOfDay", "Zone", "Language", "Color"])
         lang = lambda: s.e("Language", d)
-        return s.pick(lambda: f'"{s.r.choice(["", "a ", "<b>"])}{{{s.e(shown, d)}}}{s.r.choice(["", " é", "&"])}"', lambda: f"{s.e('Text', d)}.{s.r.choice(['upper', 'lower', 'trim'])}()", lambda: f"{s.e('Text', d)}.first({s.e('Int', d)})",
+        return s.pick(lambda: f'"{s.r.choice(["", "a ", "<b>"])}{{{s.e(shown, d)}}}{s.r.choice(ENDS)}"', lambda: f"{s.e('Text', d)}.{s.r.choice(['upper', 'lower', 'trim'])}()", lambda: f"{s.e('Text', d)}.first({s.e('Int', d)})",
             lambda: f"{s.e('Text', d)}.replace({s.e('Text', d)}, {s.e('Text', d)})", lambda: f"{s.e('[Text]', d)}.join({s.e('Text', d)})", lambda: f"{s.e('Date', d)}.{s.r.choice(['month_name', 'weekday_name'])}()",
             lambda: f"{s.e(s.r.choice(['Int', 'Decimal<2>', 'Decimal<4>']), d)}.with_commas()", lambda: f"{s.e('TimeOfDay', d)}.am_pm()", lambda: f"{s.e('Time', d)}.{s.r.choice(['iso', 'rfc2822'])}()",
             lambda: f"{s.e('Text', d)}.replace_matches({s.r.choice(PATTERNS)}, {s.e('Text', d)})", lambda: f"{lang()}.name()", lambda: f"{s.e('Date', d)}.{s.r.choice(['full', 'long', 'short', 'month_name', 'weekday_name'])}({lang()})",

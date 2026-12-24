@@ -286,6 +286,8 @@ pub struct Program {
     pub tests: Vec<(String, Vec<Expr>)>,
     /// Where the text of each `style` block is.
     pub styles: Vec<Span>,
+    /// Where its comments are, from the first to the last.
+    pub comments: Vec<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,13 +324,14 @@ pub struct Parser<'s> {
     depth: usize,
     /// Whether elements are XML here.
     xml: bool,
+    comments: Vec<Span>,
     pub diags: Vec<Diag>,
 }
 type P<T> = Result<T, ()>;
 
 impl<'s> Parser<'s> {
     pub fn new(src: &'s str) -> Self {
-        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, xml: false, diags: vec![] }
+        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, xml: false, comments: vec![], diags: vec![] }
     }
 
     fn rest(&self) -> &'s str {
@@ -360,7 +363,9 @@ impl<'s> Parser<'s> {
             let t = r.trim_start();
             self.pos += r.len() - t.len();
             if t.starts_with("//") {
-                self.pos += t.find('\n').unwrap_or(t.len());
+                let end = self.pos + t.find('\n').unwrap_or(t.len());
+                self.comments.push((self.pos, end));
+                self.pos = end;
             } else if t.starts_with(';') {
                 let s = (self.pos, self.pos + 1);
                 let [before, after] = self.around(s);
@@ -429,7 +434,10 @@ impl<'s> Parser<'s> {
                 } else {
                     let sp = (start, start + c.len_utf8());
                     let help = (c == '\'').then_some("Text uses double quotes.");
-                    self.diag("OP001", format!("Unexpected character `{c}`."), sp, help, None);
+                    // About the others, `program` has said enough.
+                    if !unseen(c) {
+                        self.diag("OP001", format!("Unexpected character `{c}`."), sp, help, None);
+                    }
                     self.pos += c.len_utf8();
                     return false;
                 }
@@ -514,6 +522,17 @@ impl<'s> Parser<'s> {
 
     pub fn program(mut self) -> (Program, Vec<Diag>) {
         let mut p = Program::default();
+        for (at, c) in self.src.char_indices() {
+            // On its own, `\r` ends a line for some editors, but not for us.
+            if unseen(c) || c == '\r' && !self.src[at..].starts_with("\r\n") {
+                let (s, n) = ((at, at + c.len_utf8()), c as u32);
+                let on_a_page = if c.is_control() { String::new() } else { format!(" Where a page needs it, write `&#{n};`.") };
+                let help = format!("Take it out. With it, a program can look different from what it does.{on_a_page}");
+                // Not a line break, which would make a program of the rest of a comment.
+                let instead = if c.is_whitespace() { " " } else { "" };
+                self.diag("OP001", format!("Nobody can see this character: U+{n:04X}."), s, Some(&help), Some((s, instead)));
+            }
+        }
         self.next();
         while self.tok != T::End {
             if self.item(&mut p).is_err() {
@@ -525,9 +544,12 @@ impl<'s> Parser<'s> {
                     ITEMS.iter().any(|k| self.src[i..].strip_prefix(k).is_some_and(|r| r.starts_with([' ', '\n'])))
                 });
                 self.pos = next.unwrap_or(self.src.len());
+                // That can be a step back, and then comments come by again.
+                self.comments.truncate(self.comments.partition_point(|c| c.0 < self.pos));
                 self.next();
             }
         }
+        p.comments = self.comments;
         (p, self.diags)
     }
 
@@ -550,7 +572,7 @@ impl<'s> Parser<'s> {
                     owner = Some(self.cased(false, "a column name")?);
                 }
                 let (mut indexes, mut uniques) = (vec![], vec![]);
-                let cols = self.columns(stored.then_some((&mut indexes, &mut uniques)))?;
+                let cols = self.columns(stored.then_some((&mut indexes, &mut uniques)), false)?;
                 p.tables.push(Table { name, s, owner, cols, indexes, uniques, stored });
             }
             "enum" => {
@@ -566,7 +588,7 @@ impl<'s> Parser<'s> {
                 }
                 p.enums.push((name, s, v));
             }
-            "settings" => p.settings.extend(self.columns(None)?),
+            "settings" => p.settings.extend(self.columns(None, true)?),
             "fn" => {
                 let (name, s) = self.cased(false, "a function name")?;
                 self.expect("(")?;
@@ -615,12 +637,12 @@ impl<'s> Parser<'s> {
     }
 
     /// Fields in braces. A table may also have `index .a, .b desc` and
-    /// `unique .a, .b` lines.
-    fn columns(&mut self, mut lines: Option<(&mut Vec<Index>, &mut Vec<Index>)>) -> P<Vec<Column>> {
+    /// `unique .a, .b` lines. The names of settings are looked at later.
+    fn columns(&mut self, mut lines: Option<(&mut Vec<Index>, &mut Vec<Index>)>, settings: bool) -> P<Vec<Column>> {
         self.expect("{")?;
         let mut out = vec![];
         while !self.eat("}") {
-            let (name, s) = self.cased(false, "a field name")?;
+            let (name, s) = if settings { self.ident("a field name")? } else { self.cased(false, "a field name")? };
             if (name == "index" || name == "unique") && self.is(".") {
                 let i = self.sorted()?;
                 match &mut lines {
@@ -880,7 +902,7 @@ impl<'s> Parser<'s> {
         if !cur.is_empty() {
             segs.push(Seg::Lit(cur));
         }
-        let path = self.src[s.0 + 1..self.pos - 1].to_string();
+        let path = one_line(self.src, &self.comments, (s.0 + 1, self.pos - 1));
         let s = (s.0, self.pos);
         if !path.starts_with('/') {
             self.diag("OP001", "A path must start with `/`.", s, None, None);
@@ -922,7 +944,7 @@ impl<'s> Parser<'s> {
                     self.diag("OP001", "A route has one input: form, query or body.", s, None, None);
                 }
                 let of = if self.is("{") { None } else { Some(self.cased(true, "`{` or a type name")?) };
-                let cols = if of.is_some() { vec![] } else { self.columns(None)? };
+                let cols = if of.is_some() { vec![] } else { self.columns(None, false)? };
                 input = Some(Takes { kind, s, cols, of });
             } else {
                 break;
@@ -1575,6 +1597,31 @@ impl<'s> Parser<'s> {
     }
 }
 
+/// Whether nobody can see a character, or it puts those around it in another
+/// order. With one of them, a program can look different from what it does.
+/// These are the ones that Unicode calls "default ignorable", without those that
+/// languages and emoji are written with, like U+200D.
+pub fn unseen(c: char) -> bool {
+    match c {
+        '\n' | '\r' | '\t' => false,
+        '\u{ad}' | '\u{200b}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' => true,
+        '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}' | '\u{e01f0}'..='\u{e0fff}' => true,
+        c => c.is_control(),
+    }
+}
+/// A piece of a program on one line and without its comments, so that nothing
+/// in it can pass for something that we say.
+pub fn one_line(src: &str, comments: &[Span], s: Span) -> String {
+    let (mut out, mut at) = (String::new(), s.0);
+    for c in comments[comments.partition_point(|c| c.0 < s.0)..].iter().take_while(|c| c.1 <= s.1) {
+        out += &src[at..c.0];
+        at = c.1;
+    }
+    flat(&(out + &src[at..s.1]))
+}
+pub fn flat(text: &str) -> String {
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
 /// Whether this can be part of a name or a number.
 fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -1586,7 +1633,7 @@ fn is_xml(t: &Ty) -> bool {
         _ => false,
     }
 }
-pub const XML_KNOWS: &str = "Write the character itself. XML only has `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&apos;`.";
+pub const XML_KNOWS: &str = "Write the character itself, or its number, like `&#233;`. XML only has `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&apos;`.";
 /// The first name like `&nbsp;` that only HTML has.
 pub fn foreign(text: &str) -> Option<String> {
     let names = text.split('&').skip(1).filter_map(|t| t.split_once(';')).map(|t| t.0);

@@ -1313,14 +1313,16 @@ settings { shop_name: Text }
 fn f(settings: Text) -> Text { return "a" }
 //# OP102 a setting where the file of a key goes
 settings { link_key_file: Text }
-//# OP003 a setting with large letters
-settings { shopOwner: Text }
+//# OP003 OP003 OP003 OP003 settings with large letters
+settings { shopOwner: Text ShopFax: Text SHOP_MOTTO: Text APIKey: SecretKey }
 //# OP103 OP103 OP103 OP103 OP103 OP103 OP103 OP103 what a server cannot say
 settings { a: [Text] b: Id<User> c: Card d: Map<Text, Int> e: Time f: Url g: Secret h: Password }
 //# OP103 OP103 a key that can be missing, and a list of them
 settings { a_key: SecretKey? all_keys: [SecretKey] }
-//# OP103 OP103 what only a table has
-settings { a: Text unique b: Text unique }
+//# OP103 OP103 OP103 what only a table has
+settings { a: Text unique b: Text unique c: Int unique = 5 }
+//# OP101 OP101 OP101 a setting of a type that does not exist, once each
+settings { a: String = "x" b: Colour = "red" c: Strng max 9 = "x" }
 //# OP103 OP103 OP103 OP103 OP103 OP103 OP103 defaults that do not fit
 settings { a: Int = "a" b: Int max 5 = 6 c: Text min 3 = "ab" d: Date = today e: Email = "nobody" f: Text = "{1}" g: Status = Status.Gone }
 //# OP103 a default that is never needed
@@ -1331,8 +1333,10 @@ settings { a: Bool max 5 }
 settings { shop_key: SecretKey = "0123456789abcdef" }
 //# OP302 OP302 OP302 OP302 keys that everyone could be shown
 settings { stripe_secret: Text admin_password: Text? api_key: Text = "none" smtp_pass: Text }
+//# OP302 OP302 OP302 more of them, that belong to a site
+settings { site_password: Text site_key_secret: Text website_key: Text }
 //# ok a key that everyone may see
-settings { public_map_key: Text site_key: Text key_words: Text passes: Text }
+settings { public_map_key: Text site_key: Text captcha_site_key: Text key_words: Text passes: Text }
 //# OP302 a real key in the code
 fn f() -> Text { return "AKIAIOSFODNN7EXAMPLE" }
 //# OP302 OP302 also in a comment, and right after a line break
@@ -1412,12 +1416,15 @@ test "x" { assert settings.link_key.sign("x") == "x" }
 route GET "/x" access signed_in(user) when settings.link_key.verify("x", user.name) { return not_found() }
 //# OP103 a key on an error page
 fn error_page(status: Int, message: Text) -> Reply uses secrets { return plain_text(settings.link_key.sign("x")) }
-//# OP302 OP302 OP302 a key that can be guessed
-settings { a_key: SecretKey min 4 b_key: SecretKey max 12 c_key: SecretKey min 4 max 99 }
+//# OP302 OP302 OP302 OP302 OP302 a key that can be guessed
+settings { a_key: SecretKey min 4 b_key: SecretKey max 12 c_key: SecretKey min 4 max 99 d_key: SecretKey min 15 e_key: SecretKey max 15 }
+//# ok the shortest key, and the longest without a `max` of its own
+settings { a_key: SecretKey min 16 max 16 b_key: SecretKey min 200 c_key: SecretKey min 201 max 201 }
+route POST "/x" access public form { pin: Secret min 200 } { return not_found() }
 //# OP103 a setting as the default of a column
 table Spot { name: Text max 99 = settings.shop_name }
 //# OP103 OP103 OP103 OP103 a key deep in a record
 type Box { a: Map<Text, SecretKey> b: [[SecretKey]] c: [SecretKey?] d: SecretKey? }
 //# OP103 OP103 limits that leave no room
-settings { a_key: SecretKey min 300 }
-route POST "/x" access public form { pin: Secret min 300 } { return not_found() }
+settings { a_key: SecretKey min 201 }
+route POST "/x" access public form { pin: Secret min 201 } { return not_found() }

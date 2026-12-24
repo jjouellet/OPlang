@@ -114,13 +114,14 @@ check("mixed body lengths do not smuggle", r.count(b"HTTP/1.1") <= 2 and b" 200 
 check("garbage refused", b" 200 " not in wire(b"\x16\x03\x01 nonsense\r\n\r\n"))
 
 # ---- guessing passwords ----
-def login(email, pw): 
-    a = time.perf_counter(); s, t, _ = notes("POST", "/login", {"email": email, "password": pw}); return s, t, time.perf_counter() - a
-# In turns, and the fastest of each, because other work on this machine only adds time.
-known, missing = map(min, zip(*[(login("bob@example.com", "wrong")[2], login("nobody@example.com", "wrong")[2]) for _ in range(5)]))
-check("login time does not reveal accounts", 0.5 < known / missing < 2, (known, missing))
+def login(email, pw): return notes("POST", "/login", {"email": email, "password": pw})[:2]
+# What the server computed, in hundredths of a second. Other work on this machine changes the time on a clock.
+def spent(): return sum(map(int, open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/stat").read().split()[13:15]))
+def work(email): a = spent(); login(email, "wrong"); return spent() - a
+known, missing = map(sum, zip(*[(work("bob@example.com"), work("nobody@example.com")) for _ in range(5)]))
+check("login time does not reveal accounts", missing and 0.5 < known / missing < 2, (known, missing))
 for _ in range(5): login("bob@example.com", "wrong")
-s, t, _ = login("bob@example.com", "correct horse")
+s, t = login("bob@example.com", "correct horse")
 check("guessing is limited", s == 400 and "Too many" in t, (s, t))
 with concurrent.futures.ThreadPoolExecutor(60) as ex:
     tries = [ex.submit(login, "ann@example.com", f"guess{i}") for i in range(120)]
@@ -408,6 +409,7 @@ check("settings from the server, and defaults for the rest", json.loads(feat("GE
 check("a setting is escaped like all text", '<main title="As it &lt;comes&gt;">As it &lt;comes&gt;!</main>' in feat("GET", "/motto")[1])
 check("a setting in a query", feat("GET", "/first")[1] == sql("select least(count(*), 3) from item where size < 3", FEATURES), feat("GET", "/first"))
 check("a setting in an access rule", [feat("GET", "/owner", cookie=c)[0] for c in (rich, tom)] == [200, 403])
+check("an address that is a default is in small letters, like all others", sql("insert into contact default values returning mail", FEATURES) == "help@example.com", sql("select mail from contact", FEATURES))
 LINKS, JOBS = os.environ["APP_LINK_KEY"], os.environ["APP_JOB_KEY"]
 def signed(key, *pieces):  # fixed words and values, in turn
     return hmac.new(key.encode(), b"".join(bytes([i % 2]) + len(p.encode()).to_bytes(8, "big") + p.encode() for i, p in enumerate(pieces)), hashlib.sha256).hexdigest()

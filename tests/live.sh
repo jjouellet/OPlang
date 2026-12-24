@@ -27,6 +27,7 @@ for port in 19201 19202 19203 19204; do
   /tmp/$db serve 2>/dev/null && { echo "FAIL served an empty database"; exit 1; }
   /tmp/$db migrate && /tmp/$db migrate >/dev/null
   PORT=$port OP_THREADS=2 OP_STALL_SECONDS=2 OP_URL=https://shop.example/ /tmp/$db serve 2>/tmp/$db.log &
+  echo $! >/tmp/$db.pid
 done
 sleep 1
 expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', got '$2'"; exit 1; }; }
@@ -38,6 +39,13 @@ expect "missing settings" "$(env -u APP_OWNER APP_LINK_KEY=short DATABASE_URL=x 
 expect "only the server needs settings" "$(env -u APP_OWNER -u APP_LINK_KEY /tmp/t19202 migrate) $(env -u APP_OWNER -u APP_LINK_KEY APP_MOTTO=x /tmp/t19202 test | tail -1 | cut -d' ' -f2-)" "The database is up to date. passed, 0 failed"
 # A second server must not quietly share a port that is taken.
 expect "port in use" "$(PORT=19202 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'cannot listen')" 1
+# `oplang run` gives a program what is in `.env`, but what is set already wins.
+printf '# mine\nAPP_MOTTO="From a # file"\nAPP_OWNER=file@example.com\nAPP_ROWS=7\nLD_PRELOAD=/nowhere.so\n' >/tmp/src-t19202/.env
+CARGO_TARGET_DIR=$base-t19202 APP_ROWS= PORT=19208 oplang run /tmp/src-t19202 >/tmp/run.log 2>&1 & s=$!
+timeout 60 bash -c "until curl -sf http://127.0.0.1:19208/settings >/tmp/run.json; do sleep 0.1; done" || cat /tmp/run.log
+expect "settings from .env" "$(python3 -c 'import json; a = json.load(open("/tmp/run.json")); print(a["motto"], a["owner"], a["rows"], sep="|")')" "From a # file|rich@example.com|7"
+expect "and nothing that no program reads" "$(grep -c 'line 5: this is left out' /tmp/run.log)/$(grep -c nowhere /tmp/run.log)" 1/0
+kill $s
 # Our own old rules are replaced, a missing one is noticed, other people's stay.
 psql -qc "create database rules"
 export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/rules

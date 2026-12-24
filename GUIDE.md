@@ -55,6 +55,7 @@ route POST "/tasks"
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
 - Top-level items: `table`, `type`, `enum`, `settings`, `fn`, `route`, `style`, `test`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
+- Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`.
 
 ## Types
 
@@ -378,6 +379,7 @@ Everything in the folder `public` becomes part of the program, and anyone can op
 - Use it like any address: `<img src="/img/logo.png" alt="Logo"/>`, `href="/manual.pdf"`, `url.to("/img/logo.png")`, or `url("/img/back.jpg")` in a style. The compiler checks that the file exists. Browsers keep it until it changes.
 - An address can have a value in it, like `src="/flags/{country.code}.svg"`, as long as some file fits. A file wins from a route with a parameter.
 - `favicon.svg`, `favicon.png` or `favicon.ico`, directly in `public`, is the icon of every page.
+- Nothing in there is secret, so never put a key in one of these files.
 - Names have letters without accents, digits, `-`, `_` and `.`, and no spaces. Files and folders that start with a dot are left out, except a folder `.well-known`. All files together can be 100 MB.
 - Pictures, video and sound can also have an `https://` address. Styles and fonts cannot, so put a font in `public`: `@font-face { font-family: "Inter"; src: url("/inter.woff2") }`.
 
@@ -423,12 +425,12 @@ settings {
 
 - Read one as `settings.shop_name`, anywhere. It never changes while the program runs.
 - The types are `Text`, `Int`, `Float`, `Decimal<2>`, `Bool`, `Email`, `Date`, `TimeOfDay`, `Zone`, `Language`, an enum, and `SecretKey`. `min` and `max` work as in a form, but here Text can do without.
-- On the server the name is `APP_` and then the name in capitals. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
+- On the server the name is `APP_` and then the name in capitals. An empty value counts as not set. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
 - For a server, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, and `OP_URL` when it gives out whole addresses. HTTPS comes from a proxy in front of it.
 - A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter.
 
-A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. It cannot be shown, logged, saved, sent or compared with `==`, and it is never optional and has no default. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one:
+A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved, sent or compared with `==`, and it is never optional and has no default. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one:
 
 ```
 // Sign something. Only this program can make this link, and anyone who has it can read one note.

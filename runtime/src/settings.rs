@@ -144,15 +144,27 @@ impl Signed {
         v.text(&mut o);
         self.piece(1, &o)
     }
-    fn signature(self) -> String {
-        hex(&self.0.finalize().into_bytes())
-    }
     pub fn sign<'a>(self, cx: &Ctx<'a>) -> &'a str {
-        cx.arena.alloc_str(&self.signature())
+        cx.arena.alloc_str(&hex(&self.0.finalize().into_bytes()))
     }
+    /// How long this takes says nothing about where a signature is wrong.
     pub fn verify(self, signature: &str) -> bool {
-        same(&self.signature(), signature)
+        unhex(signature).is_some_and(|s| self.0.verify_slice(&s).is_ok())
     }
+}
+/// Reads what `sign` wrote. There is only one way to write a signature, so that
+/// nobody can make a second one that is also good.
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let (s, mut out): (&[u8; 64], _) = (s.as_bytes().try_into().ok()?, [0; 32]);
+    for (o, [a, b]) in out.iter_mut().zip(s.as_chunks().0) {
+        *o = digit(*a)? << 4 | digit(*b)?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -213,7 +225,9 @@ mod tests {
                 assert!(!check(other));
             }
             let upper = sig.to_uppercase();
-            for wrong in ["", &sig[..63], &upper, &format!("{sig}0"), &format!(" {sig}")] {
+            // Another digit in each place, the same text twice, and an odd length.
+            let changed: Vec<String> = (0..64).map(|n| format!("{}{}{}", &sig[..n], if &sig[n..=n] == "0" { "1" } else { "0" }, &sig[n + 1..])).collect();
+            for wrong in ["", &sig[..62], &sig[..63], &upper, &format!("{sig}0"), &format!("{sig}00"), &format!("{sig}{sig}"), &format!(" {sig}"), &format!("{}\n", &sig[..63]), &format!("{}\u{e9}", &sig[..62])].into_iter().chain(changed.iter().map(|s| s.as_str())) {
                 assert!(!ours().words("unsubscribe ").value(cx, 7).verify(wrong));
             }
             assert!(!key("a key").equals(Secret("a key\0")) && !key("a key").equals(Secret("")) && key("a key").equals(Secret("a key")));

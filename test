@@ -22,6 +22,7 @@ inside bash -c '
   (unit compiler c) & a=$!
   (unit runtime rt) & b=$!
   (unit bench/hand hand) & c=$!
+  python3 tests/wrapper.py & d=$!
   CARGO_TARGET_DIR=/t/live tests/live.sh; live=$?
-  wait $a && wait $b && wait $c && [ $live = 0 ] && python3 tests/random_programs.py'
+  wait $a && wait $b && wait $c && wait $d && [ $live = 0 ] && python3 tests/random_programs.py'
 bench/record.sh check

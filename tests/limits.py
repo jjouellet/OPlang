@@ -243,6 +243,12 @@ def server_settings():
     r = start(**bad)
     check("everything that is wrong is said at once", r.returncode == 1 and [l.split()[0] for l in r.stderr.splitlines()[-15:]] == list(bad), r.stderr)
     check("but never what the values are", not any(v in r.stdout + r.stderr for v in ("bo.x", "a@b", "bbb", "perhaps", "02-30", "Moon", "elvish", "hunter2")), r.stderr)
+    # One thing at a time, because a key that is too long can also have spaces around it.
+    def wrong(key): return [l.strip() for l in start(APP_JOB_KEY=key, APP_ROWS="10").stderr.split("missing or wrong:\n")[-1].splitlines()]
+    rows, spaces = "APP_ROWS must be at most 9.", "APP_JOB_KEY must be one line of plain letters, digits and signs, without spaces around it."
+    want = [("k" * 19, [rows, "APP_JOB_KEY must be at least 20 characters."]), ("k" * 20, [rows]), ("k" * 80, [rows]), ("k" * 81, [rows, "APP_JOB_KEY must be at most 80 characters."]), ("k" * 30 + " ", [rows, spaces]), (" " + "k" * 30, [rows, spaces]), ("k" * 30 + "\u00e9", [rows, spaces])]
+    seen = [(k, wrong(k)) for k, _ in want]
+    check("a key has the length that it needs, and nothing around it", seen == want, seen)
     r = start(APP_LINK_KEY="a key of enough letters")
     check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
     os.remove(key)

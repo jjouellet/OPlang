@@ -1,6 +1,7 @@
 //! The `oplang` command.
 mod check;
 mod explain;
+mod keys;
 /// Shared with the runtime, so both read dates and numbers the same way.
 #[path = "../../runtime/src/parse.rs"]
 mod parse;
@@ -14,6 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use check::{Made, Public};
+use keys::Keys;
 use syntax::{Diag, Program};
 
 const HELP: &str = "oplang: a language and web framework for AI to write
@@ -109,6 +111,7 @@ struct Source {
     files: Vec<(PathBuf, usize)>,
     /// Where each line of `text` starts.
     lines: Vec<usize>,
+    keys: Keys,
     root: PathBuf,
     public: Vec<Public>,
     /// What is wrong with those.
@@ -131,8 +134,11 @@ fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A file, and what is wrong with it: a code, a message and help.
+type Wrong = (PathBuf, &'static str, String, &'static str);
+
 /// Collects the files in `public`, and says which ones cannot be there.
-fn public(dir: &Path, at: &str, out: &mut Vec<Public>, wrong: &mut Vec<(PathBuf, String, &'static str)>) -> std::io::Result<()> {
+fn public(dir: &Path, at: &str, out: &mut Vec<Public>, wrong: &mut Vec<Wrong>) -> std::io::Result<()> {
     for e in fs::read_dir(dir)? {
         let e = e?;
         let (path, name, kind) = (e.path(), e.file_name(), e.file_type()?);
@@ -155,14 +161,20 @@ fn public(dir: &Path, at: &str, out: &mut Vec<Public>, wrong: &mut Vec<(PathBuf,
         };
         let address = format!("{at}/{name}");
         if let Some((what, help)) = problem {
-            wrong.push((path, what.into(), help));
+            wrong.push((path, "OP308", what.into(), help));
         } else if kind.is_dir() {
             public(&path, &address, out, wrong)?;
         } else {
             let size = e.metadata()?.len();
-            let version = if size > MAX_PUBLIC { String::new() } else { check::version(&fs::read(&path)?) };
+            let data = if size > MAX_PUBLIC { vec![] } else { fs::read(&path)? };
+            let (mut line, mut from) = (1, 0);
+            for (start, end) in keys::find(&data) {
+                line += data[from..start].iter().filter(|b| **b == b'\n').count();
+                from = start;
+                wrong.push((path.clone(), "OP302", format!("Line {line} has what looks like a real key, and everyone can open this file."), keys::advice(&data[start..end])));
+            }
             let kind = KINDS.iter().find(|k| k.0 == end).map_or("application/octet-stream", |k| k.1);
-            out.push(Public { path: address, kind, version, size });
+            out.push(Public { path: address, kind, version: check::version(&data), size });
         }
     }
     Ok(())
@@ -184,14 +196,14 @@ fn load(path: &Path) -> Result<Source, String> {
     }
     let (mut text, mut files) = (String::new(), vec![]);
     for p in paths {
-        let t = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let t = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", name(&p)))?;
         files.push((p, text.len()));
         text.push_str(&t);
         text.push('\n');
     }
     let (dir, mut all, mut wrong) = (root.join("public"), vec![], vec![]);
     if dir.is_symlink() {
-        wrong.push((dir.clone(), "The folder `public` cannot be a link.".into(), "Make it a folder of its own, next to the .opl files."));
+        wrong.push((dir.clone(), "OP308", "The folder `public` cannot be a link.".into(), "Make it a folder of its own, next to the .opl files."));
     } else if dir.is_dir() {
         public(&dir, "", &mut all, &mut wrong).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -199,31 +211,35 @@ fn load(path: &Path) -> Result<Source, String> {
     if let Some(f) = all.iter().max_by_key(|f| f.size).filter(|_| size > MAX_PUBLIC) {
         let (all, most) = (size.div_ceil(1 << 20), MAX_PUBLIC >> 20);
         let what = format!("The files in `public` are {all} MB together, and {most} MB is the most, because they become part of the program. This is the largest one.");
-        wrong.push((dir.join(&f.path[1..]), what, "Put large files on a server for files, and link to them with `https://`."));
+        wrong.push((dir.join(&f.path[1..]), "OP308", what, "Put large files on a server for files, and link to them with `https://`."));
     }
     // Each of these gets a place of its own to point at, with nothing in it.
-    wrong.sort();
+    wrong.sort_by(|a, b| a.0.cmp(&b.0));
+    wrong.dedup();
     let mut problems = vec![];
-    for (path, msg, help) in wrong {
+    for (path, code, msg, help) in wrong {
         let at = text.len();
         files.push((path, at));
         text.push('\n');
-        problems.push(Diag { code: "OP308", msg, span: (at, at), help: Some(help.into()), edit: None });
+        problems.push(Diag { code, msg, span: (at, at), help: Some(help.into()), edit: None });
     }
     all.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Source { public: all, problems, ..Source::new(text, files, root) })
 }
 
 fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
-    let (mut p, diags) = syntax::Parser::new(&s.text).program();
-    if diags.iter().any(|d| d.code == "OP001") {
-        // The rest of the program would only produce confusing follow-ups.
-        return (p, Made::default(), diags);
+    let (mut p, mut all) = syntax::Parser::new(&s.text).program();
+    let mut made = Made::default();
+    // Otherwise the rest of the program would only produce confusing follow-ups.
+    if !all.iter().any(|d| d.code == "OP001") {
+        let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
+        made = rust;
+        all.extend(more);
     }
-    let (made, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
-    let mut all = diags;
-    all.extend(more);
     all.extend(s.problems.iter().cloned());
+    // A key without quotes is wrong in more ways, and each would show a part of it.
+    all.retain(|d| s.keys.at(d.span.0).is_none_or(|k| d.span.1 > k.1));
+    all.extend(s.keys.problems(&s.text));
     all.sort_by_key(|d| d.span);
     (p, made, all)
 }
@@ -231,7 +247,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
 impl Source {
     fn new(text: String, files: Vec<(PathBuf, usize)>, root: PathBuf) -> Self {
         let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(n, _)| n + 1)).collect();
-        Source { text, files, lines, root, public: vec![], problems: vec![] }
+        Source { keys: Keys::new(&text, &files), text, files, lines, root, public: vec![], problems: vec![] }
     }
     /// (file, line, column), counting from 1.
     fn place(&self, at: usize) -> (&Path, usize, usize) {
@@ -243,19 +259,17 @@ impl Source {
     }
     fn line(&self, at: usize) -> String {
         let (f, l, _) = self.place(at);
-        format!("{}:{l}", f.display())
+        format!("{}:{l}", name(f))
     }
     fn show(&self, d: &Diag) -> String {
         let (f, l, c) = self.place(d.span.0);
         let (from, to) = (self.text.floor_char_boundary(d.span.0), self.text.ceil_char_boundary(d.span.1));
         let start = self.text[..from].rfind('\n').map_or(0, |n| n + 1);
-        let line = self.hide(self.text[start..].lines().next().unwrap_or(""));
+        let line = self.text[start..].lines().next().unwrap_or("");
+        let line: String = line.char_indices().map(|(i, c)| if self.keys.at(start + i).is_some() { '*' } else { keys::shown(c) }).collect();
         let width = self.text[from..to].lines().next().map_or(1, |s| s.chars().count().max(1));
-        let help = d.help.as_ref().map_or(String::new(), |h| format!("\n    help: {}", self.hide(h)));
-        format!("{}:{l}:{c}: {}: {}\n    {line}\n    {}{}{help}", f.display(), d.code, self.hide(&d.msg), " ".repeat(c - 1), "^".repeat(width))
-    }
-    fn hide(&self, shown: &str) -> String {
-        check::hide_keys(shown, &self.text)
+        let help = d.help.as_ref().map_or(String::new(), |h| format!("\n    help: {}", self.keys.hide(h)));
+        format!("{}:{l}:{c}: {}: {}\n    {line}\n    {}{}{help}", name(f), d.code, self.keys.hide(&d.msg), " ".repeat(c - 1), "^".repeat(width))
     }
     fn json(&self, diags: &[Diag]) -> String {
         let q = |s: &str| {
@@ -277,11 +291,12 @@ impl Source {
         };
         let items: Vec<_> = diags.iter().take(SHOWN).map(|d| {
             let mut o = format!("{{\"code\":{},\"message\":{},\"file\":{},\"start\":{},\"end\":{}",
-                q(d.code), q(&self.hide(&d.msg)), q(&self.place(d.span.0).0.display().to_string()), at(d.span.0), at(d.span.1));
+                q(d.code), q(&self.keys.hide(&d.msg)), q(&self.place(d.span.0).0.display().to_string()), at(d.span.0), at(d.span.1));
             if let Some(h) = &d.help {
-                o += &format!(",\"help\":{}", q(&self.hide(h)));
+                o += &format!(",\"help\":{}", q(&self.keys.hide(h)));
             }
-            if let Some((s, t)) = &d.edit {
+            // What is around a key can be a part of a fix.
+            if let Some((s, t)) = d.edit.as_ref().filter(|e| self.keys.hide(&e.1) == e.1) {
                 o += &format!(",\"fix\":{{\"start\":{},\"end\":{},\"replace_with\":{}}}", at(s.0), at(s.1), q(t));
             }
             o + "}"
@@ -311,11 +326,16 @@ impl Source {
                 }
             }
             if at > *start || !new.is_empty() {
-                replace(path, &(new + &self.text[at..end])).map_err(|e| format!("{}: {e}", path.display()))?;
+                replace(path, &(new + &self.text[at..end])).map_err(|e| format!("{}: {e}", name(path)))?;
             }
         }
         Ok(n)
     }
+}
+
+/// What a file is called, on one line of what we say.
+fn name(p: &Path) -> String {
+    p.display().to_string().chars().map(|c| if c.is_control() { '\u{fffd}' } else { keys::shown(c) }).collect()
 }
 
 /// Swaps a file's content in one step, so that a full disk or a crash cannot
@@ -444,7 +464,10 @@ fn env_file(text: &str) -> Result<Vec<(usize, String, String)>, String> {
 fn local_settings(dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>, String> {
     let path = dir.join(".env");
     let text = match fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.is_symlink() {
+            true => return Err(format!("{} is a link to a file that is not there. In Docker, only what is in the folder where you start can be found, so copy the file to here", path.display())),
+            false => return Ok(vec![]),
+        },
         r => r.map_err(|e| format!("{}: {e}", path.display()))?,
     };
     let all = env_file(&text).map_err(|e| format!("{}, {e}", path.display()))?;
@@ -524,7 +547,8 @@ fn run() -> Result<bool, String> {
             println!("Built {}", to.display());
         }
         "run" => {
-            let local = local_settings(&s.root, |n| std::env::var_os(n).is_some())?;
+            // For a program, an empty setting is one that is not there.
+            let local = local_settings(&s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
             let app = build(&s, &made, false)?;
             let command = |what: &str| {
                 let mut c = Command::new(&app);
@@ -690,6 +714,9 @@ mod tests {
             ("fn f() -> [Tag] uses db.read { return db.all(Tag where true offset 5) }", "fn f() -> [Tag] uses db.read { return db.all(Tag where true limit 100 offset 5) }"),
             ("fn f() -> [Tag] uses db.read { return db.all(Tag where .Name == \"a\" order .Name limit 5) }", "fn f() -> [Tag] uses db.read { return db.all(Tag where .name == \"a\" order .name limit 5) }"),
             ("table A { b: Text max 9 index .B unique .B, .id }", "table A { b: Text max 9 index .b unique .b, .id }"),
+            ("type Deck { crad: Crad all: [Crad] by: Map<Text, Crad>? }", "type Deck { crad: Card all: [Card] by: Map<Text, Card>? }"),
+            ("table Pin { mark: Id<Tga> } fn f(a: Id<Tga>) -> [Crad] { return [] }", "table Pin { mark: Id<Tag> } fn f(a: Id<Tag>) -> [Card] { return [] }"),
+            ("settings { a_secret_key: secret_key }", "settings { a_secret_key: SecretKey }"),
         ] {
             let (text, left) = followed(code);
             assert_eq!(text, want);
@@ -803,6 +830,16 @@ mod tests {
             ("fn f(n: Int) -> Html { return <a href=\"/img/{n}.gif\">x</a> }", "OP503"), ("fn f() -> Html { return <form method=\"get\" action=\"/logo.png\"></form> }", "OP503"), ("style \"\"\" a { background: url(/no.png) } \"\"\"", "OP503")] {
             assert_eq!(check(code).0, [want], "{code}");
         }
+        // A key in there is worse than one in the program, also in a file that is not text.
+        let key = ["AKIAIOSFODNN7", "EXAMPLE"].concat();
+        put("public/app.js", &format!("// a\nlet a = \"{key}\", b = \"{key}\"\nlet c = \"{key}\""));
+        fs::write(dir.join("public/app.bin"), [b"\xff\0", key.as_bytes(), b"\xfe"].concat()).unwrap();
+        assert_eq!(check("").0, ["OP302 app.bin:1", "OP302 app.js:1", "OP302 app.js:1"]);
+        assert_eq!(check("x").0, ["OP001", "OP302 app.bin:1", "OP302 app.js:1", "OP302 app.js:1"]);
+        let s = load(&dir).unwrap();
+        assert_eq!(s.problems.iter().map(|d| d.msg.split_once(" has ").unwrap().0).collect::<Vec<_>>(), ["Line 1", "Line 2", "Line 3"]);
+        assert!(!s.json(&s.problems).contains(&key));
+        ["public/app.js", "public/app.bin"].iter().for_each(|n| fs::remove_file(dir.join(n)).unwrap());
         for n in ["a b.txt", "é.txt", "secret.opl", "_op.css"] {
             put(&format!("public/{n}"), "x");
         }
@@ -874,7 +911,7 @@ CROSSES ACCOUNTS (worth a human look)
     #[test]
     fn explains_settings() {
         let text = "settings { shop_name: Text max 20 = \"My shop\" owner: Email motto: Text? link_key: SecretKey old_key: SecretKey min 32 }
-fn link() -> Text uses secrets { return settings.link_key.sign(\"a\") }
+fn link() -> Text uses secrets { return \"{settings.link_key.sign(\"a\")} {settings.link_key.sign(\"b\")}\" }
 route GET \"/a\" access public uses secrets { return plain_text(link()) }
 route GET \"/b\" access public query { sig: Text max 64 } uses secrets { return json(settings.link_key.verify(\"a\", query.sig)) }";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
@@ -895,43 +932,182 @@ SETTINGS OF THE SERVER
 CROSSES"), "{said}");
     }
 
+    /// Nothing in a program can pass for something that `explain` says.
+    #[test]
+    fn explains_on_one_line() {
+        let text = "table User { email: Email unique password: Password }
+settings { open: Date = date( // if not set
+  \"2026-01-31\") motto: Text = \"a // b
+  APP_FAKE: Text, required\" }
+route GET \"/login\" access public { return not_found() }
+route GET \"/x/{id: // or not}
+  Int}\" access signed_in(user) when user.email == \"a
+    does:  only shows a page\" // or not
+  or true { return json(id) }
+route GET \"/y\" access public query { to: Text max 9 } { return redirect_outside( // or not
+  url.parse(query.to)?) }";
+        let s = Source::new(text.into(), vec![("a\n\u{202e}b.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        for line in ["  GET /x/{id: Int}", "    who:   signed-in users when user.email == \"a does:  only shows a page\" or true", "  APP_OPEN: Date, date( \"2026-01-31\") if not set",
+            "  APP_MOTTO: Text, \"a // b APP_FAKE: Text, required\" if not set", "  GET /y (a\u{fffd}\u{fffd}b.opl:10)", "    redirect_outside( url.parse(query.to)?)"] {
+            assert!(said.lines().any(|l| l == line), "{line} is not in {said}");
+        }
+        assert!(!said.contains("or not") && said.lines().filter(|l| l.starts_with("    does:")).count() == 3, "{said}");
+        // Neither can the name of a test. Everything else in a text stays as it is.
+        let text = "test \"a  b\\n5 passed, 0 failed\" { assert \"a  b\" ==\n  \"a\" }";
+        let rust = analyze(&Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into())).1.rust;
+        assert!(rust.contains("(\"a  b 5 passed, 0 failed\", |cx|") && rust.contains("a.opl:1: \\\"a  b\\\" == \\\"a\\\""), "{rust}");
+    }
+
+    /// With one of these, a program could look different from what it does.
+    #[test]
+    fn characters_that_nobody_sees() {
+        let of = |text: String| Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+        let places = ["// a?b\nfn f() {}", "fn f() -> Text { return \"a?b\" }", "fn f() -> Text { return \"\"\"a?b\"\"\" }", "fn f() -> Html { return <p title=\"a?b\">a</p> }", "fn f() -> Html { return <p>a?b</p> }", "fn f()? {}", "?fn f() {}"];
+        for c in ['\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{ad}', '\u{200b}', '\u{2028}', '\u{202e}', '\u{2060}', '\u{2069}', '\u{feff}', '\u{fff9}', '\u{1d173}', '\u{e0041}', '\u{e0fff}', '\r'] {
+            for place in places {
+                let s = of(place.replace('?', &c.to_string()));
+                let all = analyze(&s).2;
+                assert_eq!(all.iter().map(|d| &*d.msg).collect::<Vec<_>>(), [format!("Nobody can see this character: U+{:04X}.", c as u32)], "{:?}", s.text);
+                assert!(!s.show(&all[0]).contains(c) && s.show(&all[0]).contains('\u{fffd}'));
+                let (at, new) = all[0].edit.clone().unwrap();
+                assert!(analyze(&of([&s.text[..at.0], &new, &s.text[at.1..]].concat())).2.is_empty());
+                // A page can still have it, in a way that people see.
+                let written = all[0].help.as_ref().unwrap().split('`').nth(1);
+                assert_eq!(written.is_none(), c.is_control());
+                assert!(written.is_none_or(|w| analyze(&of(places[4].replace('?', w))).2.is_empty()));
+            }
+            if c.is_whitespace() {
+                assert_eq!(analyze(&of(format!("fn{c}f() {{}}"))).2[0].edit, Some(((2, 2 + c.len_utf8()), " ".into())));
+            }
+        }
+        // Languages and emoji are written with these.
+        for c in ["\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{61c}", "\u{115f}", "\u{180b}", "\u{fe0f}", "\u{e0100}", "\u{a0}", "\t", "\r\n"] {
+            let from = usize::from(c == "\r\n");
+            assert!(places[from..5].iter().all(|p| analyze(&of(p.replace('?', c))).2.is_empty()), "{c:?}");
+        }
+    }
+
+    /// What someone gets to read after a mistake that is easy to make.
+    #[test]
+    fn hints() {
+        let said = |code: &str| {
+            let s = Source::new(format!("enum Color {{ Red }}\n{code}"), vec![("a.opl".into(), 0)], ".".into());
+            analyze(&s).2.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join("\n")
+        };
+        for (code, want) in [
+            ("settings { SHOP_NAME: Text }", "A setting is written in small letters: `shop_name`. On the server it is called `APP_SHOP_NAME`."),
+            ("settings { myAPIKey: SecretKey }", "A setting is written in small letters: `my_api_key`. On the server it is called `APP_MY_API_KEY`."),
+            ("settings { S3Key: SecretKey }", "A setting is written in small letters: `s3_key`. On the server it is called `APP_S3_KEY`."),
+            ("settings { a_key: secretkey }", "There is no type `secretkey`. Did you mean `SecretKey`?"),
+            ("settings { a: Emial = \"a@example.com\" }", "There is no type `Emial`. Did you mean `Email`?"),
+            ("settings { a: time_of_day }", "There is no type `time_of_day`. Did you mean `TimeOfDay`?"),
+            ("settings { a: Int max 5 = 6 }", "This default is outside its own limits. -"),
+            ("settings { a: Text unique = \"a\" }", "`unique` and `cascade` only work in a table, and defaults also in `settings`. -"),
+            ("fn config() -> Int { return 1 }\nfn f() -> Int { return config }", "`config` is a function, not a value. Call it: `config(...)`."),
+            ("fn f(configs: Int) -> Int { return config }", "There is no name `config`. Did you mean `configs`?"),
+            ("fn f() -> Text { return process.env.A }", "`process` is not a value. What the server says is declared at the top level, like `settings { shop_name: Text }`, and read as `settings.shop_name`."),
+        ] {
+            assert_eq!(said(code), want, "{code}");
+        }
+        // The advice about a default has to work.
+        for (kind, places) in [("settings", "Int Float Decimal<0> Decimal<2> Bool Text Email Date TimeOfDay Zone Language Color"), ("table Spot", "Int Float Decimal<0> Decimal<2> Bool Text Email Time Date TimeOfDay Zone Language Color [Int]")] {
+            for t in places.split(' ') {
+                let help = said(&format!("{kind} {{ a: {t} = none }}"));
+                let (_, like) = help.split_once("A default is a fixed value. Here that is ").unwrap_or_else(|| panic!("{t}: {help}"));
+                let examples: Vec<_> = like.split('`').skip(1).step_by(2).filter(|e| *e != "{}").collect();
+                assert!(!examples.is_empty());
+                examples.iter().for_each(|e| assert_eq!(said(&format!("{kind} {{ a: {t} = {e} }}")), "", "{t} = {e}"));
+            }
+        }
+        assert!(said("settings { a_key: Id<Color> = none }").contains("This default does not fit Id<Color>. Leave it out."));
+    }
+
+    /// A test reads a setting through other functions. The place to change is the test.
+    #[test]
+    fn settings_in_tests() {
+        let text = "settings { owner: Email }\nfn a() -> Text { return b() }\nfn b() -> Text {\n  return \"{settings.owner}\"\n}\ntest \"x\" {\n  assert 1 == 1\n  assert a() == \"x\"\n}\ntest \"y\" {\n  assert settings.owner == none\n}";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let all = analyze(&s).2;
+        assert_eq!(all.iter().filter(|d| d.code == "OP204").map(|d| (s.line(d.span.0), &s.text[d.span.0..d.span.1])).collect::<Vec<_>>(), [("a.opl:8".into(), "a()"), ("a.opl:11".into(), "settings.owner")]);
+    }
+
     /// Every kind of key that is known by its looks, and what only resembles one.
     /// They are put together here, because this file must not have one in it.
     #[test]
     fn keys_in_the_code() {
         let (a, h) = ("a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5", "0123456789abcdef".repeat(4));
+        let letters = a.replace(|c: char| c.is_ascii_digit(), "").repeat(2);
         let body = format!("MIIEvQ{a}{a}");
         let real = [
             format!("sk_live_{}", &a[..24]), format!("rk_test_{}", &a[..24]), format!("whsec_{}", &a[..32]), format!("sk-ant-api03-{}", &a[..40]), format!("sk-proj-{}", &a[..48]), format!("sk-svcacct-{}", &a[..48]), format!("sk-{}", &a[..48]),
             format!("ghp_{}", &a[..36]), format!("github_pat_{}", &a[..22]), format!("glpat-{}", &a[..20]), format!("xoxb-123456789012-{}", &a[..24]), format!("xapp-1-A0{}", &a[..24]), format!("AKIA{}", a[..16].to_uppercase()), format!("AIza{}", &a[..35]),
-            format!("GOCSPX-{}", &a[..28]), format!("SG.{}.{}", &a[..22], &a[..43]), format!("hf_{}", &a[..34]), format!("npm_{}", &a[..36]), format!("pypi-{}{a}", &a[..20]), format!("shpat_{}", &h[..32]), format!("dop_v1_{h}"), format!("SK{}", &h[..32]),
+            format!("GOCSPX-{}", &a[..28]), format!("SG.{}.{}", &a[..22], &a[..43]), format!("hf_{}", &a[..34]), format!("hf_{}", &letters[..34]), format!("npm_{}", &a[..36]), format!("pypi-{}{a}", &a[..20]), format!("shpat_{}", &h[..32]), format!("dop_v1_{h}"), format!("SK{}", &h[..32]),
             format!("key-{}", &h[..32]), format!("{}-us14", &h[..32]), format!("-----BEGIN RSA PRIVATE KEY-----\\n{body}"), format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n{body}"),
         ];
-        let after = |key: &str, text: String, codes: &[&str]| {
+        let codes_of = |key: &str, text: String| {
             let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
             let all = analyze(&s).2;
-            assert_eq!(all.iter().map(|d| d.code).collect::<Vec<_>>(), codes, "{}", s.text);
             // The answer can end up in a log that more people read.
             let said = all.iter().map(|d| s.show(d)).chain([s.json(&all)]).collect::<String>();
-            assert!(!said.contains(&key[key.len() - 12..]) && said.contains("***"), "{said}");
+            assert!(said.contains("OP302") && said.contains("***"), "{said}");
+            for word in key.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() > 7) {
+                assert!((8..=word.len()).all(|n| !said.contains(&word[n - 8..n])), "{} shows a part of the key:\n{said}", s.text);
+            }
+            all.iter().map(|d| d.code).collect::<Vec<_>>()
         };
         for key in &real {
-            after(key, format!("// {key} é ?\nfn f() -> Text {{ return \"{key}\" }}"), &["OP302", "OP302"]);
-            after(key, format!("fn f() -> Text {{ return \"New:\\n{key}\\t{key} my_{key}\" }}"), &["OP302"; 3]);
+            assert_eq!(codes_of(key, format!("// {key} é ?\nfn f() -> Text {{ return \"{key}\" }}")), ["OP302", "OP302"]);
+            assert_eq!(codes_of(key, format!("fn f() -> Text {{ return \"New:\\n{key}\\t{key} my_{key}\" }}")), ["OP302"; 3]);
+            // Without quotes it is wrong in more ways, and all of it would be in the messages.
+            for place in [
+                "?", "fn f() -> Text { return ? }", "fn f() -> Text { return \"{?}\" }", "fn ?() -> Int { return 1 }", "fn f(?: Int) -> Int { return 1 }", "fn f() -> Text { return settings.? }", "settings { ?: Text }", "settings { shop_key: SecretKey = ? }",
+                "table ? { a: Int }", "table Shop { a: Text max 9 = ? }", "type Box { a: ? }", "enum Color { ? }", "route GET \"/?\" access public { return json(1) }", "route GET \"/a\" access public uses ? { return json(1) }",
+                "fn f() -> Html { return <p title=?>x</p> }", "fn f() -> Html { return <?>x</p> }", "fn f() -> Html { return <p>x</?> }", "fn f() -> Html { return <p>{if true { {\"?\"} <b>x</b> }}</p> }",
+            ] {
+                assert_eq!(codes_of(key, place.replace('?', key)).iter().filter(|c| **c == "OP302").count(), 1, "{place}");
+            }
         }
-        // What is wrong can be something else, and then the message is about the key.
-        after(a, format!("fn f() -> Text {{ return ghp_{} }}", &a[..36]).replace(&a[..36], &a[14..]), &["OP101", "OP302"]);
-        after(a, format!("route POST \"/x\" access public {{ return redirect(\"/pay?key=sk_live_{a}\") }}"), &["OP503", "OP302"]);
-        after(&body, format!("// -----BEGIN PRIVATE KEY-----\n{body}\n// -----END PRIVATE KEY-----"), &["OP001"]);
+        // Most services can make their keys longer.
+        for key in real.iter().filter(|k| !["AKIA", "SK0", "key-", "0123"].iter().any(|s| k.starts_with(s))) {
+            let key = format!("{key}0a1b2c3d4");
+            assert_eq!(codes_of(&key, format!("// {key}")), ["OP302"]);
+        }
+        // What else is wrong with the line of a key, or after it, has to come through.
+        assert_eq!(codes_of(a, format!("fn f() -> Text {{ return ghp_{} }}", &a[..36])), ["OP302"]);
+        assert_eq!(codes_of(a, format!("route POST \"/x\" access public {{ return redirect(\"/pay?key=sk_live_{a}\") }}")), ["OP503", "OP302"]);
+        let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        assert_eq!(codes_of(&body, format!("// {begin}\n{body}\n{body}\n// {end}")), ["OP302"]);
+        for key in [format!("// {begin}\n// {body}\n// {body}\n"), format!("fn f() -> Text {{ return \"{begin}\\n{body}\" }}"), format!("fn f() -> Text {{ return \"\"\"\n{begin}\n{body}\n{body}\n{end}\n\"\"\" }}")] {
+            assert_eq!(codes_of(&body, format!("{key}\nfn g() -> Int {{ return x }}")), ["OP302", "OP101"], "{key}");
+        }
+        // Two of them against each other.
+        assert_eq!(codes_of(&format!("{body} {}", body.replace("MII", "MIJ")), format!("// {begin}{body}{end}{begin}{}{end} abc\nfn g() -> Int {{ return x }}", body.replace("MII", "MIJ"))), ["OP302", "OP101"]);
+        // Another file is not a part of the key.
+        let first = format!("// {begin}\n// {body}\n");
+        let s = Source::new(format!("{first}abc\n// {end}"), vec![("a.opl".into(), 0), ("b.opl".into(), first.len())], ".".into());
+        assert_eq!(analyze(&s).2.iter().map(|d| (d.code, d.span.1 <= first.len())).collect::<Vec<_>>(), [("OP302", true), ("OP001", false)]);
+        // Also not in what is meant to help, in both forms.
+        let (key, near) = (format!("sk_live_{}", &a[..16]), format!("sk_live_{}", &a[..15]));
+        let s = Source::new(format!("fn f({key}: Int) -> Int {{ return {near} }}"), vec![("a.opl".into(), 0)], ".".into());
+        let all = analyze(&s).2;
+        for said in [all.iter().map(|d| s.show(d)).collect::<String>(), s.json(&all)] {
+            assert!(said.contains("Did you mean `sk_live_****************`?") && !said.contains(&key), "{said}");
+        }
+        // A map needs one that everyone can see.
+        assert!(real.iter().all(|k| k.starts_with("AIza") == keys::advice(k.as_bytes()).contains("public_map_key: Text")));
 
         for text in [
             format!("sk_live_{}", &a[..15]), format!("ghp_{}", &a[..35]), format!("task_live_{}", &a[..24]), format!("pk_live_{}", &a[..24]), "-----BEGIN PUBLIC KEY-----".into(), "It starts with -----BEGIN PRIVATE KEY-----".into(),
-            "sk-ant-colony-photo-gallery-wide-2".into(), "sk-proj-overview-header-title-2 sk-proj-a-name-that-is-really-very-long-for-a-style".into(), "ASIAPACIFICLEADERSHIPSUMMIT2027 ASIAPACIFICLEADERSHI".into(), format!("SK{h}"),
+            "sk-ant-colony-photo-gallery-wide-2".into(), "sk-proj-overview-header-title-2 sk-proj-a-name-that-is-really-very-long-for-a-style".into(), "sk-ant-col12-that-is-really-very-long-for-a-style".into(),
+            "ASIAPACIFICLEADERSHIPSUMMIT2027 ASIAPACIFICLEADERSHI".into(), format!("SK{h}"), format!("hf_{}", letters.to_lowercase()), format!("{begin}\\n{}", "x".repeat(64)),
         ] {
             assert_eq!(codes(format!("fn f() -> Text {{ return \"{text}\" }}")), Vec::<String>::new());
         }
         let shown = "There is no route `GET /Products2024/CategoriesOfTheSeason/SubCategories/Overview`.";
-        assert_eq!(check::hide_keys(shown, "a program without keys"), shown);
+        assert_eq!(Keys::new("a program without keys", &[("a.opl".into(), 0)]).hide(shown), shown);
     }
 
     #[test]
@@ -952,6 +1128,12 @@ CROSSES"), "{said}");
         assert_eq!(local_settings(&dir, |_| false), Ok(vec![]));
         fs::write(dir.join(".env"), "APP_X=1\nLD_PRELOAD=/x.so\nPORT=1\nAPP_Y=2\n").unwrap();
         assert_eq!(local_settings(&dir, |n| n == "APP_Y"), Ok(vec![("APP_X".into(), "1".into()), ("PORT".into(), "1".into())]));
+        // Nobody may think that it is in use when it is not.
+        fs::rename(dir.join(".env"), dir.join("mine")).unwrap();
+        std::os::unix::fs::symlink("mine", dir.join(".env")).unwrap();
+        assert_eq!(local_settings(&dir, |_| false).map(|all| all.len()), Ok(3));
+        fs::remove_file(dir.join("mine")).unwrap();
+        assert!(local_settings(&dir, |_| false).unwrap_err().contains(".env is a link to a file that is not there"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

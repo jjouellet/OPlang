@@ -27,6 +27,7 @@ route GET "/settings" access public {
     open: settings.open, since: settings.since, noon: settings.noon, home: settings.home, speaks: settings.speaks, mood: settings.mood
   })
 }
+table Contact { mail: Email = "Help@Example.com" note: Text? max 9 }
 route GET "/motto" access public { return page(settings.motto, <main title={settings.motto}>{shout(settings.motto)}</main>) }
 fn shout(text: Text) -> Text { return if settings.mood == Mood.Loud { "{text}!" } else { text } }
 route GET "/first" access public uses db.read { return json([i.name for i in db.all(Item where .size < settings.rows order .id limit settings.rows)].len()) }

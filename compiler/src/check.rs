@@ -6,7 +6,6 @@ use crate::sql;
 use crate::syntax::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
-use std::sync::LazyLock;
 
 pub(crate) const EFFECTS: [&str; 7] = ["db.read", "db.write", "auth", "secrets", "clock", "random", "log"];
 const BUILT_IN: [&str; 22] = [
@@ -19,32 +18,6 @@ const FUNCTIONS: [&str; 15] = [
     "bad_request", "date", "time_of_day", "zone", "language",
 ];
 const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
-
-/// What the keys of well-known services look like, and a private key.
-static KEYS: LazyLock<regex::Regex> = LazyLock::new(|| {
-    let services = [
-        "[rs]k_(?:live|test)_[0-9A-Za-z]{16,}", "whsec_[0-9A-Za-z+/]{24,}", "sk-ant-[a-z]+[0-9]{2}-[0-9A-Za-z_-]{20,}", "sk-(?:proj|svcacct|admin)-[0-9A-Za-z_-]{40,}",
-        "sk-[0-9A-Za-z]{40,}", "gh[oprsu]_[0-9A-Za-z]{36}", "github_pat_[0-9A-Za-z_]{22,}", "gl(?:pat|dt|rt|soat)-[0-9A-Za-z_-]{20,}", "xox[abeprs]-[0-9A-Za-z-]{10,}",
-        "xapp-[0-9A-Za-z-]{20,}", r"A[KS]IA[0-9A-Z]{16}\b", "AIza[0-9A-Za-z_-]{35}", "GOCSPX-[0-9A-Za-z_-]{20,}", r"SG\.[0-9A-Za-z_-]{22}\.[0-9A-Za-z_-]{43}",
-        "hf_[0-9A-Za-z]{30,}", "npm_[0-9A-Za-z]{36}", "pypi-[0-9A-Za-z_-]{50,}", "shp(?:at|ca|pa|ss)_[0-9A-Fa-f]{32}", "do[opr]_v1_[0-9a-f]{64}",
-        r"SK[0-9a-f]{32}\b", r"key-[0-9a-f]{32}\b", r"[0-9a-f]{32}-us[0-9]{1,2}\b",
-    ];
-    // A key can come after `\n` in a text, where no word begins.
-    let known = format!(r"(?:\b|_|\\[nrt])(?:{})", services.join("|"));
-    regex::Regex::new(&(known + r"|-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----[\x00-\x7F]{0,200}?" + BASE64)).expect("this pattern never changes")
-});
-const BASE64: &str = "[0-9A-Za-z+/]{40,}";
-/// Names of styles and words in capitals can look like a key, but have no digits.
-fn is_key(found: &str) -> bool {
-    found.bytes().any(|b| b.is_ascii_digit())
-}
-/// Problems are shown with their line, and that can end up in many places.
-/// A private key goes on over many lines, and `src` tells if there is one.
-pub fn hide_keys(shown: &str, src: &str) -> String {
-    let hide = |keys: &regex::Regex, s: &str| keys.replace_all(s, |k: &regex::Captures| if is_key(&k[0]) { "*".repeat(k[0].len()) } else { k[0].into() }).into_owned();
-    let shown = hide(&KEYS, shown);
-    if src.contains("PRIVATE KEY") { hide(&regex::Regex::new(BASE64).expect("this pattern never changes"), &shown) } else { shown }
-}
 
 /// A file in the folder `public`, which is part of the program.
 #[derive(Clone)]
@@ -326,6 +299,22 @@ fn circles(calls: &[Vec<usize>]) -> Vec<usize> {
     out
 }
 
+/// `LINK_KEY` and `linkKey` to `link_key`, the way settings are written.
+fn small_name(n: &str) -> String {
+    let b = n.as_bytes();
+    let large = |i: usize| b.get(i).is_some_and(u8::is_ascii_uppercase);
+    let small = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let mut out = String::new();
+    for (i, c) in n.char_indices() {
+        // In `myAPIKey` a word begins at the `A` and at the `K`.
+        if i > 0 && large(i) && (small(i - 1) || large(i - 1) && small(i + 1)) {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
 /// "BlogPost" to "blog_post".
 pub(crate) fn table_name(n: &str) -> String {
     let mut out = String::new();
@@ -352,6 +341,12 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// The name that `name` was probably meant to be.
+fn closest(name: &str, known: &[String]) -> Option<String> {
+    let all = known.iter().map(|k| (distance(name, k), k)).filter(|(d, _)| *d <= 2.min(name.len() / 2 + 1));
+    all.min().map(|b| b.1.clone())
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -369,8 +364,7 @@ impl<'p> Gen<'p> {
         self.diags.last_mut().unwrap()
     }
     pub fn unknown(&mut self, code: &'static str, what: &str, name: &str, span: Span, known: &[String]) {
-        let best = known.iter().map(|k| (distance(name, k), k)).filter(|(d, _)| *d <= 2.min(name.len() / 2 + 1)).min();
-        let best = best.map(|b| b.1.clone());
+        let best = closest(name, known);
         let d = self.err(code, format!("There is no {what} `{name}`."), span);
         if let Some(b) = best {
             d.help = Some(format!("Did you mean `{b}`?"));
@@ -425,15 +419,23 @@ impl<'p> Gen<'p> {
             }
             Ty::Id(n) if !self.is_table(n) => {
                 let known: Vec<_> = self.p.tables.iter().filter(|t| t.stored).map(|t| t.name.clone()).collect();
-                self.unknown("OP101", "table", n, s, &known)
+                self.unknown("OP101", "table", n, self.word(n, s), &known)
             }
             Ty::Row(n) if self.table(n).is_none() => {
-                let known: Vec<_> = self.p.tables.iter().map(|t| t.name.clone()).chain(self.p.enums.iter().map(|e| e.0.clone())).collect();
-                self.unknown("OP101", "type", n, s, &known)
+                let ours: Vec<_> = self.p.tables.iter().map(|t| t.name.clone()).chain(self.p.enums.iter().map(|e| e.0.clone())).collect();
+                let best = closest(n, &[ours.clone(), BUILT_IN.map(String::from).to_vec()].concat());
+                self.unknown("OP101", "type", n, self.word(n, s), &best.map_or(ours, |b| vec![b]))
             }
             Ty::SignedIn => self.needs_user(s),
             _ => {}
         }
+    }
+    /// Where the name of a type is written: at `s`, or in what comes after it.
+    fn word(&self, n: &str, s: Span) -> Span {
+        let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let at = |i: usize| (s.0 + i, s.0 + i + n.len());
+        let mut all = self.src[s.0..].match_indices(n).map(|(i, _)| at(i));
+        all.find(|a| !part(self.src[..a.0].chars().next_back()) && !part(self.src[a.1..].chars().next())).unwrap_or(s)
     }
 
     /// Refuses what cannot be a key of a lookup table.
@@ -458,10 +460,15 @@ impl<'p> Gen<'p> {
             let base = bare(&c.ty);
             let (list, item) = if let Ty::List(t) = base { (true, &**t) } else { (false, base) };
             let single = matches!(kind, "form" | "query");
-            let ok = match item {
+            // That a type does not exist was said already.
+            let unknown = match item {
+                Ty::Row(n) => self.table(n).is_none(),
+                t => *t == Ty::Err,
+            };
+            let ok = unknown || match item {
                 _ if setting => !list && (c.ty == Ty::SecretKey || plain(item) && !matches!(item, Ty::Id(_))),
                 t if holds_key(t) => false,
-                Ty::Row(n) => kind == "type" || self.table(n).is_none_or(|t| !t.stored && !single),
+                Ty::Row(n) => kind == "type" || !single && self.table(n).is_some_and(|t| !t.stored),
                 Ty::Secret if kind == "type" => !list,
                 _ if kind == "type" => !matches!(base, Ty::Password | Ty::Reply | Ty::SignedIn),
                 Ty::Id(_) if list => !table,
@@ -514,7 +521,7 @@ impl<'p> Gen<'p> {
             self.limits(&c.items, item, c.s);
             if !table && (c.unique || c.cascade || c.default.is_some() && !setting) {
                 let d = self.err("OP103", "`unique` and `cascade` only work in a table, and defaults also in `settings`.", c.s);
-                if c.default.is_some() {
+                if c.default.is_some() && !setting {
                     d.help = Some("Make the field optional, and write `?? 1` where it is used.".into());
                 }
             } else if c.unique && (list || sql::is_json(base)) {
@@ -535,7 +542,7 @@ impl<'p> Gen<'p> {
             if table && ok && sql::check(self.p, c).is_none() {
                 self.err("OP103", format!("{} is too large for a column.", show(&c.ty)), c.s).help = Some("Put part of it in a table of its own.".into());
             }
-            if let Some(e) = &c.default {
+            if let Some(e) = c.default.as_ref().filter(|_| !unknown) {
                 let size = match &e.k {
                     E::Str(parts) => Some(parts.iter().map(|p| if let Part::Lit(l) = p { l.chars().count() as i128 } else { 0 }).sum()),
                     E::List(l) => Some(l.len() as i128),
@@ -549,27 +556,51 @@ impl<'p> Gen<'p> {
                 } else if setting && c.ty != *base {
                     self.err("OP103", "With a default, this is never `none`.", c.s).help = Some("Leave out the `?`.".into());
                 } else if setting && matches!(e.k, E::Name(_)) || sql::default(self.p, base, e).is_none() {
-                    let like = if setting { "a value written in place" } else { "a literal, `[]` for a list, `now` for Time or `today` for Date" };
-                    self.err("OP103", format!("This default does not fit {}. Use {like}.", show(base)), e.s);
+                    let like = self.example(base, setting);
+                    self.err("OP103", format!("This default does not fit {}.", show(base)), e.s).help =
+                        Some(like.map_or("Leave it out.".into(), |l| format!("A default is a fixed value. Here that is {l}.")));
                 } else if size.is_some_and(|n| limit(&c.limits.min).is_some_and(|min| n < min) || limit(&c.limits.max).is_some_and(|max| n > max)) {
-                    self.err("OP103", "This default is outside the limits of its own column.", e.s);
+                    self.err("OP103", "This default is outside its own limits.", e.s);
                 }
             }
         }
     }
 
+    /// What a default for this type looks like, if there can be one.
+    fn example(&self, t: &Ty, setting: bool) -> Option<String> {
+        Some(match t {
+            Ty::Int | Ty::Decimal(0) => "a whole number, like `5`".into(),
+            Ty::Float => "a number with a point in it, like `1.0`".into(),
+            Ty::Decimal(n) => format!("a number with at most {n} decimals, like `1.5`"),
+            Ty::Bool => "`true` or `false`".into(),
+            Ty::Text => "text without `{}`, like `\"new\"`".into(),
+            Ty::Email => "a whole address, like `\"ann@example.com\"`".into(),
+            Ty::Time => "`now`".into(),
+            Ty::Date if setting => "`date(\"2026-01-31\")`".into(),
+            Ty::Date => "`date(\"2026-01-31\")`, or `today`".into(),
+            Ty::TimeOfDay => "`time_of_day(\"14:30\")`".into(),
+            Ty::Zone => "`zone(\"Europe/Paris\")`".into(),
+            Ty::Language => "`language(\"nl\")`".into(),
+            Ty::List(_) => "`[]`".into(),
+            Ty::Enum(n) => format!("one of its choices, like `{n}.{}`", self.p.enums.iter().find(|e| e.0 == *n)?.2.first()?.0),
+            _ => return None,
+        })
+    }
+
     /// A setting has another name on the server, and can say what it is for.
     fn setting_name(&mut self, c: &'p Column) {
         if c.name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.err("OP003", format!("A setting is written in small letters: `{}`.", table_name(&c.name)), c.s).help =
-                Some(format!("On the server it is called `{}`.", env_name(&table_name(&c.name))));
+            let small = small_name(&c.name);
+            self.err("OP003", format!("A setting is written in small letters: `{small}`."), c.s).help = Some(format!("On the server it is called `{}`.", env_name(&small)));
         }
         if self.p.settings.iter().any(|k| k.ty == Ty::SecretKey && format!("{}_file", k.name) == c.name) {
             self.err("OP102", format!("`{}` already is the name of the file that the key can be in.", env_name(&c.name)), c.s);
         }
         let words: Vec<&str> = c.name.split('_').collect();
         let secret = words.last().is_some_and(|w| ["key", "keys", "apikey", "secret", "secrets", "token", "password", "passphrase", "pass", "passwd", "pwd", "credentials"].contains(w));
-        if *bare(&c.ty) == Ty::Text && secret && !words.iter().any(|w| ["public", "publishable", "site"].contains(w)) {
+        // A site key is what a page shows to a service that keeps robots out.
+        let open = words.ends_with(&["site", "key"]) || words.iter().any(|w| ["public", "publishable"].contains(w));
+        if *bare(&c.ty) == Ty::Text && secret && !open {
             self.err("OP302", format!("`{}` sounds like a secret, and a Text can be shown to anyone.", c.name), c.s).help =
                 Some(format!("Make it a `SecretKey`. If everyone may see it, say so in its name: `public_{}`.", c.name));
         }
@@ -601,6 +632,7 @@ impl<'p> Gen<'p> {
                 Ty::Decimal(places) if parse::decimal(n, *places).is_ok() => continue,
                 Ty::Decimal(_) => "a number with no more decimals than the type",
                 Ty::Float | Ty::Err => continue,
+                Ty::Row(n) if self.table(n).is_none() => continue,
                 _ => {
                     self.err("OP103", format!("`min` and `max` do not work on {}, only on numbers, Text, Secret and lists.", show(t)), s);
                     return;
@@ -1068,7 +1100,9 @@ impl<'p> Gen<'p> {
             d.edit = Some((s, "none".into()));
             return;
         }
-        if ["settings", "env", "process", "config", "secrets"].contains(&n) {
+        let known: Vec<_> = self.scopes.iter().flatten().map(|v| v.name.clone()).collect();
+        let func = self.p.funcs.iter().any(|f| f.name == n);
+        if n == "settings" || ["env", "process", "config", "secrets"].contains(&n) && !func && closest(n, &known).is_none() {
             let help = match self.p.settings.first() {
                 Some(c) if n == "settings" => format!("Read one of them, like `settings.{}`.", c.name),
                 _ => "What the server says is declared at the top level, like `settings { shop_name: Text }`, and read as `settings.shop_name`.".into(),
@@ -1078,6 +1112,8 @@ impl<'p> Gen<'p> {
         }
         let kind = if let Some(e) = self.p.enums.iter().find(|e| e.0 == n) {
             Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", e.2.first().map_or("Name", |v| &v.0))))
+        } else if func {
+            Some(("a function", format!("Call it: `{n}(...)`.")))
         } else {
             self.table(n).map(|t| match t.stored {
                 true => ("a table", format!("Load its rows, for example with `db.all({n} ... limit 100)`.")),
@@ -1088,7 +1124,6 @@ impl<'p> Gen<'p> {
             self.err("OP101", format!("`{n}` is {what}, not a value."), s).help = Some(help);
             return;
         }
-        let known: Vec<_> = self.scopes.iter().flatten().map(|v| v.name.clone()).collect();
         self.unknown("OP101", "name", n, s, &known);
     }
 
@@ -3458,20 +3493,16 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         let mut b = String::new();
         for e in asserts {
             let c = g.want(e, &Ty::Bool);
-            let shown = src[e.s.0..e.s.1].split_whitespace().collect::<Vec<_>>().join(" ");
+            let shown = one_line(src, &p.comments, e.s);
             _ = writeln!(b, "if !({c}) {{ return Err(String::from({:?})); }}", format!("{}: {shown}", place(e.s.0)));
         }
         for (e, s) in std::mem::take(&mut g.used) {
             g.err("OP204", format!("Tests cannot use `{e}`. Test functions that only compute."), s);
         }
-        _ = write!(out, "({name:?}, |cx| test_{i}(cx)), ");
+        _ = write!(out, "({:?}, |cx| test_{i}(cx)), ", flat(name));
         _ = write!(bodies, "fn test_{i}<'a>(cx: &'a Ctx<'a>) -> Result<(), String> {{\n{b}Ok(())\n}}\n");
     }
     g.tested();
-    for key in KEYS.find_iter(src).filter(|k| is_key(k.as_str())) {
-        g.err("OP302", "This looks like a real key, and everyone who can read the code can use it.", (key.start(), key.end())).help =
-            Some("Take it out, and get a new one, because this one may have been copied. The server keeps it: `settings { shop_key: SecretKey }`.".into());
-    }
     out.push_str("] }\n}\n");
     out.push_str(&bodies);
     for (i, (text, whole, steps)) in g.patterns.iter().enumerate() {

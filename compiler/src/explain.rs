@@ -66,6 +66,7 @@ fn each<'p>(p: &'p Program, find: &dyn Fn(&'p Expr) -> bool) -> Vec<(String, &'p
 const SHOWN: usize = 50;
 
 pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> String {
+    let code = |e: &Expr| one_line(src, &p.comments, e.s);
     let mut out = String::from("DATA\n");
     for t in p.tables.iter().filter(|t| t.stored) {
         let who = t.owner.as_ref().map_or(String::new(), |(o, _)| format!(" (each belongs to its `{o}`)"));
@@ -87,7 +88,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     for r in &p.routes {
         let who = match &r.access {
             Some(Access::SignedIn(_, _, None)) => "signed-in users".into(),
-            Some(Access::SignedIn(_, _, Some(e))) => format!("signed-in users when {}", &src[e.s.0..e.s.1]),
+            Some(Access::SignedIn(_, _, Some(e))) => format!("signed-in users when {}", code(e)),
             _ => "anyone".into(),
         };
         _ = writeln!(out, "  {} {}", r.method, r.path);
@@ -105,7 +106,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     for c in &p.settings {
         let mut notes = notes(c);
         match &c.default {
-            Some(e) => notes.push(format!("{} if not set", &src[e.s.0..e.s.1])),
+            Some(e) => notes.push(format!("{} if not set", code(e))),
             None if !matches!(c.ty, Ty::Opt(_)) => notes.push("required".into()),
             None => {}
         }
@@ -127,8 +128,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     }
     let show = |out: &mut String, all: Vec<(String, &Expr)>| {
         for (name, e) in all {
-            let text: Vec<_> = src[e.s.0..e.s.1].split_whitespace().collect();
-            _ = writeln!(out, "  {name} ({})\n    {}", place(e.s.0), text.join(" "));
+            _ = writeln!(out, "  {name} ({})\n    {}", place(e.s.0), code(e));
         }
     };
     let away = each(p, &|e| match &e.k {

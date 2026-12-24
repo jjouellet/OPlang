@@ -144,7 +144,10 @@ fn too_many() -> Stop {
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
+    let digit = |n: u8| char::from(if n < 10 { b'0' + n } else { b'a' - 10 + n });
+    let mut out = String::with_capacity(2 * b.len());
+    b.iter().for_each(|b| out.extend([digit(b >> 4), digit(b & 15)]));
+    out
 }
 
 impl<'a> Ctx<'a> {

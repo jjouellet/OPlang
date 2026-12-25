@@ -43,14 +43,15 @@ PG = f"127.0.0.1:{os.environ.get('PGPORT')}"
 class Server:
     """A server of its own for one check, with a database of its own."""
     ports = itertools.count(19300)
-    def __init__(self, program, user="postgres:test", db=None, run="exec", options="", **env):
+    def __init__(self, program, user="postgres:test", db=None, run="exec", options="", stdin=None, **env):
         self.port = next(self.ports)
         self.db = db or f"limits{self.port}"
         if not db: psql("postgres", f"create database {self.db}")
-        self.env = env = {**os.environ, "DATABASE_URL": f"postgres://{user}@{PG}/{self.db}{options}", "PORT": str(self.port), **{k: str(v) for k, v in env.items()}}
+        self.env = env = {**os.environ, "DATABASE_URL": f"postgres://{user}@{PG}/{self.db}", "PORT": str(self.port), **{k: str(v) for k, v in env.items()}}
         if not db: subprocess.run([program, "migrate"], env=env, check=True, stdout=subprocess.DEVNULL)
+        env["DATABASE_URL"] += options  # Such as a short limit, which is not meant for preparing the database.
         self.log = f"/tmp/limits{self.port}.log"
-        self.p = subprocess.Popen(["bash", "-c", f"{run} {program} serve"], env=env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+        self.p = subprocess.Popen(["bash", "-c", f"{run} {program} serve"], env=env, stdin=stdin, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
         while "Listening" not in self.said() and self.p.poll() is None: time.sleep(0.05)
     def said(self): return open(self.log).read()
     def ask(self, *a, **k): return ask(self.port, *a, **k)

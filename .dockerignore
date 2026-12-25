@@ -4,6 +4,7 @@
 !examples
 !tests
 !GUIDE.md
+!deploy
 **/target
 **/.oplang
 **/.env*

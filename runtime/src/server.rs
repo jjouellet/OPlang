@@ -15,6 +15,8 @@ use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -23,7 +25,7 @@ use std::sync::{Arc, LazyLock, Once};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::{sleep_until, timeout, timeout_at, Sleep};
 
@@ -650,7 +652,7 @@ impl AsyncWrite for Patient {
 
 /// Each thread listens on the same port. That needs SO_REUSEPORT, which would
 /// also let a second server join in unnoticed, so `alone` checks without it.
-fn listen(addr: SocketAddr, alone: bool) -> std::io::Result<std::net::TcpListener> {
+fn port(addr: SocketAddr, alone: bool) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     s.set_reuse_address(true)?;
@@ -660,14 +662,48 @@ fn listen(addr: SocketAddr, alone: bool) -> std::io::Result<std::net::TcpListene
     s.listen(1024)?;
     Ok(s.into())
 }
+/// The socket that systemd opened for this program, as its input. That is a file
+/// which only the proxy can use. It also stays while the program starts again.
+/// Another program on the server could take over a port in that moment, and get
+/// the visitors.
+fn socket() -> Option<std::os::unix::net::UnixListener> {
+    let s = socket2::Socket::from(std::io::stdin().as_fd().try_clone_to_owned().ok()?);
+    let ours = s.is_listener().ok()? && s.local_addr().ok()?.is_unix() && s.set_nonblocking(true).is_ok();
+    ours.then(|| s.into())
+}
+/// Tells systemd that visitors can come, if it wants to know (`Type=notify`).
+fn started() {
+    let Some(to) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    if let Err(e) = UnixDatagram::unbound().and_then(|s| s.send_to(b"READY=1", to)) {
+        log!("[note] Could not tell systemd that this has started: {e}.");
+    }
+}
+
+/// Where visitors come in.
+enum Door {
+    Port(TcpListener),
+    Socket(UnixListener),
+}
+impl Door {
+    /// The next connection, and whose it is.
+    async fn next(&self) -> std::io::Result<(TcpStream, IpAddr)> {
+        match self {
+            Door::Port(l) => l.accept().await.map(|(s, from)| (s, from.ip())),
+            Door::Socket(l) => {
+                let s = OwnedFd::from(l.accept().await?.0.into_std()?);
+                // What works for one kind of stream works for the other.
+                Ok((TcpStream::from_std(s.into())?, IpAddr::from([127, 0, 0, 1])))
+            }
+        }
+    }
+}
 
 /// Serves connections, at most `places` at a time, until `stop` says so.
-async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: usize, limit: Duration, mut stop: watch::Receiver<bool>) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::from_std(listener)?;
+async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration, mut stop: watch::Receiver<bool>) {
     let slots = Arc::new(Semaphore::new(places));
     loop {
-        let next = async { (slots.clone().acquire_owned().await, listener.accept().await) };
-        let (slot, (stream, peer)) = tokio::select! {
+        let next = async { (slots.clone().acquire_owned().await, door.next().await) };
+        let (slot, (stream, from)) = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => break,
             next = next => match next {
@@ -679,7 +715,7 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
                 }
             },
         };
-        let who = owner(peer.ip());
+        let who = owner(from);
         // Behind a proxy, all connections are the proxy's.
         let guest = if PROXIES.load(Relaxed) > 0 {
             None
@@ -698,12 +734,12 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
                 let lasting = A::CALLS && !matches!(*r.method(), Method::GET | Method::HEAD);
                 let (w, seat) = (w.clone(), lasting.then(|| seat.clone()));
                 async move {
-                    let Some(seat) = seat else { return Ok::<_, Infallible>(answer::<A>(&w, r, peer.ip(), None).await) };
+                    let Some(seat) = seat else { return Ok::<_, Infallible>(answer::<A>(&w, r, from, None).await) };
                     let sure = Rc::new(Sure { told: Cell::new(false), all: w.sure.clone() });
                     let told = sure.clone();
                     let work = async move {
                         let _seat = seat;
-                        answer::<A>(&w, r, peer.ip(), Some(told)).await
+                        answer::<A>(&w, r, from, Some(told)).await
                     };
                     Ok(Lasting { work: Some(Box::pin(work)), sure }.await)
                 }
@@ -738,7 +774,7 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
         });
     }
     // Nobody new gets in. Idle connections close, the others finish first.
-    drop(listener);
+    drop(door);
     w.stopping.set(true);
     w.stop.notify_waiters();
     let _ = timeout(STOP_TIME, slots.acquire_many(places as u32)).await;
@@ -755,7 +791,6 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
             log!("[error] The server stops before {} requests are done that told a service to do something. What they did may not be saved.", w.sure.get());
         }
     }
-    Ok(())
 }
 
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
@@ -775,7 +810,7 @@ fn run<A: App>() -> Result<(), String> {
         say!("This program has no tables, so there is nothing to do.");
         return Ok(());
     }
-    if command == "serve" {
+    if command == "serve" || command == "check" {
         let all = Settings::new(std::env::vars_os());
         A::settings(&all);
         all.done()?;
@@ -787,6 +822,10 @@ fn run<A: App>() -> Result<(), String> {
             }
             crate::alone(A::services)?;
         }
+    }
+    if command == "check" {
+        say!("The settings are right.");
+        return Ok(());
     }
     let main = rt()?;
     // Database connections. Without a database there is nothing to divide.
@@ -819,7 +858,7 @@ fn run<A: App>() -> Result<(), String> {
         }
     }
     if command != "serve" {
-        return Err(format!("unknown command `{command}`. Use serve, migrate or test."));
+        return Err(format!("unknown command `{command}`. Use serve, migrate, check or test."));
     }
     let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, setting("PORT", 8080)?);
     let site = match std::env::var("OP_URL") {
@@ -833,8 +872,8 @@ fn run<A: App>() -> Result<(), String> {
     };
     let _ = crate::reply::SITE.set(site);
     MEMORY.store(setting("OP_MEMORY_MB", memory() >> 20)?.saturating_mul(1 << 20), Relaxed);
-    // The rest is for other programs that use the database.
-    let room = (allowed / 4 * 3).max(2);
+    // During an update, the old version and the new one run side by side.
+    let room = (allowed / 2).max(2);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     // A request that waits for a service in the middle of saving, or for its turn
     // to hash a password, keeps a connection. So there are some just for that.
@@ -880,11 +919,25 @@ fn run<A: App>() -> Result<(), String> {
     if places < wanted {
         log!("[note] Only {} visitors can be connected at a time, because {files} files may be open. Raise that limit (ulimit -n) for more.", places * threads);
     }
-    drop(listen(addr, true).map_err(|e| format!("cannot listen on {addr}: {e}"))?);
+    let socket = socket();
+    let at = match socket.as_ref().and_then(|s| s.local_addr().ok()) {
+        Some(file) => file.as_pathname().map_or("a socket".into(), |f| f.display().to_string()),
+        None => format!("http://{addr}"),
+    };
+    let wrong = |e| format!("cannot listen on {at}: {e}");
+    if socket.is_none() {
+        drop(port(addr, true).map_err(wrong)?);
+    }
     let (stop, stopping) = watch::channel(false);
     for _ in 0..threads {
-        let listener = listen(addr, false).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
         let (rt, config, stop) = (rt()?, config.clone(), stopping.clone());
+        let inside = rt.enter();
+        let door = match &socket {
+            Some(s) => s.try_clone().and_then(UnixListener::from_std).map(Door::Socket),
+            None => port(addr, false).and_then(TcpListener::from_std).map(Door::Port),
+        };
+        let door = door.map_err(wrong)?;
+        drop(inside);
         std::thread::spawn(move || {
             let w = Rc::new(Worker {
                 pool: Pool::new(config, readers, extra, writers, patient),
@@ -895,10 +948,11 @@ fn run<A: App>() -> Result<(), String> {
                 stop: Notify::new(),
                 sure: Rc::default(),
             });
-            tokio::task::LocalSet::new().block_on(&rt, work::<A>(listener, w, places, limit, stop))
+            tokio::task::LocalSet::new().block_on(&rt, work::<A>(door, w, places, limit, stop))
         });
     }
-    say!("Listening on http://{addr} with {threads} threads");
+    say!("Listening on {at} with {threads} threads");
+    started();
     let done = main.block_on(async {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;

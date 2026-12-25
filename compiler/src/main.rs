@@ -25,6 +25,9 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang build [path] [-o file]          make one native program, tuned for speed
   oplang run [path]                      quick build, update the database, serve
                                          (with the settings in the file .env there)
+  oplang deploy you@server yourdomain.com [path]
+                                         put it on a server, or update it there
+                                         (with the settings in .env.yourdomain.com)
   oplang explain [path]                  say in plain English what the program can do
   oplang guide                           print the language guide
 
@@ -463,11 +466,11 @@ fn env_file(text: &str) -> Result<Vec<(usize, String, String)>, String> {
     }
     Ok(out)
 }
-/// The settings in `.env`, next to the program. What is set already wins. Only
-/// what programs read is taken over, because other names can make a computer run
-/// something else.
-fn local_settings(dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>, String> {
-    let path = dir.join(".env");
+/// The settings in such a file, next to the program. Only what programs read is
+/// taken over, because other names can make a computer run something else. And
+/// nothing that is `set` already.
+fn settings_in(file: &str, dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>, String> {
+    let path = dir.join(file);
     let text = match fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.is_symlink() {
             true => return Err(format!("{} is a link to a file that is not there. In Docker, only what is in the folder where you start can be found, so copy the file to here", path.display())),
@@ -482,6 +485,13 @@ fn local_settings(dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec<(String,
     }
     Ok(all.into_iter().filter(|(_, n, _)| known(n) && !set(n)).map(|(_, n, v)| (n, v)).collect())
 }
+/// Settings the way systemd reads them from a file.
+fn for_systemd(all: &[(String, String)]) -> String {
+    let escaped = |v: &str| v.chars().fold(String::new(), |o, c| if "\"\\$`".contains(c) { o + "\\" + c.encode_utf8(&mut [0; 4]) } else { o + c.encode_utf8(&mut [0; 4]) });
+    all.iter().map(|(n, v)| format!("{n}=\"{}\"\n", escaped(v))).collect()
+}
+/// What `deploy` sets itself, because only it knows how visitors get there.
+const DEPLOYED: [&str; 4] = ["HOST", "PORT", "OP_URL", "OP_PROXIES"];
 
 /// Whether Rust found an error in code from us. Otherwise something else went
 /// wrong, such as a full disk or no way to download the libraries.
@@ -492,18 +502,22 @@ fn our_fault(log: &str) -> bool {
 fn run() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
-    let (mut json, mut fix, mut output, mut path) = (false, false, None, None);
+    let (mut json, mut fix, mut output, mut site, mut path) = (false, false, None, None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => json = true,
             "--fix" => fix = true,
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o needs a file name")?)),
+            // For the script ./oplang, whose other half needs ssh.
+            "--site" => site = args.next(),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             a => path = Some(PathBuf::from(a)),
         }
     }
     match command.as_str() {
         "check" | "test" | "build" | "run" | "explain" => {}
+        "deploy" if site.is_some() && output.is_some() => {}
+        "deploy" => return Err("`deploy` is a part of the script ./oplang, because it needs ssh. Run that".into()),
         "guide" => {
             print!("{GUIDE}");
             return Ok(true);
@@ -551,9 +565,34 @@ fn run() -> Result<bool, String> {
             fs::copy(&app, &to).map_err(|e| format!("{}: {e}", to.display()))?;
             println!("Built {}", to.display());
         }
+        // Everything that the server gets, in one folder.
+        "deploy" => {
+            let (file, to) = (format!(".env.{}", site.unwrap_or_default()), output.unwrap_or_default());
+            let ours = |n: &str| DEPLOYED.contains(&n);
+            let settings = settings_in(&file, &s.root, |n| {
+                if ours(n) {
+                    eprintln!("Note: {n} in {file} is left out, because `deploy` sets that itself.");
+                }
+                ours(n)
+            })?;
+            if !p.tests.is_empty() {
+                let r = Command::new(build(&s, &made, false)?).arg("test").output().map_err(|e| e.to_string())?;
+                if !r.status.success() {
+                    let failed: String = String::from_utf8_lossy(&r.stdout).lines().filter(|l| !l.starts_with("pass  ")).map(|l| format!("{l}\n")).collect();
+                    return Err(format!("the program's own tests fail, so it stays here.\n{failed}"));
+                }
+            }
+            let app = build(&s, &made, true)?;
+            let wrong = |e: std::io::Error| format!("{}: {e}", to.display());
+            fs::copy(&app, to.join("app")).map_err(wrong)?;
+            fs::write(to.join("settings"), for_systemd(&settings)).map_err(wrong)?;
+            if made.stores {
+                fs::write(to.join("stores"), "").map_err(wrong)?;
+            }
+        }
         "run" => {
             // For a program, an empty setting is one that is not there.
-            let local = local_settings(&s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
+            let local = settings_in(".env", &s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
             let app = build(&s, &made, false)?;
             let command = |what: &str| {
                 let mut c = Command::new(&app);
@@ -1255,16 +1294,19 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         }
         let dir = std::env::temp_dir().join(format!("oplang-env-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        assert_eq!(local_settings(&dir, |_| false), Ok(vec![]));
+        assert_eq!(settings_in(".env", &dir, |_| false), Ok(vec![]));
         fs::write(dir.join(".env"), "APP_X=1\nLD_PRELOAD=/x.so\nPORT=1\nAPP_Y=2\n").unwrap();
-        assert_eq!(local_settings(&dir, |n| n == "APP_Y"), Ok(vec![("APP_X".into(), "1".into()), ("PORT".into(), "1".into())]));
+        assert_eq!(settings_in(".env", &dir, |n| n == "APP_Y"), Ok(vec![("APP_X".into(), "1".into()), ("PORT".into(), "1".into())]));
         // Nobody may think that it is in use when it is not.
         fs::rename(dir.join(".env"), dir.join("mine")).unwrap();
         std::os::unix::fs::symlink("mine", dir.join(".env")).unwrap();
-        assert_eq!(local_settings(&dir, |_| false).map(|all| all.len()), Ok(3));
+        assert_eq!(settings_in(".env", &dir, |_| false).map(|all| all.len()), Ok(3));
         fs::remove_file(dir.join("mine")).unwrap();
-        assert!(local_settings(&dir, |_| false).unwrap_err().contains(".env is a link to a file that is not there"));
+        assert!(settings_in(".env", &dir, |_| false).unwrap_err().contains(".env is a link to a file that is not there"));
         fs::remove_dir_all(&dir).unwrap();
+        // tests/deploy.py has systemd read these, and compares.
+        let all = [("APP_A", "two words"), ("APP_B", "a\"b\\c$d`e 'f' #g %h é"), ("APP_C", "")].map(|(n, v)| (n.to_string(), v.to_string()));
+        assert_eq!(for_systemd(&all), "APP_A=\"two words\"\nAPP_B=\"a\\\"b\\\\c\\$d\\`e 'f' #g %h é\"\nAPP_C=\"\"\n");
     }
 
     #[test]

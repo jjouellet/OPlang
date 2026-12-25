@@ -19,7 +19,7 @@ ENTRYPOINT ["oplang"]
 # Adds what the tests, the benchmark and the recording need. These come first,
 # so a change to the compiler does not install them again.
 FROM rust AS tools
-RUN apt-get update -qq && apt-get install -y -qq wrk python3 postgresql-client curl >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq wrk python3 postgresql-client curl openssh-client >/dev/null \
  && rustup component add llvm-tools clippy 2>/dev/null
 FROM tools AS dev
 COPY --from=oplang /usr/local/cargo /usr/local/cargo

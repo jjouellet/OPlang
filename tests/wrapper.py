@@ -1,5 +1,5 @@
-"""Checks ./oplang itself, with a `docker` and a `git` that only write down what
-they are asked. Usage: wrapper.py, from the folder of the project"""
+"""Checks ./oplang itself, with a `docker`, `git`, `ssh` and `curl` that only write
+down what they are asked. Usage: wrapper.py, from the folder of the project"""
 import os, re, shutil, subprocess, tempfile
 from client import check, finish
 
@@ -10,11 +10,11 @@ def put(path, text, mode=0o644):
     with open(path, "w") as f: f.write(text)
     os.chmod(path, mode)
 for name in ("Dockerfile", "GUIDE.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
-shutil.copy("oplang", PROJECT)
+shutil.copy("oplang", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy")
 known = set(re.findall(r"`(OP_[A-Z_]+)`", open("README.md", encoding="utf-8").read()))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
-[ "$1" = image ] || printf '%s\\0' "$@" >"{W}/$1"
+case "$1 $*" in image*Architecture*) echo amd64 ;; image*) ;; *) printf '%s\\0' "$@" >"{W}/$1" ;; esac
 """, 0o755)
 put(f"{BIN}/git", f"""#!/bin/bash
 printf '%s ' "$@" >"{W}/git"; exit "$GIT"
@@ -56,4 +56,44 @@ put(f"{PROJECT}/examples/notes/.env", "APP_A_KEY=hunter2\n"); put(f"{PROJECT}/ru
 oplang("check"); same = sources()
 put(f"{PROJECT}/runtime/b.rs", ""); oplang("check")
 check("only for what is in it, and never for keys", same == before != sources(), (before, same))
+
+# ---- deploy: what goes to the server, and what it makes of the answers. tests/deploy.py does it for real ----
+put(f"{BIN}/ssh", f"""#!/bin/bash
+echo "$*" >>"{W}/ssh"
+case "$*" in
+  -G*) echo "hostname 192.0.2.7" ;;
+  *look*) echo "Hello from a file that talks too much"; echo "oplang ${{WHO:-0 x86_64}}"; exit ${{LOOK:-0}} ;;
+  *mktemp*) tar -tzf - >"{W}/sent"; echo "Hello again"; echo /tmp/oplang.abcDEF1234 ;;
+  *put*) exit ${{PUT:-0}} ;;
+  *sudo*) exit 1 ;;
+esac
+""", 0o755)
+# It has the right answer when its arguments have the word in $FOUND.
+put(f"{BIN}/curl", f"""#!/bin/bash
+echo "$*" >>"{W}/curl"; all="$*"; id=${{all#*Oplang-Deploy: }}
+if [[ -n $FOUND && $all = *$FOUND* ]]; then echo "here ${{id%% *}}"; else echo "${{SAYS:-curl: (6) Could not resolve host}}"; fi
+""", 0o755)
+def deploy(*args, FOUND="https", **env):
+    """What it says, what the compiler gets, and everything that ssh and curl were asked."""
+    for n in ("ssh", "curl", "sent"):
+        if os.path.exists(f"{W}/{n}"): os.remove(f"{W}/{n}")
+    said, given, _ = oplang("deploy", *args, FOUND=FOUND, TMPDIR=f"{W}/tmp", **env)
+    return said, given, *(open(f"{W}/{n}").read().splitlines() if os.path.exists(f"{W}/{n}") else [] for n in ("ssh", "curl"))
+os.mkdir(f"{W}/tmp"); put(f"{WORK}/shop/.env.shop.example", "APP_A_KEY=hunter2\n")
+wrong = [[], ["me@server"], ["me@server", "shop"], ["me@server", "https://shop.example", "shop"], ["me@server", "shop.example/x", "shop"], ["me@server", "-shop.example", "shop"], ["me@server", "shop.example;id", "shop"],
+         ["-oProxyCommand=id", "shop.example", "shop"], ["me@server", "shop.example", "shop", "more"], ["me@server", "shop.example", "--fix"], ["me@server", "shop.example", "nowhere/at/all"]]
+check("what is wrong is said before anything happens", not [a for a in wrong if (r := deploy(*a))[1:] != (None, [], []) or not re.search("Usage: ./oplang deploy|there is no folder", r[0])])
+said, given, ssh, curl = deploy("me@server", "Shop.Example", "shop", git=1)
+check("deploy, and it is online", "https://shop.example is online.\n" in said and given == ["deploy", "shop", "--site", "shop.example", "-o", "/out"] and len(curl) == 1, (said, given, curl))
+check("its settings have to stay out of git too", "git does not ignore shop/.env.shop.example" in said, said)
+check("the server gets its half", {"./server.sh", "./caddy.sources"} <= set(open(f"{W}/sent").read().split()) and any(re.search("me@server bash /tmp/oplang.abcDEF1234/server.sh put shop.example [0-9a-f]{32}$", l) for l in ssh), ssh)
+check("nothing stays on this computer", os.listdir(f"{W}/tmp") == [] and "-O exit me@server" in ssh[-1], ssh)
+said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="connect-to ::192.0.2.7:")
+check("this computer remembers that there was nothing", "is online. This computer does not know the address yet" in said and len(curl) == 2, (said, curl))
+said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="", PUT="4", SAYS="<html>")
+check("without a certificate, one look is enough", "another site answers there" in said and "an A record for shop.example with the address of the server (192.0.2.7)" in said and len(curl) == 1, (said, curl))
+check("which file the settings go in", "Put it in the file shop/.env.shop.example" in deploy("me@server", "shop.example", "shop", PUT="3")[0])
+for name, what, env in [("another kind of processor", "another kind of processor (aarch64)", {"WHO": "0 aarch64"}), ("no bash there", "this server has no bash", {"LOOK": "127"}), ("a server that will not do", "", {"LOOK": "1"}), ("sudo without a terminal", "sudo wants your password", {"WHO": "1000 x86_64"})]:
+    said, given, _, curl = deploy("me@server", "shop.example", "shop", **env)
+    check(name, what in said and given is None and curl == [] and "Checking" not in said, (said, given))
 finish("checks of ./oplang")

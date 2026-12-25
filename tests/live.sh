@@ -37,6 +37,7 @@ ask() { psql -d $1 -qtAXc "$2"; }
 export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/t19202
 # What is wrong with its settings is said before anything else happens.
 expect "missing settings" "$(env -u APP_OWNER APP_LINK_KEY=short DATABASE_URL=x /tmp/t19202 serve 2>&1 | tr '\n' ' ')" "error: some settings are missing or wrong:   APP_OWNER is required.   APP_LINK_KEY must be at least 16 characters. "
+expect "only looks at the settings" "$(DATABASE_URL=x /tmp/t19202 check) $(env -u APP_OWNER /tmp/t19202 check 2>&1 | tr '\n' ' ')" "The settings are right. error: some settings are missing or wrong:   APP_OWNER is required. "
 expect "only the server needs settings" "$(env -u APP_OWNER -u APP_LINK_KEY /tmp/t19202 migrate) $(env -u APP_OWNER -u APP_LINK_KEY APP_MOTTO=x /tmp/t19202 test | tail -1 | cut -d' ' -f2-)" "The database is up to date. passed, 0 failed"
 # A second server must not quietly share a port that is taken.
 expect "port in use" "$(PORT=19202 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'cannot listen')" 1

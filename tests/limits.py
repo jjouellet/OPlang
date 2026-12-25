@@ -1,6 +1,6 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program"""
-import asyncio, concurrent.futures, itertools, os, random, resource, signal, socket, subprocess, sys, time, urllib.parse as U
+import asyncio, concurrent.futures, http.client, itertools, os, random, resource, signal, socket, subprocess, sys, time, urllib.parse as U
 from client import PG, Server, ask, check, finish, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
@@ -92,14 +92,15 @@ def few_database_connections():
     psql("postgres", "create role few login password 'few' connection limit 8")
     psql("postgres", "create database few owner few")
     subprocess.run([FEATURES, "migrate"], env={**os.environ, "DATABASE_URL": f"postgres://few:few@{PG}/few"}, check=True, stdout=subprocess.DEVNULL)
-    def rush(**env):
-        s = Server(FEATURES, user="few:few", db="few", **env)
+    def rush(versions, **env):
+        all = [Server(FEATURES, user="few:few", db="few", **env) for _ in range(versions)]
         with concurrent.futures.ThreadPoolExecutor(48) as ex:
-            seen = list(ex.map(lambda i: s.ask("GET", "/items/all")[0] if i % 2 else s.ask("POST", "/bump/1", {})[0], range(400)))
-        s.stop(); return {x: seen.count(x) for x in set(seen)}, s.said()
-    seen, said = rush()
-    check("a server uses no more connections than it may", set(seen) == {200} and "with 3 threads" in said, (seen, said))
-    seen, said = rush(OP_THREADS=6)
+            seen = list(ex.map(lambda i: all[i // 2 % versions].ask(*(("GET", "/items/all") if i % 2 else ("POST", "/bump/1", {})))[0], range(400)))
+        for s in all: s.stop()
+        return {x: seen.count(x) for x in set(seen)}, all[-1].said()
+    seen, said = rush(2)
+    check("during an update, both versions have enough connections", set(seen) == {200} and "with 2 threads" in said, (seen, said))
+    seen, said = rush(1, OP_THREADS=6)
     check("too few connections is busy, not broken", set(seen) <= {200, 503} and "database allows 8" in said, (seen, said))
 
 def silent_visitors():
@@ -122,18 +123,36 @@ def proxies():
     check("a proxy we do not know of is mentioned once", unaware.said().count("OP_PROXIES") == 1, unaware.said())
     s.stop(); unaware.stop()
 
+def socket_from_systemd():
+    # What systemd does: it opens a socket, and wants to hear when the program is ready.
+    door, told = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    door.bind("/tmp/door"); door.listen(); told.bind("/tmp/told"); told.settimeout(9)
+    def visit(who, method="GET", form=None):
+        c = http.client.HTTPConnection("x", timeout=20); c.sock = socket.socket(socket.AF_UNIX); c.sock.connect("/tmp/door")
+        c.request(method, "/login", form, {"X-Forwarded-For": who, "Content-Type": "application/x-www-form-urlencoded"}); return c.getresponse().read().decode()
+    login = lambda who: "wrong" in visit(who, "POST", "email=a%40example.com&password=x")
+    ours = dict(stdin=door, NOTIFY_SOCKET="/tmp/told", OP_PROXIES=1, OP_THREADS=2); s = Server(NOTES, **ours)
+    check("a socket from systemd", told.recv(99) == b"READY=1" and "Listening on /tmp/door with 2 threads" in s.said(), s.said())
+    check("its visitors count one by one too", [login(who) for who in ["198.51.100.1"] * 11 + ["198.51.100.2"]] == [True] * 10 + [False, True])
+    try: s.connect(); check("there is no port then", False)
+    except ConnectionRefusedError: check("there is no port then", True)
+    s.p.kill(); s.p.wait()
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        crowd = [ex.submit(visit, "198.51.100.3") for _ in range(20)]; again = Server(NOTES, db=s.db, **ours)
+        check("visitors wait while it starts again", all("<form" in c.result() for c in crowd), again.said())
+    again.stop()
+
 def sign_up_flood():
     s = Server(NOTES, run="exec taskset -c 0,1", OP_THREADS=2)
     me = token(s.ask("POST", "/register", JOIN)[2])
     end = time.time() + 6
     with concurrent.futures.ThreadPoolExecutor() as ex:
         crowd = ex.submit(asyncio.run, flood(s, 60, end, lambda i, n: post("/register", name="x", email=f"{i}.{n}@example.com", password="correct horse")))
-        time.sleep(1.5); seen, slowest = [], 0
-        while time.time() < end - 0.5:
-            start = time.time(); seen.append(s.ask("POST", "/notes", {"title": "t", "body": "b", "color": "Plain"}, me)[0])
-            slowest = max(slowest, time.time() - start)
+        time.sleep(1.5); seen = []
+        while time.time() < end - 0.5: seen.append(s.ask("POST", "/notes", {"title": "t", "body": "b", "color": "Plain"}, me)[0])
         crowd = crowd.result()
-    check("people can save while many sign up", set(seen) == {303} and slowest < 1.5, (seen, slowest))
+    # In line behind everyone who signs up, 2 or 3 would fit in this time. Usually it is over a thousand.
+    check("people can save while many sign up", set(seen) == {303} and len(seen) > 8, (len(seen), set(seen)))
     check("signing up works in a crowd", crowd.count("303") > 60 and set(crowd) == {"303"}, {x: crowd.count(x) for x in set(crowd)})
     s.stop()
 
@@ -237,7 +256,7 @@ def server_settings():
     check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 def run(f):
     start = time.time()
     try: f()

@@ -9,23 +9,26 @@ if [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' opla
   echo "Building the toolchain (needed once per version)..." >&2
   docker build -q --target oplang --label "oplang.sources=$want" -t oplang "$here" >/dev/null
 fi
-# The folder that `run` is about. As in the compiler, options can be anywhere.
+# The folder that a command is about. As in the compiler, options can be anywhere.
 folder() {
   shift; at=.
   for a; do case $a in -*) ;; *) at=$a ;; esac; done
   [ -d "$at" ] || at=$(dirname "$at")
 }
-# Keys in `.env` must not end up in the repository. Only git knows about that.
-if [ "${1:-}" = run ]; then
-  folder "$@"
-  if [ -f "$at/.env" ]; then
-    # 1 means no. Everything else: there is no git here, or no repository.
-    git -C "$at" -c core.fsmonitor=false check-ignore -q .env 2>/dev/null && said=0 || said=$?
-    if [ $said = 1 ]; then echo "Note: git does not ignore $at/.env, so the keys in it can end up in the repository. Add a line .env to .gitignore. If git has the file already, git rm --cached takes it out." >&2; fi
-  fi
-fi
+# Keys in these files must not end up in the repository. Only git knows about that.
+kept_out_of_git() {
+  [ -f "$1" ] || return 0
+  # 1 means no. Everything else: there is no git here, or no repository.
+  git -C "$(dirname "$1")" -c core.fsmonitor=false check-ignore -q "$(basename "$1")" 2>/dev/null && said=0 || said=$?
+  if [ $said = 1 ]; then echo "Note: git does not ignore $1, so the keys in it can end up in the repository. Add a line $(basename "$1") to .gitignore. If git has the file already, git rm --cached takes it out." >&2; fi
+}
 more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
 # The settings of the program itself.
 for name in $(compgen -e APP_); do more+=(-e "$name"); done
-exec docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work \
-  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA oplang "$@"
+run=(docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work
+  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
+case ${1:-} in
+  deploy) . "$here/deploy/send.sh" ;;
+  run) folder "$@"; kept_out_of_git "$at/.env" ;;
+esac
+exec "${run[@]}" oplang "$@"

@@ -36,7 +36,14 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [x] Webhooks: checking what another service has signed, such as a payment
 
 ## 4. Deploy
-- [ ] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy (with `OP_PROXIES=1`). Running it again updates the site. Test it on a throwaway server in Docker. Can move up if something should go online sooner.
+- [x] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy (with `OP_PROXIES=1`). Running it again updates the site
+- [ ] Backups by themselves, to somewhere else than that server
+- [ ] A command that takes a site off a server, and one that moves it to another
+- [ ] A server with another kind of processor than the computer that builds (x86-64 and ARM)
+- [ ] Other systems than Debian and Ubuntu
+- [ ] Sites behind Cloudflare or another proxy, where the app still knows who its visitors are
+- [ ] Settings of Postgres that fit the memory of the server. Now only the number of connections does, and the rest is for a small computer
+- [ ] Dozens of sites on one server. Now each keeps the connections to the database that it once needed, also when nobody visits it
 
 ## 5. Bigger apps
 - [ ] Browser interactivity

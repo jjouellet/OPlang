@@ -26,6 +26,9 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIME: Duration = Duration::from_secs(5);
+/// To find out where a server is. When that question gets lost on the way, the
+/// system asks again after 5 seconds.
+const FIND_TIME: Duration = Duration::from_secs(10);
 /// How long to wait for one address of a server before the next one is tried too,
 /// how many are tried at most, and how many of them at the same time.
 const NEXT: Duration = Duration::from_millis(300);
@@ -126,9 +129,8 @@ impl Host {
         all.map_err(|e| format!("cannot find it: {e}"))
     }
     /// A server can have several addresses, and some of them can be dead.
-    async fn reach(&self) -> Result<TcpStream, String> {
-        let mut next = self.find().await?.into_iter();
-        let (mut tries, mut why) = (VecDeque::new(), "it has no address".to_string());
+    async fn reach(all: Vec<SocketAddr>) -> Result<TcpStream, String> {
+        let (mut next, mut tries, mut why) = (all.into_iter(), VecDeque::new(), "it has no address".to_string());
         loop {
             match next.next() {
                 Some(a) => {
@@ -158,7 +160,11 @@ impl Host {
         }
     }
     pub(crate) async fn connect(&self) -> Result<TcpStream, String> {
-        let c = timeout(CONNECT_TIME, self.reach()).await.unwrap_or_else(|_| Err("cannot connect in time".into()));
+        let c = async {
+            let all = timeout(FIND_TIME, self.find()).await.map_err(|_| "cannot find it in time")??;
+            timeout(CONNECT_TIME, Self::reach(all)).await.map_err(|_| "cannot connect in time")?
+        };
+        let c = c.await;
         match &c {
             Ok(c) => _ = c.set_nodelay(true),
             // It may have moved.

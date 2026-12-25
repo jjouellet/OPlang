@@ -1563,6 +1563,55 @@ route POST "/x" access signed_in(user) uses auth, mail {
   mail.send(user.email, "x", <>{for x in ["{t}"] { <p>{if let u = auth.redeem(x, "go") { u.name } else { "-" }}</p> }}</>)
   return json("x")
 }
+//# OP302 OP302 OP302 OP302 a token under another name, in what another one is for
+fn f(t: Text) -> Text uses auth { return if let u = auth.redeem(t, "go") { u.name } else { "-" } }
+route POST "/x" access signed_in(user) uses auth, mail {
+  let t = auth.token(user.id, "go", 60)
+  mail.send(user.email, "x", <>{for x in ["{t}"] { <p>{auth.token(user.id, "then {x}", 60)}</p> }}</>)
+  mail.send(user.email, "x", <>{for x in ["{t}"] { for y in [x.lower()] { <p>{auth.token(user.id, "then {y}", 60)}</p> } }}</>)
+  mail.send(user.email, [auth.token(user.id, "then {x}", 60) for x in ["{t}"]].first() ?? auth.token(user.id, "go", 60), <p>x</p>)
+  mail.send(user.email, "x", <p>{if let x = "{t}".split("-").first() { auth.token(user.id, "then {f(x)}", 60) } else { "-" }}</p>)
+  return json("x")
+}
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? auth.redeem(form.token, "then {form.token}")? return json("x") }
+//# OP302 OP302 a token under another name, in a call inside of another one
+service post "https://api.post.example"
+fn keep(t: Text) -> Text uses log { log.info(t) return t }
+route POST "/x" access signed_in(user) uses auth, http.write, mail, log {
+  let t = auth.token(user.id, "go", 60)
+  mail.send(user.email, "x", <>{for x in ["{t}"] { <p>{post.post("/x", {"t": keep(x)}).status()}</p> }}</>)
+  return json(post.post("/x", [post.post("/y", {"t": keep(x)}).status() for x in ["{t}"]]).ok())
+}
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
+//# ok a token under another name, where it goes out
+settings { app: Text }
+service post "https://api.post.example"
+route POST "/x" access signed_in(user) uses auth, http.write, mail {
+  let t = auth.token(user.id, "go", 60)
+  mail.send(user.email, "x", <p>{if let link = url.parse("{settings.app}/r?token={t}") { <a href={link}>Go</a> } else { t }} {for x in ["a", t] { <b>{x} {auth.token(user.id, "for {user.email}", 60)}</b> }}</p>)
+  return json(post.post("/x", [{"t": x, "n": "{post.post("/y", {"t": x}).status()}"} for x in ["{t}"]]).ok())
+}
+route POST "/y" access public form { token: Text max 100, a: Text max 99 } uses auth { auth.redeem(form.token, "go")? auth.redeem(form.token, "for {form.a}")? return json("x") }
+//# ok a token next to other text, in any order
+service sms "https://api.sms.example"
+route POST "/x" access signed_in(user) uses auth, http.write, mail {
+  let t = auth.token(user.id, "go", 60)
+  let u = if user.admin { t } else { none }
+  mail.send(user.email, if user.admin { "x" } else { t }, <p title={if user.admin { t } else { "-" }}>{u ?? ""} {if user.admin { "-" } else { t }} {u ?? user.email}</p>)
+  let all = [sms.post("/a", {"code": t, "to": user.name}), sms.post("/a", {"to": user.name, "code": t}), sms.post("/a", {"code": t, "to": user.email}), sms.post("/a", {"to": user.email, "code": t}), sms.post("/a", [t, "x"])]
+  return json([a.ok() for a in all])
+}
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
+//# OP105 OP105 OP105 a token next to other text, where nothing goes out
+route POST "/x" access signed_in(user) uses auth {
+  let t = auth.token(user.id, "go", 60)
+  let u = if user.admin { t } else { none }
+  let a = if user.admin { t } else { "-" }
+  let b = u ?? "-"
+  let c = [user.email, t]
+  return json([a, b, c.first() ?? ""])
+}
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
 //# OP302 a function that could keep it
 service post "https://api.post.example"
 fn keep(t: Text) -> Text uses log { log.info(t) return t }
@@ -1686,9 +1735,14 @@ service hub "https://api.example.com" { "Authorization": "x", "host": "x", "x-a"
 service a "https://a.example.com" { "authorization": "Bearer abc" }
 service b "https://b.example.com" { "x-api-key": "abc", "x-auth-token": "abc", "client-secret": "abc", "cookie": "session=abc" }
 service c "https://c.example.com" { "authorization": basic("me:abc") }
+//# OP302 OP302 OP302 OP302 OP302 OP302 OP302 keys next to a setting, in one that can be shown, and under other names
+settings { user: Text region: Text hub: Text = "Bearer abc" }
+service a "https://a.example.com" { "authorization": basic("{settings.user}:abc"), "x-api-key": "abc {settings.region}" }
+service b "https://b.example.com" { "authorization": settings.hub, "x-auth": "abc", "authentication": "abc", "x-authorization": "abc", "x-credential": "abc" }
 //# ok a key that everyone may know, and headers that only sound like one
-settings { public_a_key: Text = "abc" user: Text = "me" }
-service a "https://a.example.com" { "x-api-key": settings.public_a_key, "x-key-kind": "abc", "x-tokens": "1", "authorization": basic("{settings.user}:none") }
+settings { public_a_key: Text = "abc" public_user: Text = "me" b_key: SecretKey user: Text = "me" }
+service a "https://a.example.com" { "x-api-key": settings.public_a_key, "x-key-kind": "abc", "x-tokens": "1", "authorization": basic("{settings.public_user}:none") }
+service b "https://b.example.com" { "x-api-key": settings.b_key, "authorization": basic("{settings.user}:{settings.b_key}"), "x-auth-email": settings.user }
 //# OP105 what every call says is fixed
 service hub "https://api.example.com" { "x-a": "{hub}" }
 //# OP102 OP102 OP102 names of services, and names that they take

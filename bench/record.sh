@@ -1,7 +1,8 @@
 #!/bin/bash
 # Records which parts of the runtime are busy, into compiler/app.profdata.
 # Every release build uses that file to run faster (PGO). Made from two example
-# apps with invented data, never from the benchmark, so the benchmark stays fair.
+# apps with invented data, as they are and with bench/more.opl added. Never from
+# the benchmark, so that stays fair.
 # Usage: bench/record.sh          remakes it, in a few minutes
 #        bench/record.sh check    says whether it is out of date
 set -eu

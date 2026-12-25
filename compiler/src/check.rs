@@ -49,6 +49,8 @@ struct Var {
     ty: Ty,
     code: String,
     var: bool,
+    /// Whether a token went into what it stands for.
+    token: bool,
 }
 #[derive(Clone, PartialEq)]
 enum Ret {
@@ -165,7 +167,13 @@ fn hidden(t: &Ty) -> bool {
 }
 /// Whether a setting or a header with a name that ends like this is a secret.
 fn like_a_key(last: &str) -> bool {
-    ["key", "keys", "apikey", "secret", "secrets", "token", "password", "passphrase", "pass", "passwd", "pwd", "credentials"].contains(&last)
+    ["key", "keys", "apikey", "secret", "secrets", "token", "password", "passphrase", "pass", "passwd", "pwd", "credential", "credentials"].contains(&last)
+}
+/// Whether the name of a setting says that everyone may know it.
+fn is_open(name: &str) -> bool {
+    let words: Vec<&str> = name.split('_').collect();
+    // A site key is what a page shows to a service that keeps robots out.
+    words.ends_with(&["site", "key"]) || words.iter().any(|w| ["public", "publishable"].contains(w))
 }
 fn holds_key(t: &Ty) -> bool {
     match t {
@@ -226,11 +234,12 @@ pub(crate) fn also(a: &Ty, b: &Ty) -> bool {
 }
 /// The type for two values that stand in the same place. They may differ in how
 /// many decimals they have, in being optional, and in what is not clear yet.
-/// `fit` refuses any other difference.
+/// `fit` refuses any other difference, and a token where nothing goes out.
 fn common(a: &Ty, b: &Ty) -> Ty {
     let t = match (bare(a), bare(b)) {
         (Ty::Err, _) | (_, Ty::Err) => return Ty::Err,
         (Ty::Decimal(n), Ty::Decimal(m)) => Ty::Decimal(*n.max(m)),
+        (Ty::Token, Ty::Text | Ty::Email) | (Ty::Text | Ty::Email, Ty::Token) => Ty::Text,
         (t, u) if also(t, u) || unclear(t) && *u != Ty::Never => u.clone(),
         (t, _) => t.clone(),
     };
@@ -653,11 +662,8 @@ impl<'p> Gen<'p> {
         if self.p.settings.iter().any(|k| k.ty == Ty::SecretKey && format!("{}_file", k.name) == c.name) {
             self.err("OP102", format!("`{}` already is the name of the file that the key can be in.", env_name(&c.name)), c.s);
         }
-        let words: Vec<&str> = c.name.split('_').collect();
-        let secret = words.last().is_some_and(|w| like_a_key(w));
-        // A site key is what a page shows to a service that keeps robots out.
-        let open = words.ends_with(&["site", "key"]) || words.iter().any(|w| ["public", "publishable"].contains(w));
-        if *bare(&c.ty) == Ty::Text && secret && !open {
+        let secret = c.name.rsplit('_').next().is_some_and(like_a_key);
+        if *bare(&c.ty) == Ty::Text && secret && !is_open(&c.name) {
             self.err("OP302", format!("`{}` sounds like a secret, and a Text can be shown to anyone.", c.name), c.s).help =
                 Some(format!("Make it a `SecretKey`. If everyone may see it, say so in its name: `public_{}`.", c.name));
         }
@@ -944,7 +950,7 @@ impl<'p> Gen<'p> {
             self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
-        self.scopes.last_mut().unwrap().push(Var { name: name.into(), ty, code: code.clone(), var });
+        self.scopes.last_mut().unwrap().push(Var { name: name.into(), ty, code: code.clone(), var, token: false });
         code
     }
     fn scoped<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
@@ -997,6 +1003,16 @@ impl<'p> Gen<'p> {
         })
     }
 
+    /// Checks what a name will stand for, in a loop or an `if let`. Also says
+    /// whether a token went into that, because then the name is as good as one.
+    fn source<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> (X, bool) {
+        let before = self.sending.as_mut().is_some_and(|to| std::mem::take(&mut to.token));
+        let out = f(self);
+        let Some(to) = &mut self.sending else { return (out, false) };
+        let token = to.token;
+        to.token |= before;
+        (out, token)
+    }
     /// Checks `c`, then runs `yes` with any `if let` name in scope.
     fn cond<X>(&mut self, c: &'p Cond, yes: impl FnOnce(&mut Self) -> X) -> (String, X) {
         match c {
@@ -1007,7 +1023,7 @@ impl<'p> Gen<'p> {
             }
             Cond::Let(n, s, e) => {
                 self.too_late(e, "`if let`");
-                let (t, c) = self.expr(e, None);
+                let ((t, c), token) = self.source(|g| g.expr(e, None));
                 let inner = match t {
                     Ty::Opt(t) if *t != Ty::Never => *t,
                     Ty::Err => Ty::Err,
@@ -1018,6 +1034,7 @@ impl<'p> Gen<'p> {
                 };
                 self.scoped(|g| {
                     let v = g.declare(n, *s, inner, false);
+                    g.scopes.last_mut().unwrap()[0].token = token;
                     let y = yes(g);
                     (format!("if let Some({v}) = {c}"), y)
                 })
@@ -1025,8 +1042,13 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// What each turn of a loop gives, and the Rust iterator that gives it.
-    fn iter(&mut self, l: &'p Loop) -> (Vec<Ty>, String) {
+    /// What each turn of a loop gives, whether a token is in it, and the Rust
+    /// iterator that gives it.
+    fn iter(&mut self, l: &'p Loop) -> ((Vec<Ty>, bool), String) {
+        let ((each, code), token) = self.source(|g| g.each_turn(l));
+        ((each, token), code)
+    }
+    fn each_turn(&mut self, l: &'p Loop) -> (Vec<Ty>, String) {
         let over = &l.over;
         let range = match &over.k {
             E::Call(c, a) if matches!(&c.k, E::Name(n) if n == "range") => Some(a),
@@ -1062,10 +1084,11 @@ impl<'p> Gen<'p> {
     }
     /// Checks `f` with the names of the loop in scope. Also gives the pattern
     /// for them.
-    fn looped<X>(&mut self, l: &'p Loop, each: Vec<Ty>, f: impl FnOnce(&mut Self) -> X) -> (String, X) {
+    fn looped<X>(&mut self, l: &'p Loop, (each, token): (Vec<Ty>, bool), f: impl FnOnce(&mut Self) -> X) -> (String, X) {
         self.loops += 1;
         let r = self.scoped(|g| {
             let names: Vec<_> = l.names.iter().zip(each).map(|((n, s), t)| g.declare(n, *s, t, false)).collect();
+            g.scopes.last_mut().unwrap().iter_mut().for_each(|v| v.token = token);
             let names = if let [n] = &names[..] { n.clone() } else { format!("({})", names.join(", ")) };
             (names, f(g))
         });
@@ -1370,8 +1393,13 @@ impl<'p> Gen<'p> {
             E::Bool(b) => (Ty::Bool, b.to_string()),
             E::None => (opt(Ty::Never), "None".into()),
             E::Str(parts) => (Ty::Text, self.text(parts)),
-            E::Name(n) => match self.find(n) {
-                Some(v) => (v.ty.clone(), v.code.clone()),
+            E::Name(n) => match self.find(n).cloned() {
+                Some(v) => {
+                    if v.token && !self.sends_token() {
+                        self.err("OP302", format!("There is a token in `{n}`."), e.s).help = Some(ONLY_SENT.into());
+                    }
+                    (v.ty, v.code)
+                }
                 None => {
                     self.missing_name(n, e.s);
                     none(self)
@@ -1793,10 +1821,13 @@ impl<'p> Gen<'p> {
                 return (Ty::Err, x);
             };
             let (u, y) = self.expr(b, Some(&t));
-            // `email ?? "nobody"` is a Text.
-            let t = if also(&t, &u) { u.clone() } else { *t };
-            let y = self.fit(u, y, &t, b.s);
-            return (t, format!("(match {x} {{ Some(v) => v, None => {y} }})"));
+            // `email ?? "nobody"` is a Text, and so is `token ?? ""`.
+            let both = match (&*t, &u) {
+                (Ty::Token, Ty::Text | Ty::Email) | (Ty::Text | Ty::Email, Ty::Token) => Ty::Text,
+                (t, u) => if also(t, u) { u } else { t }.clone(),
+            };
+            let (v, y) = (self.fit(*t, "v".into(), &both, a.s), self.fit(u, y, &both, b.s));
+            return (both, format!("(match {x} {{ Some(v) => {v}, None => {y} }})"));
         }
         if op == Op::In {
             return self.within(a, b);
@@ -2574,10 +2605,13 @@ impl<'p> Gen<'p> {
                 } else if !names.insert(n) {
                     self.err("OP102", format!("`{n}` is set twice."), *s);
                 }
-                let mut fixed = true;
-                crate::walk::expr(e, &mut |e| fixed &= !server_says(e));
-                if fixed && (["authorization", "proxy-authorization", "cookie"].contains(&n.as_str()) || n.rsplit('-').next().is_some_and(like_a_key)) {
-                    self.err("OP302", format!("`{n}` is where a key goes, and one that is written in the code is not a secret."), e.s).help =
+                let mut safe = false;
+                crate::walk::expr(e, &mut |e| {
+                    let of = if let E::Field(_, n, _) = &e.k { server_says(e).then_some(n) } else { None };
+                    safe |= self.p.settings.iter().any(|c| Some(&c.name) == of && (*bare(&c.ty) == Ty::SecretKey || is_open(&c.name)));
+                });
+                if !safe && n.rsplit('-').next().is_some_and(|w| ["cookie", "auth", "authorization", "authentication"].contains(&w) || like_a_key(w)) {
+                    self.err("OP302", format!("`{n}` is where a key goes, and only a `SecretKey` stays secret."), e.s).help =
                         Some(format!("Take it from a setting: `settings {{ {0}_key: SecretKey }}`, and `settings.{0}_key` here. If everyone may know it: `settings {{ public_{0}_key: Text = \"...\" }}`.", small_name(&v.name)));
                 }
                 let code = match &e.k {
@@ -3657,6 +3691,32 @@ fn server_says(e: &Expr) -> bool {
     matches!(&e.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if n == "settings"))
 }
 
+/// Whether only people who were picked meet this condition of a route: it asks
+/// for a `Bool` of theirs, for one of several choices, or for who they are. What
+/// a new account has from the start picks nobody.
+pub(crate) fn picked(p: &Program, who: &str, e: &Expr) -> bool {
+    let of = |e: &Expr| match &e.k {
+        E::Field(b, n, _) if matches!(&b.k, E::Name(u) if u == who) => p.tables.iter().find(|t| t.name == "User")?.cols.iter().find(|c| c.name == *n),
+        _ => None,
+    };
+    let only = |a: &Expr, b: &Expr| {
+        of(a).is_some_and(|c| match (&c.ty, &b.k) {
+            (Ty::Enum(_), E::Field(_, n, _)) => !matches!(&c.default, Some(Expr { k: E::Field(_, d, _), .. }) if d == n),
+            (Ty::Email, E::Str(parts)) => matches!(&parts[..], [Part::Lit(_)]),
+            (Ty::Email, _) => server_says(b),
+            _ => false,
+        })
+    };
+    match &e.k {
+        E::Field(..) => of(e).is_some_and(|c| c.ty == Ty::Bool && !matches!(&c.default, Some(Expr { k: E::Bool(true), .. }))),
+        E::Bin(Op::Eq, a, b) => only(a, b) || only(b, a),
+        E::Bin(Op::In, a, b) => matches!(&b.k, E::List(all) if all.iter().all(|b| only(a, b))),
+        E::Bin(Op::And, a, b) => picked(p, who, a) || picked(p, who, b),
+        E::Bin(Op::Or, a, b) => picked(p, who, a) && picked(p, who, b),
+        _ => false,
+    }
+}
+
 /// Whether a form or an address is refused without this field.
 fn needed(f: &Column) -> bool {
     match &f.ty {
@@ -4283,13 +4343,13 @@ impl<'p> Gen<'p> {
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
-            self.scopes[0].push(Var { name: kind.clone(), ty, code: v.clone(), var: false });
+            self.scopes[0].push(Var { name: kind.clone(), ty, code: v.clone(), var: false, token: false });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         if r.uses.names.iter().any(|n| n.0 == "mail") {
-            match r.access {
+            match &r.access {
                 Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
-                Some(Access::SignedIn(_, _, Some(_))) => body.push_str("cx.some_mail();\n"),
+                Some(Access::SignedIn(who, _, Some(e))) if picked(self.p, who, e) => body.push_str("cx.some_mail();\n"),
                 _ => {}
             }
         }

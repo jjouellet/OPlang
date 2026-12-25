@@ -135,7 +135,7 @@ route POST "/ask" access public form { text: Text max 500 } uses mail {
   tell(to, form.text)
   return json("sent")
 }
-route POST "/invite" access signed_in(user) form { to: [Email] max 100 } uses mail {
+route POST "/invite" access signed_in(user) when not user.confirmed form { to: [Email] max 100 } uses mail {
   for to in form.to { mail.send(to, "{user.name} invites you", <p><a href="/photos">Look</a></p>) }
   return json(form.to.len())
 }
@@ -200,11 +200,36 @@ route POST "/hub" access public form { name: Text max 50, how: How } uses http.w
 }
 enum How { Post, Form, Put, Patch, Delete }
 // Saves something, tells a service what to do, and saves what came out of that.
-route POST "/buy" access public form { item: Text max 50 } uses db.write, http.write {
+route POST "/buy" access public form { item: Text max 50, tell: Text? max 50 } uses db.write, http.write {
   let order = db.insert(Order { item: form.item })
   if not hub.post("/things/{form.item}", {"order": "{order.id}"}).ok() { return with_status(502, json("not paid")) }
   db.update(Order where .id == order.id set .paid = true)
+  if let to = form.tell { return json(hub.post("/things/{to}", {"paid": "{order.id}"}).status()) }
   return json(order.id)
+}
+route POST "/buy/mail" access signed_in(user) form { item: Text max 50 } uses db.write, http.write, mail {
+  let order = db.insert(Order { item: form.item })
+  if not hub.post("/things/{form.item}", {"order": "{order.id}"}).ok() { return with_status(502, json("not paid")) }
+  db.update(Order where .id == order.id set .paid = true)
+  mail.send(user.email, "Thank you", <p>{form.item}</p>)
+  return json(order.id)
+}
+route POST "/buy/print" access public form { id: Id<Order>, picture: Image max 5_000_000 } uses db.write, http.write {
+  if not hub.post("/things/print", {"order": "{form.id}"}).ok() { return with_status(502, json("not paid")) }
+  db.insert(Photo { title: "A print", file: form.picture })
+  return json(db.update(Order where .id == form.id set .item = "print", .paid = true))
+}
+// Pays before anything is saved, and answers with a page of any length.
+route POST "/pay" access public form { items: [Text max 50] max 4, tell: Text? max 50, id: Id<Order>?, rows: Int? max 200_000 } uses db.read, db.write, http.write {
+  var said = ""
+  for item in form.items {
+    let answer = hub.post("/things/{item}", {"for": item})
+    said = "{said}{answer.status()};"
+  }
+  let order = if let id = form.id { db.one(Order where .id == id)? } else { db.insert(Order { item: "new" }) }
+  db.update(Order where .id == order.id set .item = said, .paid = true)
+  let told = if let to = form.tell { hub.post("/things/{to}", {"paid": "{order.id}"}).status() } else { 0 }
+  return page("Paid {told}", <ul>{for i in range(0, form.rows ?? 0) { <li>{i}</li> }}</ul>)
 }
 route POST "/orders" access public form { item: Text max 50 } uses db.write { return json(db.insert(Order { item: form.item }).id) }
 route GET "/safe" access public uses http.read { return json(safe.get("/things/x").status()) }

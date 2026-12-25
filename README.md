@@ -49,8 +49,10 @@ The program that `build` makes is all a server needs, next to Postgres. Run it w
 | `OP_CA` | A file with certificates to trust as well, for services and mail servers inside a company |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows |
-| `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait for a service in the middle of saving |
+| `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait in the middle of saving, for a service or for their turn to hash a password. The second one is about how many people can pay at the same moment |
 | `OP_MEMORY_MB` | How much memory to count on. Normally all there is, or the limit of the container |
+
+Told to stop, it finishes what it is doing within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.
 
 While trying an app out, `./oplang run` and `./demo` also read them from a file `.env` in its folder. What is set already wins, and `./demo` always uses its own database, port and address. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
 
@@ -84,7 +86,7 @@ Requests per second on one laptop core (two hardware threads), 64 connections. M
 | Rust: Axum + sqlx, as usually written | 114,311 | 25,859 | 11,665 |
 | Node: Fastify + pg | 31,287 | 12,483 | 3,681 |
 
-The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build`. It was made from two example apps, not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
+The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build`. It was made from two example apps, with and without files and calls to other services, and not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
 
 Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this.
 

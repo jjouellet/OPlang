@@ -1,0 +1,23 @@
+// What only some programs do: files, and calls to a service. Such programs are
+// built from other parts, so a recording without them would not fit. For the
+// recording, this is added to the example apps. The service is the app itself.
+settings { own_url: Text }
+service me settings.own_url { "x-from": "the recording" }
+table Picture { name: Text max 100 file: File }
+table Told { name: Text max 100 }
+type About { pictures: Int, note: Text max 100 }
+route GET "/about" access public uses db.read { return json(About { pictures: db.count(Picture), note: "Some words" }) }
+route GET "/ask" access public uses http.read {
+  let about = me.get("/about").read(About)?
+  return page("About", <main><h1>{about.pictures}</h1><p>{about.note}</p></main>)
+}
+route POST "/told" access public body { name: Text max 100 } { return json(body.name) }
+route POST "/tell" access public form { name: Text max 100 } uses db.write, http.write {
+  let told = db.insert(Told { name: form.name })
+  if not me.post("/told", {"name": form.name}).ok() { return with_status(502, json("no answer")) }
+  return json(told.id)
+}
+route GET "/pictures/{id: Id<Picture>}" access public uses db.read { return file(db.one(Picture where .id == id)?.file) }
+route POST "/pictures" access public form { name: Text max 100, file: Upload max 1_000_000 } uses db.write {
+  return redirect("/pictures/{db.insert(Picture { name: form.name, file: form.file }).id}")
+}

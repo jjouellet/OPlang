@@ -33,6 +33,12 @@ route POST "/register" access public form { email: Email, password: Secret } use
   db.insert(User { email: form.email, password: hash })?
   return json(auth.login(form.email, form.password))
 }
+// Hashes in the middle of saving, like choosing a new password with a link does.
+route POST "/register/vote" access public form { voter: Int, email: Email, password: Secret } uses db.write, auth {
+  db.insert(Vote { item: "join", voter: form.voter })?
+  let hash = password.hash(form.password)
+  return json(db.insert(User { email: form.email, password: hash })?.email)
+}
 route POST "/password" access signed_in(user) form { password: Secret } uses db.write, auth {
   let hash = password.hash(form.password)
   return json(db.update(User where .id == user.id set .password = hash))

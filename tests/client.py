@@ -28,16 +28,26 @@ def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=Non
 
 def token(r): return (r.getheader("set-cookie") or "").split("=", 1)[-1].split(";")[0]
 def psql(db, q): return subprocess.run(["psql", "-d", db, "-qtAX", "-c", q], capture_output=True, text=True).stdout.strip()
+def until(f, seconds=8):
+    """Waits for something, at most this long. Better than a pause, because this computer may be busy."""
+    end = time.time() + seconds
+    while not f() and time.time() < end: time.sleep(0.03)
+    return f()
+def waiting(db, what): return int(psql(db, f"select count(*) from pg_stat_activity where datname = current_database() and '{what}' in (wait_event, wait_event_type)") or 0)
+def someone(db, does, seconds, then="commit"):
+    """Someone else, who does this in the database, and is in the middle of it for a while."""
+    p = subprocess.Popen(["psql", "-d", db, "-qc", f"begin; {does}; select pg_sleep({seconds}); {then}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until(lambda: waiting(db, "PgSleep")); return p
 
 PG = f"127.0.0.1:{os.environ.get('PGPORT')}"
 class Server:
     """A server of its own for one check, with a database of its own."""
     ports = itertools.count(19300)
-    def __init__(self, program, user="postgres:test", db=None, run="exec", **env):
+    def __init__(self, program, user="postgres:test", db=None, run="exec", options="", **env):
         self.port = next(self.ports)
         self.db = db or f"limits{self.port}"
         if not db: psql("postgres", f"create database {self.db}")
-        self.env = env = {**os.environ, "DATABASE_URL": f"postgres://{user}@{PG}/{self.db}", "PORT": str(self.port), **{k: str(v) for k, v in env.items()}}
+        self.env = env = {**os.environ, "DATABASE_URL": f"postgres://{user}@{PG}/{self.db}{options}", "PORT": str(self.port), **{k: str(v) for k, v in env.items()}}
         if not db: subprocess.run([program, "migrate"], env=env, check=True, stdout=subprocess.DEVNULL)
         self.log = f"/tmp/limits{self.port}.log"
         self.p = subprocess.Popen(["bash", "-c", f"{run} {program} serve"], env=env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)

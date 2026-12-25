@@ -467,9 +467,10 @@ def sql(dir):
 # ---- the test ----
 def good():
     """Every program in this project that has to be right: (name, text, its fixed files)."""
-    for folder in ["tests/features", "tests/outside", *sorted(glob.glob("examples/*"))]:
+    more = "bench/more.opl"
+    for folder, *rest in [["tests/features"], ["tests/outside"], *([f] for f in sorted(glob.glob("examples/*"))), ["examples/blog", more], ["examples/tracker", more]]:
         files = folder + "/public"
-        yield folder, "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(folder + "/**/*.opl", recursive=True))), files if os.path.isdir(files) else None
+        yield " with ".join([folder, *rest]), "\n".join(open(f, encoding="utf-8").read() for f in [*sorted(glob.glob(folder + "/**/*.opl", recursive=True)), *rest]), files if os.path.isdir(files) else None
     shared, *cases = open("tests/cases.opl", encoding="utf-8").read().split("//# ")
     for case in cases:
         name, text = case.split("\n", 1)

@@ -185,6 +185,18 @@ impl<'a> Ctx<'a> {
         self.looping.set(None);
     }
 
+    /// Whether this request has told a service to do something. Nobody can undo
+    /// that, so from then on it goes on to its end, and the program can save what
+    /// came out of it. No limit of the server ends it any more, except the last
+    /// ones for time and memory.
+    pub(crate) fn sure(&self) -> bool {
+        self.req.sure.as_ref().is_some_and(|sure| sure.get())
+    }
+    /// When there is no room for this request: ends it, unless it has to go on.
+    pub(crate) fn busy(&self) -> Result<(), Stop> {
+        if self.sure() { Ok(()) } else { Err(Stop::Busy) }
+    }
+
     pub fn method(&self) -> &'a Method {
         match self.req.parts.method {
             Method::HEAD => &Method::GET,
@@ -223,7 +235,7 @@ pub fn done<'a>(mut o: Buf<'a>) -> &'a str {
 pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
     let (parts, _) = hyper::Request::new(()).into_parts();
     let req = Req::new(parts, [127, 0, 0, 1].into(), None);
-    let (arena, pool) = (Bump::new(), Pool::new(tokio_postgres::Config::new(), 1, 0, 1));
+    let (arena, pool) = (Bump::new(), Pool::new(tokio_postgres::Config::new(), 1, 0, 1, 0));
     f(&Ctx::new(&arena, &req, &pool))
 }
 #[cfg(test)]

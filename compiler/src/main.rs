@@ -59,8 +59,9 @@ const RUNTIME: [(&str, &str); 24] = [
     ("src/zones.txt", parse::ZONES),
 ];
 const LOCK: &str = include_str!("../app.lock");
-/// How often each part of the runtime ran in two example apps. Release builds
-/// use it to put the busy parts together. bench/record.sh makes it.
+/// How often each part of the runtime ran in two example apps, as they are and
+/// with bench/more.opl. Release builds use it to put the busy parts together.
+/// bench/record.sh makes it.
 const RECORDING: &[u8] = include_bytes!("../app.profdata");
 /// The Rust version it is for, then a hash of the code it was made from.
 const RECORDED: &str = include_str!("../app.profdata.txt");
@@ -963,7 +964,7 @@ fn invite(u: User) uses auth, mail {
   mail.send(u.email, \"Join\", <p>{t}</p>)
 }
 route POST \"/invite\" access signed_in(user) uses auth, mail { invite(user) return redirect(\"/login\") }
-route POST \"/join\" access public form { token: Text max 100 as \"token (Text), and nothing else\" note: Text max 9 as \"n`ote\" } uses auth { auth.redeem(form.token, \"join\")? return redirect(\"/login\") }";
+route POST \"/join\" access public form { token: Text max 100 as \"token (Text), and nothing else\" note: Text max 9 as \"n`ote\" b: Text max 9 as \"t\u{43e}ken\" } uses auth { auth.redeem(form.token, \"join\")? return redirect(\"/login\") }";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
@@ -988,18 +989,18 @@ PAGES AND ACTIONS
     takes: type (Text)
   POST /photos
     who:   anyone
-    does:  changes the database, sends mail, sends to other services
+    does:  changes the database, sends mail (at most 100 for each person in 5 minutes), sends to other services
     takes: file (Image), to (Email)
   GET /login
     who:   anyone
     does:  only shows a page
   POST /invite
     who:   signed-in users
-    does:  handles passwords or sessions, sends mail
+    does:  handles passwords or sessions, sends mail (at most 100 for each person in 5 minutes)
   POST /join
     who:   anyone
     does:  handles passwords or sessions
-    takes: \"token (Text), and nothing else\" (Text), \"n`ote\" (Text)
+    takes: \"token (Text), and nothing else\" (Text), \"n`ote\" (Text), \"t\\u{43e}ken\" (Text)
 
 SETTINGS OF THE SERVER
   APP_HUB_URL: Text, \"https://hub.example\" if not set
@@ -1030,6 +1031,31 @@ LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)
 CROSSES ACCOUNTS (worth a human look)
   nothing
 ");
+    }
+
+    /// Who can write to everyone: only people who were picked, and `explain` says so.
+    #[test]
+    fn who_sends_any_number_of_mails() {
+        let most = "const MAX_MAILS: u32 = 100;";
+        assert!(include_str!("../../runtime/src/auth.rs").contains(most));
+        for (when, any) in [
+            ("user.admin", true), ("user.admin and not user.blocked", true), ("user.age > 18 and user.admin", true), ("user.admin or user.role == Role.Boss", true),
+            ("user.role == Role.Boss", true), ("Role.Boss == user.role", true), ("user.role in [Role.Boss, Role.Editor]", true), ("user.email == settings.owner", true), ("user.email == \"a@example.com\"", true),
+            // Everyone has this from the start, or can get it.
+            ("true", false), ("not user.blocked", false), ("user.active", false), ("user.role == Role.Member", false), ("user.role in [Role.Boss, Role.Member]", false), ("user.role != Role.Boss", false),
+            ("user.admin or user.age > 18", false), ("user.age == 18", false), ("user.name == \"a\"", false), ("user.email == user.email", false), ("user.email == \"{user.name}@example.com\"", false), ("not user.admin", false),
+        ] {
+            let text = format!("enum Role {{ Member, Editor, Boss }}
+settings {{ owner: Email }}
+table User {{ email: Email unique password: Password name: Text max 9 age: Int admin: Bool = false blocked: Bool = false active: Bool = true role: Role = Role.Member }}
+route GET \"/login\" access public {{ return not_found() }}
+route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses mail {{ mail.send(form.to, \"x\", <p>x</p>) return json(1) }}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{when}: {diags:?}");
+            let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+            assert_eq!((made.rust.contains("cx.some_mail();"), said.contains("does:  sends any number of mails\n"), said.contains("does:  sends mail (at most 100 for each person in 5 minutes)\n")), (any, any, !any), "{when}");
+        }
     }
 
     /// Nothing in a program can pass for something that `explain` says.
@@ -1110,7 +1136,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             ("fn f(configs: Int) -> Int { return config }", "There is no name `config`. Did you mean `configs`?"),
             ("table Photo { file: File max 100 }", "The limit of a file goes where it comes in. Leave it out here, and write it in the form: `form { picture: Image max 5000000 }`."),
             ("settings { a_key: SecretKey }\nroute POST \"/x\" access public uses request, secrets { return json(settings.a_key.equals(request.header(\"x-api-key\") ?? \"\")) }", "Expected Secret, found Text. Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged. In a header, that is `request.bearer()`, for `Authorization: Bearer ...`."),
-            ("service big_hub \"https://hub.example\" { \"authorization\": \"Bearer abc\" }", "`authorization` is where a key goes, and one that is written in the code is not a secret. Take it from a setting: `settings { big_hub_key: SecretKey }`, and `settings.big_hub_key` here. If everyone may know it: `settings { public_big_hub_key: Text = \"...\" }`."),
+            ("service big_hub \"https://hub.example\" { \"authorization\": \"Bearer abc\" }", "`authorization` is where a key goes, and only a `SecretKey` stays secret. Take it from a setting: `settings { big_hub_key: SecretKey }`, and `settings.big_hub_key` here. If everyone may know it: `settings { public_big_hub_key: Text = \"...\" }`."),
             ("table Spot { tags: [Text max 9] max 9 }\nfn f() -> Int uses db.read { return db.count(Spot where .tags in [[\"a\"], [\"b\"]]) }", "[Text] cannot be compared in a query. Look for one value: `x in .tags`."),
             ("fn f() -> Text { return process.env.A }", "`process` is not a value. What the server says is declared at the top level, like `settings { shop_name: Text }`, and read as `settings.shop_name`."),
         ] {

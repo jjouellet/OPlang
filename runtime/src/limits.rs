@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---- memory -----------------------------------------------------------------
 
@@ -32,7 +32,8 @@ pub fn memory() -> usize {
 
 /// Bytes that large requests hold while they wait: for the rest of an upload,
 /// for the database, or for a slow visitor to take the answer. At most a quarter
-/// of the memory.
+/// of the memory. An eighth more is only for requests that must not be stopped,
+/// see `Ctx::sure`.
 static HELD: AtomicUsize = AtomicUsize::new(0);
 /// Anything up to this size is not counted, and always fits.
 pub const SMALL: usize = 64 << 10;
@@ -52,14 +53,15 @@ fn counted(n: usize) -> usize {
 pub struct Held(usize);
 impl Held {
     /// Counts `n` bytes, instead of the number before. False if they do not fit.
-    pub fn set(&mut self, n: usize) -> bool {
-        let n = counted(n);
-        if n == self.0 {
+    pub fn set(&mut self, n: usize, sure: bool) -> bool {
+        let (had, n) = (self.0, counted(n));
+        if n == had {
             return true;
         }
-        HELD.fetch_sub(self.0, Relaxed);
         self.0 = n;
-        HELD.fetch_add(n, Relaxed) + n <= share(4)
+        // In one step, or others would see less for a moment, and take too much.
+        let all = HELD.fetch_add(n.wrapping_sub(had), Relaxed) - had + n;
+        all <= share(4) + if sure { share(8) } else { 0 }
     }
 }
 impl Drop for Held {
@@ -69,6 +71,10 @@ impl Drop for Held {
         }
     }
 }
+
+/// How long something large waits for others to finish. Over a normal line, a
+/// file takes some seconds, and everyone who waits has sent a part already.
+const WAIT: Duration = Duration::from_secs(30);
 
 /// Memory for one large thing of a visitor, such as an upload that grows. The
 /// visitor gets a share of what there is for such things.
@@ -88,20 +94,21 @@ impl Room {
         if n <= had {
             return true;
         }
-        let fits = self.held.set(n) && self.place.grow(n.min(self.all), self.all);
+        let fits = self.held.set(n, false) && self.place.grow(n.min(self.all), self.all);
         if !fits {
-            self.held.set(had);
+            self.held.set(had, false);
         }
         fits
     }
-    /// The same, but waits a moment for others to finish. After that there is room
+    /// The same, but waits for others to finish. After that there is room
     /// for `whole`, so that it does not have to wait again.
     pub(crate) async fn wait(&mut self, n: usize, whole: usize) -> bool {
         if self.grow(n) {
             return true;
         }
         let Some(waiting) = self.place.queue(counted(whole).min(self.all)) else { return false };
-        for _ in 0..200 {
+        let end = Instant::now() + WAIT;
+        while Instant::now() < end {
             match waiting.turn(self.all) {
                 Turn::Leave => return false,
                 Turn::Go if self.grow(whole) => return true,
@@ -125,12 +132,14 @@ impl AsRef<[u8]> for Outgoing {
     }
 }
 /// Copies an answer out of the request's arena. `None` if there is no room.
-pub fn outgoing(text: &str, who: impl FnOnce() -> IpAddr) -> Option<Bytes> {
+pub fn outgoing(text: &str, sure: bool, who: impl FnOnce() -> IpAddr) -> Option<Bytes> {
     if text.len() <= SMALL {
         return Some(Bytes::copy_from_slice(text.as_bytes()));
     }
     let mut room = Room::new(&LEAVING, who(), share(4));
-    room.grow(text.len()).then(|| Bytes::from_owner(Outgoing { data: text.as_bytes().into(), _room: room }))
+    let n = counted(text.len());
+    let fits = room.held.set(n, sure) && room.place.grow(n.min(room.all), room.all);
+    fits.then(|| Bytes::from_owner(Outgoing { data: text.as_bytes().into(), _room: room }))
 }
 
 // ---- visitors ---------------------------------------------------------------
@@ -313,15 +322,17 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Divides `room` connections: readers and writers for each thread, and for all
 /// of them together spare readers, and connections for requests that wait for
-/// something else in the middle of saving. Only some programs have those.
-pub fn divide(room: usize, threads: usize, waits: bool) -> (usize, usize, usize, usize) {
+/// something else in the middle of saving. That is a service, if the program
+/// `calls` one, or a turn to hash a password, if it `hashes`. Such a turn comes
+/// soon, so for that alone no thread gets less.
+pub fn divide(room: usize, threads: usize, calls: bool, hashes: bool) -> (usize, usize, usize, usize) {
     let each = match (room / threads).clamp(2, 4) {
         // There is one writer in both cases.
-        3 if waits => 2,
+        3 if calls => 2,
         n => n,
     };
     let spare = room.saturating_sub(threads * each);
-    let waiting = if waits { spare.div_ceil(2).min(32) } else { 0 };
+    let waiting = if calls || hashes { spare.div_ceil(2).min(32) } else { 0 };
     (each - each / 2, each / 2, (spare - waiting).min(16), waiting)
 }
 
@@ -419,17 +430,22 @@ mod tests {
         MEMORY.store(4 << 20, Relaxed);
         let (small, large) = ("x".repeat(SMALL), "x".repeat(400 << 10));
         let (ann, bob) = (|| ip("203.0.113.1"), || ip("203.0.113.2"));
-        let one = outgoing(&large, ann).unwrap();
+        let one = outgoing(&large, false, ann).unwrap();
         assert!(!tight());
         // Nobody gets a second one while others may want one too.
-        assert!(outgoing(&large, ann).is_none());
-        let two = outgoing(&large, bob).unwrap();
-        assert!(tight() && outgoing(&large, || ip("203.0.113.3")).is_none());
+        assert!(outgoing(&large, false, ann).is_none());
+        let two = outgoing(&large, false, bob).unwrap();
+        assert!(tight() && outgoing(&large, false, || ip("203.0.113.3")).is_none());
         // Small answers still work, and what is let go makes room.
-        assert!(outgoing(&small, ann).is_some());
+        assert!(outgoing(&small, false, ann).is_some());
         drop(one);
         let mut held = Held::default();
-        assert!(held.set(SMALL + 1) && held.set(500 << 10) && !held.set(700 << 10));
+        assert!(held.set(SMALL + 1, false) && held.set(500 << 10, false) && !held.set(700 << 10, false));
+        // Who has to go on gets more, but not everything, and not more than others.
+        let eve = || ip("203.0.113.4");
+        assert!(held.set(900 << 10, true) && outgoing(&small, true, eve).is_some() && outgoing(&large, true, eve).is_none());
+        held.set(500 << 10, false);
+        assert!(outgoing(&large, false, eve).is_none() && outgoing(&large, true, bob).is_none() && outgoing(&large, true, eve).is_some());
         drop((two, held));
         assert_eq!((HELD.load(Relaxed), lock(&LEAVING).all), (0, 0));
 
@@ -452,16 +468,20 @@ mod tests {
 
     #[test]
     fn connections_fit() {
-        assert_eq!((divide(72, 2, false), divide(72, 16, false), divide(72, 24, false), divide(72, 36, false)), ((2, 2, 16, 0), (2, 2, 8, 0), (2, 1, 0, 0), (1, 1, 0, 0)));
-        assert_eq!((divide(72, 2, true), divide(72, 16, true), divide(72, 24, true), divide(6, 2, true)), ((2, 2, 16, 32), (2, 2, 4, 4), (1, 1, 12, 12), (1, 1, 1, 1)));
+        let plain = |room, threads| divide(room, threads, false, false);
+        assert_eq!((plain(72, 2), plain(72, 16), plain(72, 24), plain(72, 36)), ((2, 2, 16, 0), (2, 2, 8, 0), (2, 1, 0, 0), (1, 1, 0, 0)));
+        let calls = |room, threads| divide(room, threads, true, true);
+        assert_eq!((calls(72, 2), calls(72, 16), calls(72, 24), calls(6, 2)), ((2, 2, 16, 32), (2, 2, 4, 4), (1, 1, 12, 12), (1, 1, 1, 1)));
+        let hashes = |room, threads| divide(room, threads, false, true);
+        assert_eq!((hashes(72, 4), hashes(72, 16), hashes(72, 24)), ((2, 2, 16, 28), (2, 2, 4, 4), plain(72, 24)));
         for room in 2..200 {
             for threads in 1..=room / 2 {
-                for waits in [false, true] {
-                    let (readers, writers, extra, waiting) = divide(room, threads, waits);
+                for (calls, hashes) in [(false, false), (true, false), (false, true)] {
+                    let (readers, writers, extra, waiting) = divide(room, threads, calls, hashes);
                     assert!(readers > 0 && writers > 0 && threads * (readers + writers) + extra + waiting <= room, "{room} {threads}");
-                    // With that many threads, a request that waits never has to
-                    // keep the only writer of its thread.
-                    assert!(!waits || threads > room / 3 || waiting > 0 || writers > 1, "{room} {threads}");
+                    // With that many threads, a request that waits for a service
+                    // never has to keep the only writer of its thread.
+                    assert!(!calls || threads > room / 3 || waiting > 0 || writers > 1, "{room} {threads}");
                 }
             }
         }

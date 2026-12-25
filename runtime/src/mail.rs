@@ -140,7 +140,8 @@ impl<'a> Ctx<'a> {
                 log!("[mail] not sent, because the same address already got 10 in 5 minutes");
                 return Ok(());
             }
-            before = before.max(self.mails_before()?);
+            let Some(n) = self.mails_before()? else { return Ok(()) };
+            before = before.max(n);
         }
         let mut one_line = self.buf();
         one_line.extend(subject.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }));

@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
-use tokio::time::timeout;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout_at;
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, NoTls, Row, Statement, Transaction};
 
@@ -43,8 +43,7 @@ static EXTRA: AtomicUsize = AtomicUsize::new(0);
 /// long, new reads go elsewhere.
 const STUCK: Duration = Duration::from_millis(20);
 const EXTRA_IDLE: Duration = Duration::from_secs(30);
-/// How long to wait for a connection to save something with, or for a turn to
-/// keep one.
+/// How long to wait for a connection to save something with.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Requests that wait for something else, such as a service, in the middle of
@@ -54,15 +53,15 @@ static WAITING: Places = LazyLock::new(Default::default);
 static MAY_WAIT: AtomicUsize = AtomicUsize::new(0);
 /// Connections only for them. Whoever has one leaves the place of a writer to
 /// someone else.
-static ASIDE: Semaphore = Semaphore::const_new(0);
-/// How many writers of a thread may wait like that without one.
-const fn patient(writers: usize) -> usize {
-    if writers < 4 { 1 } else { writers / 2 }
-}
-/// Called once, before the first request.
-pub(crate) fn set_aside(connections: usize, threads: usize, writers: usize) {
+static ASIDE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(0)));
+/// Called once, before the first request. Gives how many writers of a thread may
+/// wait like that without one of those. The others are for people who only save
+/// something, unless there is no other way.
+pub(crate) fn set_aside(connections: usize, threads: usize, writers: usize) -> usize {
+    let patient = if connections == 0 { (writers / 2).max(1) } else { writers / 2 };
     ASIDE.add_permits(connections);
-    MAY_WAIT.store(connections + threads * patient(writers), Relaxed);
+    MAY_WAIT.store(connections + threads * patient, Relaxed);
+    patient
 }
 /// Most data one query may load. Rows live outside the request's arena.
 const MAX_ROWS_SIZE: usize = 64 << 20;
@@ -143,7 +142,7 @@ pub struct Pool {
     idle: RefCell<Vec<Rc<Conn>>>,
     writers: Arc<Semaphore>,
     /// Taken by requests that keep a writer while they wait for something else.
-    patience: Semaphore,
+    patience: Arc<Semaphore>,
 }
 
 pub struct Tx {
@@ -151,12 +150,13 @@ pub struct Tx {
     pool: Rc<Pool>,
     /// The place of a writer. `None` once it is left to someone else.
     permit: Option<OwnedSemaphorePermit>,
-    aside: Option<(Place, SemaphorePermit<'static>)>,
+    /// What lets it wait for something else, from the first time until the end.
+    aside: Option<(Place, OwnedSemaphorePermit)>,
     open: bool,
 }
 
 impl Pool {
-    pub fn new(config: Config, readers: usize, extra: usize, writers: usize) -> Rc<Pool> {
+    pub fn new(config: Config, readers: usize, extra: usize, writers: usize, patient: usize) -> Rc<Pool> {
         Rc::new(Pool {
             config,
             readers: RefCell::new(Vec::new()),
@@ -166,7 +166,7 @@ impl Pool {
             retry: Cell::new(Instant::now()),
             idle: RefCell::new(Vec::new()),
             writers: Arc::new(Semaphore::new(writers)),
-            patience: Semaphore::new(patient(writers)),
+            patience: Arc::new(Semaphore::new(patient)),
         })
     }
 
@@ -221,8 +221,8 @@ impl Pool {
         }
     }
 
-    async fn begin(self: &Rc<Self>) -> Result<Tx, Stop> {
-        let wait = timeout(PATIENCE, self.writers.clone().acquire_owned());
+    async fn begin(self: &Rc<Self>, until: tokio::time::Instant) -> Result<Tx, Stop> {
+        let wait = timeout_at(until, self.writers.clone().acquire_owned());
         let permit = wait.await.ok().and_then(Result::ok).ok_or(Stop::Busy)?;
         let idle = self.idle.borrow_mut().pop().filter(|c| !c.client.is_closed());
         let conn = match idle {
@@ -253,10 +253,11 @@ impl Drop for Spare {
 }
 
 impl Tx {
-    /// `steady` does not wait until the disk has it. How long that takes would
-    /// tell that something was saved.
+    /// Postgres only waits for the disk when there is something to keep. How long
+    /// that takes would tell that something was saved, so for a `steady` answer
+    /// there always is.
     pub(crate) async fn commit(mut self, steady: bool) -> Result<(), Stop> {
-        self.conn.client.batch_execute(if steady { "SET LOCAL synchronous_commit TO off; COMMIT" } else { "COMMIT" }).await?;
+        self.conn.client.batch_execute(if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" }).await?;
         self.open = false;
         self.pool.put_back(self.conn.clone(), self.permit.is_some());
         Ok(())
@@ -342,9 +343,22 @@ impl<'a> Ctx<'a> {
         let conn = match open {
             Some(c) => c,
             None => {
-                let tx = self.pool.begin().await?;
+                let until = if self.sure() { self.until.get() } else { tokio::time::Instant::now() + PATIENCE };
+                let tx = loop {
+                    match self.pool.begin(until).await {
+                        // The database may only be full, or starting again.
+                        Err(_) if self.sure() => tokio::time::sleep(Duration::from_secs(1)).await,
+                        tx => break tx?,
+                    }
+                };
                 let conn = tx.conn.clone();
                 *self.tx.borrow_mut() = Some(tx);
+                if self.sure() {
+                    // It may have to wait long for a row that someone else has.
+                    // If it can, it leaves its place to others for that.
+                    let _ = self.step_aside();
+                    self.insist().await?;
+                }
                 conn
             }
         };
@@ -353,19 +367,29 @@ impl<'a> Ctx<'a> {
 
     /// Before this request waits for something else. If it has begun to save, it
     /// has a connection that everyone else on this thread needs too. So from now
-    /// on it counts as one of the spare ones, or it waits for a turn to keep it.
-    pub(crate) async fn step_aside(&self) -> Result<Option<(Place, SemaphorePermit<'a>)>, Stop> {
-        if self.tx.borrow().as_ref().is_none_or(|t| t.permit.is_none()) {
-            return Ok(None);
-        }
+    /// on it counts as one of the spare ones, or it may be one of the few that
+    /// keep theirs. It cannot wait for that, because it would keep it meanwhile.
+    pub(crate) fn step_aside(&self) -> Result<(), Stop> {
+        let mut tx = self.tx.borrow_mut();
+        let Some(tx) = tx.as_mut().filter(|t| t.aside.is_none()) else { return Ok(()) };
         let place = Place::take(&WAITING, self.req.visitor(), 1, MAY_WAIT.load(Relaxed)).ok_or(Stop::Busy)?;
-        if let (Some(tx), Ok(spare)) = (self.tx.borrow_mut().as_mut(), ASIDE.try_acquire()) {
-            tx.aside = Some((place, spare));
-            tx.permit = None;
-            return Ok(None);
-        }
-        let turn = timeout(PATIENCE, self.pool.patience.acquire()).await;
-        Ok(Some((place, turn.ok().and_then(Result::ok).ok_or(Stop::Busy)?)))
+        let turn = match ASIDE.clone().try_acquire_owned() {
+            Ok(spare) => {
+                tx.permit = None;
+                spare
+            }
+            Err(_) => self.pool.patience.clone().try_acquire_owned().map_err(|_| Stop::Busy)?,
+        };
+        tx.aside = Some((place, turn));
+        Ok(())
+    }
+
+    /// Postgres ends a statement that waits long for others, and a transaction
+    /// in which nothing happens for a while. A request that has to go on gets more
+    /// time than it can use, so only its own limit counts.
+    pub(crate) async fn insist(&self) -> Result<(), Stop> {
+        let Some(conn) = self.tx.borrow().as_ref().map(|t| t.conn.clone()) else { return Ok(()) };
+        Ok(conn.client.batch_execute("SET LOCAL statement_timeout TO '90s'; SET LOCAL idle_in_transaction_session_timeout TO '90s'").await?)
     }
 
     /// Sends something large piece by piece, among the rest that this request
@@ -374,26 +398,32 @@ impl<'a> Ctx<'a> {
     pub(crate) async fn pour(&self, copy: &str, pieces: impl Iterator<Item = Bytes>, number: &str) -> Result<i64, Stop> {
         let c = self.conn().await?;
         let db = &c.conn.client;
-        // Unlike for other queries, this counts the time on the way there too.
-        db.batch_execute("SET LOCAL statement_timeout TO '30s'").await?;
+        // Unlike for other queries, this counts the time on the way there too. See
+        // `insist` for who has more already.
+        let sure = self.sure();
+        if !sure {
+            db.batch_execute("SET LOCAL statement_timeout TO '30s'").await?;
+        }
         let mut to = std::pin::pin!(db.copy_in::<_, Bytes>(copy).await?);
         for p in pieces {
             to.send(p).await?;
         }
         to.finish().await?;
-        db.batch_execute("SET LOCAL statement_timeout TO DEFAULT").await?;
+        if !sure {
+            db.batch_execute("SET LOCAL statement_timeout TO DEFAULT").await?;
+        }
         Ok(db.query_one(number, &[]).await?.get(0))
     }
 
     pub async fn rows(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
-        fetch(self.conn().await?, q, p).await
+        fetch(self.conn().await?, q, p, self.sure()).await
     }
     /// A read that does not open a transaction. Sign-in uses it, so that slow
     /// password hashing never sits on a write connection.
     pub(crate) async fn lookup(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
         let open = self.tx.borrow().is_some();
         let c = if open { self.conn().await? } else { self.pool.reader().await? };
-        fetch(c, q, p).await
+        fetch(c, q, p, self.sure()).await
     }
     pub async fn all<T: FromRow<'a> + 'a>(&self, q: &Query, p: &[Param<'_>]) -> Result<&'a [T], Stop> {
         let rows = self.rows(q, p).await?;
@@ -418,11 +448,11 @@ impl<'a> Ctx<'a> {
 impl Pool {
     /// A read that does not belong to any request.
     pub(crate) async fn read(self: &Rc<Self>, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
-        fetch(self.reader().await?, q, p).await
+        fetch(self.reader().await?, q, p, false).await
     }
 }
 
-async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
+async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>], sure: bool) -> Result<Vec<Row>, Stop> {
     let s = c.conn.statement(q).await?;
     let mut rows = std::pin::pin!(c.conn.client.query_raw(&s, p.iter().copied()).await.map_err(|e| q.failed(&c.conn, e))?);
     // What each row takes besides its data.
@@ -433,7 +463,7 @@ async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Sto
         if size > MAX_ROWS_SIZE {
             return Err(Stop::Internal("a query returned more than 64 MB".into()));
         }
-        if !held.set(size) {
+        if !held.set(size, sure) {
             return Err(Stop::Busy);
         }
         out.push(r);
@@ -787,12 +817,19 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
     }
     let old_sessions = sessions && signing_in(tables) && !has("op_session", "password");
     let old_tokens = tables.iter().any(|t| t.name == "op_token") && has("op_token", "hash") && !has("op_token", "account");
+    // Whoever is signed in can stay, and links in mail still work. There can be
+    // many sessions, and every signed-in page needs one. So here they only get a
+    // mark that says that they are from before, which Postgres does all at once.
     if old_sessions {
-        sql.push_str("ALTER TABLE op_session ADD COLUMN password bytea;\n");
+        sql.push_str("ALTER TABLE op_session ADD COLUMN password bytea DEFAULT '\\x00';\nALTER TABLE op_session ALTER COLUMN password DROP DEFAULT;\n");
+    }
+    if old_tokens {
+        sql.push_str("UPDATE op_token t SET account = sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8')) FROM \"user\" u WHERE u.id = t.user_id;\n");
     }
     // Compressed, Postgres would have to unpack a file from its start for every
     // piece that someone asks for.
-    if tables.iter().any(|t| t.name == crate::FILES_TABLE.name) {
+    let files = tables.iter().any(|t| t.name == crate::FILES_TABLE.name);
+    if files {
         let packed = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('op_file') AND attname = 'data' AND attstorage = 'e')";
         if !tx.query_one(packed, &[]).await.map_err(refused)?.get::<_, bool>(0) {
             sql.push_str("ALTER TABLE op_file ALTER COLUMN data SET STORAGE EXTERNAL;\n");
@@ -822,14 +859,13 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
     }
     tx.batch_execute(&sql).await.map_err(refused)?;
     tx.commit().await.map_err(refused)?;
-    // Whoever is signed in can stay, and links in mail still work.
-    for (old, fill) in [
-        (old_sessions, "UPDATE op_session s SET password = sha256(convert_to(u.\"password\", 'UTF8')) FROM \"user\" u WHERE u.id = s.user_id"),
-        (old_tokens, "UPDATE op_token t SET account = sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8')) FROM \"user\" u WHERE u.id = t.user_id"),
-    ] {
-        if old {
-            client.batch_execute(fill).await.map_err(refused)?;
-        }
+    // Every time, because an earlier run may have been interrupted.
+    if signing_in(tables) {
+        client.batch_execute("UPDATE op_session s SET password = sha256(convert_to(u.\"password\", 'UTF8')) FROM \"user\" u WHERE u.id = s.user_id AND s.password = '\\x00'").await.map_err(refused)?;
+    }
+    // Files from before still are.
+    if files {
+        client.batch_execute("UPDATE op_file SET data = data || '' WHERE pg_column_size(data) < octet_length(data)").await.map_err(refused)?;
     }
 
     // Others can read and save while this looks at all rows. It also finishes
@@ -846,7 +882,7 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
 }
 
 /// Whether people can sign in to this program.
-fn signing_in(tables: &[Table]) -> bool {
+pub(crate) fn signing_in(tables: &[Table]) -> bool {
     tables.iter().any(|t| t.name == "user" && t.columns.iter().any(|c| c.name == "password"))
 }
 
@@ -911,8 +947,13 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
         let missing = t.columns.iter().filter(|c| !rows.iter().any(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name));
         problems.extend(missing.map(|c| format!("{}.{} is missing", t.name, c.name)));
     }
-    if signing_in(tables) && !rows.iter().any(|r| r.get::<_, &str>(0) == "op_session" && r.get::<_, &str>(1) == "password") {
-        problems.push("op_session.password is missing".into());
+    if signing_in(tables) {
+        let there = rows.iter().any(|r| r.get::<_, &str>(0) == "op_session" && r.get::<_, &str>(1) == "password");
+        // Or `migrate` was interrupted, and nobody would be signed in any more.
+        let unfilled = "SELECT EXISTS (SELECT FROM op_session WHERE password = '\\x00')";
+        if !there || client.query_one(unfilled, &[]).await.map_err(|e| why(&e))?.get(0) {
+            problems.push("op_session.password is missing".into());
+        }
     }
     let found = client.query(EXISTING, &[]).await.map_err(|e| why(&e))?;
     for r in rules(tables) {

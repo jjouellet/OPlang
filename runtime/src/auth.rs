@@ -186,8 +186,11 @@ impl<'a> Ctx<'a> {
         if let Ok(slot) = HASHING.clone().try_acquire_owned() {
             return Ok(slot);
         }
-        let _place = Place::take(&WAITING, self.req.visitor(), 1, LINE * *SLOTS).ok_or(Stop::Busy)?;
-        let _aside = self.step_aside().await?;
+        let place = Place::take(&WAITING, self.req.visitor(), 1, LINE * *SLOTS);
+        if place.is_none() {
+            self.busy()?;
+        }
+        self.step_aside().or_else(|_| self.busy())?;
         HASHING.clone().acquire_owned().await.map_err(|_| Stop::Busy)
     }
 
@@ -292,20 +295,19 @@ impl<'a> Ctx<'a> {
         let by = if self.steady.get().is_some() { None } else { Some(self.sender()) };
         may_try(hashed(("mail to", to, by)))
     }
-    /// How many mails the same person has sent in the last minutes. Fails if that
-    /// is more than people send.
+    /// How many mails the same person has sent in the last minutes. `None` if
+    /// that is more than people send. Then the request fails, if it still can.
     #[cfg(feature = "outside")]
-    pub(crate) fn mails_before(&self) -> Result<u32, Stop> {
+    pub(crate) fn mails_before(&self) -> Result<Option<u32>, Stop> {
         if self.chosen.get() {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        match nth_try(hashed(("mails of", self.sender())), MAX_MAILS) {
-            n if n <= MAX_MAILS => Ok(n - 1),
-            _ => {
-                log!("[mail] refused, because one visitor asked for more than {MAX_MAILS} in 5 minutes");
-                Err(Stop::Invalid("This is a lot of mail. Try again in a few minutes.".into()))
-            }
+        let n = nth_try(hashed(("mails of", self.sender())), MAX_MAILS);
+        if n <= MAX_MAILS {
+            return Ok(Some(n - 1));
         }
+        log!("[mail] refused, because one visitor asked for more than {MAX_MAILS} in 5 minutes");
+        if self.sure() { Ok(None) } else { Err(Stop::Invalid("This is a lot of mail. Try again in a few minutes.".into())) }
     }
 }
 

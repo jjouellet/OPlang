@@ -1,7 +1,7 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program"""
 import asyncio, concurrent.futures, itertools, os, random, resource, signal, socket, subprocess, sys, time, urllib.parse as U
-from client import PG, Server, ask, check, finish, psql, token
+from client import PG, Server, ask, check, finish, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
@@ -74,9 +74,9 @@ def clean_stop():
     s = Server(FEATURES, OP_THREADS=2)
     used, silent = s.connect(get("/who")), s.connect()
     used.recv(4096)
-    lock = subprocess.Popen(["psql", "-d", s.db, "-qc", "begin; lock table item; select pg_sleep(2)"], stdout=subprocess.DEVNULL); time.sleep(0.5)
+    lock = someone(s.db, "lock table item", 2)
     with concurrent.futures.ThreadPoolExecutor() as ex:
-        saving = ex.submit(s.ask, "POST", "/items", js={"name": "last"}); time.sleep(0.3)
+        saving = ex.submit(s.ask, "POST", "/items", js={"name": "last"}); until(lambda: waiting(s.db, "Lock"))
         start = time.time(); s.p.send_signal(signal.SIGTERM); time.sleep(0.3)
         check("idle connections close at once", used.recv(9) == silent.recv(9) == b"")
         try: s.connect(); check("nobody new gets in", False)
@@ -137,6 +137,14 @@ def sign_up_flood():
     check("signing up works in a crowd", crowd.count("303") > 60 and set(crowd) == {"303"}, {x: crowd.count(x) for x in set(crowd)})
     s.stop()
 
+def hashing_while_saving():
+    # On a small server, without settings of its own.
+    s = Server(FEATURES, run="exec taskset -c 0-3", OP_PROXIES=1)
+    def join(i): return s.ask("POST", "/register/vote", {"voter": i, "email": f"{i}@example.com", "password": "correct horse"}, headers={"X-Forwarded-For": f"198.51.100.{i}"})[0]
+    with concurrent.futures.ThreadPoolExecutor(24) as ex: seen = list(ex.map(join, range(24)))
+    check("many can hash a password in the middle of saving", seen == [200] * 24, seen)
+    s.stop()
+
 def sign_in_flood():
     s = Server(NOTES, run="exec taskset -c 2,3", OP_THREADS=2)
     s.ask("POST", "/register", JOIN)
@@ -160,13 +168,12 @@ def migrating():
     def migrate():
         start = time.time(); r = subprocess.run([FEATURES, "migrate"], env=s.env, capture_output=True, text=True, timeout=20)
         return r.returncode, r.stdout + r.stderr, time.time() - start
-    def reads(table, seconds):  # in one long transaction, like a backup
-        subprocess.Popen(["psql", "-d", s.db, "-qc", f"begin; select from {table}; select pg_sleep({seconds})"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(0.5)
-    reads("item", 3); code, said, took = migrate()
+    # Someone who reads in one long transaction, like a backup.
+    other = someone(s.db, "select from item", 3); code, said, took = migrate(); other.wait()
     check("migrating waits for no table that is up to date", code == 0 and took < 2, (code, said, took))
-    s.sql("alter table pair_x drop column y"); reads("pair_x", 30); code, said, took = migrate()
+    s.sql("alter table pair_x drop column y"); someone(s.db, "select from pair_x", 30); code, said, took = migrate()
     check("migrating does not wait long for a table", code == 1 and "kept a table busy" in said and took < 7, (code, said, took))
-    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(30)' and pid <> pg_backend_pid() and datname = current_database()"); time.sleep(0.3)
+    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(30)%' and pid <> pg_backend_pid() and datname = current_database()"); time.sleep(0.3)
     code, said, took = migrate(); check("and can be repeated", code == 0, (code, said, took))
     # A rule that takes a while to check, because every row has a long list.
     s.sql("do $$ begin execute (select 'alter table \"order\" drop constraint ' || conname from pg_constraint where conname like 'op_ck%order_lines'); end $$")
@@ -230,7 +237,7 @@ def server_settings():
     check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 def run(f):
     start = time.time()
     try: f()

@@ -1,7 +1,7 @@
 """Files, mail, other services, headers and cookies. Plays the service, the mail
 server and the visitors. Usage: outside.py program"""
 import base64, concurrent.futures, email, email.policy, hashlib, hmac, http.client, http.server, itertools, json, os, re, socket, socketserver, ssl, subprocess, sys, threading, time, urllib.parse as U
-from client import Server, check, finish, token
+from client import Server, check, finish, psql, someone, token, until, waiting
 
 APP = sys.argv[1]
 Server.ports = itertools.count(19360)
@@ -40,7 +40,7 @@ class Hub(http.server.BaseHTTPRequestHandler):
         elif name == "wrong": self.answer(500, thing)
         elif name == "moved": self.answer(302, b"{}", Location=f"http://127.0.0.1:{self.server.server_port}/v1/things/stolen")
         elif name == "slow": time.sleep(11); self.close_connection = True
-        elif name == "wait": time.sleep(1); self.answer(201, thing)
+        elif seconds := {"wait": 1, "long": 3, "late": 9}.get(name): time.sleep(seconds); self.answer(201, thing)
         elif name == "large": self.answer(200, b" " * (4 << 20))
         elif name == "stuck":
             self.send_response(200); self.send_header("Content-Length", str(5 << 20)); self.end_headers()
@@ -107,10 +107,6 @@ def post(host="127.0.0.1", port=0, starttls=None, tls=None, ways="LOGIN PLAIN"):
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
 
-def until(f, seconds=8):
-    end = time.time() + seconds
-    while not f() and time.time() < end: time.sleep(0.03)
-    return f()
 ME = "me%40shop.example:pass:w%40rd"
 def app(hub_port, post_port, **env):
     return Server(APP, **{"OP_THREADS": 2, "OP_PROXIES": 1, "APP_HUB_URL": f"http://127.0.0.1:{hub_port}/v1/", "OP_MAIL": f"smtp://{ME}@127.0.0.1:{post_port}", "OP_MAIL_FROM": "The Shöp <hi@shop.example>", "OP_URL": "https://shop.example", **env})
@@ -252,7 +248,7 @@ def passwords(s, p):
     change = lambda who: f"update \"user\" set password = password || 'x' where email = '{who['email']}'"
     def while_it_waits(table, change, ask):
         """Whoever adds a row to the table has to wait, and meanwhile something changes."""
-        busy = subprocess.Popen(["psql", "-d", s.db, "-qc", f"begin; lock table {table} in share mode; select pg_sleep(0.8); {change}; commit"], stdout=subprocess.DEVNULL); time.sleep(0.4)
+        busy = someone(s.db, f"lock table {table} in share mode", 1.5, f"{change}; commit")
         r = ask(); busy.wait(); return r
     v, fay, session = join("fay@example.com")
     v("POST", "/forgot", fay); key = key_in(mail_to(p, "fay@example.com", 2)[-1]); before = v("GET", "/me", cookie=session)[0]
@@ -264,10 +260,9 @@ def passwords(s, p):
     v, hal, session = join("hal@example.com"); mail_to(p, "hal@example.com")
     r = while_it_waits("op_token", change(hal), lambda: v("POST", "/email/ask", {"email": "thief@example.com"}, session))
     check("nor makes a token then", r[0] == 401 and s.sql("select count(*) from op_token where purpose like '%thief%'") == "0", r[:2])
-    # How long the disk takes would tell whether something was saved.
     s.sql("create table how (purpose text, saved text); create function look() returns trigger language plpgsql as $$ begin insert into how values (new.purpose, current_setting('synchronous_commit')); return null; end $$; create constraint trigger look after insert on op_token deferrable initially deferred for each row execute function look()")
     v("POST", "/forgot", {"email": "ann3@example.com"}); v("POST", "/forgot", gus); r = s.sql("select distinct saved from how where purpose = 'reset password'"); s.sql("drop trigger look on op_token")
-    check("an answer that always takes the same time does not wait for the disk", r == "off", r)
+    check("what is confirmed is on the disk, also if the answer always takes the same time", r == "on", r)
 
 def mailing(s, p):
     v = Visitor(s)
@@ -300,7 +295,7 @@ def mailing(s, p):
     check("at some point it stops trying", until(lambda: "this was the last try" in s.said()) and until(lambda: s.sql("select recipient from op_mail order by 1") == "limit@example.com\nrelay@example.com"), s.said()[-500:])
 
 def much_mail():
-    p = post(); p.pace = 0.05; s = app(1, p.server_address[1])
+    h, p = hub(), post(); p.pace = 0.05; s = app(h.server_port, p.server_address[1])
     def join(who):
         v = Visitor(s); return v, token(v("POST", "/register", {"email": who, "password": "correct horse"})[2])
     (v, eve), (w, boss) = join("eve@example.com"), join("boss@example.com")
@@ -311,6 +306,8 @@ def much_mail():
     check("someone who sends much does not hold up others", code == 200 and place < 40, (code, place))
     r = v("POST", "/invite", to("b", 2), eve)
     check("nobody writes to everyone", r[0] == 400 and "a lot of mail" in r[1] and s.sql("select count(*) from op_mail where recipient like 'b_@%'") == "0" and "asked for more than 100" in s.said(), r[:2])
+    r = v("POST", "/buy/mail", {"item": "ok"}, eve)
+    check("but that is no reason to lose what someone paid for", r[:2] == (200, "1") and s.sql("select paid from \"order\"") == "t" and len(mail_to(p, "eve@example.com")) == 1, r[:2])
     p.pace = 0; codes = [w("POST", "/invite/all", to(name), boss)[0] for name in "cde"]
     start = time.time(); done = until(lambda: s.sql("select count(*) from op_mail") == "0", 30)
     check("but who runs the site does", codes == [200] * 3 and done, (codes, len(p.got), time.time() - start))
@@ -521,18 +518,124 @@ def payments():
     ask = lambda path, item, ip=1: s.ask("POST", path, {"item": item}, headers={"X-Forwarded-For": f"198.51.100.{ip}"})[0]
     paid = lambda of: s.sql(f"select count(*) from \"order\" where item = '{of}' and paid")
     with concurrent.futures.ThreadPoolExecutor(20) as ex:
-        crowd = [ex.submit(ask, "/buy", "wait", i) for i in range(20)]; time.sleep(0.4)
+        crowd = [ex.submit(ask, "/buy", "wait", i) for i in range(20)]; until(lambda: len(h.seen) == 20)
         saved = ask("/orders", "x"), sum(c.done() for c in crowd); crowd = [c.result() for c in crowd]
     check("many can pay at the same time, and others save meanwhile", crowd == [200] * 20 and paid("wait") == "20" and saved == (200, 0), (crowd, saved))
     check("what fails is undone", ask("/buy", "gone") == 502 and s.sql("select count(*) from \"order\" where item = 'gone'") == "0")
     # Someone who leaves while the service takes the money, and a server that has to stop then.
-    leave = lambda: (c := s.connect(b"POST /buy HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nitem=wait"), time.sleep(0.3), c.close())
+    def leave():
+        h.seen.clear(); c = s.connect(b"POST /buy HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nitem=wait"); until(lambda: h.seen); c.close()
     leave(); h.seen.clear()
     check("an order is saved when the customer leaves after paying", until(lambda: paid("wait") == "21", 3) and not h.seen, (paid("wait"), s.said()))
     leave(); start = time.time(); end = s.stop()
     check("also when the server stops then", end == 0 and paid("wait") == "22" and time.time() - start < 4, (end, paid("wait"), time.time() - start))
     s = app(h.server_port, 1, OP_WRITERS=1, OP_EXTRA_WRITERS=0)
     check("one connection for each thread is enough", [ask("/buy", "ok") for _ in range(4)] == [200] * 4, s.said())
+    s.stop()
+    # More than can wait at the same time, so most of them have to go before they pay.
+    # With this many threads, some have several who pay, and there others have to be able to save too.
+    # Those come one after the other, or a single thread would take them all.
+    s = app(h.server_port, 1, OP_THREADS=8, OP_READERS=1, OP_WRITERS=2, OP_EXTRA_WRITERS=1); h.seen.clear()
+    with concurrent.futures.ThreadPoolExecutor(100) as ex:
+        crowd = [ex.submit(ask, "/buy", "long", i) for i in range(60)]; until(lambda: len(h.seen) + sum(c.done() for c in crowd) == 60, 1)
+        saved = list(ex.map(lambda i: (time.sleep(i / 40), ask("/orders", "x", 100 + i))[1], range(40))); early = sum(c.done() and c.result() == 200 for c in crowd); crowd = [c.result() for c in crowd]
+    check("however many pay, others can save", (saved, early) == ([200] * 40, 0) and sorted(set(crowd)) == [200, 503] and crowd.count(200) == len(h.seen) == int(paid("long")), (saved, early, crowd, len(h.seen)))
+    s.stop()
+
+def buy(s, path, ip=1, **form): return s.ask("POST", path, form, headers={"X-Forwarded-For": f"198.51.100.{ip}"}, timeout=60)[:2]
+def paid(s): return s.sql("select string_agg(item, ',' order by id) from \"order\" where paid")
+def limits_of_the_database():
+    # What a service did cannot be undone. So whatever ends other requests, someone who paid gets to save that.
+    h = hub(); s = app(h.server_port, 1, options="?options=-c%20statement_timeout%3D500%20-c%20idle_in_transaction_session_timeout%3D500")
+    s.sql("insert into \"order\" (item) values ('a'), ('b')")
+    busy = someone(s.db, "lock table \"order\"", 1.5)
+    picture = files([("id", "2"), ("picture", ("a.png", "", PNG + os.urandom(1_000_000)))])
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        seen = [ex.submit(buy, s, "/pay", items="ok", id=1), ex.submit(buy, s, "/pay", id=2), ex.submit(s.ask, "POST", "/buy/print", **picture)]; seen = [r.result()[0] for r in seen]
+    busy.wait(); check("a statement that takes long, also after a large file", seen == [200, 500, 200] and paid(s) == "201;,print", (seen, paid(s), s.said()))
+    check("a call that takes long", buy(s, "/buy", item="wait") == (200, "3") and paid(s) == "201;,print,wait", (paid(s), s.said()))
+    # Nobody else knows that someone has to look at this.
+    check("what goes wrong after paying is in the log", buy(s, "/pay", items="ok", id=99)[0] == 404 and s.said().count("POST /pay: it told a service to do something, and then it failed") == 1, s.said())
+    s.sql("create function crowd() returns trigger language plpgsql as $$ begin raise exception using errcode = '53300'; end $$; create trigger crowd before insert on \"order\" for each row execute function crowd()")
+    check("nobody is asked to try again after paying", (buy(s, "/orders", item="x")[0], buy(s, "/pay", items="ok")[0]) == (503, 500), s.said())
+    s.stop()
+
+def waiting_after_paying():
+    # Someone else keeps the order that these want to change. Whoever only saves something new has nothing to do with that.
+    h = hub(); s = app(h.server_port, 1, OP_THREADS=1, OP_WRITERS=2, OP_EXTRA_WRITERS=20); s.sql("insert into \"order\" (item) values ('a')")
+    other = someone(s.db, "update \"order\" set item = 'b' where id = 1", 4)
+    with concurrent.futures.ThreadPoolExecutor(20) as ex:
+        crowd = [ex.submit(buy, s, "/pay", i, items="ok", id=1) for i in range(10)]; until(lambda: waiting(s.db, "Lock") == 10, 1)
+        saved = [buy(s, "/orders", 50 + i, item="x")[0] for i in range(10)]; early = other.poll() is None; crowd = [c.result()[0] for c in crowd]
+    check("whoever has paid and waits for someone else is not in the way", (saved, early, crowd) == ([200] * 10, True, [200] * 10), (saved, early, crowd, s.said()))
+    other.wait(); s.stop()
+
+def no_memory_after_paying():
+    h = hub(); s = app(h.server_port, 1, OP_MEMORY_MB=64); crowd = []
+    for i in range(20):  # They read nothing of a page of 3 MB.
+        c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); c.connect(("127.0.0.1", s.port)); crowd.append(c)
+        c.sendall(f"POST /pay HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.9.3.{i}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 20\r\n\r\nitems=ok&rows=200000".encode())
+    done = until(lambda: paid(s).count("201") == 20); r = buy(s, "/pay", items="ok", rows=200_000)
+    check("without memory for the answer", done and r[0] == 500 and "This is done, but" in r[1] and paid(s).count("201") == len(h.seen) == 21, (r, paid(s), len(h.seen)))
+    for c in crowd: c.close()
+    s.stop()
+
+def no_connection_after_paying():
+    h = hub(); s = app(h.server_port, 1, OP_THREADS=1, OP_WRITERS=1, OP_EXTRA_WRITERS=0)
+    s.sql("create function lazy() returns trigger language plpgsql as $$ begin if new.item = 'lazy' then perform pg_sleep(6.5); end if; return new; end $$; create trigger lazy before insert on \"order\" for each row execute function lazy()")
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        first = ex.submit(buy, s, "/pay", items="wait"); until(lambda: h.seen); lazy = ex.submit(buy, s, "/orders", 2, item="lazy"); seen = first.result()[0], lazy.result()[0]
+    check("without a connection to save it with, for more than 5 seconds", seen == (200, 200) and paid(s) == "201;", (seen, paid(s), s.said()))
+    # The database starts again while the service takes the money.
+    reach = lambda yes: psql("postgres", f"alter database {s.db} allow_connections {yes}")
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        r = ex.submit(buy, s, "/pay", items="wait"); until(lambda: len(h.seen) == 2); reach("false"); psql("postgres", f"select pg_terminate_backend(pid) from pg_stat_activity where datname = '{s.db}'"); time.sleep(1.5); reach("true"); r = r.result()[0]
+    check("without a database for a moment", r == 200 and paid(s) == "201;,201;", (r, paid(s), s.said()))
+    s.stop()
+
+def two_calls():
+    # While this saves something between its calls, someone else would like to have its turn.
+    h = hub(); s = app(h.server_port, 1, OP_THREADS=1, OP_WRITERS=2, OP_EXTRA_WRITERS=0); end = time.time() + 4
+    s.sql("create function think() returns trigger language plpgsql as $$ begin perform pg_sleep(0.2); return new; end $$; create trigger think before update on \"order\" for each row execute function think()")
+    def customer(i):
+        seen = []
+        while time.time() < end: seen.append(buy(s, "/buy", i, item="wait", tell="ok")); time.sleep(0.05)
+        return seen
+    with concurrent.futures.ThreadPoolExecutor(4) as ex: seen = sum(ex.map(customer, range(4)), [])
+    done = [r[1] for r in seen if r[0] == 200]
+    check("whoever has a turn keeps it for the next call", len(done) > 1 and set(done) == {"201"} and {r[0] for r in seen} == {200, 503}, (done, len(seen)))
+    # These have all paid before they need a turn. Whoever does not get one goes on without that call.
+    with concurrent.futures.ThreadPoolExecutor(6) as ex: seen = [r[0] for r in ex.map(lambda i: buy(s, "/pay", i, items="ok", tell="wait"), range(6))]
+    told = [json.loads(x[3]).get("paid") for x in h.seen[-20:] if x[1].endswith("wait") and b"paid" in x[3]]
+    check("without a turn for the next call", seen == [200] * 6 and paid(s).count("201") == 6 and 1 <= len(told) < 6 and "hub: not called, because" in s.said(), (seen, paid(s), told))
+    s.stop()
+
+def stopping():
+    h = hub(); s = app(h.server_port, 1)
+    c = s.connect(b"POST /buy HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nitem=late"); until(lambda: h.seen); c.close()
+    silent = s.connect(b"POST /buy HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n"); end = s.stop(); silent.close()
+    check("a server that stops waits for what was paid, but for nothing else", end == 0 and paid(s) == "late" and "stops when 1 more requests are done" in s.said(), (end, paid(s), s.said()))
+
+def an_older_version():
+    p = post(); s = app(1, p.server_address[1], OP_THREADS=1, OP_WRITERS=1); v = Visitor(s); ann = {"email": "ann@example.com", "password": "correct horse"}
+    session = token(v("POST", "/register", ann)[2]); v("POST", "/forgot", ann); key = key_in(mail_to(p, "ann@example.com", 2)[-1])
+    # How long the disk takes would tell whether something was saved.
+    last = lambda: s.sql("select query from pg_stat_activity where datname = current_database() and query like '%COMMIT'")
+    seen = [(Visitor(s)("POST", "/forgot", {"email": f"{who}@example.com"})[0], last()) for who in ("ann", "nobody")]
+    check("with or without an account, there is something to keep", seen[0] == seen[1] and seen[0][0] == 200 and "emit_message" in seen[0][1], seen)
+    # The database as an older version leaves it: files are compressed, and nothing says to which password a session belongs.
+    # An update of it is interrupted, and then done again. Meanwhile, the older version starts a session that nobody can check.
+    s.stop(); migrate = lambda: subprocess.run([APP, "migrate"], env=s.env, capture_output=True, text=True).returncode
+    s.sql("alter table op_session drop column password; alter table op_token drop column account; alter table op_file alter data set storage extended; insert into op_file (name, kind, data) values ('a', 'x', convert_to(repeat('1,Ann,open;', 100000), 'UTF8'))")
+    s.sql("create function no() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); raise exception 'connection lost'; end $$; create trigger no before update on op_session for each row execute function no()")
+    column = lambda: s.sql("select count(*) from information_schema.columns where (table_name, column_name) in (('op_session', 'password'), ('op_token', 'account'))"); packed = lambda: s.sql("select pg_column_size(data) < octet_length(data) from op_file")
+    with concurrent.futures.ThreadPoolExecutor() as ex: broken = ex.submit(migrate); until(lambda: waiting(s.db, "PgSleep")); free = s.sql("set lock_timeout = '100ms'; select count(*) from op_session"); broken = broken.result(), column(), packed()
+    check("nobody waits for a session while the database is updated", free == "1", free)
+    early = subprocess.run([APP, "serve"], env=s.env, capture_output=True, text=True, timeout=10); check("no server starts before that is finished", early.returncode == 1 and "Run the `migrate` command" in early.stderr, early)
+    s.sql("drop trigger no on op_session; insert into op_session (token, user_id, expires) select '1', user_id, expires from op_session"); done = migrate(), column(), packed()
+    check("an update of the database can go on after it was interrupted", broken == (1, "2", "t") and done == (0, "2", "f") and s.sql("select token from op_session where password is null") == "\\x31", (broken, done))
+    s = Server(APP, db=s.db, **{k: v for k, v in s.env.items() if k.startswith(("OP_", "APP_"))}); v.s = s
+    check("nobody is signed out by that, and links still work", v("GET", "/me", cookie=session)[0] == 200 and v("POST", "/reset", {"token": key, "password": "a new password"})[0] == 200, s.said())
     s.stop()
 
 def nobody_reads_the_log():
@@ -577,12 +680,38 @@ def slow_files():
     # The database, its driver and hyper each like to have a copy of all of it.
     def both(i): return send(f"10.9.6.{i}"), raw(s, "/photos/1/file")[0]
     with concurrent.futures.ThreadPoolExecutor(6) as ex: seen = list(ex.map(both, range(24)))
-    check("large files need little memory", set(seen) == {(200, 200)} and s.peak() < 90, (seen, f"{s.peak()} MB"))
+    # It takes 75 to 92 MB, and at least 106 with one more copy of each file.
+    check("large files need little memory", set(seen) == {(200, 200)} and s.peak() < 100, (seen, f"{s.peak()} MB"))
+    s.stop()
+
+def slow_lines():
+    s = app(1, 1, OP_MEMORY_MB=256); photo = files([("title", "a"), ("picture", ("a.png", "", PNG + os.urandom(4_000_000)))])
+    def send(ip, path, kind, body, seconds):
+        start = time.time(); c = s.connect(f"POST {path} HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: {ip}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n\r\n".encode()); c.settimeout(40)
+        try:
+            for i in range(80): c.sendall(body[i * len(body) // 80:(i + 1) * len(body) // 80]); time.sleep(max(0, start + (i + 1) * seconds / 80 - time.time()))
+            return int(c.recv(99)[9:12])
+        except OSError as e: return type(e).__name__
+    # There is room for 8 at a time.
+    with concurrent.futures.ThreadPoolExecutor(20) as ex: seen = list(ex.map(lambda i: send(f"10.9.4.{i}", "/photos", photo["headers"]["Content-Type"], photo["raw"], 8), range(20)))
+    check("when many send a photo over a slow line, most arrive", set(seen) <= {200, 503} and seen.count(200) >= 14, seen)
+    # What does not fit is read to its end, or a browser would show an error of its own.
+    form, kind = b"from=a%40example.com&text=" + b"x" * 900_000, "application/x-www-form-urlencoded"
+    crowd = [s.connect(f"POST /contact HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.9.2.1\r\nContent-Type: {kind}\r\nContent-Length: {len(form)}\r\n\r\n".encode() + form[:-1]) for _ in range(9)]; time.sleep(0.5)
+    seen = send("10.9.2.1", "/contact", kind, form, 1), send("10.9.2.2", "/contact", kind, form, 1)
+    check("a form that does not fit gets an answer too", seen == (503, 400), seen)
+    for c in crowd: c.close()
+    # These are too large, and that shows only after 1 MB. Then more of them could come.
+    large = b"".join([b"186a0\r\n%s\r\n" % (b"x" * 100_000)] * 11)
+    crowd = [s.connect(f"POST /contact HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.9.5.{i}\r\nContent-Type: {kind}\r\nTransfer-Encoding: chunked\r\n\r\n".encode() + large) for i in range(40)]; time.sleep(0.5)
+    start = time.time(); seen = send("10.9.2.3", "/contact", kind, form, 0); took = time.time() - start
+    check("nobody waits for a form that is refused", seen == 400 and took < 5, (seen, took))
+    for c in crowd: c.close()
     s.stop()
 
 h, p = hub(), post()
 s, s2 = [app(h.server_port, p.server_address[1]) for _ in range(2)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, nobody_reads_the_log, slow_files]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

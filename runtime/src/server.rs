@@ -45,8 +45,12 @@ const STEADY: Duration = Duration::from_millis(300);
 const KEEP_ARENAS: usize = 64;
 /// Most connections each thread keeps open, if there may be that many files.
 const CONNECTIONS: usize = 8192;
-/// How long requests get to finish when the server stops. Docker waits 10 s.
+/// How long requests get to finish when the server stops. Docker waits 10 s, if
+/// nobody says otherwise.
 const STOP_TIME: Duration = Duration::from_secs(8);
+/// How much longer for those that told a service to do something. It is as much
+/// as any of them can have left.
+const LAST_TIME: Duration = Duration::from_secs(70);
 
 pub type Test = (&'static str, fn(&Ctx) -> Result<(), String>);
 
@@ -90,12 +94,11 @@ pub struct Req {
     pub(crate) parts: Parts,
     pub(crate) body: Bytes,
     pub(crate) ip: IpAddr,
-    /// See `Lasting`.
-    #[cfg_attr(not(feature = "outside"), allow(dead_code))]
-    pub(crate) sure: Option<Rc<Cell<bool>>>,
+    /// Only for requests that could tell a service to do something.
+    pub(crate) sure: Option<Rc<Sure>>,
 }
 impl Req {
-    pub(crate) fn new(parts: Parts, ip: IpAddr, sure: Option<Rc<Cell<bool>>>) -> Req {
+    pub(crate) fn new(parts: Parts, ip: IpAddr, sure: Option<Rc<Sure>>) -> Req {
         Req { parts, body: Bytes::new(), ip, sure }
     }
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
@@ -143,6 +146,8 @@ struct Worker {
     /// Set when the server stops. `stop` then wakes every connection.
     stopping: Cell<bool>,
     stop: Notify,
+    /// How many requests have told a service to do something, and are not done.
+    sure: Rc<Cell<usize>>,
 }
 
 /// A visitor's connection.
@@ -192,14 +197,37 @@ impl Body for Answer {
     }
 }
 
+/// Whether a request has told a service to do something, such as taking money.
+#[derive(Default)]
+pub(crate) struct Sure {
+    told: Cell<bool>,
+    /// How many of this thread have.
+    all: Rc<Cell<usize>>,
+}
+impl Sure {
+    pub(crate) fn get(&self) -> bool {
+        self.told.get()
+    }
+    #[cfg_attr(not(feature = "outside"), allow(dead_code))]
+    pub(crate) fn set(&self) {
+        if !self.told.replace(true) {
+            self.all.set(self.all.get() + 1);
+        }
+    }
+}
+impl Drop for Sure {
+    fn drop(&mut self) {
+        self.all.set(self.all.get() - usize::from(self.told.get()));
+    }
+}
+
 /// A request that changes something. When the visitor hangs up, it ends, and
 /// everything it did is undone. But what it told a service to do cannot be
 /// undone. So then it goes on to its end, and the program can save what came out
 /// of that, such as a payment.
 struct Lasting<F: Future + 'static> {
     work: Option<Pin<Box<F>>>,
-    /// Whether it has told a service to do something.
-    sure: Rc<Cell<bool>>,
+    sure: Rc<Sure>,
 }
 impl<F: Future> Future for Lasting<F> {
     type Output = F::Output;
@@ -272,7 +300,7 @@ fn own_page<A: App>(req: &Req, pool: &Rc<Pool>, status: u16, message: &str) -> O
     let cx = Ctx::new(&arena, req, pool);
     let message = arena.alloc_str(message);
     let page = catch_unwind(AssertUnwindSafe(|| A::error_page(&cx, status.into(), message))).ok()??;
-    let text = outgoing(page.text, || req.visitor()).filter(|_| page.kind == Kind::Page)?;
+    let text = outgoing(page.text, false, || req.visitor()).filter(|_| page.kind == Kind::Page)?;
     Some(respond(status, HTML, A::POLICY, text))
 }
 
@@ -348,9 +376,9 @@ async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, f: impl Future<Output = Resul
     std::future::poll_fn(|c| {
         cx.paused();
         match catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(c))) {
-            Ok(Poll::Pending) if !held.set(cx.arena.allocated_bytes()) => Poll::Ready(Err(Stop::Busy)),
+            Ok(Poll::Pending) if !held.set(cx.arena.allocated_bytes(), cx.sure()) => Poll::Ready(Err(Stop::Busy)),
             Ok(Poll::Pending) => {
-                // Reading files gives it more time.
+                // Reading files gives it more time, and so does calling a service.
                 if end.deadline() != cx.until.get() {
                     end.as_mut().reset(cx.until.get());
                 }
@@ -365,6 +393,8 @@ async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, f: impl Future<Output = Resul
 
 const BUSY: &str = "The server is busy. Try again soon.";
 const WRONG: &str = "Something went wrong.";
+/// Not a 503, because then many programs try again by themselves.
+const UNSEEN: Stop = Stop::Refused(500, "This is done, but the server cannot show the answer now.");
 const SLOW: (u16, &str) = (408, "The request took too long.");
 
 /// Reads what someone sends, up to `max` bytes. Fails with the status and text
@@ -406,7 +436,7 @@ async fn drain(mut body: Incoming) {
     let _ = timeout(BODY_TIME, async { while let Some(Ok(_)) = body.frame().await {} }).await;
 }
 
-async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Cell<bool>>>) -> Out {
+async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Sure>>) -> Out {
     let (parts, mut body) = req.into_parts();
     let writes = parts.method != Method::GET && parts.method != Method::HEAD;
     let style: &'static File = const { &A::STYLE };
@@ -415,7 +445,8 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Op
         return send::<A>(f, &parts);
     }
     let mut req = Req::new(parts, ip, sure);
-    let (mut room, mut later) = (None, None);
+    // Memory for what came in is counted until there is an answer.
+    let (mut _room, mut later) = (None, None);
     if writes && req.cross_site() {
         return failed::<A>(&req, &w.pool, 403, "This request came from another site.");
     }
@@ -423,11 +454,12 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Op
     if writes && req.header("content-type").is_some_and(|c| c.get(..19).is_some_and(|c| c.eq_ignore_ascii_case("multipart/form-data"))) {
         later = Some(body);
     } else if writes {
-        let room = room.insert(Room::new(&BODIES, req.visitor(), share(8)));
-        match receive(&mut body, MAX_BODY, room).await {
-            Ok(b) => req.body = b,
+        let mut room = Room::new(&BODIES, req.visitor(), share(8));
+        match receive(&mut body, MAX_BODY, &mut room).await {
+            Ok(b) => (req.body, _room) = (b, Some(room)),
             Err((status, why)) => {
-                if status == 413 {
+                drop(room);
+                if matches!(status, 413 | 503) {
                     drain(body).await;
                 }
                 return failed::<A>(&req, &w.pool, status, why);
@@ -456,21 +488,25 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Op
 async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut held = Held::default();
     let mut result = guarded(cx, &mut held, A::handle(cx)).await;
+    let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
     let (mut text, mut file) = (Bytes::new(), None);
     // Before the commit, so that refusing to answer also undoes the work.
-    match &result {
-        Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => match outgoing(t, || cx.req.visitor()) {
-            Some(b) => text = b,
-            None => result = Err(Stop::Busy),
-        },
-        Ok(Reply { kind: Kind::File(n), .. }) => match guarded(cx, &mut held, cx.start_file(*n)).await {
-            Ok(f) => file = Some(f),
-            Err(e) => result = Err(e),
-        },
-        _ => {}
+    let refused = match &result {
+        Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => {
+            outgoing(t, cx.sure(), || cx.req.visitor()).map(|b| text = b).ok_or(Stop::Busy)
+        }
+        Ok(Reply { kind: Kind::File(n), .. }) => guarded(cx, &mut held, cx.start_file(*n)).await.map(|f| file = Some(f)),
+        _ => Ok(()),
+    };
+    if let Err(why) = refused {
+        // What a service did stays done, so then the rest of the work does too.
+        ok &= cx.sure();
+        if ok {
+            log!("[busy] {} {}: done, but without an answer", cx.method(), cx.req.parts.uri.path().escape_debug());
+        }
+        result = Err(if ok { UNSEEN } else { why });
     }
     let tx = cx.tx.borrow_mut().take();
-    let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
     if let Some(tx) = tx {
         // Commit before answering, so success is never reported for lost work.
         if ok {
@@ -483,6 +519,10 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
                 }
             }
         }
+    }
+    // Someone has to look at what the service did, and nobody else knows of it.
+    if cx.sure() && !ok && result.is_err() {
+        log!("[error] {} {}: it told a service to do something, and then it failed. Nothing of that is saved here", cx.method(), cx.req.parts.uri.path().escape_debug());
     }
     // Files that nobody asked for, or from someone who may not send them.
     if let Some(body) = cx.incoming.take() {
@@ -516,7 +556,8 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         Err(Stop::Conflict) => failed(409, "This conflicts with a change that already happened."),
         Err(Stop::Busy) => {
             log!("[busy] {} {}", cx.method(), cx.req.parts.uri.path().escape_debug());
-            failed(503, BUSY)
+            // Whoever has paid should not be told to try that again.
+            if cx.sure() { failed(500, WRONG) } else { failed(503, BUSY) }
         }
         Err(Stop::Invalid(m)) => failed(400, &m),
         Err(Stop::Refused(status, m)) => failed(status, m),
@@ -658,7 +699,7 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
                 let (w, seat) = (w.clone(), lasting.then(|| seat.clone()));
                 async move {
                     let Some(seat) = seat else { return Ok::<_, Infallible>(answer::<A>(&w, r, peer.ip(), None).await) };
-                    let sure = Rc::new(Cell::new(false));
+                    let sure = Rc::new(Sure { told: Cell::new(false), all: w.sure.clone() });
                     let told = sure.clone();
                     let work = async move {
                         let _seat = seat;
@@ -701,6 +742,19 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
     w.stopping.set(true);
     w.stop.notify_waiters();
     let _ = timeout(STOP_TIME, slots.acquire_many(places as u32)).await;
+    // What a service did cannot be undone. So whoever told one to do something
+    // also gets to save that, unless the system ends us first.
+    if w.sure.get() > 0 {
+        log!("[note] The server stops when {} more requests are done, because they told a service to do something.", w.sure.get());
+        let done = async {
+            while w.sure.get() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if timeout(LAST_TIME, done).await.is_err() {
+            log!("[error] The server stops before {} requests are done that told a service to do something. What they did may not be saved.", w.sure.get());
+        }
+    }
     Ok(())
 }
 
@@ -782,17 +836,17 @@ fn run<A: App>() -> Result<(), String> {
     // The rest is for other programs that use the database.
     let room = (allowed / 4 * 3).max(2);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // A request that waits for a service in the middle of saving keeps a
-    // connection, so there are some just for that.
+    // A request that waits for a service in the middle of saving, or for its turn
+    // to hash a password, keeps a connection. So there are some just for that.
     let least = if A::CALLS { 3 } else { 2 };
     // Each works on one request at a time, which may fill a whole arena.
     let threads = setting("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA))?.max(1);
-    let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS);
+    let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS, crate::db::signing_in(A::TABLES));
     let readers = setting("OP_READERS", readers)?.max(1);
     let writers = setting("OP_WRITERS", writers)?.max(1);
     let extra = setting("OP_EXTRA_READERS", extra)?;
     let waiting = setting("OP_EXTRA_WRITERS", waiting)?;
-    crate::db::set_aside(waiting, threads, writers);
+    let patient = crate::db::set_aside(waiting, threads, writers);
     let limit = Duration::from_secs(setting("OP_STALL_SECONDS", 20u64)?.max(1));
     #[cfg(feature = "patterns")]
     crate::pattern::divide(A::PATTERNS, threads);
@@ -833,12 +887,13 @@ fn run<A: App>() -> Result<(), String> {
         let (rt, config, stop) = (rt()?, config.clone(), stopping.clone());
         std::thread::spawn(move || {
             let w = Rc::new(Worker {
-                pool: Pool::new(config, readers, extra, writers),
+                pool: Pool::new(config, readers, extra, writers, patient),
                 arenas: Default::default(),
                 keep: (share(4) / threads / KEEP_ARENAS).min(KEEP_ARENA),
                 guests: Default::default(),
                 stopping: Cell::new(false),
                 stop: Notify::new(),
+                sure: Rc::default(),
             });
             tokio::task::LocalSet::new().block_on(&rt, work::<A>(listener, w, places, limit, stop))
         });

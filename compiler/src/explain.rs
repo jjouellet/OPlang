@@ -1,5 +1,5 @@
 //! `oplang explain`: what a program can do, in plain English.
-use crate::check::{env_name, show, Public};
+use crate::check::{env_name, picked, show, Public};
 use crate::syntax::*;
 use std::fmt::Write;
 
@@ -16,15 +16,15 @@ fn effect(e: &str) -> &str {
         "cookies" => "sets cookies",
         "http.read" => "asks other services",
         "http.write" => "sends to other services",
-        "mail" => "sends mail",
         e => e,
     }
 }
 
-/// A name that can be any text. In quotes if it could pass for something else.
+/// A name that can be any text. In quotes if it could pass for something else,
+/// and with the number of each letter that can look like one from a to z.
 fn name(n: &str) -> String {
-    let plain = !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || "_-.[]".contains(c));
-    if plain { n.into() } else { format!("{n:?}") }
+    let plain = !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-.[]".contains(c));
+    if plain { n.into() } else { format!("\"{}\"", n.escape_default()) }
 }
 /// What a field holds, with its limits.
 fn field(c: &Column) -> String {
@@ -129,7 +129,15 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         };
         _ = writeln!(out, "  {} {}", r.method, r.path);
         _ = writeln!(out, "    who:   {who}");
-        let does: Vec<_> = r.uses.names.iter().map(|e| effect(&e.0)).collect();
+        let trusted = match &r.access {
+            Some(Access::SignedIn(who, _, Some(e))) => picked(p, who, e),
+            by => matches!(by, Some(Access::SignedBy { .. })),
+        };
+        let does: Vec<_> = r.uses.names.iter().map(|e| match &*e.0 {
+            "mail" if trusted => "sends any number of mails",
+            "mail" => "sends mail (at most 100 for each person in 5 minutes)",
+            e => effect(e),
+        }).collect();
         _ = writeln!(out, "    does:  {}", if does.is_empty() { "only shows a page".into() } else { does.join(", ") });
         if let Some(takes) = &r.input {
             let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.sent()), show(&c.ty))).collect();

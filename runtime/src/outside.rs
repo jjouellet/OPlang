@@ -1,7 +1,7 @@
 //! Other servers: connections to them, and calls to the services that a program
 //! declares. Where a call goes is never up to a visitor.
 use crate::limits::{lock, share, Place, Places, Room};
-use crate::server::receive;
+use crate::server::{receive, REQUEST_TIME};
 use crate::{parse, Bad, Buf, Ctx, Json, Map, Put, SecretKey, Stop, ToJson};
 use bytes::Bytes;
 use http_body_util::Full;
@@ -12,26 +12,32 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::{poll_fn, Future};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIME: Duration = Duration::from_secs(5);
 /// How long to wait for one address of a server before the next one is tried too,
-/// and how many are tried at most.
+/// how many are tried at most, and how many of them at the same time.
 const NEXT: Duration = Duration::from_millis(300);
 const ADDRESSES: usize = 8;
+const TRIES: usize = 2;
 /// How long to remember where a server is.
 const FOUND: Duration = Duration::from_secs(10);
 /// For a whole call. Someone is waiting for the page.
 const CALL_TIME: Duration = Duration::from_secs(10);
+/// What a request gets after its time is up, if it has told a service to do
+/// something: enough for a last call, and then as much as any other.
+const MORE_TIME: Duration = CALL_TIME.saturating_add(REQUEST_TIME);
 const MAX_ANSWER: usize = 5 << 20;
 /// Most calls at the same time, for all threads together. One visitor gets a
 /// part of them, so nobody can keep everyone else waiting for a slow service.
@@ -46,13 +52,13 @@ static MAY_KEEP: AtomicUsize = AtomicUsize::new(KEEP);
 const KEEP_TIME: Duration = Duration::from_secs(20);
 
 /// How many connections to services there can be, for a server that may have
-/// `files` open: at most a quarter of them. Called before the first request.
+/// `files` open: at most three eighths of them. Called before the first request.
 pub(crate) fn lines(files: usize, threads: usize) -> usize {
     let calls = MOST_CALLS.min(files / 8);
     let keep = KEEP.min(calls / threads);
     MAY_CALL.store(calls, Relaxed);
     MAY_KEEP.store(keep, Relaxed);
-    calls + threads * keep
+    TRIES * calls + threads * keep
 }
 
 // ---- connections ------------------------------------------------------------
@@ -122,18 +128,32 @@ impl Host {
     /// A server can have several addresses, and some of them can be dead.
     async fn reach(&self) -> Result<TcpStream, String> {
         let mut next = self.find().await?.into_iter();
-        let (mut tries, mut why) = (JoinSet::new(), "it has no address".to_string());
+        let (mut tries, mut why) = (VecDeque::new(), "it has no address".to_string());
         loop {
             match next.next() {
-                Some(a) => _ = tries.spawn(TcpStream::connect(a)),
+                Some(a) => {
+                    // Each is an open file. The oldest had its chance.
+                    if tries.len() == TRIES {
+                        tries.pop_front();
+                    }
+                    tries.push_back(Box::pin(TcpStream::connect(a)));
+                }
                 None if tries.is_empty() => return Err(format!("cannot connect: {why}")),
                 None => {}
             }
-            let first = if next.len() > 0 { NEXT } else { CONNECT_TIME };
-            match timeout(first, tries.join_next()).await {
-                Ok(Some(Ok(Ok(c)))) => return Ok(c),
-                Ok(Some(Ok(Err(e)))) => why = e.to_string(),
-                _ => {}
+            let any = poll_fn(|c| {
+                let done = tries.iter_mut().enumerate().find_map(|(i, t)| match t.as_mut().poll(c) {
+                    Poll::Ready(r) => Some((i, r)),
+                    Poll::Pending => None,
+                });
+                let Some((i, r)) = done else { return Poll::Pending };
+                tries.remove(i);
+                Poll::Ready(r)
+            });
+            match timeout(if next.len() > 0 { NEXT } else { CONNECT_TIME }, any).await {
+                Ok(Ok(c)) => return Ok(c),
+                Ok(Err(e)) => why = e.to_string(),
+                Err(_) => {}
             }
         }
     }
@@ -328,16 +348,35 @@ impl To {
 }
 
 impl<'a> Ctx<'a> {
+    /// Takes the places that this request needs to call a service.
+    fn may_call(&self) -> Result<Place, Stop> {
+        if self.sure() && self.until.get() < tokio::time::Instant::now() + MORE_TIME {
+            return Err(Stop::Busy);
+        }
+        let place = Place::take(&CALLS, self.req.visitor(), 1, MAY_CALL.load(Relaxed)).ok_or(Stop::Busy)?;
+        self.step_aside()?;
+        Ok(place)
+    }
     pub async fn ask(&self, s: &'static Service, method: Method, path: &str, sent: Option<Sent>) -> Result<HttpAnswer<'a>, Stop> {
         let to = s.to.get().ok_or_else(|| Stop::Internal("a service is not ready".into()))?;
-        let who = self.req.visitor();
-        let _place = Place::take(&CALLS, who, 1, MAY_CALL.load(Relaxed)).ok_or(Stop::Busy)?;
-        let _aside = self.step_aside().await?;
         let none = HttpAnswer { service: s.name, status: 0, text: None };
-        if let Some(sure) = self.req.sure.as_ref().filter(|_| method != Method::GET) {
-            sure.set(true);
+        let _place = match self.may_call() {
+            Ok(place) => place,
+            // It has to go on, so for the program this is a call without an answer.
+            Err(why) => {
+                self.busy().map_err(|_| why)?;
+                log!("[service] {}: not called, because the server is busy or this request has taken too long", s.name);
+                return Ok(none);
+            }
+        };
+        if let Some(sure) = self.req.sure.as_ref().filter(|s| method != Method::GET && !s.get()) {
+            self.insist().await?;
+            sure.set();
+            // From now on, all of the time before is for calls, and this is for
+            // saving what came out of them.
+            self.until.set(self.until.get() + MORE_TIME);
         }
-        let mut room = Room::new(&HEARD, who, share(8));
+        let mut room = Room::new(&HEARD, self.req.visitor(), share(8));
         let answer = timeout(CALL_TIME, to.call(s.name, &method, path, sent, &mut room)).await;
         match answer.unwrap_or_else(|_| Err(format!("no answer within {} seconds", CALL_TIME.as_secs()))) {
             Ok((status, body)) => {
@@ -393,6 +432,43 @@ mod tests {
     }
 
     #[test]
+    fn few_tries_at_a_time() {
+        run(async {
+            let (_l, works) = listening().await;
+            // Nobody is behind these, and each try is an open file.
+            let silent = (1..ADDRESSES as u8).map(|n| SocketAddr::from(([192, 0, 2, n], works.port())));
+            let (host, mut most) = (at(&silent.chain([works]).collect::<Vec<_>>()), 0);
+            let mut c = std::pin::pin!(host.connect());
+            let c = loop {
+                match timeout(Duration::from_millis(40), c.as_mut()).await {
+                    Ok(c) => break c.unwrap(),
+                    Err(_) => {
+                        let open = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
+                        most = most.max(open.matches(&format!("0200C0:{:04X} 02 ", works.port())).count());
+                    }
+                }
+            };
+            assert!(c.peer_addr().unwrap() == works && most <= 2, "{most}");
+        })
+    }
+
+    #[test]
+    fn a_call_leaves_time_to_save() {
+        let (parts, _) = Request::new(()).into_parts();
+        let sure = std::rc::Rc::new(crate::server::Sure::default());
+        let req = crate::server::Req::new(parts, [127, 0, 0, 1].into(), Some(sure.clone()));
+        let (arena, pool) = (bumpalo::Bump::new(), crate::db::Pool::new(tokio_postgres::Config::new(), 1, 0, 1, 0));
+        let cx = Ctx::new(&arena, &req, &pool);
+        let may = |seconds: u64| {
+            cx.until.set(tokio::time::Instant::now() + Duration::from_secs(seconds));
+            cx.may_call().is_ok()
+        };
+        assert!(may(1));
+        sure.set();
+        assert!(!may(39) && may(41));
+    }
+
+    #[test]
     fn few_lookups_at_a_time() {
         run(async {
             let host = Host::new("localhost", 80);
@@ -409,6 +485,6 @@ mod tests {
     #[test]
     fn connections_are_files_too() {
         // All of these are only counted, so other tests do not notice.
-        assert_eq!([lines(1024, 16), lines(1024, 200), lines(1 << 20, 16)], [256, 128, 756]);
+        assert_eq!([lines(1024, 16), lines(1024, 200), lines(1 << 20, 16)], [384, 256, 1256]);
     }
 }

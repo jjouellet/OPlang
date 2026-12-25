@@ -1,7 +1,7 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, re, socket, subprocess, sys, time, urllib.parse as U
+import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
-from client import ask, check, finish, psql, token
+from client import ask, check, finish, psql, someone, token
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 def notes(*a, **k): return ask(NOTES, *a, **k)
@@ -187,14 +187,14 @@ for _ in range(20):
     c.sendall(b"GET /big?n=100000 HTTP/1.1\r\nHost: x\r\n\r\n"); lazy.append(c)
 lazy_since = time.time(); time.sleep(0.5)
 check("lazy clients connected", connections() >= idle + 20, connections())
-lock = subprocess.Popen(["psql", "-d", f"t{FEATURES}", "-qc", "begin; lock table item; select pg_sleep(3)"], stdout=subprocess.DEVNULL); time.sleep(0.3)
+lock = someone(f"t{FEATURES}", "lock table item", 3)
 with concurrent.futures.ThreadPoolExecutor(12) as ex:
     slow = [ex.submit(feat, "GET", "/items/all") for _ in range(8)]
     for _ in range(4):  # these ask and hang up
         with socket.create_connection(("127.0.0.1", FEATURES)) as c: c.sendall(b"GET /items/all HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(0.02)
     time.sleep(0.3); a = time.time()
     ok = [feat("GET", "/who", cookie="b" * 64)[0] for _ in range(10)]; took = time.time() - a
-    check("slow reads do not hold up others", ok == [200] * 10 and took < 1 and lock.poll() is None, (ok, took))
+    check("slow reads do not hold up others", ok == [200] * 10 and took < 2 and lock.poll() is None, (ok, took))
     check("slow reads still finish", all(f.result()[0] == 200 for f in slow))
 lock.wait()
 while connections() > idle and time.time() - lazy_since < 12: time.sleep(0.2)

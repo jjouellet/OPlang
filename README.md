@@ -49,6 +49,7 @@ The program that `build` makes is all a server needs, next to Postgres. Run it w
 | `OP_CA` | A file with certificates to trust as well, for services and mail servers inside a company |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows |
+| `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait for a service in the middle of saving |
 | `OP_MEMORY_MB` | How much memory to count on. Normally all there is, or the limit of the container |
 
 While trying an app out, `./oplang run` and `./demo` also read them from a file `.env` in its folder. What is set already wins, and `./demo` always uses its own database, port and address. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.

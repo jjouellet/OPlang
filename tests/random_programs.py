@@ -392,8 +392,9 @@ class Writer:
         uses = [e for e, words in {"db.read": ["db.one(", "file("], "db.write": ["db.insert(", "db.update("], "http.read": ["hub.get(", "near.get("], "http.write": [f"{h}.{m}(" for h in ("hub", "near") for m in ("post", "post_form", "put", "patch", "delete")],
                                    "mail": ["mail.send("], "request": ["request.", "cookie.get("], "cookies": ["cookie.set(", "cookie.remove("], "secrets": ["_key.equals("]}.items() if any(re.search(r"(?<![\w.])" + re.escape(w) if w == "file(" else re.escape(w), text) for w in words)]
         access = "public" if files or r.random() < .5 else f'signed_by({r.choice(["stripe", "slack", "standard", chr(34) + "x-sig" + chr(34)])}, settings.{r.choice(["link_key", "job_key"])})'
-        takes = ", ".join(['o: Email as "e-mail"', "b: Text max 9", *files])
-        return f'route POST "/outside/{n}" access {access} form {{ {takes} }}{" uses " + ", ".join(uses) if uses else ""} {{\n  {text}\n}}'
+        takes, name = "{ " + ", ".join(['o: Email as "e-mail"', "b: Text max 9", *files]) + " }", f"Outside{n}"
+        kind, takes = (f"type {name} {takes}\n", name) if r.random() < .5 else ("", takes)
+        return f'{kind}route POST "/outside/{n}" access {access} form {takes}{" uses " + ", ".join(uses) if uses else ""} {{\n  {text}\n}}'
     def program(s):
         return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3))]
 
@@ -453,8 +454,8 @@ def sql(dir):
     for f in sorted(set(re.findall(r"\bop_(?:zones|languages)_[0-9a-f]{16}\b", code))):
         out[2:2] = [f"CREATE FUNCTION {f}(v {kind}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';" for kind in ("text", "text[]", "jsonb")]
     # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
-    out[2:2] = ["CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz);", "CREATE TABLE op_token (id bigint, hash bytea, user_id bigint, purpose text, expires timestamptz);",
-                "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text);"]
+    out[2:2] = ["CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz, password bytea);", "CREATE TABLE op_token (id bigint, hash bytea, user_id bigint, purpose text, expires timestamptz, account bytea);",
+                "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);"]
     queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT} }};", code)
     if len(queries) != code.count("Query = Query {"): return "This test cannot read every query."
     out += later + [f"PREPARE q{i} AS {read(q)};" for i, q in enumerate(queries)] + ["ROLLBACK;"]

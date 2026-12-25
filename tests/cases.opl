@@ -330,6 +330,12 @@ route GET "/x" access public uses db.read { return json(db.group(Tag into G { t:
 //# OP401 OP401 sorting groups by something they do not have
 type G { t: Text n: Int }
 route GET "/x" access public uses db.read { return json(db.group(Tag into G { t: .name, n: count() } order .name, .id limit 9)) }
+//# OP105 OP105 OP105 what a column never holds in a total
+service hub "https://api.example.com"
+type A { n: Int scan: Upload? }
+type B { n: Int scan: Image? }
+type C { n: Int answer: HttpAnswer? }
+fn a() -> Int uses db.read { return db.group(Tag into A { n: count() }).len() + db.group(Tag into B { n: count() }).len() + db.group(Tag into C { n: count() }).len() }
 //# OP402 a total in a loop
 route GET "/x" access public uses db.read { return json([db.sum(Note any_owner .views where .title == t) for t in ["a"]]) }
 //# ok fields named like field words
@@ -1493,10 +1499,11 @@ type A { a: Int as "" b: Int as "a\nb" }
 
 // ---- tokens ----
 //# ok a token that works once
-route POST "/x" access public form { email: Email } uses db.read, auth {
-  if let u = db.one(User any_owner where .email == form.email) { let t = auth.token(u.id, "reset password", 60) if t == "" { return forbidden() } }
+route POST "/x" access public form { email: Email } uses db.read, auth, mail {
+  if let u = db.one(User any_owner where .email == form.email) { let t = auth.token(u.id, "reset password", 60) mail.send(u.email, "x", <a href="/r?token={t}">x</a>) }
   return redirect("/login")
 }
+route GET "/r" access public query { token: Text max 100 } { return json(query.token) }
 route POST "/y" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
   let user = auth.redeem(form.token, "reset password")?
   let hash = password.hash(form.password)
@@ -1504,28 +1511,85 @@ route POST "/y" access public form { token: Text max 100, password: Secret min 1
   return redirect("/login")
 }
 //# OP105 OP105 two texts that are not the same
-route POST "/x" access signed_in(user) uses auth { let t = auth.token(user.id, "reset password", 60) return json(t) }
+route POST "/x" access signed_in(user) uses auth, mail { mail.send(user.email, "x", <p>{auth.token(user.id, "reset password", 60)}</p>) return json("x") }
 route POST "/y" access public form { token: Text max 100 } uses auth { let u = auth.redeem(form.token, "reset pasword")? return json(u.name) }
 //# OP105 nothing takes it
-route POST "/x" access signed_in(user) uses auth { return json(auth.token(user.id, "reset password", 60)) }
+route POST "/x" access signed_in(user) uses auth, mail { mail.send(user.email, "x", <p>{auth.token(user.id, "reset password", 60)}</p>) return json("x") }
 //# ok a token for one value
-route POST "/x" access signed_in(user) form { email: Email, n: Int } uses auth { return json(auth.token(user.id, "use {form.email} and {form.n}", 60)) }
+route POST "/x" access signed_in(user) form { email: Email, n: Int } uses auth, mail { mail.send(form.email, "x", <p>{auth.token(user.id, "use {form.email} and {form.n}", 60)}</p>) return json("x") }
 route POST "/y" access public form { token: Text max 100, a: Text max 9, b: Text max 9 } uses auth { auth.redeem(form.token, "use {form.a} and {form.b}")? return json("x") }
 //# OP105 OP105 values in other places
-route POST "/x" access signed_in(user) form { email: Email } uses auth { return json(auth.token(user.id, "use {form.email} now", 60)) }
+route POST "/x" access signed_in(user) form { email: Email } uses auth, mail { mail.send(form.email, "x", <p>{auth.token(user.id, "use {form.email} now", 60)}</p>) return json("x") }
 route POST "/y" access public form { token: Text max 100, a: Text max 9 } uses auth { auth.redeem(form.token, "use {form.a}")? return json("x") }
 //# OP302 OP302 only a value
-route POST "/x" access signed_in(user) form { a: Text max 9 } uses auth { return json(auth.token(user.id, "{form.a}", 60)) }
+route POST "/x" access signed_in(user) form { a: Text max 9 } uses auth, mail { mail.send(user.email, "x", <p>{auth.token(user.id, "{form.a}", 60)}</p>) return json("x") }
 route POST "/y" access public form { token: Text max 100, a: Text max 9 } uses auth { auth.redeem(form.token, "{form.a}")? return json("x") }
 //# OP302 OP105 a value that may not be there, and one that nobody may see
-route POST "/x" access signed_in(user) form { p: Secret, q: Text? max 9 } uses auth { return json(auth.token(user.id, "use {form.p} {form.q}", 60)) }
+route POST "/x" access signed_in(user) form { p: Secret, q: Text? max 9 } uses auth, mail { mail.send(user.email, "x", <p>{auth.token(user.id, "use {form.p} {form.q}", 60)}</p>) return json("x") }
 route POST "/y" access public form { token: Text max 100, a: Text max 9 } uses auth { auth.redeem(form.token, "use {form.a} {form.a}")? return json("x") }
 //# OP105 OP302 OP302 a text that says nothing, or that a visitor chooses
-route POST "/x" access signed_in(user) form { why: Text max 9 } uses auth { let t = auth.token(user.id, form.why, 60) let u = auth.token(user.id, "5", 60) return json([t, u]) }
+route POST "/x" access signed_in(user) form { why: Text max 9 } uses auth, mail { let t = auth.token(user.id, form.why, 60) let u = auth.token(user.id, "5", 60) mail.send(user.email, "x", <p>{t} {u}</p>) return json("x") }
 route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "5")? return json("x") }
 //# OP303 a link in a mail is opened by programs too
-route POST "/x" access signed_in(user) uses auth { return json(auth.token(user.id, "confirm address", 60)) }
+route POST "/x" access signed_in(user) uses auth, mail { mail.send(user.email, "x", <p>{auth.token(user.id, "confirm address", 60)}</p>) return json("x") }
 route GET "/y" access public query { token: Text max 100 } uses auth { auth.redeem(query.token, "confirm address")? return redirect("/login") }
+//# ok a token in every part of a mail, and to another service
+service post "https://api.post.example"
+type Letter { link: Text max 300 }
+fn button(link: Url) -> Html { return <a href={link}>Go</a> }
+route GET "/r" access public query { token: Text max 100 } { return json(query.token) }
+route POST "/x" access signed_in(user) uses auth, mail, http.read, http.write, db.read {
+  let t = auth.token(user.id, "go", 60)
+  mail.send(user.email, t, <><p title={t}>{t} {db.count(Tag)} {if user.admin { t } else { "-" }}</p>{button(url.to("/r?token={t}"))}</>)
+  let a = post.get("/x/{t}?t={t}")
+  let b = post.post("/x", {"token": t})
+  let c = post.post_form("/x", {"to": user.email, "token": t, "link": "{url.to("/r?token={t}").full()}"})
+  let d = post.put("/x", Letter { link: "https://example.com/{t}" })
+  let e = post.patch("/x", [t])
+  return json([a.ok(), b.ok(), c.ok(), d.ok(), e.ok()])
+}
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
+//# OP302 OP302 OP302 OP302 OP302 OP302 a token in places that others can read
+route POST "/x" access signed_in(user) uses auth, log, cookies { let t = auth.token(user.id, "go", 60) log.info("a {t}") cookie.set("t", "{t}", 1) return if user.admin { json(t) } else { json({"t": [t]}) } }
+route POST "/z" access signed_in(user) uses auth { let t = auth.token(user.id, "go", 60) return if user.admin { redirect("/r?token={t}") } else { page("x", <p>{t}</p>) } }
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
+route GET "/r" access public query { token: Text max 100 } { return json(query.token) }
+//# OP105 OP105 OP105 OP302 a token where it is made, in a table, in a function and next to another one
+fn f(t: Text) -> Text { return t }
+route POST "/x" access signed_in(user) uses auth, db.write { let t = auth.token(user.id, "go", 60) let u = auth.redeem(t, "go")? db.insert(Tag { name: t })? let x = f(t) return json(t == t) }
+//# OP302 a token that is taken in the mail that it goes out with
+route POST "/x" access signed_in(user) uses auth, mail {
+  let t = auth.token(user.id, "go", 60)
+  mail.send(user.email, "x", <>{for x in ["{t}"] { <p>{if let u = auth.redeem(x, "go") { u.name } else { "-" }}</p> }}</>)
+  return json("x")
+}
+//# OP302 a function that could keep it
+service post "https://api.post.example"
+fn keep(t: Text) -> Text uses log { log.info(t) return t }
+route POST "/x" access signed_in(user) uses auth, http.write, log { return json(post.post("/x", {"t": keep("{auth.token(user.id, "go", 60)}")}).ok()) }
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
+//# OP302 a token inside of what another one is for
+route POST "/x" access signed_in(user) uses auth, mail { let t = auth.token(user.id, "go", 60) mail.send(user.email, "x", <p>{auth.token(user.id, "go", 60)} {auth.token(user.id, "then {t}", 60)}</p>) return json("x") }
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? auth.redeem(form.token, "then {form.token}")? return json("x") }
+//# OP301 OP301 OP301 a token for whoever a form or another row names
+fn f(id: Id<User>, to: Email) uses auth, mail { mail.send(to, "x", <p>{auth.token(id, "go", 60)}</p>) }
+route POST "/x/{id: Id<Note>}" access signed_in(user) form { who: Id<User> } uses auth, mail, db.read {
+  let note = db.one(Note where .id == id and .owner == user.id)?
+  mail.send(user.email, "x", <p>{auth.token(form.who, "go", 60)} {auth.token(note.owner, "go", 60)}</p>)
+  f(user.id, user.email)
+  return json("x")
+}
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "go")? return json("x") }
+//# ok a token for someone who has just signed up, and for a function that gets the person
+fn f(u: User) uses auth, mail { mail.send(u.email, "x", <p>{auth.token(u.id, "go", 60)}</p>) }
+route POST "/x" access public form { email: Email, password: Secret min 10 } uses auth, mail, db.write {
+  let hash = password.hash(form.password)
+  let u = db.insert(User { email: form.email, password: hash, name: "x" })?
+  mail.send(u.email, "x", <p>{auth.token(u.id, "go", 60)}</p>)
+  f(u)
+  return json("x")
+}
+route POST "/y" access public form { token: Text max 100 } uses auth, mail { let u = auth.redeem(form.token, "go")? f(u) return json("x") }
 
 // ---- mail ----
 //# ok mail
@@ -1618,6 +1682,13 @@ service hub "https://api.example.com"
 fn f() -> [Int] { return [hub.fetch("/x"), hub] }
 //# OP105 OP105 OP105 OP102 headers that are not right
 service hub "https://api.example.com" { "Authorization": "x", "host": "x", "x-a": "é", "x-b": "1", "x-b": "2" }
+//# OP302 OP302 OP302 OP302 OP302 OP302 keys in the code
+service a "https://a.example.com" { "authorization": "Bearer abc" }
+service b "https://b.example.com" { "x-api-key": "abc", "x-auth-token": "abc", "client-secret": "abc", "cookie": "session=abc" }
+service c "https://c.example.com" { "authorization": basic("me:abc") }
+//# ok a key that everyone may know, and headers that only sound like one
+settings { public_a_key: Text = "abc" user: Text = "me" }
+service a "https://a.example.com" { "x-api-key": settings.public_a_key, "x-key-kind": "abc", "x-tokens": "1", "authorization": basic("{settings.user}:none") }
 //# OP105 what every call says is fixed
 service hub "https://api.example.com" { "x-a": "{hub}" }
 //# OP102 OP102 OP102 names of services, and names that they take

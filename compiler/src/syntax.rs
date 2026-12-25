@@ -38,6 +38,9 @@ pub enum Ty {
     /// A key that only the server knows. Only a setting is one.
     SecretKey,
     Password,
+    /// What `auth.token` gives: whoever has it gets into that account. A program
+    /// cannot name this type.
+    Token,
     /// A file in a form.
     Upload,
     /// The same, if it is a picture.

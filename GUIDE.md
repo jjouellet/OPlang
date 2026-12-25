@@ -488,7 +488,8 @@ route POST "/reset" access public form { token: Text max 100, password: Secret m
 }
 ```
 
-- `auth.token(id, "what it is for", minutes)` makes a token for one person, for at most 30 days. Whoever sends it back got the message that it was in. `auth.redeem(token, "what it is for")` uses it up and gives that person, a `SignedIn?`. A token has 64 letters and digits, works once, and only for the thing in that text, which is written in place and the same on both sides. A new token does not end the ones before it. When a route ends in an error, its token still works.
+- `auth.token(user.id, "what it is for", minutes)` makes a token for one person, for at most 30 days. Whoever sends it back got the message that it was in. `auth.redeem(token, "what it is for")` uses it up and gives that person, a `SignedIn?`. A token has 64 letters and digits, works once, and only for the thing in that text, which is written in place and the same on both sides. A new token does not end the ones before it. When a route ends in an error, its token still works.
+- Whoever has a token gets into that account. So it can only be written inside `mail.send(...)`, or inside a call to a `service` that passes it on, for example as a text message. And the id has to be the `.id` of a `User`, like the one that `db.one(User any_owner ...)` finds, and not one from a form or another row.
 - When a token is about a value, put that in the text, and send it along. Only whoever reads the mail at a new address can then make it theirs:
 
 ```
@@ -509,7 +510,7 @@ route POST "/email/confirm" access public form { token: Text max 100, email: Ema
 }
 ```
 
-- A new password signs that person out everywhere and ends their other tokens. A new email address ends them too.
+- A new password signs that person out everywhere and ends their tokens, also when another program sets it. A new email address ends the tokens too.
 - To know that an address is theirs, add `confirmed: Bool = false` to `User`, send a token for `"confirm address"` after signing up, and set it in the same way. Let the link open a page with a button, as above, because mail programs open links by themselves.
 - Answer the same whether or not there is an account, as `/forgot` does.
 - Someone who comes back by a link on another site, such as after paying there, is still signed in.
@@ -584,11 +585,11 @@ route GET "/repos/{owner: Text}/{name: Text}" access public uses http.read {
 ```
 
 - A program can only call the services that it declares. The address is written in place, or is a setting of the type Text: `service pay settings.pay_url`. It starts with `https://`, except for a server on your own computer or network.
-- After it come the headers that every call has. The values are fixed text and settings, and this is the only place where a `SecretKey` goes out. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
+- After it come the headers that every call has. The values are fixed text and settings, and this is the only place where a `SecretKey` goes out. A header for a key, like `authorization` or `x-api-key`, has to take it from a setting. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
 - `github.get(path)` and `github.delete(path)` send nothing else. `github.post(path, value)`, `put` and `patch` send JSON, and `github.post_form(path, {"name": form.name})` sends a form. The path is written in place, and every value in it is encoded.
 - An answer has a `status()`, which is 0 if there was none, `ok()` for 200 to 299, and `text()`, a `Text?`. `answer.read(Repo)` reads JSON as a `type`, and `answer.read([Repo])` a list of them. Both give an optional: `none` when the answer is not `ok()`, or does not have what the type says, and then the log says what is missing. `answer.read_error(Problem)` reads what comes with an error. Declare only the fields that you need. A Text in such a type can do without `max`.
 - A call takes at most 10 seconds and an answer has at most 5 MB. A redirect is an answer like any other. The visitor waits, so keep what you need often in a table, and renew it in a route like `/jobs/report` above, which something outside calls every hour.
-- What a service did stays done when the route fails later. So call it last, and give it an id of your own to recognize the same order twice, if it takes one in what you send. Headers are the same in every call.
+- What a service did stays done when the route fails later. So call it last, and give it an id of your own to recognize the same order twice, if it takes one in what you send. Headers are the same in every call. When the visitor leaves during such a call, the route still goes on to its end, so it can save what came out of that. After a `get`, it does not.
 
 ## What other services send
 
@@ -623,9 +624,9 @@ route POST "/contact" access public form { from: Email, text: Text max 2000 } us
 ```
 
 - `mail.send(to, subject, html)` sends to an `Email`. People who do not see markup get the same as plain text. Links to your own pages become whole addresses. There are no styles in mail yet.
-- Mail goes out when the route has ended well, so an error sends none. When the mail server does not answer, it is tried again for two days.
+- Mail goes out when the route has ended well, so an error sends none. When the mail server does not answer, it is tried again for two days. After that it is gone, and the log says so.
 - The server needs `OP_MAIL=smtps://name:password@smtp.example.com`, `OP_MAIL_FROM="Shop <hello@example.com>"` and `OP_URL`. While trying things out, `OP_MAIL=log` writes mail to the log instead.
-- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each visitor can send 10 messages in 5 minutes to the same address. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
+- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each person can send 10 messages in 5 minutes to the same address. Nobody can send more than 100 in that time: the request that wants to ends in an error, and sends none. Only a route for some people, like `signed_in(user) when user.admin`, can write to everyone. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
 
 ## Habits from other languages that do not work here
 

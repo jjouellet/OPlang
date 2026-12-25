@@ -1,32 +1,37 @@
 //! Files that visitors send. The database keeps them, in the same transaction as
 //! the row that they belong to, so a backup has them too.
-use crate::auth::{Place, Places};
 use crate::file::{self, Part};
-use crate::input::bad;
-use crate::limits::{outgoing_bytes, share, Held};
-use crate::server::{receive, BODY_TIME, REQUEST_TIME, SLOW};
+use crate::input::{bad, decode};
+use crate::limits::{share, Places, Room};
+use crate::server::{receive, REQUEST_TIME};
 use crate::value::percent;
-use crate::{Bad, Bump, Col, Column, Ctx, Fields, Given, Kind, Query, Reply, Stop, Table};
-use bytes::Bytes;
-use hyper::body::Body;
+use crate::{Bad, Bump, Col, Column, Ctx, Fields, Given, Kind, Pool, Query, Reply, Stop, Table, Time};
+use bytes::{BufMut, Bytes, BytesMut};
 use hyper::Method;
 use memchr::memmem;
 use std::fmt::Write;
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::LazyLock;
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{timeout, Instant};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 
 /// What a form may have besides its files.
 const MORE: usize = 1 << 20;
 const MAX_PARTS: usize = 1000;
 /// Largest head of a part.
 const MAX_HEAD: usize = 8 << 10;
-/// The slowest that a file may come in, in bytes a second.
-const SLOWEST: usize = 64 << 10;
-/// Megabytes that are on their way. All files together get an eighth of the
-/// memory, and one visitor a part of that, because slow ones can take minutes.
+/// Files that are on their way. All together get an eighth of the memory, and
+/// one visitor a part of that, because slow ones can take minutes.
 static COMING: Places = LazyLock::new(Default::default);
+/// Files go in and out in pieces of this size. Anything larger than `SMALL` is
+/// counted, and could be refused halfway.
+const PIECE: usize = 60 << 10;
 
 const TEXT: Column = Column { name: "name", sql: "text", null: false, unique: false, default: None, check: None, refs: None };
 /// Where the files are.
@@ -162,21 +167,30 @@ fn parts<'b>(body: &'b [u8], boundary: &str) -> Option<Vec<(&'b str, &'b [u8])>>
     }
     Some(out)
 }
-/// The name of the field, and of the file if it is one.
-fn names(head: &str) -> Option<(&str, Option<&str>)> {
+/// The name of the field, and of the file if it is one. Not only browsers send
+/// forms, and some programs write names without quotes, or in the way that other
+/// headers have for letters like é: `filename*=utf-8''caf%C3%A9.txt`.
+fn names<'b>(arena: &'b Bump, head: &'b str) -> Option<(&'b str, Option<&'b str>)> {
     let mut lines = head.split("\r\n").filter_map(|l| l.split_once(':'));
     let line = lines.find(|l| l.0.trim().eq_ignore_ascii_case("content-disposition"))?.1;
-    let (mut rest, mut name, mut file) = (line.trim().strip_prefix("form-data")?, None, None);
-    while let Some((key, after)) = rest.split_once("=\"") {
-        let (value, next) = after.split_once('"')?;
+    let (mut rest, mut name, mut file, mut better) = (line.trim().strip_prefix("form-data")?, None, None, None);
+    while let Some((key, after)) = rest.split_once('=') {
+        let (value, next) = match after.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"')?,
+            None => {
+                let (value, next) = after.split_once(';').unwrap_or((after, ""));
+                (value.trim(), next)
+            }
+        };
         match key.trim_matches([';', ' ']) {
             "name" => name = Some(value),
             "filename" => file = Some(value),
+            "filename*" => better = value.rsplit('\'').next().and_then(|v| decode(arena, v, false)).or(Some(value)),
             _ => {}
         }
         rest = next;
     }
-    Some((name?, file))
+    Some((name?, better.or(file)))
 }
 /// The name of a file without folders, and without what nobody can see.
 fn plain_name<'a>(cx: &Ctx<'a>, name: &str) -> &'a str {
@@ -199,7 +213,44 @@ pub(crate) struct Sending {
     /// `Content-Disposition`.
     pub place: String,
     pub range: Option<String>,
+    /// The first piece of it.
     pub data: Bytes,
+    pub rest: Option<Box<Rest>>,
+}
+/// What still has to come from the database. Each piece is read when the visitor
+/// has taken the one before, so that a large file needs as little memory as a
+/// small one, however slow they are.
+pub(crate) struct Rest {
+    pool: Rc<Pool>,
+    piece: &'static Query,
+    id: i64,
+    pub left: Range<usize>,
+    next: Option<Reading>,
+}
+type Reading = Pin<Box<dyn Future<Output = Result<Vec<Row>, Stop>>>>;
+impl Rest {
+    /// Where the next piece starts, counted from 1, and how long it is.
+    fn want(&self) -> (i32, i32) {
+        (self.left.start as i32 + 1, self.left.len().min(PIECE) as i32)
+    }
+    fn take(&mut self, rows: &[Row]) -> Result<Bytes, Stop> {
+        let data: &[u8] = rows.first().ok_or(Stop::NotFound)?.get(0);
+        if data.len() != self.want().1 as usize {
+            return Err(Stop::Internal("another program has changed a file".into()));
+        }
+        self.left.start += data.len();
+        Ok(Bytes::copy_from_slice(data))
+    }
+    pub fn poll(&mut self, c: &mut Context<'_>) -> Poll<Result<Bytes, Stop>> {
+        let (from, n) = self.want();
+        let next = self.next.get_or_insert_with(|| {
+            let (pool, piece, id) = (self.pool.clone(), self.piece, self.id);
+            Box::pin(async move { timeout(REQUEST_TIME, pool.read(piece, &[&id, &from, &n])).await.unwrap_or(Err(Stop::Busy)) })
+        });
+        let rows = ready!(next.as_mut().poll(c));
+        self.next = None;
+        Poll::Ready(rows.and_then(|r| self.take(&r)))
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -210,17 +261,10 @@ impl<'a> Ctx<'a> {
         let (Some(of), Some(mut body)) = (of, self.incoming.take()) else {
             return Err(Stop::Invalid("Expected multipart/form-data.".into()));
         };
-        let most = max + MORE;
-        let size = body.size_hint().exact().map_or(most, |n| n as usize);
-        let time = BODY_TIME + Duration::from_secs((size.min(most) / SLOWEST) as u64);
-        let (mut held, places) = (Held::default(), (share(8) >> 20).max(1));
-        let place = Place::take(&COMING, self.req.visitor(), (size >> 20).clamp(1, places), places);
-        self.until.set(Instant::now() + time + REQUEST_TIME);
-        let all = match (size > most, &place) {
-            (true, _) => Err((413, "")),
-            (_, None) => Err((503, "")),
-            _ => timeout(time, receive(&mut body, most, &mut held)).await.unwrap_or(Err(SLOW)),
-        };
+        let mut room = Room::new(&COMING, self.req.visitor(), share(8));
+        // `receive` has limits of its own, which depend on how fast it comes in.
+        self.until.set(Instant::now() + Duration::from_secs(3600));
+        let all = receive(&mut body, max + MORE, &mut room).await;
         self.until.set(Instant::now() + REQUEST_TIME);
         let all = all.map_err(|(status, why)| {
             // The rest is still coming.
@@ -231,14 +275,14 @@ impl<'a> Ctx<'a> {
                 _ => Stop::Refused(status, why),
             }
         })?;
-        *self.held.borrow_mut() = (held, place);
+        *self.room.borrow_mut() = Some(room);
         self.form_of(self.late.get_or_init(|| all), of)
     }
     fn form_of(&self, body: &'a [u8], boundary: &str) -> Result<(Fields<'a>, Files<'a>), Stop> {
         let wrong = || Stop::Invalid("The input is not a valid form.".into());
         let (mut fields, mut files) = (self.list(), self.list());
         for (head, data) in parts(body, boundary).ok_or_else(wrong)? {
-            match names(head).ok_or_else(wrong)? {
+            match names(self.arena, head).ok_or_else(wrong)? {
                 (name, None) => fields.push((name, std::str::from_utf8(data).map_err(|_| Stop::Invalid("The input is not valid text.".into()))?)),
                 // Without a choice, browsers send a file without a name.
                 (_, Some("")) if data.is_empty() => {}
@@ -250,30 +294,32 @@ impl<'a> Ctx<'a> {
 
     /// Saves a file with everything else that this request changes.
     pub async fn keep(&self, add: &Query, u: Upload<'_>) -> Result<FileId, Stop> {
-        // The driver makes a copy.
-        let mut held = Held::default();
-        if !held.set(u.data.len()) {
-            return Err(Stop::Busy);
-        }
-        let rows = self.rows(add, &[&u.name, &u.kind, &u.data]).await?;
-        rows.first().map(|r| FileId(r.get(0))).ok_or_else(|| Stop::Internal("a file was not saved".into()))
+        let whole = self.late.get().filter(|_| u.data.len() > PIECE);
+        let Some(whole) = whole else {
+            let rows = self.rows(add, &[&u.name, &u.kind, &u.data]).await?;
+            return rows.first().map(|r| FileId(r.get(0))).ok_or_else(|| Stop::Internal("a file was not saved".into()));
+        };
+        let (start, end) = row_of(&u);
+        let pieces = u.data.chunks(PIECE).map(|d| whole.slice_ref(d));
+        self.pour(COPY, [start].into_iter().chain(pieces).chain([end]), NUMBER).await.map(FileId)
     }
 
     /// Answers with a file. What is in it never changes, so its number says
     /// whether a browser has it already.
-    pub async fn file(&self, about: &Query, piece: &Query, f: FileId) -> Result<Reply<'a>, Stop> {
+    pub async fn file(&self, about: &Query, piece: &'static Query, f: FileId) -> Result<Reply<'a>, Stop> {
         let rows = self.rows(about, &[&f.0]).await?;
         let r = rows.first().ok_or(Stop::NotFound)?;
-        let (name, given, size): (&str, &str, i32) = (r.get(0), r.get(1), r.get(2));
+        let (name, given, size, created): (&str, &str, i32, Time) = (r.get(0), r.get(1), r.get(2), r.get(3));
         // Others may have written to this table too.
         let kind = SHOWN.iter().find(|k| **k == given).copied();
-        let (tag, size) = (format!("\"f{}\"", f.0), size as usize);
+        // After an older backup, another file can get the same number.
+        let (tag, size) = (format!("\"f{}-{:x}\"", f.0, created.0), size as usize);
         let mut ascii = self.buf();
         ascii.extend(name.chars().map(|c| if c.is_ascii_graphic() && !"\"\\%".contains(c) || c == ' ' { c } else { '_' }));
         let mut all = self.buf();
         percent(&mut all, name);
         let place = format!("{}; filename=\"{ascii}\"; filename*=UTF-8''{all}", if kind.is_some() { "inline" } else { "attachment" });
-        let mut out = Sending { status: 200, kind: kind.unwrap_or(ANY), tag, place, range: None, data: Bytes::new() };
+        let mut out = Sending { status: 200, kind: kind.unwrap_or(ANY), tag, place, range: None, data: Bytes::new(), rest: None };
         let wanted = match file::part(&out.tag, size, self.req.parts.method == Method::GET, &self.req.parts.headers) {
             Part::All => 0..size,
             Part::Same => {
@@ -292,29 +338,81 @@ impl<'a> Ctx<'a> {
             }
         };
         if !wanted.is_empty() {
-            let rows = self.rows(piece, &[&f.0, &(wanted.start as i32 + 1), &(wanted.len() as i32)]).await?;
-            let r = rows.first().ok_or(Stop::NotFound)?;
-            out.data = outgoing_bytes(r.get(0)).ok_or(Stop::Busy)?;
+            out.rest = Some(Box::new(Rest { pool: self.pool.clone(), piece, id: f.0, left: wanted, next: None }));
         }
-        let status = out.status;
-        *self.sending.borrow_mut() = Some(out);
-        Ok(Reply { status, kind: Kind::File, text: "" })
+        let (status, mut all) = (out.status, self.sending.borrow_mut());
+        all.push(out);
+        Ok(Reply { status, kind: Kind::File(all.len() - 1), text: "" })
     }
+    /// The file that a reply is about, with its first piece. Nothing is read for
+    /// a request that only asks about it.
+    pub(crate) async fn start_file(&self, n: usize) -> Result<Sending, Stop> {
+        let mut out = self.sending.take().into_iter().nth(n).ok_or_else(|| Stop::Internal("a file is not there".into()))?;
+        if let Some(rest) = out.rest.as_mut().filter(|_| self.req.parts.method != Method::HEAD) {
+            let (from, n) = rest.want();
+            // This request may have only just saved it.
+            out.data = rest.take(&self.rows(rest.piece, &[&rest.id, &from, &n]).await?)?;
+            out.rest.take_if(|r| r.left.is_empty());
+        }
+        Ok(out)
+    }
+}
+
+/// How a large file gets into the database: one row, in the format that Postgres
+/// calls binary. Each value comes after its length.
+const COPY: &str = "COPY op_file (name, kind, data) FROM STDIN (FORMAT binary)";
+/// The number that it got there.
+const NUMBER: &str = "SELECT currval(pg_get_serial_sequence('op_file', 'id'))";
+/// What comes before the file itself, and what comes after it.
+fn row_of(u: &Upload) -> (Bytes, Bytes) {
+    let mut b = BytesMut::new();
+    b.put_slice(b"PGCOPY\n\xff\r\n\0");
+    // Nothing special, and nothing more about that. Then a row of three values.
+    b.put_slice(&[0; 8]);
+    b.put_i16(3);
+    for v in [u.name, u.kind] {
+        b.put_i32(v.len() as i32);
+        b.put_slice(v.as_bytes());
+    }
+    b.put_i32(u.data.len() as i32);
+    (b.freeze(), Bytes::from_static(&[0xff, 0xff]))
 }
 
 /// Removes the files that no row refers to any more. Other programs can use the
 /// same files, so it asks the database who does.
-pub(crate) async fn tidy(client: &Client) -> Result<(), tokio_postgres::Error> {
+pub(crate) async fn tidy(db: &Client, stop: &watch::Receiver<bool>) -> Result<(), tokio_postgres::Error> {
     let who = "SELECT format('SELECT FROM %s WHERE %I = f.id', c.conrelid::regclass, a.attname) FROM pg_constraint c \
                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] WHERE c.contype = 'f' AND c.confrelid = 'op_file'::regclass";
-    let mut sql = String::from("DELETE FROM op_file f WHERE f.created < now() - interval '1 hour'");
-    let rows = client.query(who, &[]).await?;
-    for r in &rows {
-        let _ = write!(sql, " AND NOT EXISTS ({})", r.get::<_, &str>(0));
-    }
+    let mut unused = String::from("f.created < now() - interval '1 hour'");
+    let rows = db.query(who, &[]).await?;
     // Without any rule about it, nobody can tell which ones are in use.
-    if !rows.is_empty() {
-        client.batch_execute(&sql).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for r in &rows {
+        let _ = write!(unused, " AND NOT EXISTS ({})", r.get::<_, &str>(0));
+    }
+    // There can be many, and large ones, but no query may take long. So it looks
+    // at some at a time, and removes one at a time.
+    let look = db.prepare(&format!(
+        "WITH f AS MATERIALIZED (SELECT id, created FROM op_file WHERE id > $1 ORDER BY id LIMIT 1000) \
+         SELECT (SELECT max(id) FROM f), ARRAY(SELECT f.id FROM f WHERE {unused} ORDER BY f.id)"
+    )).await?;
+    let remove = db.prepare(&format!("DELETE FROM op_file f WHERE f.id = $1 AND {unused}")).await?;
+    let mut last = Some(i64::MIN);
+    while let Some(from) = last {
+        let r = db.query_one(&look, &[&from]).await?;
+        for id in r.get::<_, Vec<i64>>(1) {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            match db.execute(&remove, &[&id]).await {
+                // Someone began to use it just now.
+                Err(e) if e.code().is_some_and(|c| c.code() == "23503") => {}
+                r => _ = r?,
+            }
+        }
+        last = r.get(0);
     }
     Ok(())
 }
@@ -339,6 +437,13 @@ mod tests {
                 assert!(cx.form_of(cx.arena.alloc_str(wrong).as_bytes(), "b").is_err(), "{wrong:?}");
             }
             assert_eq!(cx.form_of(b"--b--", "b").unwrap().0.len(), 0);
+            // Other programs write names in other ways.
+            for (names, want) in [("name=f; filename=a.txt", "a.txt"), ("name=\"f\"; filename*=utf-8''caf%C3%A9.txt", "caf\u{e9}.txt"), ("name=f; filename=\"caf_.txt\"; filename*=UTF-8'en'caf%C3%A9.txt", "caf\u{e9}.txt"), ("filename=a.txt;name=f", "a.txt"), ("name=\"f\"; filename*=x%zz", "x%zz")] {
+                let body = cx.arena.alloc_str(&format!("--b\r\nContent-Disposition: form-data; {names}\r\n\r\nabc\r\n--b--"));
+                let (fields, files) = cx.form_of(body.as_bytes(), "b").unwrap();
+                assert_eq!((fields.len(), files[0].0, files[0].1.name(), files[0].1.data), (0, "f", want, &b"abc"[..]), "{names}");
+            }
+            assert_eq!(cx.form_of(b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx=1; y\r\n--b--", "b").unwrap().0, [("a", "x=1; y")]);
             assert_eq!([plain_name(cx, "../../etc/passwd"), plain_name(cx, "\r\n"), plain_name(cx, " a b\u{7}.txt ")], ["passwd", "file", "a b.txt"]);
         });
         assert_eq!([boundary("multipart/form-data; boundary=x-1"), boundary("Multipart/Form-Data; charset=utf-8; boundary=\"x 2\"")], [Some("x-1"), Some("x 2")]);

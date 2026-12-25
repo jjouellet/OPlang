@@ -1,7 +1,7 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
-use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Shares, MEMORY, PROXIES, SMALL};
+use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
-use crate::upload::Sending;
+use crate::upload::{Rest, Sending};
 use crate::{Buf, Ctx, Kind, Pool, Reply, Settings, Stop, Table, ToJson};
 use bumpalo::Bump;
 use bytes::Bytes;
@@ -19,20 +19,25 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Once};
-use std::task::{Context, Poll};
+use std::sync::{Arc, LazyLock, Once};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Notify, Semaphore};
-use tokio::time::{sleep_until, timeout, Sleep};
+use tokio::time::{sleep_until, timeout, timeout_at, Sleep};
 
 const MAX_BODY: usize = 1 << 20;
 /// Largest head of a request, and largest piece of an answer that goes out at once.
 const PIECE: usize = 32 << 10;
 const MAX_ARENA: usize = 64 << 20;
 const KEEP_ARENA: usize = 1 << 20;
-pub(crate) const BODY_TIME: Duration = Duration::from_secs(15);
+/// How long something may take to come in, and the speed in bytes a second that
+/// gives it more time.
+const BODY_TIME: Duration = Duration::from_secs(15);
+const SLOWEST: f64 = 65_536.0;
+/// What visitors send, other than files.
+static BODIES: Places = LazyLock::new(Default::default);
 pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(30);
 /// Answers that must not say what happened take this long, or twice as long.
 const STEADY: Duration = Duration::from_millis(300);
@@ -64,6 +69,8 @@ pub trait App: 'static {
     const PATTERNS: usize = 0;
     /// Whether it sends mail.
     const MAIL: bool = false;
+    /// Whether it calls services.
+    const CALLS: bool = false;
     /// Gives its settings their values.
     fn settings(_: &Settings) {}
     /// Gets the services that it calls ready.
@@ -83,8 +90,14 @@ pub struct Req {
     pub(crate) parts: Parts,
     pub(crate) body: Bytes,
     pub(crate) ip: IpAddr,
+    /// See `Lasting`.
+    #[cfg_attr(not(feature = "outside"), allow(dead_code))]
+    pub(crate) sure: Option<Rc<Cell<bool>>>,
 }
 impl Req {
+    pub(crate) fn new(parts: Parts, ip: IpAddr, sure: Option<Rc<Cell<bool>>>) -> Req {
+        Req { parts, body: Bytes::new(), ip, sure }
+    }
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.parts.headers.get(name)?.to_str().ok()
     }
@@ -111,7 +124,7 @@ impl Req {
         let Some(skip) = PROXIES.load(Relaxed).checked_sub(1) else {
             static HINT: Once = Once::new();
             if local(self.ip) && callers.next().is_some() {
-                HINT.call_once(|| eprintln!("[note] Requests come through a proxy, but OP_PROXIES is not set. Sign-in limits count all visitors as one until it is, usually to 1."));
+                HINT.call_once(|| log!("[note] Requests come through a proxy, but OP_PROXIES is not set. Sign-in limits count all visitors as one until it is, usually to 1."));
             }
             return owner(self.ip);
         };
@@ -144,19 +157,64 @@ type Out = Response<Answer>;
 
 /// What is left of an answer. It goes out in pieces, because hyper copies what
 /// it is about to send, and nobody counts that copy.
-struct Answer(Bytes);
+struct Answer {
+    now: Bytes,
+    /// What comes after that, if it is a large file.
+    rest: Option<Box<Rest>>,
+}
 impl Body for Answer {
     type Data = Bytes;
-    type Error = Infallible;
-    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let n = self.0.len().min(PIECE);
-        Poll::Ready((n > 0).then(|| Ok(Frame::data(self.0.split_to(n)))))
+    type Error = std::io::Error;
+    fn poll_frame(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        let Answer { now, rest } = &mut *self;
+        if let Some(r) = rest.as_mut().filter(|_| now.is_empty()) {
+            match ready!(r.poll(c)) {
+                Ok(piece) => *now = piece,
+                // The browser knows how much should come, so it sees that this
+                // is not all of it.
+                Err(why) => {
+                    log!("[error] a file broke off: {why:?}");
+                    return Poll::Ready(Some(Err(std::io::ErrorKind::BrokenPipe.into())));
+                }
+            }
+            if r.left.is_empty() {
+                *rest = None;
+            }
+        }
+        let n = now.len().min(PIECE);
+        Poll::Ready((n > 0).then(|| Ok(Frame::data(now.split_to(n)))))
     }
     fn is_end_stream(&self) -> bool {
-        self.0.is_empty()
+        self.now.is_empty() && self.rest.is_none()
     }
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.0.len() as u64)
+        SizeHint::with_exact((self.now.len() + self.rest.as_ref().map_or(0, |r| r.left.len())) as u64)
+    }
+}
+
+/// A request that changes something. When the visitor hangs up, it ends, and
+/// everything it did is undone. But what it told a service to do cannot be
+/// undone. So then it goes on to its end, and the program can save what came out
+/// of that, such as a payment.
+struct Lasting<F: Future + 'static> {
+    work: Option<Pin<Box<F>>>,
+    /// Whether it has told a service to do something.
+    sure: Rc<Cell<bool>>,
+}
+impl<F: Future> Future for Lasting<F> {
+    type Output = F::Output;
+    fn poll(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<F::Output> {
+        let Some(work) = &mut self.work else { return Poll::Pending };
+        let out = ready!(work.as_mut().poll(c));
+        self.work = None;
+        Poll::Ready(out)
+    }
+}
+impl<F: Future + 'static> Drop for Lasting<F> {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take().filter(|_| self.sure.get()) {
+            tokio::task::spawn_local(async move { drop(work.await) });
+        }
     }
 }
 
@@ -168,7 +226,7 @@ const SECURITY: [(HeaderName, &str); 3] = [
 const NEVER: HeaderValue = HeaderValue::from_static("private, no-store");
 
 fn respond(status: u16, kind: &'static str, policy: &'static str, body: Bytes) -> Out {
-    let mut r = Response::new(Answer(body));
+    let mut r = Response::new(Answer { now: body, rest: None });
     *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
@@ -214,7 +272,7 @@ fn own_page<A: App>(req: &Req, pool: &Rc<Pool>, status: u16, message: &str) -> O
     let cx = Ctx::new(&arena, req, pool);
     let message = arena.alloc_str(message);
     let page = catch_unwind(AssertUnwindSafe(|| A::error_page(&cx, status.into(), message))).ok()??;
-    let text = outgoing(page.text).filter(|_| page.kind == Kind::Page)?;
+    let text = outgoing(page.text, || req.visitor()).filter(|_| page.kind == Kind::Page)?;
     Some(respond(status, HTML, A::POLICY, text))
 }
 
@@ -264,6 +322,7 @@ const UPLOADED: &str = "default-src 'none'; img-src 'self'; media-src 'self'; st
 /// Sends a file that a visitor uploaded.
 fn deliver(f: Sending, private: bool) -> Out {
     let mut out = respond(f.status, f.kind, UPLOADED, f.data);
+    out.body_mut().rest = f.rest;
     put(&mut out, header::ETAG, &f.tag);
     put(&mut out, header::CONTENT_DISPOSITION, &f.place);
     put(&mut out, header::ACCEPT_RANGES, "bytes");
@@ -306,26 +365,38 @@ async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, f: impl Future<Output = Resul
 
 const BUSY: &str = "The server is busy. Try again soon.";
 const WRONG: &str = "Something went wrong.";
-pub(crate) const SLOW: (u16, &str) = (408, "The request took too long.");
+const SLOW: (u16, &str) = (408, "The request took too long.");
 
 /// Reads what someone sends, up to `max` bytes. Fails with the status and text
-/// to answer.
-pub(crate) async fn receive(body: &mut Incoming, max: usize, held: &mut Held) -> Result<Bytes, (u16, &'static str)> {
-    let mut all: Vec<u8> = Vec::new();
-    while let Some(part) = body.frame().await {
+/// to answer. It takes memory for what is there, and not for what was announced,
+/// and whoever falls behind has to go.
+pub(crate) async fn receive(body: &mut Incoming, max: usize, room: &mut Room) -> Result<Bytes, (u16, &'static str)> {
+    const LARGE: (u16, &str) = (413, "The request is too large.");
+    let known = body.size_hint().exact().map(|n| n as usize);
+    let whole = known.unwrap_or(max);
+    if whole > max {
+        return Err(LARGE);
+    }
+    let (mut all, mut end) = (Vec::new(), tokio::time::Instant::now() + BODY_TIME);
+    while let Some(part) = timeout_at(end, body.frame()).await.map_err(|_| SLOW)? {
         let part = part.map_err(|_| (400, "The request broke off."))?;
         let data = part.data_ref().map_or(&[][..], |d| d);
-        if all.len() + data.len() > max {
-            return Err((413, "The request is too large."));
+        let size = all.len() + data.len();
+        if size > max {
+            return Err(LARGE);
         }
-        if all.capacity() - all.len() < data.len() {
+        if size > all.capacity() {
             // It would double by itself, which is much for a large file.
-            all.reserve_exact(data.len().max(all.len() / 4));
+            let next = (size + size / 4).min(whole).max(size);
+            let asked = tokio::time::Instant::now();
+            if !room.wait(next, known.unwrap_or(2 * next).min(max)).await {
+                return Err((503, BUSY));
+            }
+            end += asked.elapsed();
+            all.reserve_exact(next - all.len());
         }
         all.extend_from_slice(data);
-        if !held.set(all.capacity()) {
-            return Err((503, BUSY));
-        }
+        end = (end + Duration::from_secs_f64(data.len() as f64 / SLOWEST)).min(tokio::time::Instant::now() + 2 * BODY_TIME);
     }
     Ok(all.into())
 }
@@ -335,7 +406,7 @@ async fn drain(mut body: Incoming) {
     let _ = timeout(BODY_TIME, async { while let Some(Ok(_)) = body.frame().await {} }).await;
 }
 
-async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
+async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Cell<bool>>>) -> Out {
     let (parts, mut body) = req.into_parts();
     let writes = parts.method != Method::GET && parts.method != Method::HEAD;
     let style: &'static File = const { &A::STYLE };
@@ -343,8 +414,8 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
     if let Some(f) = file.filter(|_| !writes) {
         return send::<A>(f, &parts);
     }
-    let mut req = Req { parts, body: Bytes::new(), ip };
-    let (mut held, mut later) = (Held::default(), None);
+    let mut req = Req::new(parts, ip, sure);
+    let (mut room, mut later) = (None, None);
     if writes && req.cross_site() {
         return failed::<A>(&req, &w.pool, 403, "This request came from another site.");
     }
@@ -352,7 +423,8 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
     if writes && req.header("content-type").is_some_and(|c| c.get(..19).is_some_and(|c| c.eq_ignore_ascii_case("multipart/form-data"))) {
         later = Some(body);
     } else if writes {
-        match timeout(BODY_TIME, receive(&mut body, MAX_BODY, &mut held)).await.unwrap_or(Err(SLOW)) {
+        let room = room.insert(Room::new(&BODIES, req.visitor(), share(8)));
+        match receive(&mut body, MAX_BODY, room).await {
             Ok(b) => req.body = b,
             Err((status, why)) => {
                 if status == 413 {
@@ -384,21 +456,26 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
 async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut held = Held::default();
     let mut result = guarded(cx, &mut held, A::handle(cx)).await;
-    let mut text = Bytes::new();
-    if let Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) = &result {
-        // Before the commit, so that refusing to answer also undoes the work.
-        match outgoing(t) {
+    let (mut text, mut file) = (Bytes::new(), None);
+    // Before the commit, so that refusing to answer also undoes the work.
+    match &result {
+        Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => match outgoing(t, || cx.req.visitor()) {
             Some(b) => text = b,
             None => result = Err(Stop::Busy),
-        }
+        },
+        Ok(Reply { kind: Kind::File(n), .. }) => match guarded(cx, &mut held, cx.start_file(*n)).await {
+            Ok(f) => file = Some(f),
+            Err(e) => result = Err(e),
+        },
+        _ => {}
     }
     let tx = cx.tx.borrow_mut().take();
     let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
     if let Some(tx) = tx {
         // Commit before answering, so success is never reported for lost work.
         if ok {
-            match tx.commit().await {
-                Ok(()) if cx.mailed.get() => MAILED.notify_one(),
+            match tx.commit(cx.steady.get().is_some()).await {
+                Ok(()) if cx.mails.get() > 0 => MAILED.notify_one(),
                 Ok(()) => {}
                 Err(e) => {
                     result = Err(e);
@@ -430,7 +507,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             Kind::Json => page(status, JSON),
             Kind::Text => page(status, "text/plain; charset=utf-8"),
             Kind::Xml => page(status, "application/xml; charset=utf-8"),
-            Kind::File => cx.sending.take().map_or_else(|| failed(500, WRONG), |f| deliver(f, cx.private.get())),
+            Kind::File(_) => file.map_or_else(|| failed(500, WRONG), |f| deliver(f, cx.private.get())),
             Kind::Redirect => redirect::<A>(status, t).unwrap_or_else(|| failed(500, WRONG)),
             Kind::Error => failed(status, t),
         },
@@ -438,7 +515,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         Err(Stop::Forbidden) => failed(403, "You do not have access to this."),
         Err(Stop::Conflict) => failed(409, "This conflicts with a change that already happened."),
         Err(Stop::Busy) => {
-            eprintln!("[busy] {} {}", cx.method(), cx.req.parts.uri.path().escape_debug());
+            log!("[busy] {} {}", cx.method(), cx.req.parts.uri.path().escape_debug());
             failed(503, BUSY)
         }
         Err(Stop::Invalid(m)) => failed(400, &m),
@@ -448,7 +525,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             login.and_then(|to| redirect::<A>(303, to)).unwrap_or_else(|| failed(401, "You need to sign in."))
         }
         Err(Stop::Internal(m)) => {
-            eprintln!("[error] {} {}: {}", cx.method(), cx.req.parts.uri.path().escape_debug(), m.escape_debug());
+            log!("[error] {} {}: {}", cx.method(), cx.req.parts.uri.path().escape_debug(), m.escape_debug());
             failed(500, WRONG)
         }
     };
@@ -507,7 +584,7 @@ impl Patient {
             if b.since.elapsed() > limit + Duration::from_secs((b.taken / speed) as u64) {
                 return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
             }
-            std::task::ready!(b.timer.as_mut().poll(cx));
+            ready!(b.timer.as_mut().poll(cx));
             b.timer.as_mut().reset(tokio::time::Instant::now() + step);
         }
     }
@@ -571,13 +648,24 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let w = w.clone();
+        // Work that goes on without its visitor keeps this place too.
+        let (w, seat) = (w.clone(), Rc::new((slot, guest)));
         tokio::task::spawn_local(async move {
             let asked = Rc::new(Cell::new(0));
-            let service = hyper::service::service_fn(|r| {
+            let service = hyper::service::service_fn(|r: Request<Incoming>| {
                 asked.set(asked.get() + 1);
-                let w = w.clone();
-                async move { Ok::<_, Infallible>(answer::<A>(&w, r, peer.ip()).await) }
+                let lasting = A::CALLS && !matches!(*r.method(), Method::GET | Method::HEAD);
+                let (w, seat) = (w.clone(), lasting.then(|| seat.clone()));
+                async move {
+                    let Some(seat) = seat else { return Ok::<_, Infallible>(answer::<A>(&w, r, peer.ip(), None).await) };
+                    let sure = Rc::new(Cell::new(false));
+                    let told = sure.clone();
+                    let work = async move {
+                        let _seat = seat;
+                        answer::<A>(&w, r, peer.ip(), Some(told)).await
+                    };
+                    Ok(Lasting { work: Some(Box::pin(work)), sure }.await)
+                }
             });
             let patient = Patient { stream, limit, asked: asked.clone(), behind: None };
             // `writev(false)` sends an answer and its headers in one piece, which
@@ -606,7 +694,6 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
                 if told && asked.get() == 0 { Poll::Ready(()) } else { done }
             })
             .await;
-            drop((slot, guest));
         });
     }
     // Nobody new gets in. Idle connections close, the others finish first.
@@ -631,7 +718,7 @@ fn run<A: App>() -> Result<(), String> {
         return test::<A>();
     }
     if command == "migrate" && A::TABLES.is_empty() {
-        println!("This program has no tables, so there is nothing to do.");
+        say!("This program has no tables, so there is nothing to do.");
         return Ok(());
     }
     if command == "serve" {
@@ -657,14 +744,14 @@ fn run<A: App>() -> Result<(), String> {
         let mut client = main.block_on(crate::connect(&config))?;
         if command == "migrate" {
             main.block_on(crate::migrate(&mut client, A::TABLES))?;
-            println!("The database is up to date.");
+            say!("The database is up to date.");
             return Ok(());
         }
         main.block_on(crate::verify(&client, A::TABLES))?;
         allowed = main.block_on(crate::db::allowed(&client)).unwrap_or(100);
         let unknown = if A::ZONES { main.block_on(crate::db::unknown_zones(&client)) } else { vec![] };
         if let Some(first) = unknown.first() {
-            eprintln!("[note] The database does not know {} of the time zones, like {first}. A query with `.date_in(zone)` fails for them. Update Postgres.", unknown.len());
+            log!("[note] The database does not know {} of the time zones, like {first}. A query with `.date_in(zone)` fails for them. Update Postgres.", unknown.len());
         }
         config.connect_timeout(Duration::from_secs(5));
         // Ours first, so options in DATABASE_URL are kept and win.
@@ -685,7 +772,7 @@ fn run<A: App>() -> Result<(), String> {
         Ok(given) => crate::reply::site(&given).ok_or("OP_URL must be the address of this site and nothing more, like https://example.com")?,
         Err(_) => {
             if A::FULL {
-                eprintln!("[note] OP_URL is not set, so full addresses start with http://{addr}. Set it to what people type, like https://example.com.");
+                log!("[note] OP_URL is not set, so full addresses start with http://{addr}. Set it to what people type, like https://example.com.");
             }
             format!("http://{addr}")
         }
@@ -695,35 +782,49 @@ fn run<A: App>() -> Result<(), String> {
     // The rest is for other programs that use the database.
     let room = (allowed / 4 * 3).max(2);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // A request that waits for a service in the middle of saving keeps a
+    // connection, so there are some just for that.
+    let least = if A::CALLS { 3 } else { 2 };
     // Each works on one request at a time, which may fill a whole arena.
-    let threads = setting("OP_THREADS", cores.min(room / 2).min(share(4) / MAX_ARENA))?.max(1);
-    let (readers, writers, extra) = divide(room, threads);
+    let threads = setting("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA))?.max(1);
+    let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS);
     let readers = setting("OP_READERS", readers)?.max(1);
     let writers = setting("OP_WRITERS", writers)?.max(1);
     let extra = setting("OP_EXTRA_READERS", extra)?;
+    let waiting = setting("OP_EXTRA_WRITERS", waiting)?;
+    crate::db::set_aside(waiting, threads, writers);
     let limit = Duration::from_secs(setting("OP_STALL_SECONDS", 20u64)?.max(1));
     #[cfg(feature = "patterns")]
     crate::pattern::divide(A::PATTERNS, threads);
     PROXIES.store(setting("OP_PROXIES", 0)?, Relaxed);
-    let most = threads * (readers + writers) + extra;
+    let most = threads * (readers + writers) + extra + waiting;
     if most > allowed {
-        eprintln!("[note] This server may open {most} database connections, but the database allows {allowed}. Lower OP_THREADS, OP_READERS or OP_WRITERS.");
+        log!("[note] This server may open {most} database connections, but the database allows {allowed}. Lower OP_THREADS, OP_READERS or OP_WRITERS.");
     }
-    if threads == room / 2 && threads < cores {
-        eprintln!("[note] The database allows {allowed} connections, enough for {threads} of the {cores} threads that this machine could run. Raise that limit to use them all.");
+    if threads == room / least && threads < cores {
+        log!("[note] The database allows {allowed} connections, enough for {threads} of the {cores} threads that this machine could run. Raise that limit to use them all.");
     }
     // A connection can take about 230 kB before anything of it is counted.
     let wanted = (share(4) / (240 << 10) / threads).clamp(16, CONNECTIONS);
     // Each is an open file. The usual limit of 1,024 can be raised without
     // asking anyone, up to a second limit that is often much higher.
     let others = 32 + 4 * threads + most;
-    let files = rlimit::increase_nofile_limit((others + threads * wanted) as u64).unwrap_or(1024) as usize;
+    let files = |more: usize| rlimit::increase_nofile_limit((others + more + threads * wanted) as u64).unwrap_or(1024) as usize;
+    #[cfg(feature = "outside")]
+    let (files, others) = if A::CALLS {
+        let files = files(crate::outside::lines(usize::MAX, threads));
+        (files, others + crate::outside::lines(files, threads))
+    } else {
+        (files(0), others)
+    };
+    #[cfg(not(feature = "outside"))]
+    let files = files(0);
     let places = (files.saturating_sub(others) / threads).min(wanted);
     if places < 8 {
         return Err(format!("only {files} files may be open at a time, too few for {threads} threads. Raise that limit (ulimit -n), or lower OP_THREADS"));
     }
     if places < wanted {
-        eprintln!("[note] Only {} visitors can be connected at a time, because {files} files may be open. Raise that limit (ulimit -n) for more.", places * threads);
+        log!("[note] Only {} visitors can be connected at a time, because {files} files may be open. Raise that limit (ulimit -n) for more.", places * threads);
     }
     drop(listen(addr, true).map_err(|e| format!("cannot listen on {addr}: {e}"))?);
     let (stop, stopping) = watch::channel(false);
@@ -742,7 +843,7 @@ fn run<A: App>() -> Result<(), String> {
             tokio::task::LocalSet::new().block_on(&rt, work::<A>(listener, w, places, limit, stop))
         });
     }
-    println!("Listening on http://{addr} with {threads} threads");
+    say!("Listening on http://{addr} with {threads} threads");
     let done = main.block_on(async {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -762,56 +863,52 @@ fn run<A: App>() -> Result<(), String> {
 }
 
 /// Set when there is new mail to send.
-static MAILED: Notify = Notify::const_new();
-/// How often to look for mail that is due again, or that a server left behind
-/// when it stopped.
-const LOOK_AGAIN: Duration = Duration::from_secs(20);
+pub(crate) static MAILED: Notify = Notify::const_new();
 const TIDY_AGAIN: Duration = Duration::from_secs(1800);
-/// The first wait after something failed.
-const RETRY: Duration = Duration::from_secs(5);
 
 /// Runs `f`. `None` if it panics, which then ends nothing else.
-async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
     let mut f = std::pin::pin!(f);
     std::future::poll_fn(|c| catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(c))).map_or(Poll::Ready(None), |p| p.map(Some))).await
 }
 
-/// The work besides answering: sending mail, and removing files that no row
-/// refers to any more. It has a connection of its own, and ends when the server
-/// stops, but not in the middle of a message.
+/// The work besides answering, until the server stops: sending mail, and
+/// removing what nobody needs any more. Neither waits for the other.
 async fn chores<A: App>(config: &tokio_postgres::Config, mut stop: watch::Receiver<bool>) {
     let files = A::TABLES.iter().any(|t| t.name == crate::FILES_TABLE.name);
-    if !files && !A::MAIL {
-        let _ = stop.wait_for(|s| *s).await;
+    let (one, two) = (stop.clone(), stop.clone());
+    let mail = async {
+        #[cfg(feature = "outside")]
+        if A::MAIL {
+            crate::mail::work(config, one).await;
+        }
+        #[cfg(not(feature = "outside"))]
+        drop(one);
+    };
+    let _ = tokio::join!(mail, tidying(config, files, A::MAIL, two), stop.wait_for(|s| *s));
+}
+async fn tidying(config: &tokio_postgres::Config, files: bool, mail: bool, mut stop: watch::Receiver<bool>) {
+    if !files && !mail {
         return;
     }
-    let (mut client, mut tidied, mut pause) = (None::<tokio_postgres::Client>, None::<Instant>, RETRY);
     loop {
         let work = async {
-            if client.as_ref().is_none_or(|c| c.is_closed()) {
-                client = Some(crate::connect(config).await?);
-            }
-            let Some(db) = &client else { return Ok(()) };
-            if files && tidied.is_none_or(|t| t.elapsed() > TIDY_AGAIN) {
-                tidied = Some(Instant::now());
-                crate::upload::tidy(db).await.map_err(|e| format!("files that nobody needs stay for now: {e}"))?;
-            }
+            // Only for this, because it is done long before the next time.
+            let db = crate::connect(config).await?;
             #[cfg(feature = "outside")]
-            if A::MAIL {
-                crate::mail::deliver(db, &stop).await?;
+            if mail {
+                crate::mail::tidy(&db).await.map_err(|e| format!("old mail stays for now: {}", crate::why(&e)))?;
+            }
+            if files {
+                crate::upload::tidy(&db, &stop).await.map_err(|e| format!("files that nobody needs stay for now: {}", crate::why(&e)))?;
             }
             Ok::<(), String>(())
         };
-        let done = caught(work).await.unwrap_or(Err("this work crashed".into()));
-        let failed = done.map_err(|why| eprintln!("[later] {}", why.escape_debug())).is_err();
-        // Mail servers shut out who keeps on knocking, so each time it waits longer.
-        let wait = if failed { pause } else { LOOK_AGAIN };
-        pause = if failed { (pause * 2).min(RETRY * 32) } else { RETRY };
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|s| *s) => return,
-            _ = MAILED.notified(), if !failed => {}
-            _ = tokio::time::sleep(wait) => {}
+        if let Err(why) = caught(work).await.unwrap_or(Err("this work crashed".into())) {
+            log!("[later] {}", why.escape_debug());
+        }
+        if timeout(TIDY_AGAIN, stop.wait_for(|s| *s)).await.is_ok() {
+            return;
         }
     }
 }
@@ -835,14 +932,14 @@ fn test<A: App>() -> Result<(), String> {
     for (name, f) in &tests {
         let r = catch_unwind(AssertUnwindSafe(|| crate::alone(f))).unwrap_or_else(|_| Err("crashed".into()));
         match r {
-            Ok(()) => println!("pass  {name}"),
+            Ok(()) => say!("pass  {name}"),
             Err(e) => {
                 failed += 1;
-                println!("FAIL  {name}: {e}");
+                say!("FAIL  {name}: {e}");
             }
         }
     }
-    println!("{} passed, {failed} failed", tests.len() - failed);
+    say!("{} passed, {failed} failed", tests.len() - failed);
     if failed > 0 {
         return Err("some tests failed".into());
     }
@@ -853,7 +950,7 @@ pub fn main<A: App>() -> std::process::ExitCode {
     match run::<A>() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            log!("error: {e}");
             std::process::ExitCode::FAILURE
         }
     }

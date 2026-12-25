@@ -4,6 +4,20 @@
 //! generated Rust type is `Copy` and the arena is released in one step.
 #![forbid(unsafe_code)]
 
+/// Writes a line to the log. `eprintln!` would panic if nobody reads that any
+/// more, and that is no reason to stop working.
+macro_rules! log {
+    ($($t:tt)*) => { $crate::write_line(std::io::stderr(), format_args!($($t)*)) };
+}
+/// The same for what a command says.
+macro_rules! say {
+    ($($t:tt)*) => { $crate::write_line(std::io::stdout(), format_args!($($t)*)) };
+}
+pub(crate) fn write_line(mut to: impl std::io::Write, line: std::fmt::Arguments) {
+    // In one piece, so that nothing else ends up in the middle of it.
+    let _ = to.write_all(format!("{line}\n").as_bytes());
+}
+
 mod auth;
 mod db;
 mod decimal;
@@ -73,19 +87,24 @@ pub struct Ctx<'a> {
     pub(crate) private: Cell<bool>,
     /// A form with files, which only its route reads.
     pub(crate) incoming: RefCell<Option<Incoming>>,
-    /// The same once it is read, and the memory that is counted for it.
+    /// The same once it is read, and the memory that it takes.
     pub(crate) late: OnceCell<bytes::Bytes>,
-    pub(crate) held: RefCell<(limits::Held, Option<auth::Place>)>,
-    /// The file to answer with.
-    pub(crate) sending: RefCell<Option<upload::Sending>>,
+    pub(crate) room: RefCell<Option<limits::Room>>,
+    /// The files that the route could answer with.
+    pub(crate) sending: RefCell<Vec<upload::Sending>>,
     /// When the request has taken too long.
     pub(crate) until: Cell<tokio::time::Instant>,
     /// Set if how long the answer takes must not say what happened.
     pub(crate) steady: Cell<Option<Instant>>,
-    /// Whether there is new mail to send.
-    pub(crate) mailed: Cell<bool>,
+    /// Who is signed in, if the route looked, and with which session. Without one,
+    /// this request ended it.
+    pub(crate) user: Cell<Option<(i64, Option<[u8; 32]>)>>,
+    /// How many mails this request has saved.
+    pub(crate) mails: Cell<u32>,
     /// Whether a service signed this request.
     pub(crate) signed: Cell<bool>,
+    /// Whether only some people may use this route.
+    pub(crate) chosen: Cell<bool>,
     /// The last password this request hashed, and the hash.
     pub(crate) made: RefCell<Option<(String, String)>>,
     budget: Cell<u64>,
@@ -110,12 +129,14 @@ impl<'a> Ctx<'a> {
             private: Cell::new(false),
             incoming: RefCell::default(),
             late: OnceCell::new(),
-            held: RefCell::default(),
+            room: RefCell::default(),
             sending: RefCell::default(),
             until: Cell::new(tokio::time::Instant::now()),
             steady: Cell::new(None),
-            mailed: Cell::new(false),
+            user: Cell::new(None),
+            mails: Cell::new(0),
             signed: Cell::new(false),
+            chosen: Cell::new(false),
             made: RefCell::new(None),
             budget: Cell::new(LOOP_BUDGET),
             looping: Cell::new(None),
@@ -187,7 +208,7 @@ impl<'a> Ctx<'a> {
 
     pub fn log(&self, message: &str) {
         // Control characters are escaped so a value cannot forge a log line.
-        eprintln!("[app] {}", message.escape_debug());
+        log!("[app] {}", message.escape_debug());
     }
 }
 
@@ -201,7 +222,7 @@ pub fn done<'a>(mut o: Buf<'a>) -> &'a str {
 /// Runs something that needs a request, without a server.
 pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
     let (parts, _) = hyper::Request::new(()).into_parts();
-    let req = Req { parts, body: Default::default(), ip: [127, 0, 0, 1].into() };
+    let req = Req::new(parts, [127, 0, 0, 1].into(), None);
     let (arena, pool) = (Bump::new(), Pool::new(tokio_postgres::Config::new(), 1, 0, 1));
     f(&Ctx::new(&arena, &req, &pool))
 }

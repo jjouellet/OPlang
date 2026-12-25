@@ -9,8 +9,8 @@ pub enum Kind {
     Json,
     Text,
     Xml,
-    /// What it is about is in the request's `sending`.
-    File,
+    /// Which one it is, of those in the request's `sending`.
+    File(usize),
     Redirect,
     Error,
 }
@@ -63,7 +63,7 @@ pub fn xml<'a>(cx: &Ctx<'a>, x: Xml) -> Reply<'a> {
 /// went wrong cannot turn into a success.
 pub fn with_status(status: u16, r: Reply<'_>) -> Reply<'_> {
     match r.kind {
-        Kind::Redirect | Kind::File => r,
+        Kind::Redirect | Kind::File(_) => r,
         Kind::Error if status < 400 => r,
         _ => Reply { status, ..r },
     }
@@ -186,5 +186,6 @@ mod tests {
         assert_eq!(with_status(429, error(400, "Too many.")).status, 429);
         assert_eq!(with_status(200, error(400, "No.")).status, 400);
         assert_eq!(with_status(404, redirect("/a")).status, 303);
+        assert_eq!(with_status(404, Reply { status: 206, kind: Kind::File(0), text: "" }).status, 206);
     }
 }

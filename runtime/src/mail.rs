@@ -1,19 +1,22 @@
 //! Mail. It is saved in the same transaction as everything else that a request
 //! does, and goes out after that. So nobody gets mail about something that did
 //! not happen, and a mail server that is down only means that it comes later.
-use crate::outside::{connect, secure, Stream};
+use crate::outside::{secure, Host, Stream};
 use crate::parse;
 use crate::reply::SITE;
+use crate::server::{caught, MAILED};
 use crate::{decode, Buf, Bump, Column, Ctx, Html, Query, Stop, Table, Time};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use std::cell::Cell;
 use std::fmt::Write;
+use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
-use tokio::time::timeout;
-use tokio_postgres::Client;
+use tokio::sync::{watch, Mutex};
+use tokio::time::{sleep, timeout};
+use tokio_postgres::{Client, Config};
 
 const TEXT: Column = Column { name: "recipient", sql: "text", null: false, unique: false, default: None, check: None, refs: None };
 const TIME: Column = Column { sql: "timestamp with time zone", default: Some("now()"), ..TEXT };
@@ -28,20 +31,35 @@ pub const MAIL_TABLE: Table = Table {
         Column { name: "tries", sql: "bigint", default: Some("0"), ..TEXT },
         Column { name: "due", ..TIME },
     ],
-    indexes: &["(\"due\")"],
+    indexes: &["(\"due\", \"id\")"],
     uniques: &[],
     inserts: true,
 };
 
-/// Tries before it gives up: over about two days.
+/// Tries before it gives up, and minutes until then.
 const MAX_TRIES: i64 = 10;
-/// The next one first moves to a later time. If this server stops halfway,
-/// another one, or the next one, takes over then.
-const CLAIM: &str = "UPDATE op_mail SET tries = tries + 1, due = now() + least(5 * 3 ^ tries, 720) * interval '1 minute' \
-     WHERE id = (SELECT id FROM op_mail WHERE due <= now() ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+const MAX_AGE: i64 = 2 * 24 * 60;
+/// The next one is not due any more for as long as sending it can take. If this
+/// server stops halfway, another one, or the next one, takes over then. New mail
+/// does not wait until it is due: that is only for the order.
+const CLAIM: &str = "UPDATE op_mail SET tries = tries + 1, due = now() + interval '30 minutes' \
+     WHERE id = (SELECT id FROM op_mail WHERE (due <= now() OR tries = 0) AND created > now() - interval '2 days' \
+                 ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
      RETURNING id, recipient, subject, html, created, tries";
+const WAITING: &str = "SELECT count(*) FROM (SELECT FROM op_mail WHERE (due <= now() OR tries = 0) AND created > now() - interval '2 days' LIMIT 4) m";
 /// How long a mail server may take for one step.
 const STEP: Duration = Duration::from_secs(30);
+/// And for the last one. Some look for viruses first, and whoever hangs up
+/// before the answer does not know whether they took the message.
+const LAST: Duration = Duration::from_secs(600);
+/// Most conversations at the same time, so that a slow one does not hold up all
+/// mail.
+const TALKS: i64 = 4;
+/// How often to look for mail that is due again, or that a server left behind
+/// when it stopped.
+const LOOK_AGAIN: Duration = Duration::from_secs(20);
+/// The first wait after something failed.
+const RETRY: Duration = Duration::from_secs(5);
 
 /// The mail server, and whom mail is from.
 struct Post {
@@ -53,8 +71,7 @@ struct Post {
 struct Server {
     /// Whether it speaks TLS from the start. If not, it has to change to it.
     tls: bool,
-    host: String,
-    port: u16,
+    host: Host,
     account: Option<(String, String)>,
 }
 static POST: OnceLock<Post> = OnceLock::new();
@@ -79,7 +96,7 @@ fn server(s: &str) -> Option<Server> {
     // The same rules as for a service, which is also a name and a port.
     let (host, port) = if place.contains(':') { place.rsplit_once(':')? } else { (place, if tls { "465" } else { "587" }) };
     let ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b));
-    ok.then_some(Server { tls, host: host.into(), port: port.parse().ok()?, account })
+    ok.then_some(Server { tls, host: Host::new(host, port.parse().ok()?), account })
 }
 /// Reads `Shop <hello@example.com>`, or only the address.
 fn sender(s: &str) -> Option<(String, String)> {
@@ -95,7 +112,7 @@ pub(crate) fn start() -> Result<(), String> {
     let how = get("OP_MAIL").ok_or("OP_MAIL is not set, and this program sends mail. Set it to your mail server, like smtps://user:password@smtp.example.com, or to `log` to only write mail to the log while you try things out")?;
     let (server, from) = match how.trim() {
         "log" => {
-            eprintln!("[note] OP_MAIL is `log`, so mail is only written here, with all that is in it. Nobody gets any.");
+            log!("[note] OP_MAIL is `log`, so mail is only written here, with all that is in it. Nobody gets any.");
             (None, get("OP_MAIL_FROM").unwrap_or("app@localhost.example".into()))
         }
         s => {
@@ -112,14 +129,18 @@ pub(crate) fn start() -> Result<(), String> {
 }
 
 impl<'a> Ctx<'a> {
-    /// `any` says that the address can be anyone's, and not one from a setting.
-    pub async fn mail(&self, add: &Query, any: bool, to: &str, subject: &str, html: Html<'_>) -> Result<(), Stop> {
+    /// `ours` says that the address is one that the server has given.
+    pub async fn mail(&self, add: &Query, ours: bool, to: &str, subject: &str, html: Html<'_>) -> Result<(), Stop> {
+        let mut before = self.mails.get();
         // Or a stranger could fill someone's mailbox. This says nothing about it
         // to the visitor, who may not own the address. Services that sign what
         // they send are no strangers.
-        if any && !self.signed.get() && !self.may_mail(to) {
-            eprintln!("[mail] not sent, because the same address already got 10 in 5 minutes");
-            return Ok(());
+        if !ours && !self.signed.get() {
+            if !self.may_mail(to) {
+                log!("[mail] not sent, because the same address already got 10 in 5 minutes");
+                return Ok(());
+            }
+            before = before.max(self.mails_before()?);
         }
         let mut one_line = self.buf();
         one_line.extend(subject.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }));
@@ -127,8 +148,9 @@ impl<'a> Ctx<'a> {
         // writes a quote as it is, so this can only be in an attribute.
         let site = SITE.get().map_or("", |s| s);
         let html = html.0.replace(" href=\"/", &format!(" href=\"{site}/")).replace(" src=\"/", &format!(" src=\"{site}/"));
-        self.exec(add, &[&to, &&*one_line, &html]).await?;
-        self.mailed.set(true);
+        // For each mail that someone sends, one of everyone else may go first.
+        self.exec(add, &[&to, &&*one_line, &html, &f64::from(before)]).await?;
+        self.mails.set(self.mails.get() + 1);
         Ok(())
     }
 }
@@ -206,7 +228,8 @@ fn header(s: &str) -> String {
     out.push(part);
     out.iter().map(|p| format!("=?utf-8?B?{}?=", STANDARD.encode(p))).collect::<Vec<_>>().join("\r\n ")
 }
-/// The whole message, as it goes to the mail server.
+/// The whole message, as it goes to the mail server. Its number is the same each
+/// time that it is tried, so whoever got it twice only sees it once.
 fn message(from: &Post, to: &str, subject: &str, html: &str, at: Time, id: i64) -> String {
     let arena = Bump::new();
     let mut date = Buf::new_in(&arena);
@@ -222,89 +245,110 @@ fn message(from: &Post, to: &str, subject: &str, html: &str, at: Time, id: i64) 
     let part = |kind: &str, text: &str| format!("--{mark}\r\nContent-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}", lines(text));
     let page = format!("<!doctype html><html><head><meta charset=\"utf-8\"></head><body>{html}</body></html>");
     format!(
-        "From: {name}<{}>\r\nTo: <{to}>\r\nSubject: {}\r\nDate: {date}\r\nMessage-ID: <{id}.{mark}@{domain}>\r\nMIME-Version: 1.0\r\nAuto-Submitted: auto-generated\r\nContent-Type: multipart/alternative; boundary=\"{mark}\"\r\n\r\n{}{}--{mark}--\r\n",
-        from.address, header(subject), part("plain", &plain(html)), part("html", &page),
+        "From: {name}<{}>\r\nTo: <{to}>\r\nSubject: {}\r\nDate: {date}\r\nMessage-ID: <{id}.{:x}@{domain}>\r\nMIME-Version: 1.0\r\nAuto-Submitted: auto-generated\r\nContent-Type: multipart/alternative; boundary=\"{mark}\"\r\n\r\n{}{}--{mark}--\r\n",
+        from.address, header(subject), at.0, part("plain", &plain(html)), part("html", &page),
     )
 }
 
-/// Why a mail did not go out: because nobody has this address, or for a reason
-/// that can pass, such as a setting that someone still corrects.
+/// Why a mail did not go out.
 enum Failed {
+    /// Nobody has this address.
     Never(String),
+    /// For a reason that can pass, such as a full mailbox, or a setting that
+    /// someone still corrects.
     Later(String),
+    /// The same, and there is nobody to talk to any more.
+    Over(String),
 }
-impl From<String> for Failed {
-    fn from(why: String) -> Self {
-        Failed::Later(why)
+impl Failed {
+    fn why(self) -> String {
+        match self {
+            Failed::Never(why) | Failed::Later(why) | Failed::Over(why) => why,
+        }
     }
 }
-
-fn refusal(said: &str, what: &str) -> String {
-    format!("the mail server answers {} to {what}", said.trim())
+fn refused(code: u16, said: &str, what: &str) -> Failed {
+    let why = format!("the mail server answers {} to {what}", said.trim());
+    match (code, what) {
+        // Whoever says this hangs up.
+        (421, _) => Failed::Over(why),
+        // 550 alone can be about anything: too much mail today, or from here. Only
+        // the second number tells, and these are the ones about the address.
+        (500..=599, "the address") if matches!(said.get(4..).and_then(|s| s.split_whitespace().next()), Some("5.1.1" | "5.1.2" | "5.1.3" | "5.1.6" | "5.1.10" | "5.2.1")) => Failed::Never(why),
+        _ => Failed::Later(why),
+    }
 }
 /// A conversation with a mail server.
 struct Talk(BufReader<Box<dyn Stream>>);
 impl Talk {
     /// Reads one answer: its number, and all of its lines.
-    async fn hear(&mut self) -> Result<(u16, String), String> {
-        let mut all = String::new();
-        loop {
-            let (mut line, mut some) = (Vec::new(), (&mut self.0).take(2000));
-            timeout(STEP, some.read_until(b'\n', &mut line)).await.map_err(|_| "the mail server takes too long")?.map_err(|e| e.to_string())?;
-            let line = String::from_utf8_lossy(&line);
-            let code = line.get(..3).and_then(|c| c.parse().ok()).filter(|_| line.ends_with('\n') && all.len() < 50_000).ok_or("this is not how a mail server answers")?;
-            all.push_str(&line);
-            if line.as_bytes().get(3) != Some(&b'-') {
-                return Ok((code, all));
+    async fn hear(&mut self, limit: Duration) -> Result<(u16, String), Failed> {
+        let answer = async {
+            let mut all = String::new();
+            loop {
+                let (mut line, mut some) = (Vec::new(), (&mut self.0).take(2000));
+                some.read_until(b'\n', &mut line).await.map_err(|e| e.to_string())?;
+                let line = String::from_utf8_lossy(&line);
+                let code = line.get(..3).and_then(|c| c.parse().ok()).filter(|_| line.ends_with('\n') && all.len() < 50_000).ok_or("this is not how a mail server answers")?;
+                all.push_str(&line);
+                if line.as_bytes().get(3) != Some(&b'-') {
+                    return Ok((code, all));
+                }
             }
-        }
+        };
+        timeout(limit, answer).await.unwrap_or(Err("the mail server takes too long".into())).map_err(Failed::Over)
     }
-    async fn say(&mut self, text: &str) -> Result<(u16, String), String> {
+    async fn say(&mut self, text: &str, limit: Duration) -> Result<(u16, String), Failed> {
         let all = async {
             self.0.write_all(text.as_bytes()).await?;
             self.0.write_all(b"\r\n").await?;
             self.0.flush().await
         };
-        timeout(STEP, all).await.map_err(|_| "the mail server takes too long")?.map_err(|e| e.to_string())?;
-        self.hear().await
+        let said = timeout(STEP, all).await.map_err(|_| Failed::Over("the mail server takes too long".into()))?;
+        said.map_err(|e| Failed::Over(e.to_string()))?;
+        self.hear(limit).await
     }
     /// `what` stands for the text in messages, because that can be a password.
-    async fn must(&mut self, text: &str, what: &str, want: u16) -> Result<String, String> {
-        let (code, said) = self.say(text).await?;
-        if code == want { Ok(said) } else { Err(refusal(&said, what)) }
+    async fn must(&mut self, text: &str, what: &str, want: u16) -> Result<String, Failed> {
+        let (code, said) = self.say(text, STEP).await?;
+        if code == want { Ok(said) } else { Err(refused(code, &said, what)) }
     }
 
     async fn open(to: &Server) -> Result<Talk, String> {
         let site = SITE.get().and_then(|s| s.split_once("://")).map_or("localhost", |s| s.1.split(':').next().unwrap_or("localhost"));
         let hello = format!("EHLO {}", if site.contains('[') { "localhost" } else { site });
-        let tcp = connect(&to.host, to.port).await?;
+        let tcp = to.host.connect().await?;
         let c = if to.tls { secure(&to.host, tcp).await? } else { Box::new(tcp) };
         let mut t = Talk(BufReader::new(c));
-        if t.hear().await?.0 != 220 {
+        if t.hear(STEP).await.map_err(Failed::why)?.0 != 220 {
             return Err("the mail server does not want to talk".into());
         }
-        let mut can = t.must(&hello, "EHLO", 250).await?;
+        let mut can = t.must(&hello, "EHLO", 250).await.map_err(Failed::why)?;
         // On the same computer there is nobody in between.
-        if !to.tls && !matches!(&*to.host, "localhost" | "127.0.0.1") {
-            t.must("STARTTLS", "STARTTLS", 220).await.map_err(|why| format!("{why}. Without encryption, no mail is sent"))?;
+        if !to.tls && !matches!(&*to.host.name, "localhost" | "127.0.0.1") {
+            t.must("STARTTLS", "STARTTLS", 220).await.map_err(|e| format!("{}. Without encryption, no mail is sent", e.why()))?;
             // What came before that could be from anyone.
             if !t.0.buffer().is_empty() {
                 return Err("someone else is talking for the mail server".into());
             }
             t = Talk(BufReader::new(secure(&to.host, t.0.into_inner()).await?));
-            can = t.must(&hello, "EHLO", 250).await?;
+            can = t.must(&hello, "EHLO", 250).await.map_err(Failed::why)?;
         }
         if let Some((user, password)) = &to.account {
-            let ways = can.lines().find_map(|l| l.get(4..)?.strip_prefix("AUTH ")).unwrap_or("PLAIN").to_ascii_uppercase();
-            if ways.split_whitespace().any(|w| w == "PLAIN") {
-                t.must(&format!("AUTH PLAIN {}", STANDARD.encode(format!("\0{user}\0{password}"))), "the name and password", 235).await?;
-            } else {
-                t.must("AUTH LOGIN", "AUTH LOGIN", 334).await?;
-                t.must(&STANDARD.encode(user), "the name", 334).await?;
-                t.must(&STANDARD.encode(password), "the password", 235).await?;
-            }
+            t.sign_in(&can, user, password).await.map_err(Failed::why)?;
         }
         Ok(t)
+    }
+    async fn sign_in(&mut self, can: &str, user: &str, password: &str) -> Result<(), Failed> {
+        let ways = can.lines().find_map(|l| l.get(4..)?.strip_prefix("AUTH ")).unwrap_or("PLAIN").to_ascii_uppercase();
+        if ways.split_whitespace().any(|w| w == "PLAIN") {
+            self.must(&format!("AUTH PLAIN {}", STANDARD.encode(format!("\0{user}\0{password}"))), "the name and password", 235).await?;
+        } else {
+            self.must("AUTH LOGIN", "AUTH LOGIN", 334).await?;
+            self.must(&STANDARD.encode(user), "the name", 334).await?;
+            self.must(&STANDARD.encode(password), "the password", 235).await?;
+        }
+        Ok(())
     }
     async fn send(&mut self, from: &str, to: &str, message: &str) -> Result<(), Failed> {
         // Another program can have written it into the database.
@@ -312,69 +356,148 @@ impl Talk {
             return Err(Failed::Never("mail servers do not know such an address".into()));
         }
         self.must(&format!("MAIL FROM:<{from}>"), "the sender", 250).await?;
-        let (code, said) = self.say(&format!("RCPT TO:<{to}>")).await?;
-        match code {
-            250 | 251 => {}
-            // 5.7 is not about the address, but about who may send here.
-            500..=599 if said.get(4..8) != Some("5.7.") => return Err(Failed::Never(refusal(&said, "the address"))),
-            _ => return Err(refusal(&said, "the address").into()),
+        let (code, said) = self.say(&format!("RCPT TO:<{to}>"), STEP).await?;
+        if !matches!(code, 250 | 251) {
+            return Err(refused(code, &said, "the address"));
         }
         self.must("DATA", "DATA", 354).await?;
         // No line starts with a dot: they are headers, base64 or a mark.
-        self.must(&format!("{message}."), "the message", 250).await?;
+        match self.say(&format!("{message}."), LAST).await? {
+            (250, _) => Ok(()),
+            (code, said) => Err(refused(code, &said, "the message")),
+        }
+    }
+}
+
+/// What the conversations share.
+struct Shared<'a> {
+    config: &'a Config,
+    db: Mutex<Option<Rc<Client>>>,
+    /// How many of them are only beginning.
+    opening: Cell<i64>,
+    /// After something failed, nobody does anything until then, and the next time
+    /// for longer. Mail servers shut out who keeps on knocking.
+    quiet: Cell<Instant>,
+    pause: Cell<Duration>,
+}
+/// Sends mail until the server stops, but it does not stop in the middle of a
+/// message.
+pub(crate) async fn work(config: &Config, stop: watch::Receiver<bool>) {
+    let all = Shared { config, db: Mutex::new(None), opening: Cell::new(0), quiet: Cell::new(Instant::now()), pause: Cell::new(RETRY) };
+    let one = || all.one(stop.clone());
+    tokio::join!(one(), one(), one(), one());
+}
+impl Shared<'_> {
+    async fn one(&self, mut stop: watch::Receiver<bool>) {
+        let quiet = || self.quiet.get().saturating_duration_since(Instant::now());
+        loop {
+            if quiet().is_zero() {
+                if let Err(why) = caught(self.deliver(&stop)).await.unwrap_or(Err("this work crashed".into())) {
+                    self.failed(&why);
+                }
+            }
+            let wait = Some(quiet()).filter(|q| !q.is_zero());
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return,
+                _ = MAILED.notified(), if wait.is_none() => {}
+                _ = sleep(wait.unwrap_or(LOOK_AGAIN)) => {}
+            }
+        }
+    }
+    fn failed(&self, why: &str) {
+        log!("[later] {}", why.escape_debug());
+        // Several can fail at the same time, for the same reason.
+        if self.quiet.get() <= Instant::now() {
+            self.quiet.set(Instant::now() + self.pause.get());
+            self.pause.set((self.pause.get() * 2).min(RETRY * 32));
+        }
+    }
+    async fn db(&self) -> Result<Rc<Client>, String> {
+        let mut db = self.db.lock().await;
+        if let Some(open) = db.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(open.clone());
+        }
+        Ok(db.insert(Rc::new(crate::connect(self.config).await?)).clone())
+    }
+
+    /// Sends everything that is due. Fails if that cannot work now.
+    async fn deliver(&self, stop: &watch::Receiver<bool>) -> Result<(), String> {
+        let post = POST.get().ok_or("not ready")?;
+        let query = |e: tokio_postgres::Error| format!("database: {}", crate::why(&e));
+        let db = self.db().await?;
+        let waiting: i64 = db.query_one(WAITING, &[]).await.map_err(query)?.get(0);
+        // After something went wrong, one of them looks whether it works again.
+        let most = if self.pause.get() > RETRY { 1 } else { TALKS };
+        if self.opening.get() >= waiting.min(most) {
+            return Ok(());
+        }
+        // First, so that a server that is down does not use up any tries.
+        let mut talk = match &post.server {
+            Some(s) => {
+                self.opening.set(self.opening.get() + 1);
+                let open = Talk::open(s).await;
+                self.opening.set(self.opening.get() - 1);
+                Some(open?)
+            }
+            None => None,
+        };
+        while !*stop.borrow() {
+            let Some(r) = db.query_opt(CLAIM, &[]).await.map_err(query)? else { break };
+            // There may be more, for someone who has nothing to do.
+            MAILED.notify_one();
+            let (id, to, subject, html, at, tries): (i64, &str, &str, &str, Time, i64) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
+            let sent = match &mut talk {
+                Some(t) => t.send(&post.address, to, &message(post, to, subject, html, at, id)).await,
+                None => {
+                    let text = plain(html).lines().map(|l| format!("\n[mail]   {}", l.escape_debug())).collect::<String>();
+                    log!("[mail] to {}: {}{text}", to.escape_debug(), subject.escape_debug());
+                    Ok(())
+                }
+            };
+            // Who it was for is nobody's business, also not of who reads the log.
+            // Mail servers like to repeat the address.
+            let said = |why: &str| why.replace(to, "...").escape_debug().to_string();
+            // In how many minutes to try again.
+            let again = match &sent {
+                Ok(()) => None,
+                Err(Failed::Never(why)) => {
+                    log!("[mail] {id} cannot be delivered: {}", said(why));
+                    None
+                }
+                Err(Failed::Later(why) | Failed::Over(why)) => {
+                    let wait = (5 * 3_i64.pow(tries.clamp(1, MAX_TRIES) as u32 - 1)).min(720);
+                    let old = (crate::now().0 - at.0) / 60_000_000;
+                    let next = Some(wait).filter(|w| tries < MAX_TRIES && old + w < MAX_AGE);
+                    log!("[mail] {id} did not go out, {}: {}", if next.is_some() { "and will be tried again" } else { "and this was the last try" }, said(why));
+                    next
+                }
+            };
+            match again {
+                None => db.execute("DELETE FROM op_mail WHERE id = $1", &[&id]).await,
+                Some(wait) => db.execute("UPDATE op_mail SET due = now() + $2 * interval '1 minute' WHERE id = $1", &[&id, &(wait as f64)]).await,
+            }.map_err(query)?;
+            match (sent, &mut talk) {
+                (Err(Failed::Over(_)), _) => return Err("the mail server does not go on with this conversation".into()),
+                // Starts over with the next one, if the server is still there.
+                (Err(_), Some(t)) => _ = t.must("RSET", "RSET", 250).await.map_err(|_| "the mail server hung up")?,
+                _ => {}
+            }
+            self.pause.set(RETRY);
+        }
+        if let Some(t) = &mut talk {
+            let _ = t.say("QUIT", STEP).await;
+        }
         Ok(())
     }
 }
 
-/// Sends everything that is due, until the server stops. Fails if that cannot
-/// work now.
-pub(crate) async fn deliver(db: &Client, stop: &watch::Receiver<bool>) -> Result<(), String> {
-    let post = POST.get().ok_or("not ready")?;
-    let query = |e: tokio_postgres::Error| e.to_string();
-    let any = db.query_one("SELECT EXISTS (SELECT FROM op_mail WHERE due <= now())", &[]).await.map_err(query)?;
-    if !any.get::<_, bool>(0) {
-        return Ok(());
-    }
-    // First, so that a server that is down does not use up any tries.
-    let mut talk = match &post.server {
-        Some(s) => Some(Talk::open(s).await?),
-        None => None,
-    };
-    while !*stop.borrow() {
-        let Some(r) = db.query_opt(CLAIM, &[]).await.map_err(query)? else { break };
-        let (id, to, subject, html, at, tries): (i64, &str, &str, &str, Time, i64) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
-        let sent = match &mut talk {
-            Some(t) => t.send(&post.address, to, &message(post, to, subject, html, at, id)).await,
-            None => {
-                let text = plain(html).lines().map(|l| format!("\n[mail]   {}", l.escape_debug())).collect::<String>();
-                eprintln!("[mail] to {}: {}{text}", to.escape_debug(), subject.escape_debug());
-                Ok(())
-            }
-        };
-        let done = match &sent {
-            Ok(()) => true,
-            // Who it was for is nobody's business, also not of who reads the log.
-            // Mail servers like to repeat the address.
-            Err(Failed::Never(why)) => {
-                eprintln!("[mail] {id} cannot be delivered: {}", why.replace(to, "...").escape_debug());
-                true
-            }
-            Err(Failed::Later(why)) => {
-                let last = tries >= MAX_TRIES;
-                eprintln!("[mail] {id} did not go out, {}: {}", if last { "and this was the last try" } else { "and will be tried again" }, why.replace(to, "...").escape_debug());
-                last
-            }
-        };
-        if done {
-            db.execute("DELETE FROM op_mail WHERE id = $1", &[&id]).await.map_err(query)?;
-        }
-        if let (Err(_), Some(t)) = (sent, &mut talk) {
-            // Starts over with the next one, if the server is still there.
-            t.must("RSET", "RSET", 250).await.map_err(|_| "the mail server hung up")?;
-        }
-    }
-    if let Some(t) = &mut talk {
-        let _ = t.say("QUIT").await;
+/// Removes mail that nobody took in all that time, or that waited for so long
+/// because the server did not run. Nobody expects it any more.
+pub(crate) async fn tidy(db: &Client) -> Result<(), tokio_postgres::Error> {
+    let old = db.execute("DELETE FROM op_mail WHERE created <= now() - interval '2 days'", &[]).await?;
+    if old > 0 {
+        log!("[mail] {old} did not go out in two days, and will not be tried again");
     }
     Ok(())
 }
@@ -386,9 +509,9 @@ mod tests {
     #[test]
     fn settings() {
         let s = server("smtps://me%40shop.example:p%3A%40s:s%2F@smtp.example.com").unwrap();
-        assert_eq!((s.tls, &*s.host, s.port, s.account), (true, "smtp.example.com", 465, Some(("me@shop.example".into(), "p:@s:s/".into()))));
+        assert_eq!((s.tls, &*s.host.name, s.host.port, s.account), (true, "smtp.example.com", 465, Some(("me@shop.example".into(), "p:@s:s/".into()))));
         let s = server("smtp://localhost:25/").unwrap();
-        assert_eq!((s.tls, &*s.host, s.port, s.account), (false, "localhost", 25, None));
+        assert_eq!((s.tls, &*s.host.name, s.host.port, s.account), (false, "localhost", 25, None));
         for wrong in ["", "smtp.example.com", "https://a.b", "smtp://", "smtp://a:x", "smtp://user@a.b", "smtp://a b", "smtp://u:%00@a.b", "smtp://a.b\r\nx"] {
             assert!(server(wrong).is_none(), "{wrong}");
         }
@@ -428,7 +551,78 @@ mod tests {
         }
         assert!(m.split("\r\n").all(|l| l.len() <= 78 && !l.starts_with('.') && !l.contains(['\r', '\n'])) && body.ends_with("--\r\n"));
         assert_eq!([header("Your order: 5"), header("a\r\nb").replace("\r\n ", "")], ["Your order: 5".to_string(), "=?utf-8?B?YQ0KYg==?=".into()]);
+        // The same number each time, but the mark between the parts is a new one.
+        let (one, two) = (message(&from, "a@b.c", "x", "", Time(255), 7), message(&from, "a@b.c", "x", "", Time(255), 7));
+        assert!(one != two && [one, two].iter().all(|m| m.contains("\r\nMessage-ID: <7.ff@shop.example>\r\n")));
         let long = header(&"\u{e9}\u{4e2d}".repeat(40));
         assert!(long.split("\r\n ").count() > 3 && long.split("\r\n ").all(|l| l.len() <= 75));
+    }
+    #[test]
+    fn who_is_not_there() {
+        let kind = |code: u16, said: &str, what: &str| match refused(code, said, what) {
+            Failed::Never(_) => "never",
+            Failed::Later(_) => "later",
+            Failed::Over(_) => "over",
+        };
+        for (code, said, want) in [
+            (550, "550 5.1.1 No such user\r\n", "never"),
+            (550, "550-5.1.1 The account does not exist.\r\n550 5.1.1 Look at https://a.b\r\n", "never"),
+            (550, "550 5.1.10 null MX\r\n", "never"),
+            (550, "550 5.2.1 The mailbox is disabled\r\n", "never"),
+            // Everything else can pass.
+            (550, "550 No such user, or too much mail\r\n", "later"),
+            (550, "550 5.4.5 Daily limit exceeded\r\n", "later"),
+            (550, "550 5.7.1 Relay not permitted\r\n", "later"),
+            (552, "552 5.2.2 The mailbox is full\r\n", "later"),
+            (550, "550 5.1.17 x\r\n", "later"),
+            (550, "550\r\n", "later"),
+            (450, "450 4.2.1 Try again\r\n", "later"),
+            (421, "421 4.7.0 Too many connections\r\n", "over"),
+        ] {
+            assert_eq!(kind(code, said, "the address"), want, "{said}");
+        }
+        assert_eq!(kind(550, "550 5.1.1 x\r\n", "the sender"), "later");
+    }
+
+    #[test]
+    fn the_last_answer_can_take_minutes() {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+            let (here, there) = tokio::io::duplex(1000);
+            tokio::spawn(async move {
+                let (heard, mut say) = tokio::io::split(there);
+                let mut lines = BufReader::new(heard).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (minutes, answer) = match &*line {
+                        "Hello" => continue,
+                        "DATA" => (0, "354 go on\r\n"),
+                        "." => (9, "250 got it\r\n"),
+                        _ => (0, "250 fine\r\n"),
+                    };
+                    sleep(Duration::from_secs(minutes * 60)).await;
+                    say.write_all(answer.as_bytes()).await.unwrap();
+                }
+            });
+            // Whoever hangs up before that sends it again, and they get it twice.
+            let mut t = Talk(BufReader::new(Box::new(here)));
+            assert!(t.send("me@shop.example", "eve@example.com", "Hello\r\n").await.is_ok());
+        })
+    }
+
+    #[test]
+    fn one_time_limit_for_an_answer() {
+        let run = |f| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f);
+        run(async {
+            let (here, mut there) = tokio::io::duplex(100);
+            let mut t = Talk(BufReader::new(Box::new(here)));
+            tokio::spawn(async move {
+                // It never ends, and each line comes in time.
+                while there.write_all(b"250-and more\r\n").await.is_ok() {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let start = Instant::now();
+            assert!(matches!(t.hear(Duration::from_millis(200)).await, Err(Failed::Over(_))));
+            assert!(start.elapsed() < Duration::from_secs(2));
+        })
     }
 }

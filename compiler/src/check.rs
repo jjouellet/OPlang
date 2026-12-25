@@ -89,6 +89,8 @@ pub(crate) struct Gen<'p> {
     purposes: Vec<(String, Span, bool)>,
     /// Whether nothing is done with the result of the query that comes next.
     pub unused: bool,
+    /// While checking what goes into a mail or to another service.
+    sending: Option<Sending>,
     scopes: Vec<Vec<Var>>,
     /// Effects used by the function being checked, and where first.
     used: BTreeMap<&'static str, Span>,
@@ -98,6 +100,13 @@ pub(crate) struct Gen<'p> {
 }
 
 type Typed = (Ty, String);
+/// Only there a token can be written.
+#[derive(Default)]
+struct Sending {
+    token: bool,
+    /// Something else in the same place that could keep it, or use it.
+    keeps: Option<Span>,
+}
 
 pub(crate) fn list(t: Ty) -> Ty {
     Ty::List(Box::new(t))
@@ -118,6 +127,7 @@ pub fn show(t: &Ty) -> String {
         Ty::Opt(t) if **t == Ty::Never => "none".into(),
         Ty::Opt(t) => format!("{}?", show(t)),
         Ty::Input(_) => "the request input".into(),
+        Ty::Token => "a token".into(),
         Ty::Unit => "nothing".into(),
         t => format!("{t:?}"),
     }
@@ -129,7 +139,7 @@ pub(crate) fn rust(t: &Ty) -> String {
         Ty::Float => "f64".into(),
         Ty::Decimal(n) => format!("Decimal<{n}>"),
         Ty::Bool => "bool".into(),
-        Ty::Text | Ty::Email => "&'a str".into(),
+        Ty::Text | Ty::Email | Ty::Token => "&'a str".into(),
         Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language => format!("{t:?}"),
         Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Upload | Ty::HttpAnswer => format!("{t:?}<'a>"),
         Ty::Image => "Upload<'a>".into(),
@@ -151,7 +161,11 @@ pub(crate) fn bare(t: &Ty) -> &Ty {
 }
 /// What nobody may see.
 fn hidden(t: &Ty) -> bool {
-    matches!(t, Ty::Secret | Ty::SecretKey | Ty::Password)
+    matches!(t, Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Token)
+}
+/// Whether a setting or a header with a name that ends like this is a secret.
+fn like_a_key(last: &str) -> bool {
+    ["key", "keys", "apikey", "secret", "secrets", "token", "password", "passphrase", "pass", "passwd", "pwd", "credentials"].contains(&last)
 }
 fn holds_key(t: &Ty) -> bool {
     match t {
@@ -222,6 +236,12 @@ fn common(a: &Ty, b: &Ty) -> Ty {
     };
     if [a, b].iter().any(|t| matches!(t, Ty::Opt(_))) { opt(t) } else { t }
 }
+/// What to say about a token in any other place.
+const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be written inside `mail.send(...)`, like `<a href=\"/reset?token={token}\">`, or inside a call to a `service`.";
+/// What a session and a token belong to, as Postgres works it out: the password
+/// that someone has now, and for a token also the address.
+const PASSWORD: &str = "sha256(convert_to(u.\"password\", 'UTF8'))";
+const ACCOUNT: &str = "sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8'))";
 /// Most letters in one row of an index. Postgres stops at 2,704 bytes.
 const MOST_INDEXED: u64 = 2600;
 /// Fewest characters in a key.
@@ -400,6 +420,9 @@ impl<'p> Gen<'p> {
     }
     pub fn use_effect(&mut self, e: &'static str, s: Span) {
         self.used.entry(e).or_insert(s);
+        if let Some(to) = self.sending.as_mut().filter(|_| ["db.write", "auth", "log", "cookies"].contains(&e)) {
+            to.keeps.get_or_insert(s);
+        }
         if e == "db.read" && self.loops > 0 {
             self.err("OP402", "This runs a database query for every item in a loop.", s).help =
                 Some("Load everything in one query before the loop, for example `where .id in ids`.".into());
@@ -631,7 +654,7 @@ impl<'p> Gen<'p> {
             self.err("OP102", format!("`{}` already is the name of the file that the key can be in.", env_name(&c.name)), c.s);
         }
         let words: Vec<&str> = c.name.split('_').collect();
-        let secret = words.last().is_some_and(|w| ["key", "keys", "apikey", "secret", "secrets", "token", "password", "passphrase", "pass", "passwd", "pwd", "credentials"].contains(w));
+        let secret = words.last().is_some_and(|w| like_a_key(w));
         // A site key is what a page shows to a service that keeps robots out.
         let open = words.ends_with(&["site", "key"]) || words.iter().any(|w| ["public", "publishable"].contains(w));
         if *bare(&c.ty) == Ty::Text && secret && !open {
@@ -669,6 +692,10 @@ impl<'p> Gen<'p> {
                 Ty::Decimal(_) => "a number with no more decimals than the type",
                 Ty::Float | Ty::Err => continue,
                 Ty::Row(n) if self.table(n).is_none() => continue,
+                Ty::File => {
+                    self.err("OP103", "The limit of a file goes where it comes in.", s).help = Some("Leave it out here, and write it in the form: `form { picture: Image max 5000000 }`.".into());
+                    return;
+                }
                 _ => {
                     self.err("OP103", format!("`min` and `max` do not work on {}, only on numbers, Text, Secret, files and lists.", show(t)), s);
                     return;
@@ -1222,16 +1249,18 @@ impl<'p> Gen<'p> {
             (Ty::Map(k, _), Ty::Map(..)) if **k == Ty::Never => c,
             (Ty::Decimal(n), Ty::Decimal(m)) if n < m => format!("({c}).to::<{m}>()"),
             (g, Ty::Opt(t)) if !matches!(g, Ty::Opt(_)) => format!("Some({})", self.fit(got, c, t, s)),
+            (Ty::Token, Ty::Text) if self.sends_token() => c,
             _ => {
                 let d = self.err("OP105", format!("Expected {}, found {}.", show(t), show(&got)), s);
                 d.help = match (&got, t) {
                     (Ty::Opt(g), t) if **g == *t => Some("Use `if let`, `?` or `?? default` to handle `none`.".into()),
+                    (Ty::Token, _) => Some(ONLY_SENT.into()),
                     (Ty::Secret, _) => Some("A Secret can only go to `password.hash`, `auth.login` or `key.equals`.".into()),
                     (Ty::SecretKey, _) => Some("A key can only sign and check, with `key.sign(...)`, `key.verify(...)` and `key.equals(...)`, or go into a header of a `service`.".into()),
                     (Ty::Upload | Ty::Image, Ty::File) => Some("It becomes a File when it is saved in a column: `db.insert(Photo { file: form.picture })`.".into()),
                     (Ty::Upload, Ty::Image) => Some("Declare it as `Image` where it comes in, like `form { picture: Image max 5000000 }`. Then it is checked.".into()),
                     (_, Ty::SecretKey) => Some("Only the server knows a key. Declare it in `settings { link_key: SecretKey }`.".into()),
-                    (Ty::Text, Ty::Secret) => Some("Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged.".into()),
+                    (Ty::Text, Ty::Secret) => Some("Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged. In a header, that is `request.bearer()`, for `Authorization: Bearer ...`.".into()),
                     (Ty::Text, Ty::Html) => Some("Put the text in an element, like `<p>{text}</p>`.".into()),
                     (Ty::Text | Ty::Html, Ty::Xml) => Some("Write the elements inside `xml(...)`, or in a function that returns Xml.".into()),
                     (Ty::Xml, Ty::Reply) => Some("Use `xml(...)`.".into()),
@@ -1297,6 +1326,8 @@ impl<'p> Gen<'p> {
             Ty::Err => return true,
             Ty::Bool => ("OP105", "Use `if` to choose what to show."),
             t if plain(t) => return true,
+            Ty::Token if self.sends_token() => return true,
+            Ty::Token => ("OP302", ONLY_SENT),
             t if hidden(t) => ("OP302", "Secrets can never be shown, logged or sent."),
             Ty::Opt(_) => ("OP105", "Give it a default with `?? \"\"`, or use `if let`."),
             Ty::Time => ("OP105", "Use `.date_in(zone)` and `.time_in(zone)`, or `.date()` and `.iso()` for UTC."),
@@ -1311,6 +1342,22 @@ impl<'p> Gen<'p> {
         };
         self.err(code, format!("{} cannot be written into {place}.", show(t)), s).help = Some(help.into());
         false
+    }
+
+    /// Whether a token can be written here. Then it is.
+    fn sends_token(&mut self) -> bool {
+        self.sending.as_mut().map(|to| to.token = true).is_some()
+    }
+    /// Checks what goes into a mail or to another service. Whoever sends a token
+    /// back from there got that message. Text with a token in it could still be
+    /// kept by something else in the same place.
+    fn sends<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.sending.replace(Sending::default());
+        let out = f(self);
+        if let Some(Sending { token: true, keeps: Some(s) }) = std::mem::replace(&mut self.sending, before) {
+            self.err("OP302", "This could keep the token that goes out here.", s).help = Some("Do it before or after, with `let`.".into());
+        }
+        out
     }
 
     /// The type of an expression, and Rust for it. `want` is what its place asks
@@ -1883,8 +1930,8 @@ impl<'p> Gen<'p> {
     /// What keeps two values of this type from being compared, if anything.
     fn no_equal(&self, t: &Ty) -> Option<Ty> {
         self.part(t, &mut HashSet::new(), &|t| match t {
-            Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Html | Ty::Xml | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit => Some(t.clone()),
-            Ty::Upload | Ty::Image | Ty::HttpAnswer => Some(t.clone()),
+            t if hidden(t) => Some(t.clone()),
+            Ty::Html | Ty::Xml | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit | Ty::Upload | Ty::Image | Ty::HttpAnswer => Some(t.clone()),
             _ => None,
         })
     }
@@ -1895,6 +1942,8 @@ impl<'p> Gen<'p> {
             (format!("{} cannot be compared, because it contains {}.", show(t), show(&why)), "Compare one of its fields, like `a.id == b.id`.")
         } else if why == Ty::SecretKey {
             ("Secrets cannot be compared.".into(), "Use `key.equals(form.key)`. It takes a Secret, and just as long for a wrong key as for the right one.")
+        } else if why == Ty::Token {
+            ("A token cannot be compared.".into(), "`auth.redeem(form.token, \"reset password\")` checks the one that comes back.")
         } else if secret {
             ("Secrets cannot be compared.".into(), "Use `auth.login(email, password)`, or `key.equals(form.key)` for a key in `settings`.")
         } else {
@@ -2009,7 +2058,7 @@ impl<'p> Gen<'p> {
             "file" => {
                 self.use_effect("db.read", s);
                 let Some(a) = self.args(n, &[Ty::File], a, s) else { return (Ty::Reply, String::new()) };
-                let about = self.query("SELECT name, kind, octet_length(data) FROM op_file WHERE id = $1::bigint".into());
+                let about = self.query("SELECT name, kind, octet_length(data), created FROM op_file WHERE id = $1::bigint".into());
                 let piece = self.query("SELECT substring(data FROM $2::int FOR $3::int) FROM op_file WHERE id = $1::bigint".into());
                 return (Ty::Reply, format!("cx.file(&Q{about}, &Q{piece}, {}).await?", a[0]));
             }
@@ -2180,8 +2229,9 @@ impl<'p> Gen<'p> {
         self.part(t, &mut HashSet::new(), &|t| match t {
             // The key of a JSON object is always there.
             Ty::Map(k, _) if matches!(**k, Ty::Opt(_)) => Some((**k).clone()),
-            Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Html | Ty::Xml | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
-            Ty::Upload | Ty::Image | Ty::File | Ty::HttpAnswer => Some(t.clone()),
+            Ty::Token if self.sending.is_some() => None,
+            t if hidden(t) => Some(t.clone()),
+            Ty::Html | Ty::Xml | Ty::Reply | Ty::Input(_) | Ty::Unit | Ty::Upload | Ty::Image | Ty::File | Ty::HttpAnswer => Some(t.clone()),
             _ => None,
         })
     }
@@ -2191,8 +2241,11 @@ impl<'p> Gen<'p> {
         self.clear(&t, x.s);
         if let Some(why) = self.no_json(&t) {
             let code = if hidden(&why) { "OP302" } else { "OP105" };
-            self.err(code, format!("{} cannot be sent as JSON because it contains {}.", show(&t), show(&why)), x.s).help =
-                Some("Declare a `type` with only the fields to send.".into());
+            let part = if why == t { String::new() } else { format!(" because it contains {}", show(&why)) };
+            self.err(code, format!("{} cannot be sent as JSON{part}.", show(&t)), x.s).help =
+                Some(if why == Ty::Token { ONLY_SENT } else { "Declare a `type` with only the fields to send." }.into());
+        } else if self.part(&t, &mut HashSet::new(), &|t| (*t == Ty::Token).then_some(Ty::Token)).is_some() {
+            self.sends_token();
         }
         v
     }
@@ -2238,14 +2291,19 @@ impl<'p> Gen<'p> {
         if let Some(e) = effect {
             self.use_effect(e, s);
         }
-        let to = a.first().filter(|e| server_says(e));
-        let Some(a) = self.args(&format!("{ns}.{m}"), sig, a, s) else { return (ret, String::new()) };
+        let name = format!("{ns}.{m}");
+        let Some(a) = (if code == "mail" { self.sends(|g| g.args(&name, sig, a, s)) } else { self.args(&name, sig, a, s) }) else { return (ret, String::new()) };
         let code = match code {
             "mail" => {
                 // Links in it start with the address of this site.
                 (self.mails, self.full) = (true, true);
-                let add = self.query("INSERT INTO op_mail (recipient, subject, html) VALUES ($1, $2, $3)".into());
-                format!("cx.mail(&Q{add}, {}, {}, {}, {}).await?", to.is_none(), a[0], a[1], a[2])
+                let add = self.query("INSERT INTO op_mail (recipient, subject, html, due) VALUES ($1, $2, $3, now() + $4 * interval '1 second')".into());
+                // Mail for the owner of the site has no limit, however the
+                // program got to that address.
+                let ours: String = self.p.settings.iter().enumerate().filter(|(_, c)| *bare(&c.ty) == Ty::Email).map(|(i, c)| {
+                    format!(" || S{i}.get() == {}", if let Ty::Opt(_) = c.ty { "Some(to)" } else { "to" })
+                }).collect();
+                format!("{{ let to = {}; cx.mail(&Q{add}, false{ours}, to, {}, {}).await? }}", a[0], a[1], a[2])
             }
             "login" => {
                 self.needs_user(s);
@@ -2253,7 +2311,9 @@ impl<'p> Gen<'p> {
                 // Also removes expired sessions, and this account's oldest beyond 100.
                 let gone = |which: &str| format!("DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE {which} FOR UPDATE SKIP LOCKED)");
                 let (old, many) = (gone("expires < now() LIMIT 100"), gone("user_id = $2 ORDER BY expires DESC OFFSET 99"));
-                let start = self.query(format!("WITH old AS ({old}), many AS ({many}) INSERT INTO op_session (token, user_id, expires) VALUES ($1, $2, $3)"));
+                // It ends with the password that it was started with, also if that
+                // changes at this moment.
+                let start = self.query(format!("WITH old AS ({old}), many AS ({many}) INSERT INTO op_session (token, user_id, expires, password) VALUES ($1, $2, $3, $4)"));
                 format!("cx.login(&Q{find}, &Q{start}, {}, {}).await?", a[0], a[1])
             }
             "logout" => {
@@ -2273,11 +2333,18 @@ impl<'p> Gen<'p> {
             ("cookie", "get") => (0, &[Ty::Text], "request", opt(Ty::Text), "cookie.get(\"theme\")"),
             ("cookie", "set") => (0, &[Ty::Text, Ty::Text, Ty::Int], "cookies", Ty::Unit, "cookie.set(\"theme\", form.theme, 365)"),
             ("cookie", "remove") => (0, &[Ty::Text], "cookies", Ty::Unit, "cookie.remove(\"theme\")"),
-            ("auth", "token") => (1, &user, "auth", Ty::Text, "auth.token(user.id, \"reset password\", 60)"),
+            ("auth", "token") => (1, &user, "auth", Ty::Token, "auth.token(user.id, \"reset password\", 60)"),
             ("auth", "redeem") => (1, &[Ty::Text, Ty::Text], "auth", opt(Ty::SignedIn), "auth.redeem(form.token, \"reset password\")"),
             _ => return None,
         };
-        self.use_effect(effect, s);
+        let making = m == "token";
+        if making {
+            // This keeps no text that is around it.
+            self.used.entry(effect).or_insert(s);
+            self.whose(a);
+        } else {
+            self.use_effect(effect, s);
+        }
         // What a token is for can have values in it, such as a new address.
         let words = match a.get(at) {
             Some(Expr { k: E::Str(parts), .. }) if ns == "auth" && a.len() == sig.len() => Some(parts),
@@ -2317,7 +2384,7 @@ impl<'p> Gen<'p> {
             if !name.chars().any(char::is_alphabetic) {
                 self.err("OP302", "This does not say what the token is for.", a[at].s).help = Some(format!("Say it in words, like `{like}`. A token for one thing must not work for another."));
             }
-            self.purposes.push((name.into(), a[at].s, m == "token"));
+            self.purposes.push((name.into(), a[at].s, making));
         }
         Some((ret, match (ns, m) {
             ("request", _) => format!("cx.header({name:?})"),
@@ -2325,18 +2392,39 @@ impl<'p> Gen<'p> {
             ("cookie", "set") => format!("cx.keep_cookie({name:?}, {}, {})?", code[1], code[2]),
             ("cookie", _) => format!("cx.keep_cookie({name:?}, \"\", 0)?"),
             (_, "token") => {
-                // Also removes expired ones, and the oldest of this account beyond 20.
-                let gone = |which: &str| format!("DELETE FROM op_token WHERE id IN (SELECT id FROM op_token WHERE {which} FOR UPDATE SKIP LOCKED)");
-                let (old, many) = (gone("expires < now() LIMIT 100"), gone("user_id = $2 ORDER BY expires DESC OFFSET 19"));
-                let add = self.query(format!("WITH old AS ({old}), many AS ({many}) INSERT INTO op_token (hash, user_id, purpose, expires) VALUES ($1, $2, $3, $4)"));
+                // Also removes expired ones. Never one that is still good, because
+                // a stranger can ask for as many as it takes. The last lines are for
+                // someone who is signed in: they have to be so until the token is
+                // there, or it could outlive a password that changes right now.
+                let add = self.query(format!(
+                    "WITH old AS (DELETE FROM op_token WHERE id IN (SELECT id FROM op_token WHERE expires < now() LIMIT 100 FOR UPDATE SKIP LOCKED)) \
+                     INSERT INTO op_token (hash, user_id, purpose, expires, account) SELECT $1::bytea, u.id, $3::text, $4::timestamptz, {ACCOUNT} FROM \"user\" u WHERE u.id = $2::bigint \
+                     AND ($5::bytea IS NULL OR u.\"password\" = $6::text OR EXISTS (SELECT FROM op_session s WHERE s.token = $5 AND s.expires > now() AND s.password = {PASSWORD}))"
+                ));
                 format!("cx.one_time(&Q{add}, {}, {}, {}).await?", code[0], code[1], code[2])
             }
             _ => {
                 let cols = self.user_columns();
-                let take = self.query(format!("WITH gone AS (DELETE FROM op_token WHERE hash = $1 AND purpose = $2 AND expires > now() RETURNING user_id) SELECT u.id{cols} FROM gone g JOIN \"user\" u ON u.id = g.user_id"));
+                let take = self.query(format!(
+                    "WITH gone AS (DELETE FROM op_token WHERE hash = $1 AND purpose = $2 AND expires > now() RETURNING user_id, account) \
+                     SELECT u.id{cols} FROM gone g JOIN \"user\" u ON u.id = g.user_id WHERE g.account = {ACCOUNT}"
+                ));
                 format!("cx.redeem::<T_User>(&Q{take}, {}, {}).await?", code[0], code[1])
             }
         }))
+    }
+    /// Whoever has a token gets into that account. So the id has to come from the
+    /// person, whom only `any_owner` finds, and not from a form or another row.
+    fn whose(&mut self, a: &'p [Expr]) {
+        let Some(id) = a.first() else { return };
+        let person = match &id.k {
+            E::Field(b, n, _) if n == "id" => also(&self.quiet(|g| g.expr(b, None)).0, &Ty::Row("User".into())),
+            _ => false,
+        };
+        if !person && self.quiet(|g| g.expr(id, None)).0 == Ty::Id("User".into()) {
+            self.err("OP301", "This id could be anyone's, and a token opens that account.", id.s).help =
+                Some("Take it from the person: `if let user = db.one(User any_owner where .email == form.email) { ... }`, and then `user.id`.".into());
+        }
     }
     /// What a token is for. A value in it is encoded and between braces, so it
     /// cannot look like the words around it, or like a part of another value.
@@ -2345,6 +2433,8 @@ impl<'p> Gen<'p> {
         if let [Part::Lit(l)] = parts {
             return format!("{:?}", fixed(l));
         }
+        // The database keeps this as it is.
+        let before = self.sending.take();
         let o = self.tmp();
         let mut c = format!("{{ let mut {o} = cx.buf();");
         for p in parts {
@@ -2357,6 +2447,7 @@ impl<'p> Gen<'p> {
                 }
             }
         }
+        self.sending = before;
         c + &format!(" rt::done({o}) }}")
     }
     /// A token that nothing makes, or that nothing takes, is mostly a typing
@@ -2411,13 +2502,15 @@ impl<'p> Gen<'p> {
             self.err("OP504", "This starts with a fixed path, like \"/items/{id}\".", ps).help = Some(format!("The rest of the address is in `service {name}`, so that no value can change where this goes."));
         }
         let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
-        self.path_of(parts, ps, true, &o, &mut c, &mut lit);
+        let sent = self.sends(|g| {
+            g.path_of(parts, ps, true, &o, &mut c, &mut lit);
+            match more {
+                None => "None".into(),
+                Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", g.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
+                Some(e) => format!("rt::as_json(cx, {})", g.as_json(e)),
+            }
+        });
         flush(&o, &mut c, &mut lit);
-        let sent = match more {
-            None => "None".into(),
-            Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", self.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
-            Some(e) => format!("rt::as_json(cx, {})", self.as_json(e)),
-        };
         (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; cx.ask(&V{i}, Method::{method}, &{o}, b).await? }}"))
     }
     /// `answer.read(Repo)` and `answer.read([Repo])`.
@@ -2480,6 +2573,12 @@ impl<'p> Gen<'p> {
                     self.err("OP105", format!("`{n}` is written for you."), *s).help = Some("`post` sends JSON, and `post_form` a form.".into());
                 } else if !names.insert(n) {
                     self.err("OP102", format!("`{n}` is set twice."), *s);
+                }
+                let mut fixed = true;
+                crate::walk::expr(e, &mut |e| fixed &= !server_says(e));
+                if fixed && (["authorization", "proxy-authorization", "cookie"].contains(&n.as_str()) || n.rsplit('-').next().is_some_and(like_a_key)) {
+                    self.err("OP302", format!("`{n}` is where a key goes, and one that is written in the code is not a secret."), e.s).help =
+                        Some(format!("Take it from a setting: `settings {{ {0}_key: SecretKey }}`, and `settings.{0}_key` here. If everyone may know it: `settings {{ public_{0}_key: Text = \"...\" }}`.", small_name(&v.name)));
                 }
                 let code = match &e.k {
                     E::Call(f, a) if matches!((&f.k, &a[..]), (E::Name(n), [_]) if n == "basic") => format!("rt::basic(&{})", self.header(&a[0])),
@@ -3856,6 +3955,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         tokens: calls(p, "auth", "token") || calls(p, "auth", "redeem"),
         purposes: vec![],
         unused: false,
+        sending: None,
         scopes: vec![],
         used: BTreeMap::new(),
         loops: 0,
@@ -3957,10 +4057,16 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(c, i))).collect();
         _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, {reads}}} }}\n}}\n", t.name);
     }
-    let readable: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).chain(g.taken.iter().map(|t| &t.0)).collect();
-    for t in p.tables.iter().filter(|t| readable.contains(&t.name)) {
+    // A form can have files in it, and they never come from JSON.
+    let json: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).chain(g.taken.iter().filter(|t| t.1 == "body").map(|t| &t.0)).collect();
+    for t in &p.tables {
         let name = format!("T_{}", t.name);
-        out.push_str(&(reader(&name, &t.cols) + &checker(&name, &t.cols)));
+        if json.contains(&t.name) {
+            out.push_str(&reader(&name, &t.cols));
+        }
+        if json.contains(&t.name) || g.taken.iter().any(|x| x.0 == t.name) {
+            out.push_str(&checker(&name, &t.cols));
+        }
     }
     out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
     g.diags.sort_by_key(|d| d.span);
@@ -4047,7 +4153,7 @@ impl<'p> Gen<'p> {
     /// The query that finds the user behind a session.
     fn session(&mut self) -> usize {
         let cols = self.user_columns();
-        self.query(format!("SELECT u.id{cols} FROM op_session s JOIN \"user\" u ON u.id = s.user_id WHERE s.token = $1 AND s.expires > now()"))
+        self.query(format!("SELECT u.id{cols} FROM op_session s JOIN \"user\" u ON u.id = s.user_id WHERE s.token = $1 AND s.expires > now() AND s.password = {PASSWORD}"))
     }
 
     fn route(&mut self, i: usize, r: &'p Route, out: &mut String) {
@@ -4180,8 +4286,12 @@ impl<'p> Gen<'p> {
             self.scopes[0].push(Var { name: kind.clone(), ty, code: v.clone(), var: false });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
-        if matches!(r.access, Some(Access::Public(_))) && r.uses.names.iter().any(|n| n.0 == "mail") {
-            body.push_str("cx.anyone_mails()?;\n");
+        if r.uses.names.iter().any(|n| n.0 == "mail") {
+            match r.access {
+                Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
+                Some(Access::SignedIn(_, _, Some(_))) => body.push_str("cx.some_mail();\n"),
+                _ => {}
+            }
         }
         body.push_str(&self.block(&r.body));
         if !Self::returns(&r.body) {
@@ -4242,7 +4352,7 @@ impl<'p> Gen<'p> {
         let mut tables = sql::schema(p);
         let more = [(tables.contains("Some((\"op_file\""), "FILES"), (self.tokens, "TOKENS"), (self.mails, "MAIL")];
         more.iter().filter(|m| m.0).for_each(|m| _ = writeln!(tables, "rt::{}_TABLE,", m.1));
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{tables}];\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails);
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{tables}];\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails, !p.services.is_empty());
         if p.funcs.iter().any(|f| f.name == "error_page") {
             out.push_str("fn error_page<'a>(cx: &'a Ctx<'a>, status: i64, message: &'a str) -> Option<Reply<'a>> { Some(f_error_page(cx, status, message)) }\n");
         }

@@ -1,15 +1,14 @@
 //! Passwords and sessions.
-use crate::limits::{share, Shares};
+use crate::limits::{lock, share, Place, Places};
 use crate::{Bump, Col, Column, Ctx, FromRow, Password, Query, Secret, Stop, Table};
 use argon2::password_hash::{Output, ParamsString, PasswordHash, SaltString};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
-use std::net::IpAddr;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const COOKIE: &str = "__Host-session";
 const SESSION_DAYS: i64 = 30;
@@ -25,6 +24,9 @@ pub const TOKENS_TABLE: Table = Table {
         Column { name: "user_id", sql: "bigint", unique: false, refs: Some(("user", true)), ..TOKEN },
         Column { name: "purpose", sql: "text", unique: false, ..TOKEN },
         Column { name: "expires", sql: "timestamp with time zone", unique: false, ..TOKEN },
+        // Of the password and the address that the account had. With another one
+        // of them, the token does not work any more.
+        Column { name: "account", null: true, unique: false, ..TOKEN },
     ],
     indexes: &["(\"expires\")"],
     uniques: &[],
@@ -47,22 +49,6 @@ const LINE: usize = 100;
 /// Who is waiting.
 static WAITING: Places = LazyLock::new(Default::default);
 
-pub(crate) type Places = LazyLock<Mutex<Shares>>;
-/// A place in a line. Hanging up also gives it back.
-pub(crate) struct Place(&'static Places, IpAddr, usize);
-impl Place {
-    /// `n` of all `places`.
-    pub(crate) fn take(line: &'static Places, who: IpAddr, n: usize, places: usize) -> Option<Place> {
-        // Only made if there is room, because each one gives its places back.
-        lock(line).enter(who, n, places).then(|| Place(line, who, n))
-    }
-}
-impl Drop for Place {
-    fn drop(&mut self) {
-        lock(self.0).leave(self.1, self.2);
-    }
-}
-
 /// Runs a hash on a thread of its own.
 async fn blocking<T: Send + 'static>(slot: OwnedSemaphorePermit, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Stop> {
     let work = move || {
@@ -79,10 +65,6 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
     // Without system randomness no secret is safe, so stop the request.
     getrandom::fill(&mut b).expect("system randomness unavailable");
     b
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn argon2(a: Algorithm, v: Version, params: Params, password: &str, salt: &[u8], out: &mut [u8]) -> Option<()> {
@@ -128,6 +110,9 @@ pub(crate) fn prepare() {
 }
 
 const MAX_TRIES: u32 = 10;
+/// How many mails someone who is signed in may cause in the same time.
+#[cfg(feature = "outside")]
+const MAX_MAILS: u32 = 100;
 const TRY_WINDOW: Duration = Duration::from_secs(300);
 /// Tries per address and email. The key is a hash, so entries stay small.
 struct Tries {
@@ -141,6 +126,10 @@ static TRY_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 /// Counts a try just before it runs, so parallel tries cannot slip past the
 /// limit, and only real work adds an entry.
 fn may_try(who: u64) -> bool {
+    nth_try(who, MAX_TRIES) <= MAX_TRIES
+}
+/// Which try this is within the time. Counts up to one more than `most`.
+fn nth_try(who: u64, most: u32) -> u32 {
     let now = Instant::now();
     let mut t = lock(&TRIES);
     if t.seen.len() > 10_000 && now - t.cleaned > Duration::from_secs(10) {
@@ -152,12 +141,15 @@ fn may_try(who: u64) -> bool {
     if now - e.1 >= TRY_WINDOW {
         *e = (0, now);
     }
-    e.0 += u32::from(e.0 < MAX_TRIES + 1);
-    e.0 <= MAX_TRIES
+    e.0 += u32::from(e.0 <= most);
+    e.0
 }
 /// Whether the next try would be refused, without counting it.
 fn used_up(who: u64) -> bool {
     lock(&TRIES).seen.get(&who).is_some_and(|(n, since)| *n >= MAX_TRIES && since.elapsed() < TRY_WINDOW)
+}
+fn hashed(what: impl Hash) -> u64 {
+    TRY_KEY.hash_one(what)
 }
 fn too_many() -> Stop {
     Stop::Invalid("Too many attempts. Try again in a few minutes.".into())
@@ -181,17 +173,12 @@ impl<'a> Ctx<'a> {
         match self.token() {
             None => Ok(None),
             Some(t) => {
-                let rows = self.lookup(q, &[&Sha256::digest(t).as_slice()]).await?;
+                let session: [u8; 32] = Sha256::digest(t).into();
+                let rows = self.lookup(q, &[&session.as_slice()]).await?;
+                self.user.set(rows.first().map(|r| (r.get(0), Some(session))));
                 Ok(rows.first().map(|r| T::from_row(self.arena, r)))
             }
         }
-    }
-
-    /// A request with an open transaction keeps a connection from everyone who
-    /// wants to save something, so few of those may wait for something else.
-    pub(crate) fn patience(&self) -> Result<Option<SemaphorePermit<'a>>, Stop> {
-        let open = self.tx.borrow().is_some();
-        open.then(|| self.pool.patience.try_acquire()).transpose().map_err(|_| Stop::Busy)
     }
 
     /// Waits until it is this request's turn to hash.
@@ -199,8 +186,8 @@ impl<'a> Ctx<'a> {
         if let Ok(slot) = HASHING.clone().try_acquire_owned() {
             return Ok(slot);
         }
-        let _patience = self.patience()?;
         let _place = Place::take(&WAITING, self.req.visitor(), 1, LINE * *SLOTS).ok_or(Stop::Busy)?;
+        let _aside = self.step_aside().await?;
         HASHING.clone().acquire_owned().await.map_err(|_| Stop::Busy)
     }
 
@@ -214,7 +201,7 @@ impl<'a> Ctx<'a> {
 
     /// Starts a session if the password is right. `find` returns (id, hash).
     pub async fn login(&self, find: &Query, start: &Query, email: &str, s: Secret<'_>) -> Result<bool, Stop> {
-        let who = TRY_KEY.hash_one((self.req.visitor(), email));
+        let who = hashed((self.req.visitor(), email));
         let made = self.made.borrow().clone().filter(|(password, _)| password == s.0);
         if made.is_none() && used_up(who) {
             return Err(too_many());
@@ -222,6 +209,9 @@ impl<'a> Ctx<'a> {
         let rows = self.lookup(find, &[&email]).await?;
         let user: Option<i64> = rows.first().map(|r| r.get(0));
         let stored: Option<String> = rows.first().map(|r| r.get(1));
+        // The session only counts as long as the account has this password. It
+        // can get another one while we look at what was typed.
+        let password = stored.as_ref().map(Sha256::digest);
         // Someone who just signed up or changed their password: this request
         // made the stored hash itself, from the same password.
         let good = if made.is_some_and(|(_, hash)| stored.as_ref() == Some(&hash)) {
@@ -233,19 +223,21 @@ impl<'a> Ctx<'a> {
             }
             blocking(slot, move || matches(&given, stored.as_deref().unwrap_or(&DUMMY)) == Some(true)).await?
         };
-        let Some(user) = user.filter(|_| good) else { return Ok(false) };
+        let (Some(user), Some(password), true) = (user, password, good) else { return Ok(false) };
         lock(&TRIES).seen.remove(&who);
         // Only the hash is stored, so a leaked database does not leak sessions.
         let token = hex(&random::<32>());
         let expires = crate::now().plus_days(SESSION_DAYS);
-        self.exec(start, &[&Sha256::digest(&token).as_slice(), &user, &expires]).await?;
+        self.exec(start, &[&Sha256::digest(&token).as_slice(), &user, &expires, &password.as_slice()]).await?;
         self.set_cookie(COOKIE, &token, SESSION_DAYS * 86_400);
         Ok(true)
     }
 
     pub async fn logout(&self, end: &Query) -> Result<(), Stop> {
         if let Some(t) = self.token() {
-            self.exec(end, &[&Sha256::digest(t).as_slice()]).await?;
+            if self.exec(end, &[&Sha256::digest(t).as_slice()]).await? == 1 {
+                self.user.set(self.user.get().map(|u| (u.0, None)));
+            }
         }
         self.set_cookie(COOKIE, "", 0);
         Ok(())
@@ -256,8 +248,17 @@ impl<'a> Ctx<'a> {
     pub async fn one_time(&self, add: &Query, user: i64, purpose: &str, minutes: i64) -> Result<&'a str, Stop> {
         let token = hex(&random::<32>());
         let expires = crate::now().plus_seconds(minutes.clamp(1, MAX_MINUTES) * 60);
-        self.exec(add, &[&Sha256::digest(&token).as_slice(), &user, &purpose, &expires]).await?;
-        Ok(self.arena.alloc_str(&token))
+        // Whoever makes one for their own account still has to be signed in now,
+        // unless this request changed the password. It can be someone whom the
+        // owner has just shut out with a new one.
+        let session = self.user.get().filter(|u| u.0 == user).and_then(|u| u.1);
+        let password = self.made.borrow().as_ref().map(|(_, hash)| hash.clone());
+        let made = self.exec(add, &[&Sha256::digest(&token).as_slice(), &user, &purpose, &expires, &session.as_ref().map(|s| s.as_slice()), &password]).await?;
+        match (made, session) {
+            (1, _) => Ok(self.arena.alloc_str(&token)),
+            (_, Some(_)) => Err(Stop::SignIn),
+            _ => Err(Stop::NotFound),
+        }
     }
     /// Uses it up, and gives whom it was for. If the request fails after this, it
     /// is not used up, because all of that happens or nothing does.
@@ -272,14 +273,39 @@ impl<'a> Ctx<'a> {
     /// for both.
     pub fn anyone_mails(&self) -> Result<(), Stop> {
         self.steady.set(Some(Instant::now()));
-        if may_try(TRY_KEY.hash_one(("mail from", self.req.visitor()))) { Ok(()) } else { Err(too_many()) }
+        if may_try(hashed(("mail from", self.req.visitor()))) { Ok(()) } else { Err(too_many()) }
+    }
+    /// For routes that only some people may use, such as those who run the site.
+    /// They may send mail to everyone.
+    pub fn some_mail(&self) {
+        self.chosen.set(true);
+    }
+    /// The account that sends mail, or the visitor without one.
+    #[cfg(feature = "outside")]
+    fn sender(&self) -> Result<i64, std::net::IpAddr> {
+        self.user.get().map(|u| u.0).ok_or_else(|| self.req.visitor())
     }
     /// Whether this address may get one more message now. For people who are
     /// signed in, it counts what each of them has sent there.
     #[cfg(feature = "outside")]
     pub(crate) fn may_mail(&self, to: &str) -> bool {
-        let by = if self.steady.get().is_some() { None } else { Some(self.req.visitor()) };
-        may_try(TRY_KEY.hash_one(("mail to", to, by)))
+        let by = if self.steady.get().is_some() { None } else { Some(self.sender()) };
+        may_try(hashed(("mail to", to, by)))
+    }
+    /// How many mails the same person has sent in the last minutes. Fails if that
+    /// is more than people send.
+    #[cfg(feature = "outside")]
+    pub(crate) fn mails_before(&self) -> Result<u32, Stop> {
+        if self.chosen.get() {
+            return Ok(0);
+        }
+        match nth_try(hashed(("mails of", self.sender())), MAX_MAILS) {
+            n if n <= MAX_MAILS => Ok(n - 1),
+            _ => {
+                log!("[mail] refused, because one visitor asked for more than {MAX_MAILS} in 5 minutes");
+                Err(Stop::Invalid("This is a lot of mail. Try again in a few minutes.".into()))
+            }
+        }
     }
 }
 

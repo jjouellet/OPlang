@@ -21,6 +21,11 @@ fn effect(e: &str) -> &str {
     }
 }
 
+/// A name that can be any text. In quotes if it could pass for something else.
+fn name(n: &str) -> String {
+    let plain = !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || "_-.[]".contains(c));
+    if plain { n.into() } else { format!("{n:?}") }
+}
 /// What a field holds, with its limits.
 fn field(c: &Column) -> String {
     format!("    {}: {}\n", c.name, notes(c).join(", "))
@@ -38,7 +43,7 @@ fn notes(c: &Column) -> Vec<String> {
         notes.push("deleted together".into());
     }
     if c.other.is_some() {
-        notes.push(format!("sent as `{}`", c.sent()));
+        notes.push(format!("sent as {}", if name(c.sent()) == c.sent() { format!("`{}`", c.sent()) } else { name(c.sent()) }));
     }
     notes
 }
@@ -127,7 +132,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         let does: Vec<_> = r.uses.names.iter().map(|e| effect(&e.0)).collect();
         _ = writeln!(out, "    does:  {}", if does.is_empty() { "only shows a page".into() } else { does.join(", ") });
         if let Some(takes) = &r.input {
-            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", c.sent(), show(&c.ty))).collect();
+            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.sent()), show(&c.ty))).collect();
             _ = writeln!(out, "    takes: {}", f.join(", "));
         }
     }
@@ -201,6 +206,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     if !mail.is_empty() {
         out.push_str("\nSENDS MAIL\n");
         show(&mut out, mail);
+    }
+    let tokens = each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, m, _) if m == "token" && matches!(&b.k, E::Name(n) if n == "auth"))));
+    if !tokens.is_empty() {
+        out.push_str("\nLETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)\n");
+        show(&mut out, tokens);
     }
     out.push_str("\nCROSSES ACCOUNTS (worth a human look)\n");
     let all = each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some()));

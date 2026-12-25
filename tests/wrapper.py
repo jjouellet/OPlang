@@ -1,6 +1,6 @@
 """Checks ./oplang itself, with a `docker` and a `git` that only write down what
 they are asked. Usage: wrapper.py, from the folder of the project"""
-import os, shutil, subprocess, tempfile
+import os, re, shutil, subprocess, tempfile
 from client import check, finish
 
 W = tempfile.mkdtemp()
@@ -11,6 +11,7 @@ def put(path, text, mode=0o644):
     os.chmod(path, mode)
 for name in ("Dockerfile", "GUIDE.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
 shutil.copy("oplang", PROJECT)
+known = set(re.findall(r"`(OP_[A-Z_]+)`", open("README.md", encoding="utf-8").read()))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
 [ "$1" = image ] || printf '%s\\0' "$@" >"{W}/$1"
@@ -46,7 +47,8 @@ check("git is asked about the right file", open(f"{W}/git").read() == "-C shop -
 # ---- the settings of the program ----
 said, _, asked = oplang("run", "shop", APP_B_KEY="hunter2 b", APP_NAME="", DATABASE_URL="hunter2 c", OP_MAIL="smtps://me:hunter2@x", OTHER="d")
 named = [b for a, b in zip(asked, asked[1:]) if a == "-e"]
-check("settings go along by name, so that no list of programs shows a key", {"APP_B_KEY", "APP_NAME", "DATABASE_URL", "OP_MAIL", "OP_MAIL_FROM", "OP_CA"} <= set(named) and "OTHER" not in named and "hunter2" not in " ".join(asked) + said, asked)
+check("every setting in the README goes along", len(known) > 10 and known <= set(named), known - set(named))
+check("settings go along by name, so that no list of programs shows a key", {"APP_B_KEY", "APP_NAME", "DATABASE_URL"} <= set(named) and "OTHER" not in named and "hunter2" not in " ".join(asked) + said, asked)
 
 # ---- when to build the toolchain again ----
 before = sources()

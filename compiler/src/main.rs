@@ -955,13 +955,24 @@ route POST \"/photos\" access public form { file: Image max 1000, to: Email } us
   mail.send(form.to, \"Hi\", <p>There // you
     are</p>)
   return json(hub.post(\"/new\", {\"to\": form.to}).ok())
-}";
+}
+table User { email: Email unique password: Password }
+route GET \"/login\" access public { return not_found() }
+fn invite(u: User) uses auth, mail {
+  let t = auth.token(u.id, \"join\", 60)
+  mail.send(u.email, \"Join\", <p>{t}</p>)
+}
+route POST \"/invite\" access signed_in(user) uses auth, mail { invite(user) return redirect(\"/login\") }
+route POST \"/join\" access public form { token: Text max 100 as \"token (Text), and nothing else\" note: Text max 9 as \"n`ote\" } uses auth { auth.redeem(form.token, \"join\")? return redirect(\"/login\") }";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)), "DATA
   Photo
     file: File
+  User
+    email: Email, no duplicates
+    password: Password
 
 PAGES AND ACTIONS
   GET /
@@ -979,6 +990,16 @@ PAGES AND ACTIONS
     who:   anyone
     does:  changes the database, sends mail, sends to other services
     takes: file (Image), to (Email)
+  GET /login
+    who:   anyone
+    does:  only shows a page
+  POST /invite
+    who:   signed-in users
+    does:  handles passwords or sessions, sends mail
+  POST /join
+    who:   anyone
+    does:  handles passwords or sessions
+    takes: \"token (Text), and nothing else\" (Text), \"n`ote\" (Text)
 
 SETTINGS OF THE SERVER
   APP_HUB_URL: Text, \"https://hub.example\" if not set
@@ -999,6 +1020,12 @@ OTHER SERVICES
 SENDS MAIL
   POST /photos (a.opl:12)
     mail.send(form.to, \"Hi\", <p>There // you are</p>)
+  function invite (a.opl:20)
+    mail.send(u.email, \"Join\", <p>{t}</p>)
+
+LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)
+  function invite (a.opl:19)
+    auth.token(u.id, \"join\", 60)
 
 CROSSES ACCOUNTS (worth a human look)
   nothing
@@ -1081,6 +1108,10 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             ("settings { a: Text unique = \"a\" }", "`unique` and `cascade` only work in a table, and defaults also in `settings`. -"),
             ("fn config() -> Int { return 1 }\nfn f() -> Int { return config }", "`config` is a function, not a value. Call it: `config(...)`."),
             ("fn f(configs: Int) -> Int { return config }", "There is no name `config`. Did you mean `configs`?"),
+            ("table Photo { file: File max 100 }", "The limit of a file goes where it comes in. Leave it out here, and write it in the form: `form { picture: Image max 5000000 }`."),
+            ("settings { a_key: SecretKey }\nroute POST \"/x\" access public uses request, secrets { return json(settings.a_key.equals(request.header(\"x-api-key\") ?? \"\")) }", "Expected Secret, found Text. Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged. In a header, that is `request.bearer()`, for `Authorization: Bearer ...`."),
+            ("service big_hub \"https://hub.example\" { \"authorization\": \"Bearer abc\" }", "`authorization` is where a key goes, and one that is written in the code is not a secret. Take it from a setting: `settings { big_hub_key: SecretKey }`, and `settings.big_hub_key` here. If everyone may know it: `settings { public_big_hub_key: Text = \"...\" }`."),
+            ("table Spot { tags: [Text max 9] max 9 }\nfn f() -> Int uses db.read { return db.count(Spot where .tags in [[\"a\"], [\"b\"]]) }", "[Text] cannot be compared in a query. Look for one value: `x in .tags`."),
             ("fn f() -> Text { return process.env.A }", "`process` is not a value. What the server says is declared at the top level, like `settings { shop_name: Text }`, and read as `settings.shop_name`."),
         ] {
             assert_eq!(said(code), want, "{code}");

@@ -1,17 +1,18 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
-use crate::limits::Held;
+use crate::limits::{Held, Place, Places};
 use crate::{parse_language, parse_zone, Choice, Ctx, Date, Decimal, Language, List, Stop, Time, TimeOfDay, Zone};
 use bumpalo::Bump;
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
-use futures_util::TryStreamExt;
+use futures_util::{SinkExt, TryStreamExt};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::time::timeout;
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, NoTls, Row, Statement, Transaction};
 
@@ -42,6 +43,27 @@ static EXTRA: AtomicUsize = AtomicUsize::new(0);
 /// long, new reads go elsewhere.
 const STUCK: Duration = Duration::from_millis(20);
 const EXTRA_IDLE: Duration = Duration::from_secs(30);
+/// How long to wait for a connection to save something with, or for a turn to
+/// keep one.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Requests that wait for something else, such as a service, in the middle of
+/// saving. Each keeps a connection meanwhile.
+static WAITING: Places = LazyLock::new(Default::default);
+/// How many of them there may be, for all threads together.
+static MAY_WAIT: AtomicUsize = AtomicUsize::new(0);
+/// Connections only for them. Whoever has one leaves the place of a writer to
+/// someone else.
+static ASIDE: Semaphore = Semaphore::const_new(0);
+/// How many writers of a thread may wait like that without one.
+const fn patient(writers: usize) -> usize {
+    if writers < 4 { 1 } else { writers / 2 }
+}
+/// Called once, before the first request.
+pub(crate) fn set_aside(connections: usize, threads: usize, writers: usize) {
+    ASIDE.add_permits(connections);
+    MAY_WAIT.store(connections + threads * patient(writers), Relaxed);
+}
 /// Most data one query may load. Rows live outside the request's arena.
 const MAX_ROWS_SIZE: usize = 64 << 20;
 
@@ -121,13 +143,15 @@ pub struct Pool {
     idle: RefCell<Vec<Rc<Conn>>>,
     writers: Arc<Semaphore>,
     /// Taken by requests that keep a writer while they wait for something else.
-    pub(crate) patience: Semaphore,
+    patience: Semaphore,
 }
 
 pub struct Tx {
     conn: Rc<Conn>,
     pool: Rc<Pool>,
+    /// The place of a writer. `None` once it is left to someone else.
     permit: Option<OwnedSemaphorePermit>,
+    aside: Option<(Place, SemaphorePermit<'static>)>,
     open: bool,
 }
 
@@ -142,7 +166,7 @@ impl Pool {
             retry: Cell::new(Instant::now()),
             idle: RefCell::new(Vec::new()),
             writers: Arc::new(Semaphore::new(writers)),
-            patience: Semaphore::new(writers / 2),
+            patience: Semaphore::new(patient(writers)),
         })
     }
 
@@ -183,7 +207,7 @@ impl Pool {
             return self.pick(true).map(Conn::lease).ok_or(Stop::Busy);
         }
         // Gives the spare's place back if connecting fails or is cancelled.
-        let mut place = Place(extra);
+        let mut place = Spare(extra);
         match self.connect(extra).await {
             Ok(c) => {
                 place.0 = false;
@@ -198,21 +222,29 @@ impl Pool {
     }
 
     async fn begin(self: &Rc<Self>) -> Result<Tx, Stop> {
-        let wait = tokio::time::timeout(Duration::from_secs(5), self.writers.clone().acquire_owned());
+        let wait = timeout(PATIENCE, self.writers.clone().acquire_owned());
         let permit = wait.await.ok().and_then(Result::ok).ok_or(Stop::Busy)?;
         let idle = self.idle.borrow_mut().pop().filter(|c| !c.client.is_closed());
         let conn = match idle {
             Some(c) => c,
             None => self.connect(false).await?,
         };
-        let tx = Tx { conn, pool: self.clone(), permit: Some(permit), open: true };
+        let tx = Tx { conn, pool: self.clone(), permit: Some(permit), aside: None, open: true };
         tx.conn.client.batch_execute("BEGIN").await?;
         Ok(tx)
     }
+    /// Keeps a connection for the next one who saves something. Without the
+    /// place of a writer, only if there would be too few of them.
+    fn put_back(&self, conn: Rc<Conn>, writer: bool) {
+        let mut idle = self.idle.borrow_mut();
+        if writer || idle.len() < self.writers.available_permits() {
+            idle.push(conn);
+        }
+    }
 }
 
-struct Place(bool);
-impl Drop for Place {
+struct Spare(bool);
+impl Drop for Spare {
     fn drop(&mut self) {
         if self.0 {
             EXTRA.fetch_sub(1, Relaxed);
@@ -221,10 +253,12 @@ impl Drop for Place {
 }
 
 impl Tx {
-    pub(crate) async fn commit(mut self) -> Result<(), Stop> {
-        self.conn.client.batch_execute("COMMIT").await?;
+    /// `steady` does not wait until the disk has it. How long that takes would
+    /// tell that something was saved.
+    pub(crate) async fn commit(mut self, steady: bool) -> Result<(), Stop> {
+        self.conn.client.batch_execute(if steady { "SET LOCAL synchronous_commit TO off; COMMIT" } else { "COMMIT" }).await?;
         self.open = false;
-        self.pool.idle.borrow_mut().push(self.conn.clone());
+        self.pool.put_back(self.conn.clone(), self.permit.is_some());
         Ok(())
     }
 }
@@ -234,12 +268,12 @@ impl Tx {
 impl Drop for Tx {
     fn drop(&mut self) {
         if self.open {
-            let (conn, pool, permit) = (self.conn.clone(), self.pool.clone(), self.permit.take());
+            let (conn, pool, permit, aside) = (self.conn.clone(), self.pool.clone(), self.permit.take(), self.aside.take());
             tokio::task::spawn_local(async move {
                 if conn.client.batch_execute("ROLLBACK").await.is_ok() {
-                    pool.idle.borrow_mut().push(conn);
+                    pool.put_back(conn, permit.is_some());
                 }
-                drop(permit);
+                drop((permit, aside));
             });
         }
     }
@@ -266,7 +300,7 @@ impl From<tokio_postgres::Error> for Stop {
             Some("54000") => Stop::Invalid("A value is too long.".into()),
             // Too many connections, or it is just starting.
             Some("53300" | "57P03") => {
-                eprintln!("[busy] database: {}", e.as_db_error().map_or("", |d| d.message()).escape_debug());
+                log!("[busy] database: {}", why(&e).escape_debug());
                 Stop::Busy
             }
             _ => internal(&e),
@@ -274,12 +308,16 @@ impl From<tokio_postgres::Error> for Stop {
     }
 }
 fn internal(e: &tokio_postgres::Error) -> Stop {
-    // The error's detail can quote row values, so leave it out of the log.
-    let what = match e.as_db_error() {
-        Some(d) => format!("{} {}", d.code().code(), d.message()),
-        None => e.to_string(),
-    };
-    Stop::Internal(format!("database: {what}"))
+    Stop::Internal(format!("database: {}", why(e)))
+}
+/// What went wrong, for the log. By itself the error only says `db error`. Its
+/// detail can quote what is in a row, so that is left out.
+pub(crate) fn why(e: &tokio_postgres::Error) -> String {
+    match (e.as_db_error(), e.source()) {
+        (Some(d), _) => format!("{} {}", d.code().code(), d.message()),
+        (None, Some(cause)) => format!("{e}: {cause}"),
+        (None, None) => e.to_string(),
+    }
 }
 impl Query {
     /// Why it failed. A number that is too large for its column comes from a
@@ -313,6 +351,40 @@ impl<'a> Ctx<'a> {
         Ok(Lease { conn, shared: false, done: false })
     }
 
+    /// Before this request waits for something else. If it has begun to save, it
+    /// has a connection that everyone else on this thread needs too. So from now
+    /// on it counts as one of the spare ones, or it waits for a turn to keep it.
+    pub(crate) async fn step_aside(&self) -> Result<Option<(Place, SemaphorePermit<'a>)>, Stop> {
+        if self.tx.borrow().as_ref().is_none_or(|t| t.permit.is_none()) {
+            return Ok(None);
+        }
+        let place = Place::take(&WAITING, self.req.visitor(), 1, MAY_WAIT.load(Relaxed)).ok_or(Stop::Busy)?;
+        if let (Some(tx), Ok(spare)) = (self.tx.borrow_mut().as_mut(), ASIDE.try_acquire()) {
+            tx.aside = Some((place, spare));
+            tx.permit = None;
+            return Ok(None);
+        }
+        let turn = timeout(PATIENCE, self.pool.patience.acquire()).await;
+        Ok(Some((place, turn.ok().and_then(Result::ok).ok_or(Stop::Busy)?)))
+    }
+
+    /// Sends something large piece by piece, among the rest that this request
+    /// saves, and then asks for its number. The driver would copy a parameter
+    /// twice, and keep that memory for as long as the connection lasts.
+    pub(crate) async fn pour(&self, copy: &str, pieces: impl Iterator<Item = Bytes>, number: &str) -> Result<i64, Stop> {
+        let c = self.conn().await?;
+        let db = &c.conn.client;
+        // Unlike for other queries, this counts the time on the way there too.
+        db.batch_execute("SET LOCAL statement_timeout TO '30s'").await?;
+        let mut to = std::pin::pin!(db.copy_in::<_, Bytes>(copy).await?);
+        for p in pieces {
+            to.send(p).await?;
+        }
+        to.finish().await?;
+        db.batch_execute("SET LOCAL statement_timeout TO DEFAULT").await?;
+        Ok(db.query_one(number, &[]).await?.get(0))
+    }
+
     pub async fn rows(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
         fetch(self.conn().await?, q, p).await
     }
@@ -340,6 +412,13 @@ impl<'a> Ctx<'a> {
         let c = self.conn().await?;
         let s = c.conn.statement(q).await?;
         Ok(c.conn.client.execute(&s, p).await? as i64)
+    }
+}
+
+impl Pool {
+    /// A read that does not belong to any request.
+    pub(crate) async fn read(self: &Rc<Self>, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
+        fetch(self.reader().await?, q, p).await
     }
 }
 
@@ -587,7 +666,7 @@ const REQUIRED: &str = "SELECT t.relname::text, a.attname::text FROM pg_attribut
      AND NOT EXISTS (SELECT FROM pg_trigger g WHERE g.tgrelid = t.oid AND NOT g.tgisinternal AND (g.tgtype & 7) = 7)";
 
 pub async fn connect(config: &Config) -> Result<Client, String> {
-    let (client, connection) = config.connect(NoTls).await.map_err(|e| format!("cannot reach the database: {e}"))?;
+    let (client, connection) = config.connect(NoTls).await.map_err(|e| format!("cannot reach the database: {}", why(&e)))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -614,7 +693,7 @@ fn refused(e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(d) if d.code().code() == "55P03" => "migration refused: other programs kept a table busy. Try again.".into(),
         Some(d) => format!("migration refused: {}", d.message()),
-        None => e.to_string(),
+        None => why(&e),
     }
 }
 
@@ -697,12 +776,27 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
             }
         }
     }
-    if tables.iter().any(|t| t.name == "user") && !found.iter().any(|r| r.get::<_, &str>(0) == "op_session") {
+    let has = |table: &str, column: &str| found.iter().any(|r| r.get::<_, &str>(0) == table && r.get::<_, &str>(1) == column);
+    let sessions = has("op_session", "token");
+    if tables.iter().any(|t| t.name == "user") && !sessions {
         sql.push_str(
-            "CREATE TABLE op_session (token bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES \"user\"(id) ON DELETE CASCADE, expires timestamptz NOT NULL);\n\
+            "CREATE TABLE op_session (token bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES \"user\"(id) ON DELETE CASCADE, expires timestamptz NOT NULL, password bytea);\n\
              CREATE INDEX op_session_user_ix ON op_session (user_id);\n\
              CREATE INDEX op_session_expires_ix ON op_session (expires);\n",
         );
+    }
+    let old_sessions = sessions && signing_in(tables) && !has("op_session", "password");
+    let old_tokens = tables.iter().any(|t| t.name == "op_token") && has("op_token", "hash") && !has("op_token", "account");
+    if old_sessions {
+        sql.push_str("ALTER TABLE op_session ADD COLUMN password bytea;\n");
+    }
+    // Compressed, Postgres would have to unpack a file from its start for every
+    // piece that someone asks for.
+    if tables.iter().any(|t| t.name == crate::FILES_TABLE.name) {
+        let packed = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('op_file') AND attname = 'data' AND attstorage = 'e')";
+        if !tx.query_one(packed, &[]).await.map_err(refused)?.get::<_, bool>(0) {
+            sql.push_str("ALTER TABLE op_file ALTER COLUMN data SET STORAGE EXTERNAL;\n");
+        }
     }
     tx.batch_execute(&sql).await.map_err(refused)?;
 
@@ -728,6 +822,15 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
     }
     tx.batch_execute(&sql).await.map_err(refused)?;
     tx.commit().await.map_err(refused)?;
+    // Whoever is signed in can stay, and links in mail still work.
+    for (old, fill) in [
+        (old_sessions, "UPDATE op_session s SET password = sha256(convert_to(u.\"password\", 'UTF8')) FROM \"user\" u WHERE u.id = s.user_id"),
+        (old_tokens, "UPDATE op_token t SET account = sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8')) FROM \"user\" u WHERE u.id = t.user_id"),
+    ] {
+        if old {
+            client.batch_execute(fill).await.map_err(refused)?;
+        }
+    }
 
     // Others can read and save while this looks at all rows. It also finishes
     // what an earlier run did not get to.
@@ -740,6 +843,11 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
         tx.commit().await.map_err(refused)?;
     }
     verify(client, tables).await
+}
+
+/// Whether people can sign in to this program.
+fn signing_in(tables: &[Table]) -> bool {
+    tables.iter().any(|t| t.name == "user" && t.columns.iter().any(|c| c.name == "password"))
 }
 
 /// Whether the program can use a column of the type `found`. Exact numbers may
@@ -796,14 +904,17 @@ fn mismatch(problems: &[String], other: bool) -> String {
 /// Compares the real database with the program, so a mismatch stops the server
 /// at startup instead of failing on someone's request.
 pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
-    let rows = client.query(COLUMNS, &[]).await.map_err(|e| e.to_string())?;
+    let rows = client.query(COLUMNS, &[]).await.map_err(|e| why(&e))?;
     let mut problems = unfit(&rows, tables);
     let other = !problems.is_empty();
     for t in tables {
         let missing = t.columns.iter().filter(|c| !rows.iter().any(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name));
         problems.extend(missing.map(|c| format!("{}.{} is missing", t.name, c.name)));
     }
-    let found = client.query(EXISTING, &[]).await.map_err(|e| e.to_string())?;
+    if signing_in(tables) && !rows.iter().any(|r| r.get::<_, &str>(0) == "op_session" && r.get::<_, &str>(1) == "password") {
+        problems.push("op_session.password is missing".into());
+    }
+    let found = client.query(EXISTING, &[]).await.map_err(|e| why(&e))?;
     for r in rules(tables) {
         if !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name && f.get(3)) {
             problems.push(format!("{} on {} is missing", r.name, r.table));
@@ -813,7 +924,7 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
         return Err(mismatch(&problems, other));
     }
     // For example a column that an older version of the program had.
-    for r in client.query(REQUIRED, &[]).await.map_err(|e| e.to_string())? {
+    for r in client.query(REQUIRED, &[]).await.map_err(|e| why(&e))? {
         let (table, column): (&str, &str) = (r.get(0), r.get(1));
         if tables.iter().any(|t| t.inserts && t.name == table && t.columns.iter().all(|c| c.name != column)) {
             if column == "id" {

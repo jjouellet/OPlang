@@ -3,6 +3,7 @@
 table User { email: Email unique password: Password name: Text max 50 = "Ann" confirmed: Bool = false avatar: File? }
 table Photo { title: Text max 50 file: File }
 table Message { key: Text max 100 unique kind: Text max 50 note: Text? max 50 }
+table Order { item: Text max 50 paid: Bool = false }
 settings {
   hub_url: Text = "https://hub.example/v1/"
   hub_key: SecretKey
@@ -71,6 +72,7 @@ route POST "/register" access public form { email: Email, password: Secret min 1
   mail.send(user.email, "Welcome, {user.name}", <p>Is this <b>your</b> address? <a href="/confirm?token={token}">Yes</a></p>)
   return json(auth.login(form.email, form.password))
 }
+route POST "/login" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }
 route GET "/confirm" access public query { token: Text max 100 } {
   return page("Confirm", <form method="post" action="/confirm"><input type="hidden" name="token" value={query.token}/><button>Yes, this is my address</button></form>)
 }
@@ -126,6 +128,21 @@ route POST "/contact" access public form { from: Email, text: Text max 500, fail
   if form.fail { return bad_request("Not sent.") }
   return json("sent")
 }
+// The address of the owner stays that, also on a detour.
+fn tell(to: Email, text: Text) uses mail { mail.send(to, "A question", <p>{text}</p>) }
+route POST "/ask" access public form { text: Text max 500 } uses mail {
+  let to = settings.office
+  tell(to, form.text)
+  return json("sent")
+}
+route POST "/invite" access signed_in(user) form { to: [Email] max 100 } uses mail {
+  for to in form.to { mail.send(to, "{user.name} invites you", <p><a href="/photos">Look</a></p>) }
+  return json(form.to.len())
+}
+route POST "/invite/all" access signed_in(user) when user.email == "boss@example.com" form { to: [Email] max 100 } uses mail {
+  for to in form.to { mail.send(to, "News", <p>Hi</p>) }
+  return json(form.to.len())
+}
 
 // ---- files ----
 route GET "/photos" access public uses db.read {
@@ -149,6 +166,15 @@ route DELETE "/photos/{id: Id<Photo>}" access public uses db.write { return json
 route POST "/papers" access public form { papers: [Upload max 1000] max 3 } {
   return json(["{p.name()}/{p.kind()}/{p.text() ?? "-"}" for p in form.papers])
 }
+// Which one it is, is only known when both are there.
+route GET "/photos/{id: Id<Photo>}/or/{other: Id<Photo>}" access public query { other: Bool } uses db.read {
+  let one = file(db.one(Photo where .id == id)?.file)
+  let two = file(db.one(Photo where .id == other)?.file)
+  if query.other { return two }
+  return one
+}
+type Scan { title: Text max 50 cover: Image? max 1000 pages: [Upload max 1000] max 3 }
+route POST "/scans" access public form Scan { return json([form.title, if form.cover == none { "-" } else { "a cover" }, "{form.pages.len()}"]) }
 route POST "/avatar" access signed_in(user) form { avatar: Image? max 1000 } uses db.write { return json(db.update(User where .id == user.id set .avatar = form.avatar)) }
 route GET "/avatar" access signed_in(user) uses db.read { return file(user.avatar?) }
 
@@ -173,4 +199,12 @@ route POST "/hub" access public form { name: Text max 50, how: How } uses http.w
   return json([answer.ok()])
 }
 enum How { Post, Form, Put, Patch, Delete }
+// Saves something, tells a service what to do, and saves what came out of that.
+route POST "/buy" access public form { item: Text max 50 } uses db.write, http.write {
+  let order = db.insert(Order { item: form.item })
+  if not hub.post("/things/{form.item}", {"order": "{order.id}"}).ok() { return with_status(502, json("not paid")) }
+  db.update(Order where .id == order.id set .paid = true)
+  return json(order.id)
+}
+route POST "/orders" access public form { item: Text max 50 } uses db.write { return json(db.insert(Order { item: form.item }).id) }
 route GET "/safe" access public uses http.read { return json(safe.get("/things/x").status()) }

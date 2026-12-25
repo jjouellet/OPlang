@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::Duration;
 
 // ---- memory -----------------------------------------------------------------
 
@@ -40,14 +42,18 @@ pub fn tight() -> bool {
     HELD.load(Relaxed) > share(8)
 }
 
+/// In steps, so that something that grows bit by bit is counted rarely.
+fn counted(n: usize) -> usize {
+    if n <= SMALL { 0 } else { n.next_multiple_of(SMALL) }
+}
+
 /// One request's part of `HELD`.
 #[derive(Default)]
 pub struct Held(usize);
 impl Held {
     /// Counts `n` bytes, instead of the number before. False if they do not fit.
     pub fn set(&mut self, n: usize) -> bool {
-        // In steps, so that something that grows bit by bit is counted rarely.
-        let n = if n <= SMALL { 0 } else { n.next_multiple_of(SMALL) };
+        let n = counted(n);
         if n == self.0 {
             return true;
         }
@@ -64,10 +70,54 @@ impl Drop for Held {
     }
 }
 
+/// Memory for one large thing of a visitor, such as an upload that grows. The
+/// visitor gets a share of what there is for such things.
+pub(crate) struct Room {
+    held: Held,
+    place: Place,
+    /// Bytes for all things of this kind. A single one may be larger than that.
+    all: usize,
+}
+impl Room {
+    pub(crate) fn new(line: &'static Places, who: IpAddr, all: usize) -> Room {
+        Room { held: Held::default(), place: Place { line, who, n: 0 }, all }
+    }
+    /// Makes sure that there is room for `n` bytes. False if they do not fit now.
+    pub(crate) fn grow(&mut self, n: usize) -> bool {
+        let (had, n) = (self.held.0, counted(n));
+        if n <= had {
+            return true;
+        }
+        let fits = self.held.set(n) && self.place.grow(n.min(self.all), self.all);
+        if !fits {
+            self.held.set(had);
+        }
+        fits
+    }
+    /// The same, but waits a moment for others to finish. After that there is room
+    /// for `whole`, so that it does not have to wait again.
+    pub(crate) async fn wait(&mut self, n: usize, whole: usize) -> bool {
+        if self.grow(n) {
+            return true;
+        }
+        let Some(waiting) = self.place.queue(counted(whole).min(self.all)) else { return false };
+        for _ in 0..200 {
+            match waiting.turn(self.all) {
+                Turn::Leave => return false,
+                Turn::Go if self.grow(whole) => return true,
+                _ => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+        false
+    }
+}
+
+/// Large answers that visitors still have to take.
+static LEAVING: Places = LazyLock::new(Default::default);
 /// A large answer on its way out.
 struct Outgoing {
     data: Box<[u8]>,
-    _held: Held,
+    _room: Room,
 }
 impl AsRef<[u8]> for Outgoing {
     fn as_ref(&self) -> &[u8] {
@@ -75,15 +125,12 @@ impl AsRef<[u8]> for Outgoing {
     }
 }
 /// Copies an answer out of the request's arena. `None` if there is no room.
-pub fn outgoing(text: &str) -> Option<Bytes> {
-    outgoing_bytes(text.as_bytes())
-}
-pub fn outgoing_bytes(data: &[u8]) -> Option<Bytes> {
-    if data.len() <= SMALL {
-        return Some(Bytes::copy_from_slice(data));
+pub fn outgoing(text: &str, who: impl FnOnce() -> IpAddr) -> Option<Bytes> {
+    if text.len() <= SMALL {
+        return Some(Bytes::copy_from_slice(text.as_bytes()));
     }
-    let mut held = Held::default();
-    held.set(data.len()).then(|| Bytes::from_owner(Outgoing { data: data.into(), _held: held }))
+    let mut room = Room::new(&LEAVING, who(), share(4));
+    room.grow(text.len()).then(|| Bytes::from_owner(Outgoing { data: text.as_bytes().into(), _room: room }))
 }
 
 // ---- visitors ---------------------------------------------------------------
@@ -119,20 +166,57 @@ pub fn address(s: &str) -> Option<IpAddr> {
 pub struct Shares {
     all: usize,
     each: HashMap<IpAddr, usize>,
+    /// What waits for more places. Whoever has the most is first.
+    waits: Vec<Wait>,
+    next: u64,
 }
+struct Wait {
+    id: u64,
+    who: IpAddr,
+    has: usize,
+    more: usize,
+}
+/// What keeps someone from taking a place.
+#[derive(PartialEq)]
+enum Limit {
+    None,
+    /// They have a quarter of all places.
+    Own,
+    /// All places are taken.
+    All,
+}
+#[derive(Debug, PartialEq)]
+enum Turn {
+    Go,
+    Stay,
+    Leave,
+}
+/// How many can wait. One visitor gets a quarter of that too.
+const QUEUE: usize = 100;
 impl Shares {
     /// Takes `n` of the places, unless they are gone or `who` then has more than
     /// a quarter. Only the first thing of someone may be larger than that.
     pub fn enter(&mut self, who: IpAddr, n: usize, places: usize) -> bool {
+        self.grow(who, 0, n, places)
+    }
+    /// Takes `n` more for something that `has` some already.
+    fn grow(&mut self, who: IpAddr, has: usize, n: usize, places: usize) -> bool {
+        let fits = self.limit(who, has, n, places) == Limit::None;
+        if fits {
+            self.all += n;
+            *self.each.entry(who).or_default() += n;
+        }
+        fits
+    }
+    fn limit(&self, who: IpAddr, has: usize, n: usize, places: usize) -> Limit {
         let crowd = PROXIES.load(Relaxed) == 0 && local(who);
         let most = if crowd { places } else { places.div_ceil(4) };
         let mine = self.each.get(&who).copied().unwrap_or(0);
-        let fits = self.all + n <= places && (mine == 0 || mine + n <= most);
-        if fits {
-            self.all += n;
-            self.each.insert(who, mine + n);
+        match () {
+            _ if mine > has && mine + n > most => Limit::Own,
+            _ if self.all + n > places => Limit::All,
+            _ => Limit::None,
         }
-        fits
     }
     pub fn leave(&mut self, who: IpAddr, n: usize) {
         self.all -= n;
@@ -141,15 +225,104 @@ impl Shares {
             _ => _ = self.each.remove(&who),
         }
     }
+    /// Gets in line for `more` places. `None` if that is too long already.
+    fn queue(&mut self, who: IpAddr, has: usize, more: usize) -> Option<u64> {
+        let mine = self.waits.iter().filter(|w| w.who == who).count();
+        if self.waits.len() >= QUEUE || mine >= QUEUE / 4 {
+            return None;
+        }
+        self.next += 1;
+        let at = self.waits.partition_point(|w| w.has >= has);
+        self.waits.insert(at, Wait { id: self.next, who, has, more });
+        Some(self.next)
+    }
+    /// Those in line get all that they still need at once, so that they do not
+    /// have to wait again. When none of them can go on, not even after everything
+    /// else is done, they would wait for each other forever. So then whoever has
+    /// the least has to leave.
+    fn turn(&self, id: u64, places: usize) -> Turn {
+        let Some(at) = self.waits.iter().position(|w| w.id == id) else { return Turn::Leave };
+        let (ahead, me, behind) = (&self.waits[..at], &self.waits[at], &self.waits[at + 1..]);
+        let limit = |w: &Wait| self.limit(w.who, w.has, w.more, places);
+        let last = me.has > 0 && behind.iter().all(|w| w.has == 0);
+        let kept: usize = self.waits.iter().map(|w| w.has).sum();
+        match limit(me) {
+            Limit::Own => Turn::Leave,
+            Limit::None if ahead.iter().all(|w| limit(w) != Limit::None) => Turn::Go,
+            _ if last && self.waits.iter().all(|w| kept + w.more > places) => Turn::Leave,
+            _ => Turn::Stay,
+        }
+    }
+}
+
+pub(crate) type Places = LazyLock<Mutex<Shares>>;
+/// Places in a line that something of a visitor has. Hanging up also gives them
+/// back.
+pub(crate) struct Place {
+    line: &'static Places,
+    who: IpAddr,
+    n: usize,
+}
+impl Place {
+    /// `n` of all `places`.
+    pub(crate) fn take(line: &'static Places, who: IpAddr, n: usize, places: usize) -> Option<Place> {
+        // Only made if there is room, because each one gives its places back.
+        lock(line).enter(who, n, places).then(|| Place { line, who, n })
+    }
+    /// Gets in line, to have `n` of them.
+    fn queue(&self, n: usize) -> Option<Waiting> {
+        let id = lock(self.line).queue(self.who, self.n, n.saturating_sub(self.n))?;
+        Some(Waiting { line: self.line, id })
+    }
+    /// Has `n` of them from now on, if there is room.
+    fn grow(&mut self, n: usize, places: usize) -> bool {
+        let fits = n == self.n || lock(self.line).grow(self.who, self.n, n - self.n, places);
+        if fits {
+            self.n = n;
+        }
+        fits
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            lock(self.line).leave(self.who, self.n);
+        }
+    }
+}
+/// Something in line, until it is dropped.
+struct Waiting {
+    line: &'static Places,
+    id: u64,
+}
+impl Waiting {
+    fn turn(&self, places: usize) -> Turn {
+        lock(self.line).turn(self.id, places)
+    }
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        lock(self.line).waits.retain(|w| w.id != self.id);
+    }
+}
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---- database connections ---------------------------------------------------
 
-/// Divides `room` connections: readers and writers for each thread, and spare
-/// readers for all of them together.
-pub fn divide(room: usize, threads: usize) -> (usize, usize, usize) {
-    let each = (room / threads).clamp(2, 4);
-    (each - each / 2, each / 2, room.saturating_sub(threads * each).min(16))
+/// Divides `room` connections: readers and writers for each thread, and for all
+/// of them together spare readers, and connections for requests that wait for
+/// something else in the middle of saving. Only some programs have those.
+pub fn divide(room: usize, threads: usize, waits: bool) -> (usize, usize, usize, usize) {
+    let each = match (room / threads).clamp(2, 4) {
+        // There is one writer in both cases.
+        3 if waits => 2,
+        n => n,
+    };
+    let spare = room.saturating_sub(threads * each);
+    let waiting = if waits { spare.div_ceil(2).min(32) } else { 0 };
+    (each - each / 2, each / 2, (spare - waiting).min(16), waiting)
 }
 
 #[cfg(test)]
@@ -181,6 +354,45 @@ mod tests {
         assert!(s.all == 6 && s.each.len() == 1);
         s.leave(bob, 6);
         assert!(s.all == 0 && s.each.is_empty());
+        // Something that grows may do that too, as long as it is all that someone has.
+        assert!(s.grow(ann, 0, 9, 40) && s.grow(ann, 9, 9, 40) && !s.enter(ann, 1, 40) && s.enter(bob, 1, 40) && s.enter(bob, 9, 40) && !s.grow(bob, 9, 1, 40) && s.grow(ann, 18, 12, 40) && !s.grow(ann, 30, 1, 40));
+    }
+
+    #[test]
+    fn whoever_has_the_most_goes_first() {
+        // Each has some places and needs more of all 64. Others have some, and wait for nothing.
+        let turns = |line: &[(&str, usize, usize)], others: &[(&str, usize)]| {
+            let mut s = Shares::default();
+            for (who, n) in line.iter().map(|w| (w.0, w.1)).chain(others.iter().copied()) {
+                s.all += n;
+                *s.each.entry(ip(who)).or_default() += n;
+            }
+            let ids: Vec<_> = line.iter().map(|&(who, has, more)| s.queue(ip(who), has, more).unwrap()).collect();
+            ids.into_iter().map(|id| s.turn(id, 64)).collect::<Vec<_>>()
+        };
+        use Turn::*;
+        let (ann, bob, eve, new) = (("203.0.113.1", 30, 20), ("203.0.113.2", 20, 30), ("203.0.113.3", 10, 40), ("203.0.113.5", 0, 1));
+        // They have too much of it to go on, and nothing else will be done.
+        assert_eq!(turns(&[bob, ann, eve], &[]), [Stay, Stay, Leave]);
+        assert_eq!(turns(&[bob, ann], &[]), [Leave, Stay]);
+        assert_eq!(turns(&[ann], &[]), [Go]);
+        // Something else will be, and that is enough for one of them.
+        assert_eq!(turns(&[ann, eve], &[("203.0.113.4", 24)]), [Stay, Stay]);
+        assert_eq!(turns(&[ann, eve], &[]), [Go, Stay]);
+        assert_eq!(turns(&[("203.0.113.6", 10, 54), ("203.0.113.7", 14, 1)], &[("203.0.113.4", 40)]), [Stay, Stay]);
+        // Whoever needs a lot does not hold up the others.
+        assert_eq!(turns(&[ann, ("203.0.113.6", 14, 1)], &[("203.0.113.4", 15)]), [Stay, Go]);
+        assert_eq!(turns(&[ann, new, bob], &[]), [Stay, Go, Stay]);
+        // With as much, the older one is first.
+        assert_eq!(turns(&[new, ("203.0.113.6", 0, 1)], &[]), [Go, Stay]);
+        assert_eq!(turns(&[("203.0.113.5", 32, 1), ("203.0.113.6", 32, 1)], &[]), [Stay, Leave]);
+        // Nobody waits for more than a quarter, except with the only thing they have.
+        assert_eq!(turns(&[("203.0.113.1", 6, 9), eve], &[("203.0.113.1", 2)]), [Leave, Go]);
+        // One visitor cannot fill the line either.
+        let mut s = Shares::default();
+        let mut get = |who| (0..99).filter(|_| s.queue(ip(who), 0, 1).is_some()).count();
+        assert_eq!((get("203.0.113.1"), get("203.0.113.2"), get("10.0.0.1"), get("10.0.0.2")), (25, 25, 25, 25));
+        assert_eq!(s.queue(ip("203.0.113.3"), 0, 1), None);
     }
 
     #[test]
@@ -206,27 +418,51 @@ mod tests {
     fn memory_is_counted() {
         MEMORY.store(4 << 20, Relaxed);
         let (small, large) = ("x".repeat(SMALL), "x".repeat(400 << 10));
-        let one = outgoing(&large).unwrap();
+        let (ann, bob) = (|| ip("203.0.113.1"), || ip("203.0.113.2"));
+        let one = outgoing(&large, ann).unwrap();
         assert!(!tight());
-        let two = outgoing(&large).unwrap();
-        assert!(tight() && outgoing(&large).is_none());
+        // Nobody gets a second one while others may want one too.
+        assert!(outgoing(&large, ann).is_none());
+        let two = outgoing(&large, bob).unwrap();
+        assert!(tight() && outgoing(&large, || ip("203.0.113.3")).is_none());
         // Small answers still work, and what is let go makes room.
-        assert!(outgoing(&small).is_some());
+        assert!(outgoing(&small, ann).is_some());
         drop(one);
         let mut held = Held::default();
         assert!(held.set(SMALL + 1) && held.set(500 << 10) && !held.set(700 << 10));
         drop((two, held));
-        assert_eq!(HELD.load(Relaxed), 0);
+        assert_eq!((HELD.load(Relaxed), lock(&LEAVING).all), (0, 0));
+
+        // An upload takes what it needs, and nothing for what does not fit.
+        static COMING: Places = LazyLock::new(Default::default);
+        let of = |who| Room::new(&COMING, who, 512 << 10);
+        let (mut one, mut two, mut three) = (of(ann()), of(bob()), of(bob()));
+        assert!(one.grow(SMALL) && lock(&COMING).all == 0);
+        assert!(one.grow(SMALL + 1) && one.grow(300 << 10) && one.grow(5) && lock(&COMING).all == 320 << 10);
+        assert!(two.grow(100 << 10) && !three.grow(100 << 10) && !two.grow(200 << 10) && lock(&COMING).all == 448 << 10);
+        assert_eq!(HELD.load(Relaxed), 448 << 10);
+        drop(one);
+        assert!(two.grow(500 << 10) && !three.grow(SMALL + 1));
+        // If it is the only one, it may even take more than there is for all.
+        assert!(two.grow(1000 << 10) && !two.grow(1025 << 10) && !three.grow(SMALL + 1));
+        drop((two, three));
+        assert_eq!((HELD.load(Relaxed), lock(&COMING).all), (0, 0));
         assert!(memory() > 16 << 20);
     }
 
     #[test]
     fn connections_fit() {
-        assert_eq!((divide(72, 2), divide(72, 16), divide(72, 36)), ((2, 2, 16), (2, 2, 8), (1, 1, 0)));
+        assert_eq!((divide(72, 2, false), divide(72, 16, false), divide(72, 24, false), divide(72, 36, false)), ((2, 2, 16, 0), (2, 2, 8, 0), (2, 1, 0, 0), (1, 1, 0, 0)));
+        assert_eq!((divide(72, 2, true), divide(72, 16, true), divide(72, 24, true), divide(6, 2, true)), ((2, 2, 16, 32), (2, 2, 4, 4), (1, 1, 12, 12), (1, 1, 1, 1)));
         for room in 2..200 {
             for threads in 1..=room / 2 {
-                let (readers, writers, extra) = divide(room, threads);
-                assert!(readers > 0 && writers > 0 && threads * (readers + writers) + extra <= room, "{room} {threads}");
+                for waits in [false, true] {
+                    let (readers, writers, extra, waiting) = divide(room, threads, waits);
+                    assert!(readers > 0 && writers > 0 && threads * (readers + writers) + extra + waiting <= room, "{room} {threads}");
+                    // With that many threads, a request that waits never has to
+                    // keep the only writer of its thread.
+                    assert!(!waits || threads > room / 3 || waiting > 0 || writers > 1, "{room} {threads}");
+                }
             }
         }
     }

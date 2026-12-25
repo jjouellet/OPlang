@@ -91,7 +91,7 @@ impl Settings {
     /// Everything that is wrong, at once.
     pub(crate) fn done(self) -> Result<(), String> {
         for name in self.given.into_inner().keys() {
-            eprintln!("[note] {name} is set, but this program has no such setting.");
+            log!("[note] {name} is set, but this program has no such setting.");
         }
         let wrong = self.wrong.into_inner();
         if wrong.is_empty() { Ok(()) } else { Err(format!("some settings are missing or wrong:\n  {}", wrong.join("\n  "))) }
@@ -148,8 +148,12 @@ fn same(a: &str, b: &str) -> bool {
 /// fixed. So no value can pass for other words, or for a part of its neighbour.
 pub struct Signed(Hmac<Sha256>);
 impl Signed {
+    /// Not with the key itself, but with one that is made from it. The program may
+    /// use the same setting for `signed_by`, and what someone gets signed here
+    /// must not be good for that.
     pub fn new(key: SecretKey) -> Self {
-        Signed(mac(key.0))
+        let own = mac_of(key.0.as_bytes(), &[b"OPlang sign"]);
+        Signed(Hmac::new_from_slice(&own).expect("a key can have any length"))
     }
     fn piece(self, kind: u8, s: &str) -> Self {
         Signed(self.0.chain_update([kind]).chain_update((s.len() as u64).to_be_bytes()).chain_update(s))
@@ -232,7 +236,9 @@ mod tests {
             let ours = || Signed::new(key("0123456789abcdef0123456789abcdef"));
             // Made with Python. If this changes, all links that people have stop working.
             let sig = ours().words("unsubscribe ").value(cx, 7).sign(cx);
-            assert_eq!(sig, "8047718e6389c9ec60fb7e281c9c2a2e66f1014659293458b71d4b5b2c0e07ff");
+            assert_eq!(sig, "c1c4e4e12305bf198f93e8b3a78c4f24fa7837b9bd21786d73c1588a0a652b56");
+            // The same with the key itself is what `signed_by` would accept.
+            assert_eq!(hex(&mac_of(b"0123456789abcdef0123456789abcdef", &[b"\0\0\0\0\0\0\0\0\x0cunsubscribe \x01\0\0\0\0\0\0\0\x017"])), "8047718e6389c9ec60fb7e281c9c2a2e66f1014659293458b71d4b5b2c0e07ff");
             let check = |s: Signed| s.verify(sig);
             assert!(check(ours().words("unsubscribe ").value(cx, "7")));
             for other in [

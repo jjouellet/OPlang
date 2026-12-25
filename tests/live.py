@@ -411,19 +411,23 @@ check("a setting in a query", feat("GET", "/first")[1] == sql("select least(coun
 check("a setting in an access rule", [feat("GET", "/owner", cookie=c)[0] for c in (rich, tom)] == [200, 403])
 check("an address that is a default is in small letters, like all others", sql("insert into contact default values returning mail", FEATURES) == "help@example.com", sql("select mail from contact", FEATURES))
 LINKS, JOBS = os.environ["APP_LINK_KEY"], os.environ["APP_JOB_KEY"]
+def mac(key, text): return hmac.new(key, text, hashlib.sha256).digest()
 def signed(key, *pieces):  # fixed words and values, in turn
-    return hmac.new(key.encode(), b"".join(bytes([i % 2]) + len(p.encode()).to_bytes(8, "big") + p.encode() for i, p in enumerate(pieces)), hashlib.sha256).hexdigest()
+    return mac(key, b"".join(bytes([i % 2]) + len(p.encode()).to_bytes(8, "big") + p.encode() for i, p in enumerate(pieces))).hex()
+def our(key): return mac(key.encode(), b"OPlang sign")
 def enter(name, day, sig, door="enter"): return feat("GET", f"/{door}/{U.quote(name, safe='')}/{day}?" + U.urlencode({"sig": sig}))[:2]
 def ticket(name, day): return feat("GET", f"/tickets/{U.quote(name, safe='')}/{day}")[1]
 sig = ticket("Zo\u00eb & co", "2026-05-01")
-check("a signature is what others calculate too", sig == signed(LINKS, "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"), sig)
+check("a signature is what others calculate too", sig == signed(our(LINKS), "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"), sig)
 check("a signed link opens", enter("Zo\u00eb & co", "2026-05-01", sig) == (200, "Welcome, Zo\u00eb & co"))
-wrong = [enter("Zoe & co", "2026-05-01", sig), enter("Zo\u00eb & co", "2026-05-02", sig), enter("x", "2026-05-01", ticket("y", "2026-05-01"))] + [enter("Zo\u00eb & co", "2026-05-01", s) for s in (sig[:-1], sig + "0", sig.upper(), "", " " + sig, "0" * 64, signed(JOBS, "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"))]
+wrong = [enter("Zoe & co", "2026-05-01", sig), enter("Zo\u00eb & co", "2026-05-02", sig), enter("x", "2026-05-01", ticket("y", "2026-05-01"))] + [enter("Zo\u00eb & co", "2026-05-01", s) for s in (sig[:-1], sig + "0", sig.upper(), "", " " + sig, "0" * 64, signed(our(JOBS), "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"),
+    # What another service would make with the same key.
+    signed(LINKS.encode(), "ticket for ", "Zo\u00eb & co", " on ", "2026-05-01"))]
 check("and nothing else does", {s for s, _ in wrong} == {403}, wrong)
 # The words around a value cannot be part of it, or the other way around.
 sig = ticket("x on 2026-05-01", "2026-05-02")
 check("a value does not pass for words", enter("x", "2026-05-01", sig)[0] == enter("x on 2026-05-01 on 2026-05-02", "2026-05-02", sig)[0] == 403)
-check("a signature is only good for one thing", enter("a", "2026-05-01", ticket("a", "2026-05-01"), "leave") == (200, "false") and enter("a", "2026-05-01", signed(LINKS, "way out for ", "a", " on ", "2026-05-01"), "leave") == (200, "true"))
+check("a signature is only good for one thing", enter("a", "2026-05-01", ticket("a", "2026-05-01"), "leave") == (200, "false") and enter("a", "2026-05-01", signed(our(LINKS), "way out for ", "a", " on ", "2026-05-01"), "leave") == (200, "true"))
 check("a key that another program sends", [feat("POST", "/jobs", {"key": k})[0] for k in (JOBS, JOBS[:-1], JOBS + "x", LINKS, "", JOBS.upper(), JOBS + "\0")] == [200, 403, 403, 403, 403, 403, 400])
 check("also in JSON", [feat("POST", "/jobs.json", js={"key": k})[1] for k in (JOBS, LINKS)] == ["true", "false"])
 said = open(f"/tmp/t{FEATURES}.log").read()

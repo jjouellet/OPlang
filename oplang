@@ -28,4 +28,4 @@ more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
 # The settings of the program itself.
 for name in $(compgen -e APP_); do more+=(-e "$name"); done
 exec docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work \
-  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA oplang "$@"
+  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA oplang "$@"

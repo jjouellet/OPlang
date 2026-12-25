@@ -1,7 +1,6 @@
 //! Other servers: connections to them, and calls to the services that a program
 //! declares. Where a call goes is never up to a visitor.
-use crate::auth::{Place, Places};
-use crate::limits::Held;
+use crate::limits::{lock, share, Place, Places, Room};
 use crate::server::receive;
 use crate::{parse, Bad, Buf, Ctx, Json, Map, Put, SecretKey, Stop, ToJson};
 use bytes::Bytes;
@@ -13,24 +12,48 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::cell::RefCell;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIME: Duration = Duration::from_secs(5);
+/// How long to wait for one address of a server before the next one is tried too,
+/// and how many are tried at most.
+const NEXT: Duration = Duration::from_millis(300);
+const ADDRESSES: usize = 8;
+/// How long to remember where a server is.
+const FOUND: Duration = Duration::from_secs(10);
 /// For a whole call. Someone is waiting for the page.
 const CALL_TIME: Duration = Duration::from_secs(10);
 const MAX_ANSWER: usize = 5 << 20;
 /// Most calls at the same time, for all threads together. One visitor gets a
 /// part of them, so nobody can keep everyone else waiting for a slow service.
 const MOST_CALLS: usize = 500;
+static MAY_CALL: AtomicUsize = AtomicUsize::new(MOST_CALLS);
 static CALLS: Places = LazyLock::new(Default::default);
+/// Large answers of services that are coming in.
+static HEARD: Places = LazyLock::new(Default::default);
 /// Open connections that each thread keeps, and for how long.
 const KEEP: usize = 16;
+static MAY_KEEP: AtomicUsize = AtomicUsize::new(KEEP);
 const KEEP_TIME: Duration = Duration::from_secs(20);
+
+/// How many connections to services there can be, for a server that may have
+/// `files` open: at most a quarter of them. Called before the first request.
+pub(crate) fn lines(files: usize, threads: usize) -> usize {
+    let calls = MOST_CALLS.min(files / 8);
+    let keep = KEEP.min(calls / threads);
+    MAY_CALL.store(calls, Relaxed);
+    MAY_KEEP.store(keep, Relaxed);
+    calls + threads * keep
+}
 
 // ---- connections ------------------------------------------------------------
 
@@ -54,19 +77,79 @@ pub(crate) fn trust() -> Result<(), String> {
     let _ = TLS.set(Arc::new(how.with_root_certificates(roots).with_no_client_auth()).into());
     Ok(())
 }
-/// The name of a server without the brackets that an address puts around it.
-fn bare(host: &str) -> &str {
-    host.trim_matches(['[', ']'])
+
+type Found = Option<(Instant, Vec<SocketAddr>)>;
+/// Another server, and where it was found the last time.
+pub(crate) struct Host {
+    /// Without the brackets that an address puts around it.
+    pub name: String,
+    pub port: u16,
+    found: Arc<Mutex<Found>>,
+    /// The system looks up a name on a thread of its own, and nobody can stop it.
+    /// If that hangs, it may not take all the threads: passwords need them too.
+    lookups: Arc<Semaphore>,
 }
-pub(crate) async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
-    let c = timeout(CONNECT_TIME, TcpStream::connect((bare(host), port))).await.map_err(|_| "cannot connect in time")?;
-    let c = c.map_err(|e| format!("cannot connect: {e}"))?;
-    let _ = c.set_nodelay(true);
-    Ok(c)
+impl Host {
+    pub(crate) fn new(name: &str, port: u16) -> Host {
+        Host { name: name.trim_matches(['[', ']']).into(), port, found: Arc::default(), lookups: Arc::new(Semaphore::new(2)) }
+    }
+    fn known(&self) -> Option<Vec<SocketAddr>> {
+        lock(&self.found).as_ref().filter(|(since, _)| since.elapsed() < FOUND).map(|f| f.1.clone())
+    }
+    async fn find(&self) -> Result<Vec<SocketAddr>, String> {
+        if let Ok(ip) = self.name.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, self.port)]);
+        }
+        if let Some(all) = self.known() {
+            return Ok(all);
+        }
+        let slot = self.lookups.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+        // Someone else may have found it in the meantime.
+        if let Some(all) = self.known() {
+            return Ok(all);
+        }
+        let (name, port, found) = (self.name.clone(), self.port, self.found.clone());
+        let look = move || {
+            // It has the slot until it is done, also if nobody waits for it any more.
+            let _slot = slot;
+            let all: Vec<_> = (&*name, port).to_socket_addrs()?.take(ADDRESSES).collect();
+            *lock(&found) = Some((Instant::now(), all.clone()));
+            Ok(all)
+        };
+        let all: std::io::Result<_> = tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?;
+        all.map_err(|e| format!("cannot find it: {e}"))
+    }
+    /// A server can have several addresses, and some of them can be dead.
+    async fn reach(&self) -> Result<TcpStream, String> {
+        let mut next = self.find().await?.into_iter();
+        let (mut tries, mut why) = (JoinSet::new(), "it has no address".to_string());
+        loop {
+            match next.next() {
+                Some(a) => _ = tries.spawn(TcpStream::connect(a)),
+                None if tries.is_empty() => return Err(format!("cannot connect: {why}")),
+                None => {}
+            }
+            let first = if next.len() > 0 { NEXT } else { CONNECT_TIME };
+            match timeout(first, tries.join_next()).await {
+                Ok(Some(Ok(Ok(c)))) => return Ok(c),
+                Ok(Some(Ok(Err(e)))) => why = e.to_string(),
+                _ => {}
+            }
+        }
+    }
+    pub(crate) async fn connect(&self) -> Result<TcpStream, String> {
+        let c = timeout(CONNECT_TIME, self.reach()).await.unwrap_or_else(|_| Err("cannot connect in time".into()));
+        match &c {
+            Ok(c) => _ = c.set_nodelay(true),
+            // It may have moved.
+            Err(_) => *lock(&self.found) = None,
+        }
+        c
+    }
 }
 /// Goes on in secret, with the server of that name and nobody else.
-pub(crate) async fn secure(host: &str, c: impl Stream + 'static) -> Result<Box<dyn Stream>, String> {
-    let name = ServerName::try_from(bare(host).to_string()).map_err(|e| e.to_string())?;
+pub(crate) async fn secure(host: &Host, c: impl Stream + 'static) -> Result<Box<dyn Stream>, String> {
+    let name = ServerName::try_from(host.name.clone()).map_err(|e| e.to_string())?;
     let c = TLS.get().ok_or("not ready")?.connect(name, c);
     let c = timeout(CONNECT_TIME, c).await.map_err(|_| "no secure connection in time")?;
     Ok(Box::new(c.map_err(|e| format!("no secure connection: {e}"))?))
@@ -82,8 +165,7 @@ pub struct Service {
 }
 struct To {
     tls: bool,
-    host: String,
-    port: u16,
+    host: Host,
     /// Host and port, as the service wants to see them.
     authority: HeaderValue,
     /// What comes before every path, without a `/` at its end.
@@ -106,7 +188,7 @@ impl Service {
             all.insert(HeaderName::from_static(name), v);
         }
         let authority = a.authority.parse().map_err(|_| wrong("its address is not valid"))?;
-        let _ = self.to.set(To { tls: a.tls, host: a.host.into(), port: a.port, authority, base: a.base.into(), headers: all });
+        let _ = self.to.set(To { tls: a.tls, host: Host::new(a.host, a.port), authority, base: a.base.into(), headers: all });
         Ok(())
     }
 }
@@ -165,7 +247,7 @@ impl<'a> HttpAnswer<'a> {
         }
         let read = Json::read(cx.arena, self.text.unwrap_or(""), true, read);
         // This says where something else was expected, and not what was there.
-        read.map_err(|why| eprintln!("[service] {}: an answer with status {} is not what the program expects. {}", self.service, self.status, why.to_string().escape_debug())).ok()
+        read.map_err(|why| log!("[service] {}: an answer with status {} is not what the program expects. {}", self.service, self.status, why.to_string().escape_debug())).ok()
     }
 }
 
@@ -182,16 +264,16 @@ fn idle(name: &str) -> Option<Line> {
 }
 fn keep(name: &'static str, line: Line) {
     IDLE.with_borrow_mut(|all| {
-        if all.len() >= KEEP {
+        all.push((name, Instant::now(), line));
+        if all.len() > MAY_KEEP.load(Relaxed) {
             all.remove(0);
         }
-        all.push((name, Instant::now(), line));
     })
 }
 
 impl To {
     async fn line(&self) -> Result<Line, String> {
-        let tcp = connect(&self.host, self.port).await?;
+        let tcp = self.host.connect().await?;
         let c = if self.tls { secure(&self.host, tcp).await? } else { Box::new(tcp) };
         let (line, work) = handshake(TokioIo::new(c)).await.map_err(|e| e.to_string())?;
         tokio::task::spawn_local(async move {
@@ -211,7 +293,7 @@ impl To {
         h.extend(self.headers.clone());
         r.body(Full::new(sent.as_ref().map_or(Bytes::new(), |s| s.1.clone()))).map_err(|e| e.to_string())
     }
-    async fn call(&self, name: &'static str, method: &Method, path: &str, sent: Option<Sent>) -> Result<(u16, Bytes), String> {
+    async fn call(&self, name: &'static str, method: &Method, path: &str, sent: Option<Sent>, room: &mut Room) -> Result<(u16, Bytes), String> {
         // The service can hang up at the moment that we use an old connection.
         // Trying again on a new one is only right if it cannot have seen the call,
         // or if the call changes nothing.
@@ -234,9 +316,10 @@ impl To {
             }
         };
         let status = r.status().as_u16();
-        let body = receive(&mut r.into_body(), MAX_ANSWER, &mut Held::default()).await.map_err(|(why, _)| match why {
+        let body = receive(&mut r.into_body(), MAX_ANSWER, room).await.map_err(|(why, _)| match why {
             413 => "the answer is larger than 5 MB",
             400 => "the answer broke off",
+            408 => "the answer comes too slowly",
             _ => "there is no memory left for the answer",
         })?;
         keep(name, line);
@@ -247,19 +330,85 @@ impl To {
 impl<'a> Ctx<'a> {
     pub async fn ask(&self, s: &'static Service, method: Method, path: &str, sent: Option<Sent>) -> Result<HttpAnswer<'a>, Stop> {
         let to = s.to.get().ok_or_else(|| Stop::Internal("a service is not ready".into()))?;
-        let _patience = self.patience()?;
-        let _place = Place::take(&CALLS, self.req.visitor(), 1, MOST_CALLS).ok_or(Stop::Busy)?;
+        let who = self.req.visitor();
+        let _place = Place::take(&CALLS, who, 1, MAY_CALL.load(Relaxed)).ok_or(Stop::Busy)?;
+        let _aside = self.step_aside().await?;
         let none = HttpAnswer { service: s.name, status: 0, text: None };
-        let answer = timeout(CALL_TIME, to.call(s.name, &method, path, sent)).await;
+        if let Some(sure) = self.req.sure.as_ref().filter(|_| method != Method::GET) {
+            sure.set(true);
+        }
+        let mut room = Room::new(&HEARD, who, share(8));
+        let answer = timeout(CALL_TIME, to.call(s.name, &method, path, sent, &mut room)).await;
         match answer.unwrap_or_else(|_| Err(format!("no answer within {} seconds", CALL_TIME.as_secs()))) {
             Ok((status, body)) => {
                 let text = std::str::from_utf8(&body).ok().filter(|t| !t.contains('\0')).map(|t| &*self.arena.alloc_str(t));
                 Ok(HttpAnswer { status: status.into(), text, ..none })
             }
             Err(why) => {
-                eprintln!("[service] {}: {}", s.name, why.escape_debug());
+                log!("[service] {}: {}", s.name, why.escape_debug());
                 Ok(none)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+    async fn listening() -> (tokio::net::TcpListener, SocketAddr) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        (l, at)
+    }
+    fn at(all: &[SocketAddr]) -> Host {
+        let host = Host::new("shop.example", 1);
+        *lock(&host.found) = Some((Instant::now(), all.to_vec()));
+        host
+    }
+
+    #[test]
+    fn every_address_gets_a_try() {
+        run(async {
+            let (_l, works) = listening().await;
+            // Nobody listens at the first one any more, and nobody is behind the
+            // second. That one is only for documents.
+            let refuses = listening().await.1;
+            let silent: SocketAddr = "192.0.2.1:80".parse().unwrap();
+            for all in [&[works][..], &[refuses, works], &[silent, works], &[silent, refuses, works]] {
+                let start = Instant::now();
+                assert_eq!(at(all).connect().await.unwrap().peer_addr().unwrap(), works);
+                assert!(start.elapsed() < Duration::from_secs(2), "{all:?}");
+            }
+            let host = at(&[refuses]);
+            assert!(host.connect().await.unwrap_err().starts_with("cannot connect: "));
+            // Next time it looks again where that is.
+            assert!(host.known().is_none() && at(&[]).connect().await.is_err());
+            let host = Host::new("[::1]", 80);
+            assert_eq!((&*host.name, host.find().await.unwrap()), ("::1", vec!["[::1]:80".parse().unwrap()]));
+        })
+    }
+
+    #[test]
+    fn few_lookups_at_a_time() {
+        run(async {
+            let host = Host::new("localhost", 80);
+            let slots = host.lookups.clone();
+            let hanging = [slots.clone().acquire_owned().await, slots.clone().acquire_owned().await];
+            // Both are still looking, so nobody else begins with it too.
+            assert!(timeout(Duration::from_millis(50), host.find()).await.is_err());
+            drop(hanging);
+            assert!(host.find().await.unwrap().iter().all(|a| a.ip().is_loopback()));
+            assert!(host.known().is_some() && slots.available_permits() == 2);
+        })
+    }
+
+    #[test]
+    fn connections_are_files_too() {
+        // All of these are only counted, so other tests do not notice.
+        assert_eq!([lines(1024, 16), lines(1024, 200), lines(1 << 20, 16)], [256, 128, 756]);
     }
 }

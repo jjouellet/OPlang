@@ -535,6 +535,8 @@ impl<'p> Gen<'p> {
             Op::Le => "<=",
             Op::Gt => ">",
             Op::Ge => ">=",
+            // Refused below.
+            Op::In if matches!(base, Ty::List(_)) || is_json(base) => "=",
             Op::In => {
                 let c = format!("({x} = ANY({y}))");
                 return (Ty::Bool, if not && nullable { format!("COALESCE({c}, false)") } else { c });
@@ -669,7 +671,8 @@ impl<'p> Gen<'p> {
         let (mut cols, mut keys) = (vec![], vec![]);
         for c in &to.cols {
             let base = bare(&c.ty);
-            if matches!(base, Ty::List(_) | Ty::Map(..) | Ty::Row(_) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password) {
+            // What a column never holds, and what is too much for one total.
+            if matches!(base, Ty::List(_) | Ty::Map(..) | Ty::Row(_) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password | Ty::Upload | Ty::Image | Ty::HttpAnswer) {
                 self.err("OP105", format!("`db.group` cannot fill `{}`, which is {}.", c.name, show(&c.ty)), *ns);
                 continue;
             }

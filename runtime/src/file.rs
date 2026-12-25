@@ -37,15 +37,15 @@ pub(crate) enum Part {
     /// The file ends before the part that was asked for.
     Beyond,
 }
-pub(crate) fn part(f: &File, get: bool, asked: &HeaderMap) -> Part {
+/// `tag` changes with the content, and `len` is how long that is.
+pub(crate) fn part(tag: &str, len: usize, get: bool, asked: &HeaderMap) -> Part {
     let text = |h: header::HeaderName| asked.get(h).and_then(|v| v.to_str().ok());
-    let tag = tag(f);
     if text(header::IF_NONE_MATCH).is_some_and(|all| all.split(',').any(|t| t.trim().trim_start_matches("W/") == tag || t.trim() == "*")) {
         return Part::Same;
     }
     // Videos are loaded in parts. Only the old parts of a new file must not mix.
     match text(header::RANGE).filter(|_| get && text(header::IF_RANGE).is_none_or(|t| t.trim() == tag)) {
-        Some(r) => range(r, f.data.len()),
+        Some(r) => range(r, len),
         None => Part::All,
     }
 }
@@ -98,7 +98,7 @@ mod tests {
     fn parts_of_files() {
         let ask = |all: &[(header::HeaderName, &'static str)]| {
             let h: HeaderMap = all.iter().map(|(n, v)| (n.clone(), HeaderValue::from_static(v))).collect();
-            part(&FILES[0], true, &h)
+            part("\"1f\"", 10, true, &h)
         };
         for (asked, want) in [
             ("bytes=0-3", Part::Some(0..4)), ("bytes=4-", Part::Some(4..10)), ("bytes=-3", Part::Some(7..10)), ("bytes=0-0", Part::Some(0..1)),
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(ask(&[(header::IF_NONE_MATCH, "\"2f\", 1f")]), Part::All);
         assert_eq!(ask(&[(header::IF_RANGE, "\"1f\""), (header::RANGE, "bytes=0-1")]), Part::Some(0..2));
         assert_eq!(ask(&[(header::IF_RANGE, "\"0\""), (header::RANGE, "bytes=0-1")]), Part::All);
-        assert_eq!(part(&FILES[1], true, &[(header::RANGE, HeaderValue::from_static("bytes=0-"))].into_iter().collect()), Part::Beyond);
-        assert_eq!(part(&FILES[0], false, &[(header::RANGE, HeaderValue::from_static("bytes=0-1"))].into_iter().collect()), Part::All);
+        assert_eq!(part("\"2f\"", 0, true, &[(header::RANGE, HeaderValue::from_static("bytes=0-"))].into_iter().collect()), Part::Beyond);
+        assert_eq!(part("\"1f\"", 10, false, &[(header::RANGE, HeaderValue::from_static("bytes=0-1"))].into_iter().collect()), Part::All);
     }
 }

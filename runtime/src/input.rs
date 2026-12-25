@@ -100,23 +100,29 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// What a form can send: text or a file.
+pub trait Given: Copy {
+    fn filled(&self) -> bool;
+}
+impl Given for &str {
+    fn filled(&self) -> bool {
+        !self.trim().is_empty()
+    }
+}
 /// The one value with this name. Of two, programs could disagree about which
 /// one counts.
-fn field<'a>(f: Fields<'a>, name: &str) -> Result<Option<&'a str>, Bad> {
+fn field<V: Given>(f: &[(&str, V)], name: &str) -> Result<Option<V>, Bad> {
     let mut all = f.iter().filter(|(k, _)| *k == name).map(|(_, v)| *v);
     let first = all.next();
     if all.next().is_some() { Err(bad("is given twice")) } else { Ok(first) }
 }
-fn filled(s: &str) -> bool {
-    !s.trim().is_empty()
-}
 /// The value of a field that has to be there.
-pub fn need<'a, T>(f: Fields<'a>, name: &str, read: impl FnOnce(&'a str) -> Result<T, Bad>) -> Result<T, Bad> {
+pub fn need<V: Given, T>(f: &[(&str, V)], name: &str, read: impl FnOnce(V) -> Result<T, Bad>) -> Result<T, Bad> {
     at(name, field(f, name).and_then(|v| v.ok_or_else(|| bad("is required"))).and_then(read))
 }
 /// `None` if the field is missing or empty.
-pub fn maybe<'a, T>(f: Fields<'a>, name: &str, read: impl FnOnce(&'a str) -> Result<T, Bad>) -> Result<Option<T>, Bad> {
-    at(name, field(f, name).and_then(|v| v.filter(|s| filled(s)).map(read).transpose()))
+pub fn maybe<V: Given, T>(f: &[(&str, V)], name: &str, read: impl FnOnce(V) -> Result<T, Bad>) -> Result<Option<T>, Bad> {
+    at(name, field(f, name).and_then(|v| v.filter(V::filled).map(read).transpose()))
 }
 /// Whether a checkbox is ticked. One that is not is left out.
 pub fn ticked(f: Fields, name: &str) -> Result<bool, Bad> {
@@ -124,13 +130,13 @@ pub fn ticked(f: Fields, name: &str) -> Result<bool, Bad> {
 }
 /// Every value with this name, except the empty ones. Stops at the first one
 /// too many, before it does work for thousands.
-pub fn several<'a, T>(arena: &'a Bump, f: Fields<'a>, name: &str, max: i64, read: impl Fn(&'a str) -> Result<T, Bad>) -> Result<&'a [T], Bad> {
+pub fn several<'a, V: Given, T>(arena: &'a Bump, f: &[(&str, V)], name: &str, max: i64, read: impl Fn(V) -> Result<T, Bad>) -> Result<&'a [T], Bad> {
     let mut out = List::new_in(arena);
-    for (_, v) in f.iter().filter(|(k, v)| *k == name && filled(v)) {
+    for (_, v) in f.iter().filter(|(k, v)| *k == name && v.filled()) {
         if out.len() as i64 >= max {
             return Err(too_many(max).inside(name));
         }
-        out.push(read(v).map_err(|b| b.nth(out.len()).inside(name))?);
+        out.push(read(*v).map_err(|b| b.nth(out.len()).inside(name))?);
     }
     Ok(out.into_bump_slice())
 }

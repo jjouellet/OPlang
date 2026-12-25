@@ -1,0 +1,444 @@
+"""Files, mail, other services, headers and cookies. Plays the service, the mail
+server and the visitors. Usage: outside.py program"""
+import base64, concurrent.futures, email, email.policy, hashlib, hmac, http.client, http.server, itertools, json, os, re, socket, socketserver, ssl, subprocess, sys, threading, time, urllib.parse as U
+from client import Server, check, finish, token
+
+APP = sys.argv[1]
+Server.ports = itertools.count(19360)
+os.environ["APP_HUB_KEY"], os.environ["APP_HOOK_KEY"] = HUB_KEY, HOOK_KEY = "hub-key-for-the-tests", "hook-key-for-the-tests"
+os.environ.pop("OP_CA", None)
+
+# ---- the other side ----
+def certificates(dir):
+    """Someone to trust, and a server with a certificate from them."""
+    os.makedirs(dir, exist_ok=True)
+    with open(f"{dir}/names", "w") as f: f.write("subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2\nbasicConstraints=critical,CA:FALSE\n")
+    def run(line): subprocess.run(["openssl", *line.split()], cwd=dir, check=True, capture_output=True)
+    run("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=Tests")
+    run("req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout own.key -out own.csr -subj /CN=localhost")
+    both = []
+    for name, days in ("own", 2), ("old", 0):
+        run(f"x509 -req -in own.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days {days} -extfile names -out {name}.pem")
+        both.append(ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)); both[-1].load_cert_chain(f"{dir}/{name}.pem", f"{dir}/own.key")
+    return f"{dir}/ca.pem", *both
+CA, TLS, EXPIRED = certificates("/tmp/outside-tls")
+
+class Hub(http.server.BaseHTTPRequestHandler):
+    """A service. It answers what the last part of the path asks for."""
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def answer(self, status, body, **headers):
+        self.send_response(status)
+        for k, v in {"Content-Type": "application/json", "Content-Length": len(body), **headers}.items(): self.send_header(k.replace("_", "-"), str(v))
+        self.end_headers(); self.wfile.write(body)
+    def do(self):
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        self.server.seen.append((self.command, self.path, self.headers, body, self.client_address))
+        name = U.urlsplit(self.path).path.rsplit("/", 1)[-1]
+        thing = json.dumps({"stargazers_count": 7, "name": name, "more": {"x": [1]}}).encode()
+        if name == "gone": self.answer(404, b'{"message": "Not Found"}')
+        elif name == "wrong": self.answer(500, thing)
+        elif name == "moved": self.answer(302, b"{}", Location=f"http://127.0.0.1:{self.server.server_port}/v1/things/stolen")
+        elif name == "slow": time.sleep(11); self.close_connection = True
+        elif name == "huge": self.answer(200, b" " * (6 << 20))
+        elif name == "odd": self.answer(200, b'{"name": "x", "stargazers_count": "SECRET"}')
+        elif name == "bytes": self.answer(200, b"\xff\xfe")
+        elif name == "short": self.answer(200, b"{}", Content_Length=500); self.close_connection = True
+        elif name == "hangup": self.close_connection = True
+        elif name == "once": self.answer(200, thing); self.close_connection = True  # without saying so
+        elif name == "things" and self.command == "GET": self.answer(200, b"[" + b",".join([thing] * 3) + b"]")
+        else: self.answer(201 if self.command == "POST" else 200, thing)
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do
+def hub(port=0, tls=None):
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", port), Hub); s.daemon_threads, s.seen = True, []
+    if tls: s.socket = tls.wrap_socket(s.socket, server_side=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+class Post(socketserver.StreamRequestHandler):
+    """A mail server, as strict as real ones."""
+    def say(self, *lines): self.wfile.write("".join(l + "\r\n" for l in lines).encode())
+    def handle(self):
+        s, known, to, mail_from, tls = self.server, False, None, None, isinstance(self.connection, ssl.SSLSocket)
+        self.say("220 post.example ready")
+        try: self.talk(s, known, to, mail_from, tls)
+        except (ssl.SSLError, OSError): pass  # someone who does not trust us
+    def talk(self, s, known, to, mail_from, tls):
+        while line := self.rfile.readline():
+            line = line.decode().rstrip("\r\n"); word = line.split(" ")[0].upper(); s.heard.append(word)
+            if word in ("EHLO", "RSET"): mail_from = None
+            if word == "EHLO": self.say("250-post.example", *(["250-STARTTLS"] if s.starttls and not tls else [f"250-AUTH {s.ways}"]), "250 8BITMIME")
+            elif word == "STARTTLS" and s.starttls:
+                self.say("220 go on", *(["250 trust me"] if s.sly else []))
+                self.connection = s.starttls.wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile, tls = self.connection.makefile("rb"), self.connection.makefile("wb", 0), True
+            elif line.startswith("AUTH PLAIN "):
+                known = base64.b64decode(line[11:]) == b"\0me@shop.example\0pass:w@rd"; self.say("235 hi" if known else "535 no")
+            elif line == "AUTH LOGIN":
+                self.say("334 " + base64.b64encode(b"Username:").decode()); user = base64.b64decode(self.rfile.readline())
+                self.say("334 " + base64.b64encode(b"Password:").decode()); known = (user, base64.b64decode(self.rfile.readline())) == (b"me@shop.example", b"pass:w@rd")
+                self.say("235 hi" if known else "535 no")
+            elif not known and word in ("MAIL", "RCPT", "DATA"): self.say("530 who are you?")
+            elif word == "MAIL" and mail_from: self.say("503 one at a time")
+            elif word == "MAIL": mail_from = line; self.say("553 5.7.1 not your address" if s.refuse else "250 ok")
+            elif word == "RCPT":
+                to = line[9:-1]
+                self.say({"never": f"550 5.1.1 <{to}>: nobody here", "later": f"451 <{to}> later", "relay": f"554 5.7.1 <{to}>: not for you", "moved": f"251 will send it to <{to}>"}.get(to[:5], "250 ok"))
+            elif word == "DATA":
+                self.say("354 go on"); text = b""
+                while (l := self.rfile.readline()) != b".\r\n": text += l
+                s.got.append((to, mail_from, email.message_from_bytes(text, policy=email.policy.default), text)); mail_from = None; self.say("250 kept")
+            elif word == "QUIT": self.say("221 bye"); return
+            else: self.say("250 ok" if word == "RSET" else "500 what?")
+class Mailbox(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+def post(host="127.0.0.1", port=0, starttls=None, tls=None, ways="LOGIN PLAIN"):
+    s = Mailbox((host, port), Post); s.got, s.heard, s.starttls, s.ways, s.refuse, s.sly = [], [], starttls, ways, False, False
+    if tls: s.socket = tls.wrap_socket(s.socket, server_side=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+def until(f, seconds=8):
+    end = time.time() + seconds
+    while not f() and time.time() < end: time.sleep(0.03)
+    return f()
+ME = "me%40shop.example:pass:w%40rd"
+def app(hub_port, post_port, **env):
+    return Server(APP, **{"OP_THREADS": 2, "OP_PROXIES": 1, "APP_HUB_URL": f"http://127.0.0.1:{hub_port}/v1/", "OP_MAIL": f"smtp://{ME}@127.0.0.1:{post_port}", "OP_MAIL_FROM": "The Shöp <hi@shop.example>", "OP_URL": "https://shop.example", **env})
+def files(parts, mark="mark-1"):
+    """What a browser sends for a form with files. A file is (name, kind, bytes)."""
+    out = b""
+    for name, v in parts:
+        head = f'Content-Disposition: form-data; name="{name}"' + (f'; filename="{v[0]}"\r\nContent-Type: {v[1]}' if isinstance(v, tuple) else "")
+        out += f"--{mark}\r\n{head}\r\n\r\n".encode() + (v[2] if isinstance(v, tuple) else v.encode()) + b"\r\n"
+    return {"raw": out + f"--{mark}--\r\n".encode(), "headers": {"Content-Type": f"multipart/form-data; boundary={mark}"}}
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+# ---- the checks ----
+def headers_and_cookies(s):
+    seen = lambda **k: json.loads(s.ask("GET", "/seen", **k)[1])
+    check("headers", seen(headers={"User-Agent": "Tést".encode("latin-1"), "X-Same": " a "}) == {"agent": "-", "same": "a", "theme": "-"} and seen(headers={"User-Agent": "Firefox"})["agent"] == "Firefox")
+    kept = lambda path: s.ask("GET", path)[2].getheader("cache-control")
+    check("caches do not keep what depends on the visitor", [kept(p) for p in ("/agent", "/theme", "/hello", "/key", "/confirm?token=x")] == ["private, no-store"] * 4 + [None], [kept(p) for p in ("/agent", "/theme", "/hello", "/key", "/confirm?token=x")])
+    code, _, r = s.ask("POST", "/theme", {"theme": "dark; b=é\r\nX: 1"})
+    line = r.getheader("set-cookie")
+    check("a cookie", code == 303 and line == "__Host-theme=dark%3B%20b%3D%C3%A9%0D%0AX%3A%201; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax" and r.getheader("x") is None, (code, line))
+    check("comes back", seen(headers={"Cookie": "theme=no; " + line.split(";")[0]})["theme"] == "dark; b=é\r\nX: 1")
+    code, _, r = s.ask("POST", "/theme", {"theme": "x", "fail": "on"})
+    check("no cookie when it fails", code == 400 and r.getheader("set-cookie") is None, r.getheaders())
+    check("a cookie that is too long", s.ask("POST", "/theme", {"theme": "é" * 600})[0] == 400)
+    r = s.ask("POST", "/theme/forget", {})[2]
+    check("a cookie is removed, and said once", [v for k, v in r.getheaders() if k.lower() == "set-cookie"] == ["__Host-theme=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"], r.getheaders())
+    check("what depends on the visitor is not kept for others", "no-store" in s.ask("GET", "/seen")[2].getheader("cache-control"))
+    speaks = lambda l: "Hallo" in s.ask("GET", "/hello", headers={"Accept-Language": l})[1]
+    check("the language of the browser", [speaks(l) for l in ("nl-BE,nl;q=0.9,en;q=0.8", "de,en;q=0.5", "x" * 3000, "")] == [True, False, False, False])
+    key = lambda k: s.ask("GET", "/key", headers={"Authorization": k} if k else {})[1]
+    check("a key in a header", [key(f"Bearer {HOOK_KEY}"), key("Bearer x"), key("Basic x"), key(None)] == ["true", "false", '"none"', '"none"'])
+
+def mac(*parts, key=HOOK_KEY.encode()): return hmac.new(key, b"".join(p if isinstance(p, bytes) else str(p).encode() for p in parts), hashlib.sha256)
+def hooks(s, p):
+    body = lambda id, **more: json.dumps({"type": "paid", "id": id, "data": {"the-note": "a", "amount": 5, **more}, "extra": None}).encode()
+    def stripe(b, at=None, key=HOOK_KEY.encode(), to="/hooks/stripe", more={}):
+        at = int(at or time.time())
+        return s.ask("POST", to, raw=b, headers={"Content-Type": "application/json; charset=utf-8", "Stripe-Signature": f"t={at},v1={'0' * 64},v1={mac(at, '.', b, key=key).hexdigest()}", **more})
+    first = stripe(body("e1"))
+    check("a signed message", first[0] == 200 and s.sql("select kind || note from message") == "paida", first[:2])
+    check("that comes twice", stripe(body("e1"))[1] == '"again"' and s.sql("select count(*) from message") == "1")
+    wrong = [stripe(body("e2"), key=b"x"), stripe(body("e2"), at=time.time() - 400), stripe(body("e2"), at=time.time() + 400), s.ask("POST", "/hooks/stripe", raw=body("e2"), headers={"Content-Type": "application/json"}),
+             stripe(body("e2"), more={"stripe-signature": f"t={int(time.time())},v1={mac(int(time.time()), '.', body('e1')).hexdigest()}"})]
+    check("wrong, old, early and missing signatures", [w[0] for w in wrong] == [400] * 5 and s.sql("select count(*) from message") == "1", [w[:2] for w in wrong])
+    check("what is signed is what counts", stripe(b'{"id": 5}')[0] == 400 and stripe(b"")[0] == 400)
+    # A service calls from one address, and a shop can sell much in five minutes.
+    codes = [stripe(body(f"m{i}", to="seller@example.com"))[0] for i in range(14)]
+    check("a service may cause much mail", codes == [200] * 14 and len(mail_to(p, "seller@example.com", 14)) == 14, codes)
+    form, at = b"id=s1&type=slash+%26", int(time.time())
+    slack = lambda b, sig: s.ask("POST", "/hooks/slack", raw=b, headers={"Content-Type": "application/x-www-form-urlencoded", "X-Slack-Request-Timestamp": str(at), "X-Slack-Signature": "v0=" + sig})[0]
+    check("the way of Slack", [slack(form, mac("v0:", at, ":", form).hexdigest()), slack(form + b"&x=1", mac("v0:", at, ":", form).hexdigest())] == [200, 400] and s.sql("select kind from message where key = 's1'") == "slash &")
+    std = lambda id, signed: s.ask("POST", "/hooks/standard", raw=body(id), headers={"Content-Type": "application/json", "webhook-id": signed, "webhook-timestamp": str(at), "webhook-signature": "v1," + base64.b64encode(mac("m1.", at, ".", body(id)).digest()).decode()})[0]
+    check("the way of many", [std("w1", "m1"), std("w2", "m2")] == [200, 400])
+    own = lambda sig: s.ask("POST", "/hooks/hub", raw=body("h"), headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig})
+    good = own("sha256=" + mac(body("h")).hexdigest())
+    check("a header of its own, and names of others", (good[0], json.loads(good[1])) == (200, {"id": "h", "type": "paid", "data": {"the-note": "a", "to": None}}) and own("sha256=" + "0" * 64)[0] == 400, good[:2])
+    # Files come in later, so a signature for nothing at all would fit them.
+    sent = files([("id", "x"), ("type", "y")])
+    code, said, _ = s.ask("POST", "/hooks/slack", raw=sent["raw"], headers={**sent["headers"], "X-Slack-Request-Timestamp": str(at), "X-Slack-Signature": "v0=" + mac("v0:", at, ":", b"").hexdigest()})
+    check("files are never signed", code == 400 and "JSON or a plain form" in said, said)
+    check("names of others in a form", s.ask("POST", "/kinds", {"type": "a", "many[]": ["1", "2"]})[1] == '["a","2"]' and "many[][0] must be" in s.ask("POST", "/kinds", {"type": "a", "many[]": ["x"]})[1], s.ask("POST", "/kinds", {"type": "a", "many[]": ["x"]})[1])
+    mixed = lambda **v: s.ask("POST", "/mixed", raw=json.dumps({"id": "17", "price": 19.99, "other": "5", **v}).encode(), headers={"Content-Type": "application/json"})
+    check("ids as text, and amounts as numbers", mixed()[1] == mixed(id=17, price="19.99")[1] == '{"id":17,"maybe":null,"price":"19.99","other":"5.00"}' and [mixed(**w)[0] for w in ({"id": "x"}, {"id": ""}, {"id": "0"}, {"id": "17.5"}, {"id": None}, {"price": 1.999}, {"maybe": ""})] == [400] * 7, mixed())
+    page = s.ask("GET", "/kinds?type=%22b")[1]
+    check("and in an address", 'value="&quot;b"' in page and "/kinds?type=%22b" in page, page)
+
+class Visitor:
+    """Someone at an address of their own, because the program counts what each asks for."""
+    ips = itertools.count(1)
+    def __init__(self, s): self.s, self.ip = s, f"10.0.0.{next(self.ips)}"
+    def __call__(self, method, path, form=None, cookie=None): return self.s.ask(method, path, form, cookie, headers={"X-Forwarded-For": self.ip})
+def mail_to(p, who, n=1):
+    until(lambda: len([m for m in p.got if m[0] == who]) >= n)
+    return [m for m in p.got if m[0] == who]
+def key_in(m): return re.search(r"token=([0-9a-f]{64})", m[2].get_body(("plain",)).get_content())[1]
+
+def accounts(s, p):
+    v = Visitor(s)
+    code, _, r = v("POST", "/register", {"email": "Ann@Example.com", "password": "correct horse"})
+    ann = token(r)
+    got = mail_to(p, "ann@example.com")
+    check("signing up sends mail", code == 200 and len(got) == 1 and v("GET", "/me", cookie=ann)[1] == '["ann@example.com","-","-"]', (code, got))
+    m, key = got[0][2], key_in(got[0])
+    check("what is in the mail", (str(m["subject"]), str(m["from"]), str(m["to"]), got[0][1]) == ("Welcome, Ann", "The Shöp <hi@shop.example>", "ann@example.com", "MAIL FROM:<hi@shop.example>") and m["date"] and "@shop.example>" in m["message-id"], m.items())
+    plain, page = m.get_body(("plain",)).get_content(), m.get_body(("html",)).get_content()
+    check("links in it are whole", f"Is this your address? Yes (https://shop.example/confirm?token={key})" in plain and f'<a href="https://shop.example/confirm?token={key}">Yes</a>' in page, (plain, page))
+    check("only the hash of a token is stored", s.sql(f"select count(*) filter (where hash = sha256('{key}')), count(*) from op_token") == "1|1")
+    check("looking at the link changes nothing", v("GET", f"/confirm?token={key}")[0] == 200 and v("GET", "/me", cookie=ann)[1][:21] == '["ann@example.com","-')
+    check("a token for something else", v("POST", "/reset", {"token": key, "password": "other password"})[0] == 404)
+    check("a token works once", [v("POST", "/confirm", {"token": key})[:2], v("POST", "/confirm", {"token": key})[0], v("GET", "/me", cookie=ann)[1]] == [(200, "1"), 404, '["ann@example.com","confirmed","-"]'])
+    again = Visitor(s)
+    check("no mail for an address that is taken", again("POST", "/register", {"email": "ann@example.com", "password": "correct horse"})[0] == 404 and s.sql("select count(*) from op_mail where recipient = 'ann@example.com'") == "0")
+
+    # A password that someone forgot.
+    times = {}
+    for who in ("ann@example.com", "nobody@example.com"):
+        start = time.time(); code, text, _ = v("POST", "/forgot", {"email": who}); times[who] = (time.time() - start, code, text)
+    (a, *x), (b, *y) = times.values()
+    check("nobody learns who has an account", x == y and x[0] == 200 and all(t > 0.29 and t % 0.3 < 0.15 for t in (a, b)), times)
+    key = key_in(mail_to(p, "ann@example.com", 2)[1])
+    check("a token of a request that failed still works", v("POST", "/reset/fail", {"token": key})[0] == 400 and s.sql("select count(*) from op_token") == "1")
+    other = token(v("POST", "/register", {"email": "bo@example.com", "password": "correct horse"})[2])
+    code, _, r = v("POST", "/reset", {"token": f" {key}\n", "password": "a new password"})
+    check("a new password", code == 200 and v("GET", "/me", cookie=token(r))[0] == 200 and v("GET", "/me", cookie=ann)[0] == 401 and v("GET", "/me", cookie=other)[0] == 200, code)
+    check("made-up and empty tokens", [v("POST", "/reset", {"token": t, "password": "a new password"})[0] for t in ("0" * 64, "", "x", key)] == [404] * 4)
+    # Old, and for the old address.
+    ann = token(r); v = Visitor(s)
+    ask = lambda n: (v("POST", "/forgot", {"email": "ann@example.com"}), key_in(mail_to(p, "ann@example.com", n)[-1]))[1]
+    key = ask(3); s.sql("update op_token set expires = now() - interval '1 second' where purpose = 'reset password'")
+    check("an old token", v("POST", "/reset", {"token": key, "password": "a new password"})[0] == 404)
+    key = ask(4); before = s.sql("select count(*) from op_token t join \"user\" u on u.id = t.user_id where email = 'ann@example.com'")
+    check("a new address ends the tokens of the old one", v("POST", "/email", {"email": "ann2@example.com"}, ann)[1] == "1" and v("POST", "/reset", {"token": key, "password": "a new password"})[0] == 404 and before == "1", before)
+    check("and only those", s.sql("select count(*) from op_token") == "1" and v("GET", "/me", cookie=ann)[0] == 200)
+    # An address that somebody wants to have.
+    wants = lambda to: (v("POST", "/email/ask", {"email": to}, ann), key_in(mail_to(p, to)[-1]))[1]
+    mine, hers = wants("ann3@example.com"), wants("eve@example.com")
+    check("what a token is for", s.sql("select purpose from op_token where purpose like 'change%' order by id") == "change address to {ann3%40example.com}\nchange address to {eve%40example.com}")
+    use = lambda key, to: v("POST", "/email/confirm", {"token": key, "email": to})[0]
+    check("a token for one address does not fit another", [use(mine, "eve@example.com"), use(mine, "ann3%40example.com@x.y"), use(hers, "ann3@example.com")] == [404] * 3 and "eve@example.com" in v("GET", f"/email?token={hers}&email=eve%40example.com")[1])
+    check("a new address counts once it is confirmed", [use(mine, "Ann3@example.com"), use(hers, "eve@example.com")] == [200, 404] and "ann3@example.com" in v("GET", "/me", cookie=ann)[1], v("GET", "/me", cookie=ann)[1])
+    # The same token many times at once.
+    key = wants("ann4@example.com")
+    with concurrent.futures.ThreadPoolExecutor(12) as ex: codes = sorted(ex.map(lambda _: use(key, "ann4@example.com"), range(12)))
+    check("a token works once, also for many at the same moment", codes == [200] + [404] * 11, codes)
+    codes = [v("POST", "/email/ask", {"email": "victim@example.com"}, ann)[0] for _ in range(12)]
+    got = len(mail_to(p, "victim@example.com", 10)); time.sleep(0.3)
+    check("nobody fills the mailbox of someone else", codes == [200] * 12 and got == 10 == len(mail_to(p, "victim@example.com")) and s.said().count("already got 10") == 2, (codes, got))
+    # Many at once: only the last ones stay.
+    s.sql("insert into op_token (hash, user_id, purpose, expires) select sha256(n::text::bytea), (select id from \"user\" where email = 'bo@example.com'), 'x', now() + n * interval '1 hour' from generate_series(1, 30) n")
+    v("POST", "/forgot", {"email": "bo@example.com"})
+    left = s.sql("select count(*) from op_token t join \"user\" u on u.id = t.user_id where email = 'bo@example.com'")
+    check("an account has at most 20 tokens", left == "20", left)
+
+def mailing(s, p):
+    v = Visitor(s)
+    code = [v("POST", "/contact", {"from": "eve@example.com", "text": "<b>Hi</b> " + "é" * 60 + "\r\n.\r\n", "fail": f})[0] for f in ("on", "")]
+    got = mail_to(p, "office@shop.example")
+    time.sleep(0.3)
+    check("no mail about what did not happen", code == [400, 200] and len(mail_to(p, "office@shop.example")) == 1, code)
+    m = got[0][2]
+    check("nothing in it becomes a header", str(m["subject"]) == "From eve@example.com Bcc: x@example.com" and m["bcc"] is None, m.items())
+    check("nor markup", "&lt;b&gt;Hi&lt;/b&gt;" in m.get_body(("html",)).get_content() and "<b>Hi</b>" in m.get_body(("plain",)).get_content() and 'href="mailto:eve%40example.com"' in m.get_body(("html",)).get_content())
+    check("lines are short", max(map(len, got[0][3].split(b"\r\n"))) <= 78 and b"\n" not in got[0][3].replace(b"\r\n", b""))
+    codes = [v("POST", "/forgot", {"email": f"n{i}@example.com"})[0] for i in range(10)]
+    check("a visitor cannot ask for much mail", codes == [200] * 8 + [400] * 2, codes)
+    # An address that many ask mail for.
+    s.sql("insert into \"user\" (email, password) values ('many@example.com', 'x')")
+    with concurrent.futures.ThreadPoolExecutor(13) as ex: codes = list(ex.map(lambda _: Visitor(s)("POST", "/forgot", {"email": "many@example.com"})[0], range(13)))
+    got = len(mail_to(p, "many@example.com", 10)); time.sleep(0.3)
+    check("a mailbox is not filled", codes == [200] * 13 and got == 10 == len(mail_to(p, "many@example.com")) and s.said().count("already got 10") == 2 + 3, (codes, got))
+    # What the mail server says about it.
+    for who in ("never", "later", "relay", "moved"): Visitor(s)("POST", "/register", {"email": f"{who}@example.com", "password": "correct horse"})
+    done = until(lambda: "cannot be delivered" in s.said() and s.said().count("will be tried again") == 2)
+    left = lambda: s.sql("select recipient, tries, due > now() + interval '4 minutes' from op_mail order by 1")
+    check("refused for good, and for now", done and until(lambda: left() == "later@example.com|1|t\nrelay@example.com|1|t") and len(mail_to(p, "moved@example.com")) == 1, (left(), s.said()[-500:]))
+    check("the log does not say who", "550 5.1.1 <...>" in s.said() and "example.com" not in s.said().replace("shop.example", ""), s.said()[-500:])
+    s.sql("update op_mail set tries = 9, due = now() where recipient like 'later%'")
+    check("others go out all the same", Visitor(s)("POST", "/register", {"email": "cy@example.com", "password": "correct horse"})[0] == 200 and len(mail_to(p, "cy@example.com")) == 1)
+    check("at some point it stops trying", until(lambda: "this was the last try" in s.said()) and until(lambda: s.sql("select recipient from op_mail") == "relay@example.com"), s.said()[-500:])
+
+def mail_server_down():
+    closed = post(); port = closed.server_address[1]; closed.shutdown(); closed.server_close()
+    s = app(1, port)
+    send = lambda n: Visitor(s)("POST", "/register", {"email": f"d{n}@example.com", "password": "correct horse"})[0]
+    check("the page works without the mail server", send(1) == 200 and until(lambda: "cannot connect" in s.said()) and s.sql("select tries from op_mail") == "0", s.said())
+    p = post(port=port, ways="LOGIN")
+    check("mail waits for the mail server", send(2) == 200 and len(mail_to(p, "d2@example.com")) == len(mail_to(p, "d1@example.com")) == 1 and until(lambda: s.sql("select count(*) from op_mail") == "0"), (p.heard, s.said()))
+    # A wrong setting is no reason to throw mail away.
+    p.refuse = True; send(3)
+    check("mail waits for a better setting", until(lambda: "not your address to the sender" in s.said()) and s.sql("select tries from op_mail") == "1", s.said())
+    s.stop(); p.shutdown()
+
+def secure_connections():
+    safe, plain, odd = hub(19399, TLS), post("127.0.0.2", ways="PLAIN"), post("127.0.0.2", starttls=TLS)
+    good, bad = app(1, 1, OP_CA=CA, OP_MAIL=f"smtp://{ME}@127.0.0.2:{odd.server_address[1]}"), app(1, 1, OP_MAIL=f"smtp://{ME}@127.0.0.2:{odd.server_address[1]}")
+    check("a service with a certificate that we trust", good.ask("GET", "/safe")[1] == "200" and safe.seen[0][2]["authorization"] == "Basic " + base64.b64encode(f"me:{HUB_KEY}".encode()).decode(), good.said())
+    check("and one that we do not", bad.ask("GET", "/safe")[1] == "0" and len(safe.seen) == 1 and "no secure connection" in bad.said(), bad.said())
+    join, join2 = [lambda s, who=who: Visitor(s)("POST", "/register", {"email": who, "password": "correct horse"})[0] for who in ("e@example.com", "f@example.com")]
+    check("mail over a line that becomes secure", join(good) == 200 and len(mail_to(odd, "e@example.com")) == 1 and odd.heard[:3] == ["EHLO", "STARTTLS", "EHLO"], odd.heard)
+    odd.sly = True; odd.heard.clear()
+    check("nobody talks before the line is secure", join2(good) == 200 and until(lambda: "someone else is talking" in good.said()) and "AUTH" not in odd.heard and odd.heard.count("EHLO") == 1, (odd.heard, good.said()))
+    odd.sly = False; odd.heard.clear()
+    check("not with a stranger", join(bad) == 200 and until(lambda: bad.said().count("no secure connection") == 2) and "AUTH" not in odd.heard, (odd.heard, bad.said()))
+    good.stop(); bad.stop()
+    s = app(1, 1, OP_CA=CA, OP_MAIL=f"smtp://{ME}@127.0.0.2:{plain.server_address[1]}")
+    check("not over a line that anyone can read", join(s) == 200 and until(lambda: "Without encryption, no mail is sent" in s.said()) and "AUTH" not in plain.heard, (plain.heard, s.said()))
+    s.stop()
+    whole = post(tls=TLS)
+    s = app(1, 1, OP_CA=CA, OP_MAIL=f"smtps://{ME}@localhost:{whole.server_address[1]}")
+    check("mail over a line that is secure from the start", join(s) == 200 and len(mail_to(whole, "e@example.com")) == 1, s.said())
+    s.stop()
+    late = post(tls=EXPIRED)
+    s = app(1, 1, OP_CA=CA, OP_MAIL=f"smtps://{ME}@localhost:{late.server_address[1]}")
+    check("not with a certificate that has expired", join(s) == 200 and until(lambda: "certificate expired" in s.said()) and not late.heard, (late.heard, s.said()))
+    s.stop()
+
+def silent_mail_server():
+    quiet = socket.create_server(("127.0.0.1", 0))
+    s = app(1, quiet.getsockname()[1])
+    code = Visitor(s)("POST", "/register", {"email": "q@example.com", "password": "correct horse"})[0]
+    held = quiet.accept(); start = time.time(); end = s.stop()
+    check("a silent mail server does not keep it from stopping", (code, end) == (200, 0) and time.time() - start < 10 and s.sql("select recipient, tries from op_mail") == "q@example.com|0", (code, end, time.time() - start, s.said()))
+
+def starting():
+    s = app(1, 1, OP_MAIL="log")
+    check("mail in the log, to try things out", Visitor(s)("POST", "/register", {"email": "l@example.com", "password": "correct horse"})[0] == 200 and until(lambda: "[mail]   Is this your address? Yes (https://shop.example/confirm?token=" in s.said()), s.said())
+    s.stop()
+    def why(**env):
+        r = subprocess.run([APP, "serve"], env={**s.env, "OP_MAIL": f"smtps://{ME}@post.example", **env}, capture_output=True, text=True, timeout=10)
+        return r.stdout + r.stderr
+    seen = {n: why(**env) for n, env in {"OP_MAIL is not set": {"OP_MAIL": ""}, "OP_MAIL_FROM is not set": {"OP_MAIL_FROM": ""}, "OP_MAIL_FROM has to be": {"OP_MAIL_FROM": "Shop"}, "OP_MAIL has to be": {"OP_MAIL": "smtp://me:pass%@post.example"}, "OP_URL is not set": {"OP_URL": ""},
+                                          "OP_CA has to be": {"OP_CA": "/nowhere"}, "the service hub: its address": {"APP_HUB_URL": "http://hub.example"}}.items()}
+    check("nothing starts with something missing", all(n in said and "pass%" not in said and "pass:w" not in said for n, said in seen.items()), seen)
+
+def uploads(s, p):
+    send = lambda path="/photos", *parts, **k: s.ask("POST", path, **{**files(parts, **k)})
+    code, text, _ = send("/photos", ("title", "Cát"), ("picture", ("C:\\me\\ä %22b%22.png", "text/html", PNG)))
+    check("a picture", (code, text) == (200, json.dumps(["Cát", 'ä "b".png', "image/png", str(len(PNG))], ensure_ascii=False, separators=(",", ":"))), (code, text))
+    r = s.ask("GET", "/photos/1/file")
+    h = dict((k.lower(), v) for k, v in r[2].getheaders())
+    whole = lambda path="/photos/1/file", **headers: raw(s, path, **headers)
+    check("comes back as it was", whole()[2] == PNG and h["content-type"] == "image/png" and h["x-content-type-options"] == "nosniff" and h["content-disposition"] == "inline; filename=\"_ _b_.png\"; filename*=UTF-8''%C3%A4%20%22b%22.png" and "no-cache" in h["cache-control"] and "default-src 'none'" in h["content-security-policy"], h)
+    tag = h["etag"]
+    seen = [whole(If_None_Match=tag), whole(Range="bytes=0-3"), whole(Range="bytes=-4"), whole(Range="bytes=999-"), whole(Range="bytes=0-3", If_Range='"x"')]
+    check("in parts, or not at all", [(r[0], r[2]) for r in seen] == [(304, b""), (206, PNG[:4]), (206, PNG[-4:]), (416, b""), (200, PNG)] and seen[1][1]["content-range"] == f"bytes 0-3/{len(PNG)}", [r[:2] for r in seen])
+    seen = [send("/photos", ("title", "a"), ("picture", v))[:2] for v in (("a.png", "image/png", b"<svg onload=alert(1)>"), ("a.png", "image/png", b""), ("", "application/octet-stream", b""), "text")]
+    check("what is no picture", all(r[0] == 400 for r in seen) and "must be a picture" in seen[0][1] and s.sql("select count(*) from op_file") == "1", seen)
+    big = PNG + b"\0" * (5_000_000 - len(PNG))
+    at = time.time(); seen = [send("/photos", ("title", "big"), ("picture", ("b.png", "image/png", b)))[0] for b in (big, big + b"\0", big + b"\0" * (2 << 20))]
+    check("up to the limit and not more", seen == [200, 400, 413] and whole("/photos/2/file")[2] == big and time.time() - at < 4, seen)
+    # A change to another file, with a kind that nobody should open here.
+    r = send("/photos/1", ("picture", ("x.html", "image/png", b"<script>alert(1)</script>")))
+    got = whole()
+    check("anything else is saved and not shown", r[1] == "1" and got[1]["content-disposition"].startswith("attachment; ") and got[1]["content-type"] == "application/octet-stream" and got[1]["etag"] != tag, got)
+    check("a smallest size", send("/photos/1", ("picture", ("x", "x", b"ab")))[0] == 400)
+    seen = send("/papers", ("papers", ("a.txt", "text/plain", b"\xef\xbb\xbfhi\r\n--mark-2")), ("papers", ("../b.pdf", "", b"%PDF-1.4\0")))
+    check("several files", json.loads(seen[1]) == ["a.txt/application/octet-stream/hi\r\n--mark-2", "b.pdf/application/pdf/-"], seen[:2])
+    check("none, too many, and too many bytes", [send("/papers")[1], send("/papers", *[("papers", ("a", "", b"a"))] * 4)[0], send("/papers", ("papers", ("a", "", b"a" * 1001)))[0]] == ["[]", 400, 400])
+    check("a form that breaks off", s.ask("POST", "/papers", raw=b"--mark-1\r\nContent-Disposition: form-data; name=\"papers\"; filename=\"a\"\r\n\r\nabc", headers={"Content-Type": "multipart/form-data; boundary=mark-1"})[0] == 400)
+    check("files need a form that can have them", s.ask("POST", "/papers", {"papers": "a"})[0] == 400)
+    # Only for people with an account.
+    ann = token(Visitor(s)("POST", "/register", {"email": "up@example.com", "password": "correct horse"})[2])
+    to = files([("avatar", ("me.png", "image/png", PNG))])
+    before = s.sql("select count(*) from op_file")
+    seen = [s.ask("POST", "/avatar", **to)[0], s.sql("select count(*) from op_file") == before, s.ask("POST", "/avatar", cookie=ann, **to)[1], s.ask("GET", "/avatar", cookie=ann)[2].getheader("cache-control"), s.ask("GET", "/avatar")[0]]
+    check("a picture of oneself", seen[:3] == [401, True, "1"] and "private" in seen[3] and seen[4] == 401, seen)
+    check("a large one from someone who may not", s.ask("POST", "/avatar", **files([("avatar", ("me.png", "image/png", big))]))[0] == 401)
+    check("and none", s.ask("POST", "/avatar", cookie=ann, **files([("avatar", ("", "", b""))]))[1] == "1" and s.ask("GET", "/avatar", cookie=ann)[0] == 404)
+    check("the page with the form", 'action="/photos" enctype="multipart/form-data"' in s.ask("GET", "/photos")[1], s.ask("GET", "/photos")[1])
+    s.ask("DELETE", "/photos/2")
+    check("a file without a row is not there", s.ask("GET", "/photos/2/file")[0] == 404 and s.ask("GET", "/photos/99/file")[0] == 404)
+    s.sql("update op_file set created = now() - interval '2 hours'")
+    s.sql("insert into op_file (name, kind, data) values ('of a request that is not done', 'x', '')")
+    again = Server(APP, db=s.db, **{k: v for k, v in s.env.items() if k.startswith(("OP_", "APP_"))})
+    left = until(lambda: s.sql("select count(*) from op_file") == "2")
+    check("files that nothing refers to are removed", left and whole()[0] == 200, s.sql("select id, name from op_file"))
+    again.stop()
+def raw(s, path, **headers):
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=20)
+    c.request("GET", path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+    r = c.getresponse(); b = r.read(); c.close()
+    return r.status, {k.lower(): v for k, v in r.getheaders()}, b
+
+def services(s, h):
+    get = lambda path: s.ask("GET", "/hub/" + path)[:2]
+    check("an answer of a service", get("ok?q=a%26b%3D%C3%A9") == (200, '{"name":"ok","stargazers_count":7}'), get("ok"))
+    m, path, headers, _, first = h.seen[0]
+    check("what a call says", (m, path, headers["authorization"], headers["x-version"], headers["host"]) == ("GET", "/v1/things/ok?q=a%26b%3D%C3%A9", f"Bearer {HUB_KEY}", "v2", f"127.0.0.1:{h.server_port}"), (path, headers.items()))
+    seen = [get(U.quote(n, safe=""))[0] for n in ("a/b", "..", "../../admin", "a?b#c", "a b\r\nX: 1")]
+    paths = [r[1] for r in h.seen if r[1] not in (path, "/v1/things/ok?q=")]
+    check("no value changes where a call goes", all(p.startswith("/v1/things/") and ".." not in U.urlsplit(p).path.split("/") for p in paths) and "/v1/things/a%2Fb?q=" in paths, (seen, paths))
+    check("the same line is used again", len({r[4] for r in h.seen}) <= 2, [r[4] for r in h.seen])
+    check("a list", s.ask("GET", "/hub")[1].count('"stargazers_count":7') == 3)
+    check("an error", json.loads(get("gone")[1]) == ["404", '{"message": "Not Found"}', "Not Found"])
+    check("an error that looks like an answer", json.loads(get("wrong")[1])[0] == "500")
+    check("a redirect is not followed", json.loads(get("moved")[1])[0] == "302" and not any("stolen" in r[1] for r in h.seen))
+    none = ["0", "-", "-"]
+    with concurrent.futures.ThreadPoolExecutor(5) as ex:
+        at = time.time(); slow = ex.submit(get, "slow")
+        seen = {n: json.loads(get(n)[1]) for n in ("huge", "short", "hangup", "bytes")}
+        check("answers that are none", seen == {"huge": none, "short": none, "hangup": none, "bytes": ["200", "-", "-"]}, seen)
+        check("others go on meanwhile", get("ok")[0] == 200 and time.time() - at < 5)
+        check("a service that takes too long", json.loads(slow.result()[1]) == none and 9.5 < time.time() - at < 11, time.time() - at)
+    odd = get("odd")
+    check("an answer of another shape", json.loads(odd[1])[0] == "200" and "is not what the program expects" in s.said() and "SECRET" not in s.said() and HUB_KEY not in s.said(), s.said()[-400:])
+    check("a line that the service closed", [get("once")[0], time.sleep(0.2), get("ok"), get("once")[0], s.ask("POST", "/hub", {"name": "after", "how": "Post"})[1]][2:] == [(200, '{"name":"ok","stargazers_count":7}'), 200, "[true]"])
+    # Nobody knows whether it has done what it was asked before it hung up.
+    h.seen.clear()
+    seen = [(get("ok")[0], s.ask("POST", "/hub", {"name": "hangup", "how": "Delete"})[1]) for _ in range(8)]
+    check("a change is never sent twice", seen == [(200, "[false]")] * 8 and [r[0] for r in h.seen].count("DELETE") == 8, (seen, [r[0] for r in h.seen]))
+    h.seen.clear()
+    for how in ("Post", "Form", "Put", "Patch", "Delete"): check(f"a call with {how}", s.ask("POST", "/hub", {"name": 'é"/x', "how": how})[1] == "[true]")
+    kinds = [(m, path, headers["content-type"], body.decode()) for m, path, headers, body, _ in h.seen]
+    check("what each sends", kinds == [("POST", "/v1/things", "application/json", '[{"name":"é\\"/x","stargazers_count":5}]'), ("POST", "/v1/things", "application/x-www-form-urlencoded", "name=%C3%A9%22%2Fx&a%20b=%C3%BC%26%3D"),
+          ("PUT", "/v1/things/1", "application/json", '{"name":"é\\"/x","stargazers_count":5}'), ("PATCH", "/v1/things/1", "application/json", '{"name":"é\\"/x"}'), ("DELETE", "/v1/things/%C3%A9%22%2Fx", None, "")], kinds)
+
+def busy_service():
+    h = hub(); s = app(h.server_port, 1)
+    ask = lambda name, ip: s.ask("GET", "/hub/" + name, headers={"X-Forwarded-For": ip})[0]
+    with concurrent.futures.ThreadPoolExecutor(135) as ex:
+        crowd = [ex.submit(ask, "slow", "10.9.9.9") for _ in range(135)]
+        until(lambda: len(h.seen) >= 125); time.sleep(0.3)
+        others = [ask("ok", ip) for ip in ("10.9.9.8", "10.9.9.9")]
+        crowd = [c.result() for c in crowd]
+    check("one visitor cannot use up all calls", (crowd.count(200), crowd.count(503), others) == (125, 10, [200, 503]) and ask("ok", "10.9.9.9") == 200, (crowd.count(200), crowd.count(503), others))
+    s.stop()
+
+def slow_uploads():
+    # Files may fill an eighth of the memory, which is 32 MB here, and one visitor a quarter of that.
+    s = app(1, 1, OP_MEMORY_MB=256)
+    start = lambda ip, size: s.connect(f"POST /photos HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: {ip}\r\nContent-Type: multipart/form-data; boundary=a\r\nContent-Length: {size}\r\n\r\n--a\r\n".encode())
+    def told(c, wait):
+        c.settimeout(wait)
+        try: return c.recv(99).split()[1:2]
+        except TimeoutError: return "waits"
+    mine = [start("10.9.9.9", 5 << 20), start("10.9.9.9", 3 << 20)]; time.sleep(0.3)
+    more, other = start("10.9.9.9", 1 << 20), start("10.9.9.8", 5 << 20)
+    # What does not fit is thrown away first, so that browsers look at the answer.
+    more.sendall(b"a" * ((1 << 20) - 5))
+    seen = [told(more, 5), told(other, 0.5), told(mine[0], 0.1), told(mine[1], 0.1)]
+    check("one visitor cannot fill the memory with slow uploads", seen == [[b"503"], "waits", "waits", "waits"], seen)
+    for c in mine: c.close()
+    again = lambda: s.ask("POST", "/photos", **{**(f := files([("title", "a"), ("picture", ("a.png", "", PNG + b"\0" * 4_000_000))])), "headers": {**f["headers"], "X-Forwarded-For": "10.9.9.9"}})[0]
+    check("and can again after that", until(lambda: again() == 200))
+    other.close(); s.stop()
+
+h, p = hub(), post()
+s, s2 = [app(h.server_port, p.server_address[1]) for _ in range(2)]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, secure_connections, silent_mail_server, starting, busy_service, slow_uploads]
+def run(f):
+    start = time.time()
+    try: f()
+    except Exception as e: check(f.__name__, False, f"{type(e).__name__}: {e} in line {e.__traceback__.tb_next.tb_lineno}")
+    if "-v" in sys.argv: print(f"{f.__code__.co_names[0]}: {time.time() - start:.1f} s")
+with concurrent.futures.ThreadPoolExecutor(len(all_of_them)) as ex: list(ex.map(run, all_of_them))
+run(lambda: mailing(s, p))
+check("nothing went wrong unseen", "panicked" not in s.said() and "error" not in s.said().lower().replace("an error", ""), s.said()[-600:])
+check("it ends in time", s.stop() == s2.stop() == 0)
+finish("checks of what is outside")

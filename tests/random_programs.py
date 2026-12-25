@@ -15,8 +15,8 @@ ENV = {"PGHOST": "127.0.0.1", "PGPORT": "19438", "PGUSER": "postgres", "PGPASSWO
 HOME, WORKERS = "/tmp/random", 8
 
 # ---- writing programs ----
-HEAD = """enum Color { Red, Green, Blue }
-type Line { name: Text price: Decimal<2> tags: [Text] note: Text? color: Color day: Date? lang: Language? }
+HEAD = r"""enum Color { Red, Green, Blue }
+type Line { name: Text price: Decimal<2> as "the price" tags: [Text] note: Text? as "note\"s" color: Color day: Date? lang: Language? }
 type Saved { sku: Text max 20 price: Decimal<2> count: Int? }
 type Deep { kind: Color some: Saved more: Saved? langs: [Language] min 1 max 9 day: Date? min_: Int min 0 }
 type Find { q: Text? max 9, n: Int?, day: Date?, tags: [Text max 9] max 9, kinds: [Color] max 3 }
@@ -27,11 +27,14 @@ table Item {
   lang: Language spoken: Language? langs: [Language] deep: Deep deeper: Deep?
 }
 table Part { name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
+table Kept { title: Text file: File more: File? }
+service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
+service near "http://localhost:8080/api/"
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
 type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
 settings {
   size: Int max 9 = 3 share: Float min 0 max 1 = 0.5 shop: Text max 90 = "x" fee: Decimal<2> = -1.5 since: Date = date("2026-01-31") noon: TimeOfDay = time_of_day("12:00")
-  home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32
+  hub_url: Text = "https://example.com/v1" home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32
 }
 route GET "/find" access public query Find { return json(query.q) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
@@ -340,7 +343,8 @@ class Writer:
         inputs = s.r.sample(sorted(INPUTS), s.r.randrange(1, 5))
         types = [(f"{kind}.{i}", re.sub(r" (min|max) \d+", "", INPUTS[i])) for i in inputs]
         method = "GET" if kind == "query" else "POST"
-        return f'route {method} "/{kind}/{n}" access public {kind} {{ {", ".join(f"{i}: {INPUTS[i]}" for i in inputs)} }}{" uses " + uses if uses else ""} {{\n  {s.within(types, write)}\n}}'
+        def other(i): return f' as "{s.r.choice(["type", "a b", "é[]"])}-{i}"' if s.r.random() < .2 else ""
+        return f'route {method} "/{kind}/{n}" access public {kind} {{ {", ".join(f"{i}: {INPUTS[i]}{other(i)}" for i in inputs)} }}{" uses " + uses if uses else ""} {{\n  {s.within(types, write)}\n}}'
     def page(s):
         takes = [("lines", "[Line]"), ("counts", "Map<Text, Int>"), ("on", "Bool"), ("tags", "[Text]")]
         def body():
@@ -357,8 +361,41 @@ class Writer:
         parts = [f'let k = {key()}', f'let sig = {key()}.sign("a{words()}")', f'let found = [x for x in [k, settings.job_key] if x.verify("b{words()}", {s.e("Text", 1)})].len()',
                  f'let same = {{"x": k.equals(form.x)}}']
         return f'route POST "/signed" access public form {{ x: Secret }} uses secrets {{\n  ' + "\n  ".join(parts) + f'\n  return if k.verify("a{words()}", sig) {{ json(same) }} else {{ json([found]) }}\n}}'
+    def outside(s, n):
+        """What is not in the program itself: services, mail, files, and what a browser says."""
+        r, t = s.r, lambda: s.e("Text", 1)
+        path = lambda: r.choice([f'"/a/{{{t()}}}/b?n={{{s.e("Int", 1)}}}&q={{{t()}}}"', f'"/x-{{{s.e("Int", 1)}}}"', '"/a"'])
+        ask = lambda: r.choice(["hub", "near"]) + s.pick(lambda: f".get({path()})", lambda: f".delete({path()})", lambda: f".{r.choice(['post', 'put', 'patch'])}({path()}, {s.e(r.choice(TYPES), 1)})", lambda: f".post_form({path()}, {s.e('Map<Text, Text>', 1)})")
+        files = r.sample(["one: Image max 5_000_000", "two: Upload? min 1 max 9", "all: [Image max 1000] max 9"], r.randrange(1, 4)) if r.random() < .5 else []
+        mail = lambda: r.choice(["settings.mail", "form.o", *s.having("Email")])
+        def body():
+            out, before, answers = [], len(s.scope), []
+            def new(t, value): v = s.name(); s.scope.append((v, t)); out.append(f"let {v} = {value}")
+            def called(): v = s.name(); out.append(f"let {v} = {ask()}"); answers.append(v)
+            ways = [called, lambda: new("Text?", f'request.header("{r.choice(["user-agent", "x-a1"])}")'), lambda: new("Text?", 'cookie.get("a_b-1")'), lambda: new("Language", f"request.language({s.e('[Language]', 1)})"),
+                    lambda: out.append(f'if let k = request.bearer() {{ if settings.link_key.equals(k) {{ return json(1) }} }}'), lambda: out.append(f'cookie.set("a_b-1", {t()}, {s.e("Int", 1)})'), lambda: out.append('cookie.remove("c")'),
+                    lambda: out.append(f'mail.send({mail()}, {t()}, <><p title={{{t()}}}>{{{t()}}}</p><a href="/find?q={{{t()}}}">x</a></>)')]
+            if answers or r.random() < .7: called()
+            for _ in range(r.randrange(5)): r.choice(ways)()
+            for a in answers:
+                kind, read = r.choice([("Line", f"{a}.read(Line)"), ("[Line]", f"{a}.read([Line])"), ("Line", f"{a}.read_error(Line)"), ("Text", f"{a}.text()"), ("Int", f"[{a}.status()].first()"), ("Bool", f"[{a}.ok()].first()")])
+                v = s.name(); out.append(f"if let {v} = {read} {{ return {s.within([(v, kind)], lambda: f'json({s.e(r.choice(TYPES), 1)})')} }}")
+            for f in files:
+                name = f.split(":")[0]
+                each = {"one": ["form.one"], "two": ["form.two"], "all": ["form.all.first()", "form.all.get(1)"]}[name]
+                if name == "one": out.append(r.choice([f"db.insert(Kept {{ title: {t()}, file: form.one{r.choice(['', f', more: {r.choice(each)}', ', more: none'])} }})", f"db.update(Kept where .title == {t()} set .file = form.one)", f"if form.one.size() > {s.e('Int', 1)} {{ return json([form.one.name(), form.one.kind(), form.one.text() ?? {t()}]) }}"]))
+                else: out.append(f"db.update(Kept where .title == {t()} set .more = {r.choice(each)})")
+            out.append(r.choice([f"return json({s.e(r.choice(TYPES), 2)})", f"return file(db.one(Kept where .title == {t()})?.file)", f"return file(db.one(Kept where .title == {t()})?.more?)"]))
+            del s.scope[before:]
+            return "\n  ".join(out)
+        text = s.within([("form.o", "Email"), ("form.b", "Text")], body)
+        uses = [e for e, words in {"db.read": ["db.one(", "file("], "db.write": ["db.insert(", "db.update("], "http.read": ["hub.get(", "near.get("], "http.write": [f"{h}.{m}(" for h in ("hub", "near") for m in ("post", "post_form", "put", "patch", "delete")],
+                                   "mail": ["mail.send("], "request": ["request.", "cookie.get("], "cookies": ["cookie.set(", "cookie.remove("], "secrets": ["_key.equals("]}.items() if any(re.search(r"(?<![\w.])" + re.escape(w) if w == "file(" else re.escape(w), text) for w in words)]
+        access = "public" if files or r.random() < .5 else f'signed_by({r.choice(["stripe", "slack", "standard", chr(34) + "x-sig" + chr(34)])}, settings.{r.choice(["link_key", "job_key"])})'
+        takes = ", ".join(['o: Email as "e-mail"', "b: Text max 9", *files])
+        return f'route POST "/outside/{n}" access {access} form {{ {takes} }}{" uses " + ", ".join(uses) if uses else ""} {{\n  {text}\n}}'
     def program(s):
-        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed()]
+        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3))]
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
@@ -411,11 +448,13 @@ def sql(dir):
             if rule and default: later.append(f'SELECT 1 / (CASE WHEN {rule} THEN 1 ELSE 0 END) AS "default of {name}" FROM (SELECT ({default})::{c[2]} AS "{name}") x \\g /dev/null')
         elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], inserts: \w+ },$", line):
             later += [f'CREATE INDEX ON "{table}" {read(i)};' for i in re.findall(TEXT, x[1])] + [f'CREATE UNIQUE INDEX ON "{table}" ({read(u)});' for u in re.findall(TEXT, x[2])]
-        elif not line.startswith("const TABLES"): return "This test cannot read: " + line
+        elif not line.startswith(("const TABLES", "rt::")): return "This test cannot read: " + line
     # Rules look up names with a function, which tests/live.py tries out.
     for f in sorted(set(re.findall(r"\bop_(?:zones|languages)_[0-9a-f]{16}\b", code))):
         out[2:2] = [f"CREATE FUNCTION {f}(v {kind}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';" for kind in ("text", "text[]", "jsonb")]
-    if '"user"' in code: later.append('CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz);')
+    # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
+    out[2:2] = ["CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz);", "CREATE TABLE op_token (id bigint, hash bytea, user_id bigint, purpose text, expires timestamptz);",
+                "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text);"]
     queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT} }};", code)
     if len(queries) != code.count("Query = Query {"): return "This test cannot read every query."
     out += later + [f"PREPARE q{i} AS {read(q)};" for i, q in enumerate(queries)] + ["ROLLBACK;"]
@@ -427,7 +466,7 @@ def sql(dir):
 # ---- the test ----
 def good():
     """Every program in this project that has to be right: (name, text, its fixed files)."""
-    for folder in ["tests/features", *sorted(glob.glob("examples/*"))]:
+    for folder in ["tests/features", "tests/outside", *sorted(glob.glob("examples/*"))]:
         files = folder + "/public"
         yield folder, "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(folder + "/**/*.opl", recursive=True))), files if os.path.isdir(files) else None
     shared, *cases = open("tests/cases.opl", encoding="utf-8").read().split("//# ")

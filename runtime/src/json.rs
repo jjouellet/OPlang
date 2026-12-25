@@ -1,5 +1,5 @@
 //! JSON: written from any value, and read straight into the types of a program.
-use crate::input::{at, bad, in_email, in_time_of_day, positive, too_many, Bad};
+use crate::input::{at, bad, in_email, in_id, in_time_of_day, positive, too_many, Bad};
 use crate::{parse, Buf, Choice, Ctx, Date, DbRow, Decimal, Kind, Language, List, Put, Reply, Stop, Time, TimeOfDay, Url, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
@@ -290,8 +290,10 @@ impl<'a> Json<'a> {
         let n = parse::decimal(self.number()?, 0).ok().and_then(|n| n.try_into().ok());
         n.ok_or_else(|| bad("must be a whole number"))
     }
+    /// Others often give an id back as text, because many programs round numbers
+    /// that are large.
     pub fn id(&mut self) -> Read<i64> {
-        self.int().and_then(positive)
+        if self.peek() == Some(b'"') { in_id(self.text()?) } else { self.int().and_then(positive) }
     }
     /// Seconds since 1970.
     pub fn time(&mut self) -> Read<Time> {

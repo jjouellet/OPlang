@@ -101,7 +101,7 @@ impl Settings {
 /// A key that only the server knows. Deliberately has no Debug, Display, Put or
 /// ToJson, so nothing can write it anywhere.
 #[derive(Clone, Copy)]
-pub struct SecretKey<'a>(&'a str);
+pub struct SecretKey<'a>(pub(crate) &'a str);
 
 pub fn in_key(s: &str) -> Result<SecretKey<'_>, Bad> {
     // With something in it that nobody sees, it would never fit, and nobody would know why.
@@ -119,6 +119,24 @@ impl SecretKey<'_> {
 
 fn mac(key: &str) -> Hmac<Sha256> {
     Hmac::new_from_slice(key.as_bytes()).expect("a key can have any length")
+}
+/// The signature of all these pieces, one after the other, as other services
+/// make it.
+pub(crate) fn mac_of(key: &[u8], pieces: &[&[u8]]) -> [u8; 32] {
+    let start = Hmac::<Sha256>::new_from_slice(key).expect("a key can have any length");
+    pieces.iter().fold(start, |m, p| m.chain_update(p)).finalize().into_bytes().into()
+}
+/// Whether two signatures are the same, in constant time.
+pub(crate) fn same_mac(want: &[u8; 32], given: &[u8]) -> bool {
+    let of = |s: &[u8]| mac("").chain_update(s).finalize();
+    of(want) == of(given)
+}
+/// Reads base64, in either alphabet.
+pub(crate) fn base64(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let s = s.trim_end_matches('=');
+    STANDARD_NO_PAD.decode(s).or_else(|_| URL_SAFE_NO_PAD.decode(s)).ok()
 }
 /// Compares two texts. How long that takes says nothing about where they differ.
 fn same(a: &str, b: &str) -> bool {
@@ -154,7 +172,7 @@ impl Signed {
 }
 /// Reads what `sign` wrote. There is only one way to write a signature, so that
 /// nobody can make a second one that is also good.
-fn unhex(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn unhex(s: &str) -> Option<[u8; 32]> {
     let digit = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

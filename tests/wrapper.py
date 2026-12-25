@@ -44,9 +44,9 @@ check("git ignores it, or there is no git", all("git does not" not in oplang("ru
 check("git is asked about the right file", open(f"{W}/git").read() == "-C shop -c core.fsmonitor=false check-ignore -q .env ", open(f"{W}/git").read())
 
 # ---- the settings of the program ----
-said, _, asked = oplang("run", "shop", APP_B_KEY="hunter2 b", APP_NAME="", DATABASE_URL="hunter2 c", OTHER="d")
+said, _, asked = oplang("run", "shop", APP_B_KEY="hunter2 b", APP_NAME="", DATABASE_URL="hunter2 c", OP_MAIL="smtps://me:hunter2@x", OTHER="d")
 named = [b for a, b in zip(asked, asked[1:]) if a == "-e"]
-check("settings go along by name, so that no list of programs shows a key", {"APP_B_KEY", "APP_NAME", "DATABASE_URL"} <= set(named) and "OTHER" not in named and "hunter2" not in " ".join(asked) + said, asked)
+check("settings go along by name, so that no list of programs shows a key", {"APP_B_KEY", "APP_NAME", "DATABASE_URL", "OP_MAIL", "OP_MAIL_FROM", "OP_CA"} <= set(named) and "OTHER" not in named and "hunter2" not in " ".join(asked) + said, asked)
 
 # ---- when to build the toolchain again ----
 before = sources()

@@ -1,0 +1,176 @@
+// Files, mail, other services, headers and cookies. Driven by tests/outside.py,
+// which also plays the service and the mail server.
+table User { email: Email unique password: Password name: Text max 50 = "Ann" confirmed: Bool = false avatar: File? }
+table Photo { title: Text max 50 file: File }
+table Message { key: Text max 100 unique kind: Text max 50 note: Text? max 50 }
+settings {
+  hub_url: Text = "https://hub.example/v1/"
+  hub_key: SecretKey
+  hub_version: Int = 2
+  hook_key: SecretKey
+  office: Email = "office@shop.example"
+}
+service hub settings.hub_url { "authorization": "Bearer {settings.hub_key}", "x-version": "v{settings.hub_version}" }
+service safe "https://localhost:19399" { "authorization": basic("me:{settings.hub_key}") }
+
+// ---- headers and cookies ----
+route GET "/seen" access public uses request {
+  return json({"agent": request.header("user-agent") ?? "-", "same": request.header("x-same") ?? "-", "theme": cookie.get("theme") ?? "-"})
+}
+route GET "/agent" access public uses request { return json(request.header("user-agent") ?? "-") }
+route GET "/theme" access public uses request { return json(cookie.get("theme") ?? "-") }
+route GET "/hello" access public uses request {
+  let speaks = request.language([language("en"), language("nl"), language("pt-PT")])
+  return page(if speaks == language("nl") { "Hallo" } else { "Hello" }, <p>{speaks}</p>)
+}
+route GET "/key" access public uses request, secrets {
+  if let key = request.bearer() { return json(settings.hook_key.equals(key)) }
+  return json("none")
+}
+route POST "/theme" access public form { theme: Text max 5000, fail: Bool } uses cookies {
+  cookie.set("theme", form.theme, 365)
+  if form.fail { return bad_request("no") }
+  return redirect("/seen")
+}
+route POST "/theme/forget" access public uses cookies {
+  cookie.set("theme", "x", 9)
+  cookie.remove("theme")
+  return json("gone")
+}
+
+// ---- what other services send ----
+type Mixed { id: Id<Photo>, maybe: Id<Photo>?, price: Decimal<2>, other: Decimal<2> }
+route POST "/mixed" access public body Mixed { return json(body) }
+type Hook { id: Text max 100 kind: Text max 50 as "type" data: HookData }
+type HookData { note: Text? max 50 as "the-note" to: Email? }
+fn heard(hook: Hook) -> Reply uses db.write, mail {
+  if let to = hook.data.to { mail.send(to, "Paid", <p>{hook.id}</p>) }
+  // They send it again when they are not sure that it arrived.
+  if let m = db.insert(Message { key: hook.id, kind: hook.kind, note: hook.data.note }) { return json(m.id) }
+  return json("again")
+}
+route POST "/hooks/stripe" access signed_by(stripe, settings.hook_key) body Hook uses db.write, mail { return heard(body) }
+route POST "/hooks/slack" access signed_by(slack, settings.hook_key) form { id: Text max 100, kind: Text max 50 as "type" } uses db.write, mail {
+  return heard(Hook { id: form.id, kind: form.kind, data: HookData { note: none } })
+}
+route POST "/hooks/standard" access signed_by(standard, settings.hook_key) body Hook uses db.write, mail { return heard(body) }
+route POST "/hooks/hub" access signed_by("x-hub-signature-256", settings.hook_key) body Hook { return json(body) }
+route POST "/kinds" access public form { kind: Text max 20 as "type", many: [Int] max 3 as "many[]" } { return json([form.kind, "{form.many.len()}"]) }
+route GET "/kinds" access public query { kind: Text? max 20 as "type" } {
+  return page("Kinds", <>
+    <form method="post" action="/kinds"><input name="type" value={query.kind ?? ""}/><input name="many[]" type="number"/><button>Go</button></form>
+    <a href="/kinds?type={query.kind ?? "x"}">Same</a>
+  </>)
+}
+
+// ---- accounts ----
+route POST "/register" access public form { email: Email, password: Secret min 10 } uses db.write, auth, mail {
+  let hash = password.hash(form.password)
+  let user = db.insert(User { email: form.email, password: hash })?
+  let token = auth.token(user.id, "confirm address", 1440)
+  mail.send(user.email, "Welcome, {user.name}", <p>Is this <b>your</b> address? <a href="/confirm?token={token}">Yes</a></p>)
+  return json(auth.login(form.email, form.password))
+}
+route GET "/confirm" access public query { token: Text max 100 } {
+  return page("Confirm", <form method="post" action="/confirm"><input type="hidden" name="token" value={query.token}/><button>Yes, this is my address</button></form>)
+}
+route POST "/confirm" access public form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm address")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/forgot" access public form { email: Email } uses db.read, auth, mail {
+  if let user = db.one(User any_owner where .email == form.email) {
+    let token = auth.token(user.id, "reset password", 60)
+    mail.send(user.email, "A new password", <p>Choose one <a href={url.to("/reset?token={token}")}>here</a>.</p>)
+  }
+  return page("Sent", <p>If this address has an account, there is mail for it.</p>)
+}
+route GET "/reset" access public query { token: Text max 100 } {
+  return page("New password", <form method="post" action="/reset">
+    <input type="hidden" name="token" value={query.token}/><input name="password" type="password" minlength="10" required/><button>Save</button>
+  </form>)
+}
+route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
+  let user = auth.redeem(form.token, "reset password")?
+  if form.token == "" { return forbidden() }
+  let hash = password.hash(form.password)
+  db.update(User where .id == user.id set .password = hash)
+  return json(auth.login(user.email, form.password))
+}
+// Takes the token, and then fails.
+route POST "/reset/fail" access public form { token: Text max 100 } uses auth {
+  auth.redeem(form.token, "reset password")?
+  return bad_request("Not today.")
+}
+route POST "/email" access signed_in(user) form { email: Email } uses db.write { return json(db.update(User where .id == user.id set .email = form.email)) }
+// Only whoever reads the mail at the new address can make it count.
+route POST "/email/ask" access signed_in(user) form { email: Email } uses auth, mail {
+  let token = auth.token(user.id, "change address to {form.email}", 60)
+  mail.send(form.email, "Your new address", <p><a href="/email?token={token}&email={form.email}">Use it</a></p>)
+  return json("sent")
+}
+route GET "/email" access public query { token: Text max 100, email: Email } {
+  return page("New address", <form method="post" action="/email/confirm">
+    <input type="hidden" name="token" value={query.token}/><input type="hidden" name="email" value={query.email}/><button>Use {query.email}</button>
+  </form>)
+}
+route POST "/email/confirm" access public form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "change address to {form.email}")?
+  return json(db.update(User where .id == user.id set .email = form.email))
+}
+route GET "/me" access signed_in(user) { return json([user.email, if user.confirmed { "confirmed" } else { "-" }, if user.avatar == none { "-" } else { "a picture" }]) }
+
+// ---- mail ----
+route POST "/contact" access public form { from: Email, text: Text max 500, fail: Bool } uses mail {
+  mail.send(settings.office, "From {form.from}\nBcc: x@example.com", <><h1>Hi</h1><p>{form.text}</p><p><a href="mailto:{form.from}">Answer</a></p></>)
+  if form.fail { return bad_request("Not sent.") }
+  return json("sent")
+}
+
+// ---- files ----
+route GET "/photos" access public uses db.read {
+  return page("Photos", <>
+    <form method="post" action="/photos">
+      <input name="title" required/><input name="picture" type="file" accept="image/*" required/><button>Send</button>
+    </form>
+    <form method="post" action="/papers"><input name="papers" type="file" multiple/><button>Send</button></form>
+    {for p in db.all(Photo order .id limit 50) { <img src="/photos/{p.id}/file" alt={p.title}/> }}
+  </>)
+}
+route POST "/photos" access public form { title: Text max 50, picture: Image max 5_000_000 } uses db.write {
+  let p = db.insert(Photo { title: form.title, file: form.picture })
+  return json([p.title, form.picture.name(), form.picture.kind(), "{form.picture.size()}"])
+}
+route GET "/photos/{id: Id<Photo>}/file" access public uses db.read { return file(db.one(Photo where .id == id)?.file) }
+route POST "/photos/{id: Id<Photo>}" access public form { picture: Upload min 3 max 1000 } uses db.write {
+  return json(db.update(Photo where .id == id set .file = form.picture))
+}
+route DELETE "/photos/{id: Id<Photo>}" access public uses db.write { return json(db.delete(Photo where .id == id)) }
+route POST "/papers" access public form { papers: [Upload max 1000] max 3 } {
+  return json(["{p.name()}/{p.kind()}/{p.text() ?? "-"}" for p in form.papers])
+}
+route POST "/avatar" access signed_in(user) form { avatar: Image? max 1000 } uses db.write { return json(db.update(User where .id == user.id set .avatar = form.avatar)) }
+route GET "/avatar" access signed_in(user) uses db.read { return file(user.avatar?) }
+
+// ---- calling a service ----
+type Thing { name: Text max 50 stars: Int as "stargazers_count" }
+type Problem { message: Text max 200 }
+route GET "/hub/{name: Text}" access public query { q: Text? max 50 } uses http.read {
+  let answer = hub.get("/things/{name}?q={query.q ?? ""}")
+  if let t = answer.read(Thing) { return json(t) }
+  return json([ "{answer.status()}", answer.text() ?? "-", (answer.read_error(Problem) ?? Problem { message: "-" }).message ])
+}
+route GET "/hub" access public uses http.read { return json(hub.get("/things").read([Thing]) ?? []) }
+route POST "/hub" access public form { name: Text max 50, how: How } uses http.write {
+  let thing = Thing { name: form.name, stars: 5 }
+  let answer = match form.how {
+    How.Form => hub.post_form("/things", {"name": form.name, "a b": "ü&="})
+    How.Put => hub.put("/things/1", thing)
+    How.Patch => hub.patch("/things/1", {"name": form.name})
+    How.Delete => hub.delete("/things/{form.name}")
+    How.Post => hub.post("/things", [thing])
+  }
+  return json([answer.ok()])
+}
+enum How { Post, Form, Put, Patch, Delete }
+route GET "/safe" access public uses http.read { return json(safe.get("/things/x").status()) }

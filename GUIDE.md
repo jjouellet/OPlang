@@ -53,7 +53,7 @@ route POST "/tasks"
 
 - All `.opl` files in the folder are one program. There are no imports. Names are global.
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
-- Top-level items: `table`, `type`, `enum`, `settings`, `fn`, `route`, `style`, `test`. Order does not matter.
+- Top-level items: `table`, `type`, `enum`, `settings`, `service`, `fn`, `route`, `style`, `test`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
 - Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`.
 
@@ -74,13 +74,16 @@ route POST "/tasks"
 | `[T]` | List |
 | `Map<K, V>` | Lookup table, with one value for each key |
 | `Html` `Xml` `Reply` | Markup, XML, and what a route returns |
-| `Url` | An address, from `url.to("/tasks")` for a page of this site, or from `url.parse(text)`, which gives `Url?` |
-| `Secret` | Password input. Can only go to `password.hash`, `auth.login` or `equals` of a `SecretKey` |
+| `Url` | An address, from `url.to("/tasks")` for a page of this site, or from `url.parse(text)`, which gives a `Url?`: `none` unless it starts with `https://`, `http://` or one `/` |
+| `Secret` | A password or a key that someone sends. Can only go to `password.hash`, `auth.login` or `equals` of a `SecretKey` |
 | `Password` | A stored hash. Cannot be shown, compared or sent |
 | `SecretKey` | A key that only the server knows, see Settings and secret keys |
-| `SignedIn` | The user from an `access` line. Has all User fields |
+| `SignedIn` | The user from an `access` line or from `auth.redeem`. Has all User fields |
+| `Image` `Upload` `File` | A picture or any file in a form, and a file that a column keeps, see Files from visitors |
+| `HttpAnswer` | What another service answers, see Other services |
 
 `type Card { title: Text, note: Text? }` declares a record. Make one with `Card { title: "x" }` (optional fields may be left out).
+When others call a field something else, or something that cannot be a name here, say so: `kind: Text max 50 as "type"`. JSON, forms and addresses then have `type`, and the program has `kind`. This is for `type`, `form`, `query` and `body`, and not for a `type` that a column keeps.
 `enum Status { Open, Done }` declares choices, written `Status.Open`. `Status.all()` is the list of all of them. Everywhere outside the code (pages, `"{s}"`, JSON, form values, addresses) a choice is its exact name, `Open`. Form and query fields can be enums, so do not parse them from Text.
 
 ## Statements
@@ -99,7 +102,7 @@ return value
 
 - Values never change. Only a `var` can be assigned, and only as a whole. There is no `while` and no recursion. A request whose loops run for 5 seconds is stopped.
 - Names cannot be reused while the first is still in scope.
-- A value that is not used is an error.
+- An expression whose value goes nowhere is an error: `n + 1` on a line of its own does nothing.
 
 ## Expressions
 
@@ -144,7 +147,7 @@ An amount keeps the decimals of its number, so an Int has none. All of this is w
 
 Digits are always 0 to 9 and years are like 2026, also in languages where browsers show others, such as `fa`, `bn` and `th`.
 
-There are 94 languages, most without a country: `"nl-NL".to_language()` gives `nl`. Give the page its language too, with `PageInfo`. The words on your pages are not translated for you. To let people choose, name the ones that you have: `{for l in [language("en"), language("nl")] { <option value={l} selected={l == user.lang}>{l.name()}</option> }}`.
+There are 94 languages. A country only stays where it makes a difference: `"nl-NL".to_language()` gives `nl`, and `"nl-BE"` stays `nl-BE`. Give the page its language too, with `PageInfo`. The words on your pages are not translated for you. To let people choose, name the ones that you have: `{for l in [language("en"), language("nl")] { <option value={l} selected={l == user.lang}>{l.name()}</option> }}`.
 
 Patterns (regular expressions) are written in place, best between three quotes:
 
@@ -180,9 +183,14 @@ fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task where .
 | --- | --- |
 | `db.read` | `db.one` `db.all` `db.count` `db.sum` `db.avg` `db.min` `db.max` `db.group` |
 | `db.write` | `db.insert` `db.update` `db.delete` |
-| `auth` | `auth.login` `auth.logout` `password.hash` |
+| `auth` | `auth.login` `auth.logout` `auth.token` `auth.redeem` `password.hash` |
 | `secrets` | Reading a `SecretKey` from `settings` |
-| `clock` `random` `log` | `time.now()`, `random.token()`, `log.info(text)` |
+| `clock` `random` `log` | `time.now()`, `random.token()`, which gives 32 letters and digits that nobody can guess, `log.info(text)` |
+| `request` | `request.header` `request.bearer` `request.language` `cookie.get` |
+| `cookies` | `cookie.set` `cookie.remove` |
+| `http.read` | `get` of a service |
+| `http.write` | `post` `post_form` `put` `patch` `delete` of a service |
+| `mail` | `mail.send` |
 
 ## Tables
 
@@ -196,7 +204,7 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")` or `zone("UTC")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`.
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
 
 A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
@@ -218,7 +226,7 @@ db.update(Post where .id == id and .author == user.id set .body = b, .views = .v
 db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
 ```
 
-- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
+- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. An optional value that is `none` finds the rows where the column is empty, so take a code or key out first: `.code == query.code?`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
 - The only functions on a column are `.created.date()` (the day in UTC), `.created.date_in(zone)`, `.price.round(2)`, also as `(.price * 1.055).round(2)`, and for lists `.tags.has_any(list)` and `.tags.has_all(list)`.
 - `limit` is required on `db.all`, and never gives more than 10_000 rows. For pages use `offset`. `where` is required on one, update and delete.
 - To find a day in a Time column, compare with its start, which can use an index: `.created >= d.start() and .created < d.plus_days(1).start()`. For a zone, the start is `d.at(time_of_day("00:00"), zone)`.
@@ -288,12 +296,12 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 - For a day, use a `Date` field and `<input type="date" name="due"/>`. For a time, `TimeOfDay` and `type="time"`. For money, `Decimal<2>` and `type="number" step="0.01"`.
 - For several choices, use a list: `colors: [Color] max 3`, or `tags: [Text max 20] min 1 max 5`. It takes every input with that name, like `{for c in Color.all() { <input type="checkbox" name="colors" value={c} checked={c in chosen}/> }}` or a `<select name="colors" multiple>`. Nothing chosen gives an empty list.
 - Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. An Id or an Int only fits a number. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
-- `access` is required: `public`, `public(visitor)`, `signed_in(user)`, or `signed_in(user) when condition`.
+- `access` is required: `public`, `public(visitor)`, `signed_in(user)`, `signed_in(user) when condition`, or `signed_by(...)`, see What other services send.
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
-- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`.
+- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`, and so is an `Upload?` when no file was chosen.
 - JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every Text and list in it needs `max`. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
-- In JSON, sent or received, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is text (`"19.99"`), because many programs read numbers as Float. Dates, choices and languages look as they do everywhere.
-- GET routes cannot use `db.write` or `auth`. Use a POST route and a form. A form needs no secret token, because the server refuses what other sites make a browser send. Other programs can post to the same routes.
+- In JSON, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is sent as text (`"19.99"`), because many programs read numbers as Float. What comes in can have an Id and a Decimal as a number or as text. Dates, choices and languages look as they do everywhere.
+- GET routes cannot use `db.write`, `auth`, `cookies`, `http.write` or `mail`, because browsers and mail programs open links by themselves. Use a POST route and a form. A form needs no secret token, because the server refuses what other sites make a browser send. Other programs can post to the same routes.
 - Every way through a route ends in a reply:
 
 | Reply | |
@@ -305,6 +313,7 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 | `redirect("/posts/{id}")` | To a page of this site, such as after a form |
 | `moved("/new/{id}")` | The same, for a page that has another address from now on. Can also be a whole address, `https://...` |
 | `redirect_outside("https://pay.example.com/{id}")` | To another site. The part before the first single `/` is written in place, or it is a `Url`. With a `Url` that a visitor gave, your site sends people anywhere, so only do that if it is the point |
+| `file(photo.file)` | A file that a column keeps, see Files from visitors |
 | `not_found()` `forbidden()` `bad_request(text)` | 404, 403 and 400 |
 | `with_status(201, json(post))` | Any of these with another status, except the redirects. 204 sends no content. For an error, the status has to be 400 or more |
 
@@ -336,7 +345,7 @@ Written in place, like JSX. `<>...</>` groups elements.
 - A true or false attribute: `checked={is_on}`, or just `required`. Others, like `aria-hidden={is_on}`, get the text `true` or `false`. Close empty elements: `<br/>`, `<input name="q"/>`.
 - Addresses start with a fixed path, and the route or file must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
 - Every `{value}` inside an address is encoded for you, also after `?`: `href="/?q={search}&page={n}"` is right for any text. A list is repeated: `href="/items?tag={tags}"` becomes `/items?tag=a&tag=b`, and an empty one is read as empty. Only names in that route's `query` can be used, and the required ones must be there. Do not encode or replace anything yourself. In a path, a value that is empty, `.` or `..` becomes `%00`, which is never found, so no value can lead to another page or site than the one you wrote. The address must be written where it is used: a `Text` variable or parameter cannot be an `href`, `action` or `redirect`. A `Url` can be an `href`, `src` or `cite`. To share form fields between pages, put the inputs in a function and write each `<form>` in place.
-- A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `Secret` needs `type="password"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
+- A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `<button name="to" value={x}>` counts as one too. Inputs that a function makes are not checked, so look at those yourself. A `Secret` needs `type="password"`, and an `Image` or `Upload` `type="file"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
 - Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
 - Not available: scripts, frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
@@ -383,6 +392,55 @@ Everything in the folder `public` becomes part of the program, and anyone can op
 - Names have letters without accents, digits, `-`, `_` and `.`, and no spaces. Files and folders that start with a dot are left out, except a folder `.well-known`. All files together can be 100 MB.
 - Pictures, video and sound can also have an `https://` address. Styles and fonts cannot, so put a font in `public`: `@font-face { font-family: "Inter"; src: url("/inter.woff2") }`.
 
+## Files from visitors
+
+```
+table Photo owned by owner { owner: Id<User> cascade title: Text max 80 file: File }
+route GET "/photos/new" access signed_in(user) {
+  return page("New photo", <form method="post" action="/photos">
+    <input name="title"/><input name="picture" type="file" accept="image/*"/><button>Send</button>
+  </form>)
+}
+route POST "/photos" access signed_in(user) form { title: Text max 80, picture: Image max 5_000_000 } uses db.write {
+  let p = db.insert(Photo { owner: user.id, title: form.title, file: form.picture })
+  return redirect("/photos/{p.id}")
+}
+route GET "/photos/{id: Id<Photo>}" access signed_in(user) uses db.read {
+  let p = db.one(Photo where .id == id and .owner == user.id)?
+  return page(p.title, <main><img src="/photos/{p.id}/file" alt={p.title}/></main>)
+}
+route GET "/photos/{id: Id<Photo>}/file" access signed_in(user) uses db.read {
+  return file(db.one(Photo where .id == id and .owner == user.id)?.file)
+}
+```
+
+- `Image` takes a PNG, JPEG, GIF, WebP or AVIF, and looks inside the file for that. `Upload` takes any file. Both need a `max` in bytes, of at most `25_000_000`. Several files are a list, `papers: [Upload max 1_000_000] max 5`, with `<input type="file" name="papers" multiple/>`. All files of one form together can be 100 MB. The form gets its `enctype` by itself.
+- A column keeps a `File`. Give it the `Image` or `Upload` of a form, or the `File` of another row. The files are in the database, so a backup has them too. One that no row has any more is removed by itself.
+- `file(p.file)` sends one. That route decides who gets it, so look up its row like on any other page. Browsers ask each time whether it is still the same, so a new picture can have the address of the old one. Browsers show pictures, video and sound. Everything else is saved, because the file of a stranger could have a script in it.
+- What a form has can also be asked: `form.picture.name()`, `.kind()`, like `image/png` or `application/pdf`, which comes from what is in the file and not from what the browser says, `.size()` in bytes, and `.text()`, a `Text?` that is there if the file is text, such as a CSV file.
+- Files stay as they are. A photo from a phone often says where it was taken, so tell people when others can open it.
+
+## Headers and cookies
+
+```
+fn languages() -> [Language] { return [language("en"), language("nl")] }
+fn speaks() -> Language uses request {
+  if let picked = (cookie.get("language") ?? "").to_language() {
+    if picked in languages() { return picked }
+  }
+  return request.language(languages())
+}
+route POST "/language" access public form { to: Language } uses cookies {
+  cookie.set("language", "{form.to}", 365)
+  return redirect("/login")
+}
+```
+
+- `request.language([...])` gives the one of these languages that the visitor's browser likes best, or else the first. Someone who asks for `nl-BE` gets `nl`.
+- `request.header("user-agent")` is a `Text?`, and `request.bearer()` a `Secret?`: the key in `Authorization: Bearer ...`, to check with `settings.api_key.equals(key)`. A visitor can send any header, so none of the others says who someone is.
+- `cookie.set(name, text, days)` keeps up to 3500 bytes for up to 400 days, `cookie.get(name)` is a `Text?`, and there is `cookie.remove(name)`. Only this site gets them. People can change what is in them, so what they must not change belongs in the database. An answer that is an error sets no cookies.
+- The names of headers and cookies are written in place, in small letters.
+
 ## Accounts
 
 Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page in a browser, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes.
@@ -407,6 +465,55 @@ route POST "/register" access public form { email: Email, password: Secret min 1
 route POST "/logout" access signed_in(user) uses auth { auth.logout() return redirect("/login") }
 ```
 
+A forgotten password needs mail, see Mail:
+
+```
+route POST "/forgot" access public form { email: Email } uses db.read, auth, mail {
+  if let user = db.one(User any_owner where .email == form.email) {
+    let token = auth.token(user.id, "reset password", 60)
+    mail.send(user.email, "A new password", <p><a href="/reset?token={token}">Choose a new password</a></p>)
+  }
+  return page("Sent", <main>If this address has an account, there is mail for it.</main>)
+}
+route GET "/reset" access public query { token: Text max 100 } {
+  return page("New password", <form method="post" action="/reset">
+    <input type="hidden" name="token" value={query.token}/><input name="password" type="password" minlength="10"/><button>Save</button>
+  </form>)
+}
+route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
+  let user = auth.redeem(form.token, "reset password")?
+  let hash = password.hash(form.password)
+  db.update(User where .id == user.id set .password = hash)
+  return redirect("/login")
+}
+```
+
+- `auth.token(id, "what it is for", minutes)` makes a token for one person, for at most 30 days. Whoever sends it back got the message that it was in. `auth.redeem(token, "what it is for")` uses it up and gives that person, a `SignedIn?`. A token has 64 letters and digits, works once, and only for the thing in that text, which is written in place and the same on both sides. A new token does not end the ones before it. When a route ends in an error, its token still works.
+- When a token is about a value, put that in the text, and send it along. Only whoever reads the mail at a new address can then make it theirs:
+
+```
+route POST "/email" access signed_in(user) form { email: Email } uses auth, mail {
+  let token = auth.token(user.id, "change address to {form.email}", 60)
+  mail.send(form.email, "Your new address", <p><a href="/email?token={token}&email={form.email}">Use this address</a></p>)
+  return page("Sent", <main>There is mail for {form.email}.</main>)
+}
+route GET "/email" access public query { token: Text max 100, email: Email } {
+  return page("New address", <form method="post" action="/email/confirm">
+    <input type="hidden" name="token" value={query.token}/><input type="hidden" name="email" value={query.email}/><button>Use {query.email}</button>
+  </form>)
+}
+route POST "/email/confirm" access public form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "change address to {form.email}")?
+  db.update(User where .id == user.id set .email = form.email)
+  return redirect("/login")
+}
+```
+
+- A new password signs that person out everywhere and ends their other tokens. A new email address ends them too.
+- To know that an address is theirs, add `confirmed: Bool = false` to `User`, send a token for `"confirm address"` after signing up, and set it in the same way. Let the link open a page with a button, as above, because mail programs open links by themselves.
+- Answer the same whether or not there is an account, as `/forgot` does.
+- Someone who comes back by a link on another site, such as after paying there, is still signed in.
+
 For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`.
 
 ## Settings and secret keys
@@ -427,10 +534,10 @@ settings {
 - The types are `Text`, `Int`, `Float`, `Decimal<2>`, `Bool`, `Email`, `Date`, `TimeOfDay`, `Zone`, `Language`, an enum, and `SecretKey`. `min` and `max` work as in a form, but here Text can do without.
 - On the server the name is `APP_` and then the name in capitals. An empty value counts as not set. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
-- For a server, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, and `OP_URL` when it gives out whole addresses. HTTPS comes from a proxy in front of it.
+- For a server, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
 - A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter.
 
-A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved, sent or compared with `==`, and it is never optional and has no default. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one:
+A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
 
 ```
 // Sign something. Only this program can make this link, and anyone who has it can read one note.
@@ -456,7 +563,69 @@ route POST "/jobs/report" access public form { key: Secret } uses db.read, secre
 - A signature stays good. To let it end, sign the last day too, as in `"read note {id} until {query.until}"`, and also check `query.until >= time.now().date()`.
 - Another key makes all earlier signatures useless, and so do other words in the text.
 - Use each key for one thing. A program that sends you a key also knows it, so it could sign links with it.
-- Only programs written in OPlang can check a signature, and only with the same key. A key for another service has no use yet, because a program cannot call other servers.
+- Only programs written in OPlang can check a signature of `sign`, and only with the same key. For what other services sign, see below.
+
+## Other services
+
+```
+settings { github_key: SecretKey }
+service github "https://api.github.com" { "authorization": "Bearer {settings.github_key}" }
+
+type Repo { name: Text, about: Text? as "description", stars: Int as "stargazers_count" }
+
+route GET "/repos/{owner: Text}/{name: Text}" access public uses http.read {
+  let answer = github.get("/repos/{owner}/{name}")
+  if answer.status() == 404 { return not_found() }
+  if let repo = answer.read(Repo) {
+    return page(repo.name, <main>{repo.about ?? "No description"}, {repo.stars} stars</main>)
+  }
+  return with_status(503, page("Later", <main>GitHub does not answer. Try again soon.</main>))
+}
+```
+
+- A program can only call the services that it declares. The address is written in place, or is a setting of the type Text: `service pay settings.pay_url`. It starts with `https://`, except for a server on your own computer or network.
+- After it come the headers that every call has. The values are fixed text and settings, and this is the only place where a `SecretKey` goes out. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
+- `github.get(path)` and `github.delete(path)` send nothing else. `github.post(path, value)`, `put` and `patch` send JSON, and `github.post_form(path, {"name": form.name})` sends a form. The path is written in place, and every value in it is encoded.
+- An answer has a `status()`, which is 0 if there was none, `ok()` for 200 to 299, and `text()`, a `Text?`. `answer.read(Repo)` reads JSON as a `type`, and `answer.read([Repo])` a list of them. Both give an optional: `none` when the answer is not `ok()`, or does not have what the type says, and then the log says what is missing. `answer.read_error(Problem)` reads what comes with an error. Declare only the fields that you need. A Text in such a type can do without `max`.
+- A call takes at most 10 seconds and an answer has at most 5 MB. A redirect is an answer like any other. The visitor waits, so keep what you need often in a table, and renew it in a route like `/jobs/report` above, which something outside calls every hour.
+- What a service did stays done when the route fails later. So call it last, and give it an id of your own to recognize the same order twice, if it takes one in what you send. Headers are the same in every call.
+
+## What other services send
+
+```
+settings { stripe_hook: SecretKey }
+table Order { paid: Bool = false }
+type Event { kind: Text max 100 as "type", data: EventData }
+type EventData { object: Checkout }
+type Checkout { order: Id<Order>? as "client_reference_id" }
+
+route POST "/hooks/stripe" access signed_by(stripe, settings.stripe_hook) body Event uses db.write, log {
+  if body.kind == "checkout.session.completed" {
+    let order = body.data.object.order?
+    if db.update(Order where .id == order and not .paid set .paid = true) == 1 { log.info("Order {order} is paid") }
+  }
+  return plain_text("ok")
+}
+```
+
+- `signed_by(way, key)` lets in only what was signed with that key, and nobody else. The key comes from `settings`, and it is the one that the service shows for this, often called a signing secret. It needs no `uses secrets`.
+- The ways are `stripe`, `slack` and `standard`, which is what standardwebhooks.com says and many services do. For others, it is the name of the header that has an HMAC-SHA256 of the message, in hex or base64: `signed_by("x-hub-signature-256", settings.github_hook)`.
+- Services send a message again when they are not sure that it arrived. So do everything only once, as above, or keep the id of the message in a `unique` column, and answer a second one with success. Someone who gets hold of a message cannot use it later: after 5 minutes it is refused, except with a header of its own, which does not say when it was signed.
+
+## Mail
+
+```
+settings { office: Email }
+route POST "/contact" access public form { from: Email, text: Text max 2000 } uses mail {
+  mail.send(settings.office, "A question from {form.from}", <><p>{form.text}</p><p><a href="mailto:{form.from}">Answer</a></p></>)
+  return redirect("/login")
+}
+```
+
+- `mail.send(to, subject, html)` sends to an `Email`. People who do not see markup get the same as plain text. Links to your own pages become whole addresses. There are no styles in mail yet.
+- Mail goes out when the route has ended well, so an error sends none. When the mail server does not answer, it is tried again for two days.
+- The server needs `OP_MAIL=smtps://name:password@smtp.example.com`, `OP_MAIL_FROM="Shop <hello@example.com>"` and `OP_URL`. While trying things out, `OP_MAIL=log` writes mail to the log instead.
+- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each visitor can send 10 messages in 5 minutes to the same address. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
 
 ## Habits from other languages that do not work here
 
@@ -503,7 +672,7 @@ Every line on the left is refused. Write the right side.
 | `import "notes"` | `// all files are already one program` |
 | `let name = process.env.SHOP_NAME` | `let name = settings.shop_name` |
 
-Also: `${x}` is a dollar sign followed by the value, so write `{x}`. There is no `try`, `null`, `class`, `async`, `await` or `while`.
+Also: `${x}` is a dollar sign followed by the value, so write `{x}`. There is no `try`, `null`, `class`, `async`, `await`, `while` or `fetch`.
 
 ## Tests
 
@@ -520,12 +689,13 @@ A test holds nothing but `assert` lines. They can only call functions without ef
 `{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
 
 ```ebnf
-program   = { table | type | enum | settings | fn | route | style | test } ;
+program   = { table | type | enum | settings | service | fn | route | style | test } ;
 table     = "table" Name [ "owned" "by" name ] "{" { field | ( "index" | "unique" ) columns } "}" ;
 type      = "type" Name "{" { field } "}" ;
 enum      = "enum" Name "{" { Name } "}" ;
 settings  = "settings" "{" { field } "}" ;
-field     = name ":" kind { limit | "unique" | "cascade" | "=" expr } ;
+service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
+field     = name ":" kind { limit | "unique" | "cascade" | "=" expr | "as" string } ;
 limit     = ( "min" | "max" ) [ "-" ] ( int | float ) ;
 kind      = ( Name | "Id" "<" Name ">" | "Decimal" "<" int ">" | "Map" "<" kind "," kind ">" | "[" kind { limit } "]" ) [ "?" ] ;
 columns   = "." name [ "desc" ] { "," "." name [ "desc" ] } ;
@@ -533,7 +703,7 @@ fn        = "fn" name "(" [ name ":" kind { "," name ":" kind } ] ")" [ "->" kin
 uses      = "uses" effect { "," effect } ;
 route     = "route" METHOD path { access | input | uses } block ;
 path      = '"' { "/" ( text | "{" name ":" kind "}" ) } '"' ;            (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
-access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] ) ;
+access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
 test      = "test" string "{" { "assert" expr } "}" ;
@@ -586,4 +756,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Browser scripts, file uploads, calling other servers, sending email, background jobs, joins, packages, databases other than Postgres.
+Browser scripts, background jobs, joins, packages, databases other than Postgres.

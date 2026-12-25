@@ -12,6 +12,11 @@ fn effect(e: &str) -> &str {
         "clock" => "reads the time",
         "random" => "makes random tokens",
         "log" => "writes to the log",
+        "request" => "reads what the browser says",
+        "cookies" => "sets cookies",
+        "http.read" => "asks other services",
+        "http.write" => "sends to other services",
+        "mail" => "sends mail",
         e => e,
     }
 }
@@ -31,6 +36,9 @@ fn notes(c: &Column) -> Vec<String> {
     }
     if c.cascade {
         notes.push("deleted together".into());
+    }
+    if c.other.is_some() {
+        notes.push(format!("sent as `{}`", c.sent()));
     }
     notes
 }
@@ -62,6 +70,20 @@ fn each<'p>(p: &'p Program, find: &dyn Fn(&'p Expr) -> bool) -> Vec<(String, &'p
     out
 }
 
+/// Which setting `e` is.
+fn key_name(e: &Expr) -> Option<&str> {
+    match &e.k {
+        E::Field(b, n, _) if matches!(&b.k, E::Name(s) if s == "settings") => Some(n),
+        _ => None,
+    }
+}
+/// The settings that go into the headers of a service.
+fn keys(v: &Service) -> Vec<&str> {
+    let mut out = vec![];
+    v.headers.iter().for_each(|h| crate::walk::expr(&h.2, &mut |e| out.extend(key_name(e))));
+    out
+}
+
 /// Most files that are listed by name.
 const SHOWN: usize = 50;
 
@@ -89,6 +111,15 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         let who = match &r.access {
             Some(Access::SignedIn(_, _, None)) => "signed-in users".into(),
             Some(Access::SignedIn(_, _, Some(e))) => format!("signed-in users when {}", code(e)),
+            Some(Access::SignedBy { how, header, key, .. }) => {
+                let way = match how.as_str() {
+                    _ if *header => format!("in the header {how}"),
+                    "stripe" => "the way Stripe does".into(),
+                    "slack" => "the way Slack does".into(),
+                    _ => "the way standardwebhooks.com says".into(),
+                };
+                format!("whoever signs it with {}, {way}", key_name(key).map_or("a key".into(), env_name))
+            }
             _ => "anyone".into(),
         };
         _ = writeln!(out, "  {} {}", r.method, r.path);
@@ -96,7 +127,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         let does: Vec<_> = r.uses.names.iter().map(|e| effect(&e.0)).collect();
         _ = writeln!(out, "    does:  {}", if does.is_empty() { "only shows a page".into() } else { does.join(", ") });
         if let Some(takes) = &r.input {
-            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", c.name, show(&c.ty))).collect();
+            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", c.sent(), show(&c.ty))).collect();
             _ = writeln!(out, "    takes: {}", f.join(", "));
         }
     }
@@ -113,8 +144,31 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         _ = writeln!(out, "  {}: {}", env_name(&c.name), notes.join(", "));
         if c.ty == Ty::SecretKey {
             let mut users: Vec<_> = each(p, &|e| matches!(&e.k, E::Field(b, n, _) if *n == c.name && matches!(&b.k, E::Name(s) if s == "settings"))).into_iter().map(|u| u.0).collect();
+            for r in &p.routes {
+                if matches!(&r.access, Some(Access::SignedBy { key, .. }) if key_name(key) == Some(&c.name)) {
+                    users.push(format!("{} {}", r.method, r.path));
+                }
+            }
+            for v in &p.services {
+                if keys(v).contains(&c.name.as_str()) {
+                    users.push(format!("service {}, which it is sent to", v.name));
+                }
+            }
             users.dedup();
             _ = writeln!(out, "    used by {}", if users.is_empty() { "nothing".into() } else { users.join(", ") });
+        }
+    }
+    if !p.services.is_empty() {
+        out.push_str("\nOTHER SERVICES\n");
+    }
+    for v in &p.services {
+        _ = writeln!(out, "  {}: {}", v.name, key_name(&v.address).map_or_else(|| code(&v.address), env_name));
+        if !v.headers.is_empty() {
+            let all: Vec<_> = v.headers.iter().map(|(n, _, e)| format!("{n}: {}", code(e))).collect();
+            _ = writeln!(out, "    every call says {}", all.join(", "));
+        }
+        for (name, e) in each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if *n == v.name)))) {
+            _ = writeln!(out, "    {name} ({})\n      {}", place(e.s.0), code(e));
         }
     }
     if !files.is_empty() {
@@ -142,6 +196,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     if !away.is_empty() {
         out.push_str("\nSENDS PEOPLE TO OTHER SITES\n");
         show(&mut out, away);
+    }
+    let mail = each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, m, _) if m == "send" && matches!(&b.k, E::Name(n) if n == "mail"))));
+    if !mail.is_empty() {
+        out.push_str("\nSENDS MAIL\n");
+        show(&mut out, mail);
     }
     out.push_str("\nCROSSES ACCOUNTS (worth a human look)\n");
     let all = each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some()));

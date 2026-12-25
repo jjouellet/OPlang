@@ -1,33 +1,10 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program"""
 import asyncio, concurrent.futures, itertools, os, random, resource, signal, socket, subprocess, sys, time, urllib.parse as U
-from client import ask, check, finish, psql, token
+from client import PG, Server, ask, check, finish, psql, token
 
 NOTES, FEATURES = sys.argv[1:3]
-PG = f"127.0.0.1:{os.environ['PGPORT']}"
-ports = itertools.count(19300)
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
-
-class Server:
-    def __init__(self, program, user="postgres:test", db=None, run="exec", **env):
-        self.port = next(ports)
-        self.db = db or f"limits{self.port}"
-        if not db: psql("postgres", f"create database {self.db}")
-        self.env = env = {**os.environ, "DATABASE_URL": f"postgres://{user}@{PG}/{self.db}", "PORT": str(self.port), **{k: str(v) for k, v in env.items()}}
-        if not db: subprocess.run([program, "migrate"], env=env, check=True, stdout=subprocess.DEVNULL)
-        self.log = f"/tmp/limits{self.port}.log"
-        self.p = subprocess.Popen(["bash", "-c", f"{run} {program} serve"], env=env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
-        while "Listening" not in self.said() and self.p.poll() is None: time.sleep(0.05)
-    def said(self): return open(self.log).read()
-    def ask(self, *a, **k): return ask(self.port, *a, **k)
-    def sql(self, q): return psql(self.db, q)
-    def connect(self, data=b"", **k):
-        c = socket.create_connection(("127.0.0.1", self.port), 10); c.sendall(data); return c
-    def peak(self):
-        """The most memory it ever used, in MB."""
-        return int(next(l for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmHWM")).split()[1]) // 1024
-    def stop(self):
-        self.p.terminate(); return self.p.wait(20)
 
 def get(path): return f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
 def post(path, **form):

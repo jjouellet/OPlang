@@ -1428,3 +1428,222 @@ type Box { a: Map<Text, SecretKey> b: [[SecretKey]] c: [SecretKey?] d: SecretKey
 //# OP103 OP103 limits that leave no room
 settings { a_key: SecretKey min 201 }
 route POST "/x" access public form { pin: Secret min 201 } { return not_found() }
+// ---- headers and cookies ----
+//# ok headers, languages and cookies
+route GET "/x" access public uses request { return json([request.header("user-agent") ?? "", cookie.get("theme") ?? "", request.language([language("en")]).name()]) }
+route POST "/x" access public form { theme: Text max 9 } uses cookies { cookie.set("theme", form.theme, 365) cookie.remove("old_one") return redirect("/login") }
+//# OP202 what the browser says is an effect
+route GET "/x" access public { return json([request.header("user-agent") ?? "", cookie.get("theme") ?? ""]) }
+//# OP303 a link that sets a cookie
+route GET "/x" access public uses cookies { cookie.set("theme", "dark", 365) return not_found() }
+//# OP105 OP105 OP105 OP105 OP105 headers and cookies that have a way of their own
+fn f() -> [Text?] uses request, cookies { cookie.set("session", "x", 1) return [request.header("cookie"), request.header("authorization"), request.header("host"), cookie.get("session")] }
+//# OP105 OP105 OP105 OP105 names that are not names
+fn f(n: Text) -> [Text?] uses request, cookies { cookie.remove("{n}") return [request.header("User-Agent"), request.header(n), cookie.get("my theme")] }
+//# OP302 a key from a header on a page
+route GET "/x" access public uses request { return page("x", <p>{request.bearer()?}</p>) }
+//# OP102 OP102 names that are taken now
+fn f(mail: Int) -> Int { let cookie = 1 return mail + cookie }
+
+// ---- what other services send ----
+//# ok all the ways to sign
+settings { hook_key: SecretKey }
+type Event { id: Text max 99 kind: Text max 99 as "type" }
+route POST "/a" access signed_by(stripe, settings.hook_key) body Event { return json(body.id) }
+route POST "/b" access signed_by(slack, settings.hook_key) form { kind: Text max 9 as "type" } { return json(form.kind) }
+route POST "/c" access signed_by(standard, settings.hook_key) body Event { return json(body) }
+route POST "/d" access signed_by("x-hub-signature-256", settings.hook_key) body Event { return json(body.kind) }
+//# OP300 a way that nobody knows
+route POST "/x" access signed_by(github, settings.link_key) { return not_found() }
+//# OP300 a header in capitals
+route POST "/x" access signed_by("X-Signature", settings.link_key) { return not_found() }
+//# OP300 OP105 a key in the program
+route POST "/x" access signed_by(stripe, "whatever this is") { return not_found() }
+//# OP105 a setting that is no key
+route POST "/x" access signed_by(stripe, settings.shop_name) { return not_found() }
+//# OP300 nothing to sign
+route GET "/x" access signed_by(stripe, settings.link_key) { return not_found() }
+//# OP300 files from a service
+route POST "/x" access signed_by(stripe, settings.link_key) form { f: Upload max 9 } { return json(form.f.name()) }
+//# OP001 a rule without a key
+route POST "/x" access signed_by(stripe) { return not_found() }
+
+// ---- names of others ----
+//# ok names in JSON, forms and addresses
+type Event { kind: Text max 9 as "type" at: Int? as "created-at" }
+route POST "/x" access public body Event { return json(Event { kind: body.kind }) }
+route POST "/y" access public form { many: [Int] max 9 as "many[]" } { return json(form.many) }
+route GET "/y" access public query { kind: Text? max 9 as "type" } {
+  return page("x", <><form method="post" action="/y"><input name="many[]" type="number"/></form><a href="/y?type=a">{query.kind ?? "-"}</a></>)
+}
+//# OP506 OP506 the name in the program is not the one in the form
+route POST "/y" access public form { kind: Text max 9 as "type" } { return json(form.kind) }
+fn f() -> Html { return <form method="post" action="/y"><input name="kind"/></form> }
+//# OP103 OP103 where nobody else looks
+table Spot { kind: Text max 9 as "type" }
+settings { place: Text max 9 = "x" as "where" }
+//# OP103 in a column
+type Line { kind: Text max 9 as "type" }
+table Spot { lines: [Line] max 9 }
+//# OP102 OP102 two with one name
+type A { a: Int as "x" b: Int as "x" }
+type B { a: Int b: Int as "a" }
+//# OP103 OP103 names that are none
+type A { a: Int as "" b: Int as "a\nb" }
+
+// ---- tokens ----
+//# ok a token that works once
+route POST "/x" access public form { email: Email } uses db.read, auth {
+  if let u = db.one(User any_owner where .email == form.email) { let t = auth.token(u.id, "reset password", 60) if t == "" { return forbidden() } }
+  return redirect("/login")
+}
+route POST "/y" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
+  let user = auth.redeem(form.token, "reset password")?
+  let hash = password.hash(form.password)
+  db.update(User where .id == user.id set .password = hash)
+  return redirect("/login")
+}
+//# OP105 OP105 two texts that are not the same
+route POST "/x" access signed_in(user) uses auth { let t = auth.token(user.id, "reset password", 60) return json(t) }
+route POST "/y" access public form { token: Text max 100 } uses auth { let u = auth.redeem(form.token, "reset pasword")? return json(u.name) }
+//# OP105 nothing takes it
+route POST "/x" access signed_in(user) uses auth { return json(auth.token(user.id, "reset password", 60)) }
+//# ok a token for one value
+route POST "/x" access signed_in(user) form { email: Email, n: Int } uses auth { return json(auth.token(user.id, "use {form.email} and {form.n}", 60)) }
+route POST "/y" access public form { token: Text max 100, a: Text max 9, b: Text max 9 } uses auth { auth.redeem(form.token, "use {form.a} and {form.b}")? return json("x") }
+//# OP105 OP105 values in other places
+route POST "/x" access signed_in(user) form { email: Email } uses auth { return json(auth.token(user.id, "use {form.email} now", 60)) }
+route POST "/y" access public form { token: Text max 100, a: Text max 9 } uses auth { auth.redeem(form.token, "use {form.a}")? return json("x") }
+//# OP302 OP302 only a value
+route POST "/x" access signed_in(user) form { a: Text max 9 } uses auth { return json(auth.token(user.id, "{form.a}", 60)) }
+route POST "/y" access public form { token: Text max 100, a: Text max 9 } uses auth { auth.redeem(form.token, "{form.a}")? return json("x") }
+//# OP302 OP105 a value that may not be there, and one that nobody may see
+route POST "/x" access signed_in(user) form { p: Secret, q: Text? max 9 } uses auth { return json(auth.token(user.id, "use {form.p} {form.q}", 60)) }
+route POST "/y" access public form { token: Text max 100, a: Text max 9 } uses auth { auth.redeem(form.token, "use {form.a} {form.a}")? return json("x") }
+//# OP105 OP302 OP302 a text that says nothing, or that a visitor chooses
+route POST "/x" access signed_in(user) form { why: Text max 9 } uses auth { let t = auth.token(user.id, form.why, 60) let u = auth.token(user.id, "5", 60) return json([t, u]) }
+route POST "/y" access public form { token: Text max 100 } uses auth { auth.redeem(form.token, "5")? return json("x") }
+//# OP303 a link in a mail is opened by programs too
+route POST "/x" access signed_in(user) uses auth { return json(auth.token(user.id, "confirm address", 60)) }
+route GET "/y" access public query { token: Text max 100 } uses auth { auth.redeem(query.token, "confirm address")? return redirect("/login") }
+
+// ---- mail ----
+//# ok mail
+settings { office: Email }
+route POST "/x" access public form { from: Email } uses mail { mail.send(settings.office, "Hello from {form.from}", <p>Hi</p>) return redirect("/login") }
+//# OP303 a link that sends mail
+route GET "/x" access signed_in(user) uses mail { mail.send(user.email, "x", <p>x</p>) return not_found() }
+//# OP105 OP105 an address that nobody checked, and text without markup
+route POST "/x" access public form { to: Text max 99 } uses mail { mail.send(form.to, "x", "Hi") return not_found() }
+//# OP302 a password in a mail
+route POST "/x" access public form { to: Email, p: Secret } uses mail { mail.send(form.to, "x", <p>{form.p}</p>) return not_found() }
+
+// ---- files ----
+//# ok files
+table Photo { title: Text max 9 file: File more: File? }
+route POST "/x" access public form { file: Image max 5_000_000, more: Upload? max 9, all: [Upload max 1000] max 9 } uses db.write {
+  let p = db.insert(Photo { title: form.file.kind(), file: form.file, more: form.more })
+  for u in form.all { db.insert(Photo { title: "x", file: u }) }
+  db.update(Photo where .id == p.id set .more = none)
+  return json([form.file.size()])
+}
+route GET "/x/{id: Id<Photo>}" access public uses db.read { return file(db.one(Photo where .id == id)?.file) }
+route GET "/x" access public { return page("x", <form method="post" action="/x"><input name="file" type="file" accept="image/*"/><input type="file" name="more"/><input type="file" name="all" multiple/></form>) }
+//# OP306 OP306 OP306 OP306 files of any size, and too large ones
+route POST "/x" access public form { a: Image, b: [Upload] max 5, c: Upload max 26_000_000 } { return json(form.a.size()) }
+route POST "/y" access public form { a: [Upload max 25_000_000] max 5 } { return json(form.a.len()) }
+//# OP103 OP103 OP103 OP103 OP103 files in other places
+table Photo { file: Image files: [File] }
+type A { file: Upload max 9 }
+settings { logo: Image }
+route POST "/x" access public body { file: Upload max 9 } { return not_found() }
+route POST "/y" access public body A { return not_found() }
+//# OP103 a file by its number
+route POST "/x" access public form { file: File } { return not_found() }
+//# OP105 a file that is no picture where one is needed
+fn f(i: Image) -> Int { return i.size() }
+route POST "/x" access public form { file: Upload max 9 } { return json(f(form.file)) }
+//# OP105 OP105 OP105 OP105 files are not text
+table Photo { file: File }
+fn f(p: Photo, u: Upload) -> Html { return <p title={u}>{p.file}</p> }
+route GET "/x" access public uses db.read { return json(db.all(Photo limit 9)) }
+route POST "/x" access public form { u: Upload max 9 } { return json(form.u) }
+//# OP506 OP506 inputs that do not fit
+route POST "/x" access public form { file: Upload max 9, name: Text max 9 } { return json(form.name) }
+fn f() -> Html { return <form method="post" action="/x"><input name="file"/><input name="name" type="file"/></form> }
+//# OP506 several files where one is taken
+route POST "/x" access public form { file: Upload max 9 } { return json(form.file.name()) }
+fn f() -> Html { return <form method="post" action="/x"><input name="file" type="file" multiple/></form> }
+//# OP502 an attribute that is written for you
+fn f() -> Html { return <form method="post" action="/save" enctype="multipart/form-data"><input name="title"/><input name="pin" type="password"/></form> }
+//# OP105 a file that is not there
+table Photo { file: File? }
+route GET "/x/{id: Id<Photo>}" access public uses db.read { return file(db.one(Photo where .id == id)?.file) }
+
+// ---- other services ----
+//# ok a service
+settings { hub_key: SecretKey pay_url: Text }
+service hub "https://api.example.com/v1/" { "authorization": "Bearer {settings.hub_key}", "accept": "application/json" }
+service pay settings.pay_url { "authorization": basic("{settings.hub_key}:") }
+type Repo { name: Text about: Text? stars: Int as "stargazers_count" topics: [Text] more: [Problem] }
+type Problem { message: Text }
+fn repo(name: Text) -> HttpAnswer uses http.read { return hub.get("/repos/{name}") }
+route GET "/x/{name: Text}" access public uses http.read {
+  let answer = repo(name)
+  if let e = answer.read_error(Problem) { return bad_request(e.message) }
+  let all: [Repo] = hub.get("/repos").read([Repo]) ?? []
+  return json([answer.read(Repo)?.stars, all.len(), answer.status(), (answer.text() ?? "").len()])
+}
+route POST "/x" access public form { name: Text max 9 } uses http.write {
+  let a = pay.post_form("/charges", {"amount": "500", "for": form.name})
+  let b = hub.post("/repos", {"name": form.name})
+  return json([a.ok(), b.ok(), hub.put("/repos/1", Repo { name: "x", stars: 1, topics: [], more: [] }).ok(), hub.patch("/repos/1", [1]).ok(), hub.delete("/repos/1").ok()])
+}
+//# OP303 a link that changes something elsewhere
+service hub "https://api.example.com"
+route GET "/x" access public uses http.write { return json(hub.post("/x", 1).ok()) }
+//# OP504 OP504 OP504 OP504 addresses that do not work
+service a "http://api.example.com"
+service b "api.example.com"
+service c "https://api.example.com/?key=1"
+service d "https://me:secret@api.example.com"
+//# OP504 OP504 a visitor chooses where a call goes
+service hub "https://api.example.com"
+fn f(to: Text) -> [Int] uses http.read { return [hub.get("{to}").status(), hub.get("//{to}").status()] }
+//# OP105 OP105 a path that is not written in place, and nothing to send
+service hub "https://api.example.com"
+fn f(to: Text) -> [Int] uses http.read, http.write { return [hub.get(to).status(), hub.post("/x").status()] }
+//# OP101 OP101 what a service cannot do
+service hub "https://api.example.com"
+fn f() -> [Int] { return [hub.fetch("/x"), hub] }
+//# OP105 OP105 OP105 OP102 headers that are not right
+service hub "https://api.example.com" { "Authorization": "x", "host": "x", "x-a": "é", "x-b": "1", "x-b": "2" }
+//# OP105 what every call says is fixed
+service hub "https://api.example.com" { "x-a": "{hub}" }
+//# OP102 OP102 OP102 names of services, and names that they take
+service hub "https://api.example.com"
+service hub "https://api.example.com"
+service time "https://api.example.com"
+fn f(hub: Int) -> Int { return hub }
+//# OP105 OP105 OP105 reading an answer as something else
+service hub "https://api.example.com"
+fn f(a: HttpAnswer) { a.read(User) a.read(Int) a.read() }
+//# OP103 an answer with an address as it came
+service hub "https://api.example.com"
+type A { to: Url }
+fn f(a: HttpAnswer) -> A? { return a.read(A) }
+//# OP306 the same type from a visitor
+service hub "https://api.example.com"
+type A { name: Text }
+fn f(a: HttpAnswer) -> A? { return a.read(A) }
+route POST "/x" access public body A { return json(body.name) }
+//# OP302 a key anywhere else than in a header
+settings { hub_key: SecretKey }
+service hub "https://api.example.com"
+fn f() -> HttpAnswer uses http.read, secrets { return hub.get("/x?key={settings.hub_key}") }
+//# OP105 OP105 an answer is not a value to show
+service hub "https://api.example.com"
+fn f(a: HttpAnswer) -> Html { return <p>{a}</p> }
+route GET "/x" access public uses http.read { return json(hub.get("/x")) }
+//# OP101 an answer without a service
+fn f(a: HttpAnswer) -> Int { return a.status() }

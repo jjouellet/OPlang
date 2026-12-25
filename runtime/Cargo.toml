@@ -6,11 +6,14 @@ license = "Apache-2.0"
 publish = false
 
 [features]
-# Only for programs that use them, because the library is a large one.
+# Only for programs that use them, because these libraries are large ones.
 patterns = ["dep:regex"]
+# Calls to other services, and mail.
+outside = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "hyper/client"]
 
 [dependencies]
 argon2 = "0.5"
+base64 = "0.23"
 bumpalo = { version = "3.20", features = ["collections"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
@@ -20,14 +23,18 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 itoa = "1"
+memchr = "2"
 regex = { version = "1", optional = true, default-features = false, features = ["std", "perf", "unicode-case", "unicode-gencat", "unicode-perl"] }
 rlimit = "0.12"
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.11"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "signal", "macros"] }
 tokio-postgres = "0.7"
+tokio-rustls = { version = "0.26", optional = true, default-features = false }
 tz-rs = { version = "0.7", default-features = false }
 tzdb_data = { version = "0.2", default-features = false }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 serde_json = "1"

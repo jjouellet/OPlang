@@ -12,7 +12,12 @@ mod input;
 mod json;
 mod language;
 mod limits;
+#[cfg(feature = "outside")]
+mod mail;
 mod map;
+#[cfg(feature = "outside")]
+mod outside;
+#[cfg_attr(not(feature = "outside"), allow(dead_code))]
 mod parse;
 #[cfg(feature = "patterns")]
 mod pattern;
@@ -20,8 +25,11 @@ mod reply;
 mod server;
 mod settings;
 mod time;
+mod upload;
 mod value;
+mod visit;
 
+pub use auth::TOKENS_TABLE;
 pub use bumpalo::Bump;
 pub use bumpalo::collections::String as Buf;
 pub use bumpalo::collections::Vec as List;
@@ -32,7 +40,11 @@ pub use hyper::Method;
 pub use input::*;
 pub use json::*;
 pub use language::*;
+#[cfg(feature = "outside")]
+pub use mail::MAIL_TABLE;
 pub use map::*;
+#[cfg(feature = "outside")]
+pub use outside::{as_form, as_json, basic, put_key, HttpAnswer, Sent, Service};
 #[cfg(feature = "patterns")]
 pub use pattern::*;
 pub use reply::*;
@@ -40,9 +52,12 @@ pub use server::*;
 pub use settings::*;
 pub use time::*;
 pub use tokio_postgres::Row as DbRow;
+pub use upload::*;
 pub use value::*;
+pub use visit::Signer;
 
-use std::cell::{Cell, RefCell};
+use hyper::body::Incoming;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -53,8 +68,24 @@ pub struct Ctx<'a> {
     pub(crate) req: &'a Req,
     pub(crate) pool: &'a Rc<Pool>,
     pub(crate) tx: RefCell<Option<Tx>>,
-    pub(crate) cookie: RefCell<Option<String>>,
+    /// To set, if all goes well.
+    pub(crate) cookies: RefCell<Vec<String>>,
     pub(crate) private: Cell<bool>,
+    /// A form with files, which only its route reads.
+    pub(crate) incoming: RefCell<Option<Incoming>>,
+    /// The same once it is read, and the memory that is counted for it.
+    pub(crate) late: OnceCell<bytes::Bytes>,
+    pub(crate) held: RefCell<(limits::Held, Option<auth::Place>)>,
+    /// The file to answer with.
+    pub(crate) sending: RefCell<Option<upload::Sending>>,
+    /// When the request has taken too long.
+    pub(crate) until: Cell<tokio::time::Instant>,
+    /// Set if how long the answer takes must not say what happened.
+    pub(crate) steady: Cell<Option<Instant>>,
+    /// Whether there is new mail to send.
+    pub(crate) mailed: Cell<bool>,
+    /// Whether a service signed this request.
+    pub(crate) signed: Cell<bool>,
     /// The last password this request hashed, and the hash.
     pub(crate) made: RefCell<Option<(String, String)>>,
     budget: Cell<u64>,
@@ -75,8 +106,16 @@ impl<'a> Ctx<'a> {
             req,
             pool,
             tx: RefCell::new(None),
-            cookie: RefCell::new(None),
+            cookies: RefCell::default(),
             private: Cell::new(false),
+            incoming: RefCell::default(),
+            late: OnceCell::new(),
+            held: RefCell::default(),
+            sending: RefCell::default(),
+            until: Cell::new(tokio::time::Instant::now()),
+            steady: Cell::new(None),
+            mailed: Cell::new(false),
+            signed: Cell::new(false),
             made: RefCell::new(None),
             budget: Cell::new(LOOP_BUDGET),
             looping: Cell::new(None),
@@ -178,5 +217,7 @@ pub enum Stop {
     Conflict,
     Busy,
     Invalid(String),
+    /// The status and text to answer.
+    Refused(u16, &'static str),
     Internal(String),
 }

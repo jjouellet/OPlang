@@ -7,17 +7,20 @@ use crate::syntax::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
-pub(crate) const EFFECTS: [&str; 7] = ["db.read", "db.write", "auth", "secrets", "clock", "random", "log"];
-const BUILT_IN: [&str; 22] = [
+pub(crate) const EFFECTS: [&str; 12] =
+    ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail"];
+/// What a link to a page must not cause.
+const CHANGES: [&str; 5] = ["db.write", "auth", "cookies", "http.write", "mail"];
+const BUILT_IN: [&str; 26] = [
     "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Language", "Url", "Html", "Xml",
-    "Reply", "Secret", "SecretKey", "Password", "SignedIn", "Id", "Map", "PageInfo",
+    "Reply", "Secret", "SecretKey", "Password", "SignedIn", "Id", "Map", "PageInfo", "Upload", "Image", "File", "HttpAnswer",
 ];
 /// The functions that every program has.
-const FUNCTIONS: [&str; 15] = [
-    "page", "json", "plain_text", "xml", "redirect", "redirect_outside", "moved", "with_status", "not_found", "forbidden",
+const FUNCTIONS: [&str; 16] = [
+    "page", "json", "file", "plain_text", "xml", "redirect", "redirect_outside", "moved", "with_status", "not_found", "forbidden",
     "bad_request", "date", "time_of_day", "zone", "language",
 ];
-const NAMESPACES: [&str; 6] = ["url", "time", "log", "password", "auth", "random"];
+const NAMESPACES: [&str; 9] = ["url", "time", "log", "password", "auth", "random", "request", "cookie", "mail"];
 
 /// A file in the folder `public`, which is part of the program.
 #[derive(Clone)]
@@ -34,6 +37,10 @@ pub struct Public {
 pub struct Made {
     pub rust: String,
     pub patterns: bool,
+    /// Whether it talks to other servers.
+    pub outside: bool,
+    /// Whether it needs a database.
+    pub stores: bool,
 }
 
 #[derive(Clone)]
@@ -61,7 +68,7 @@ pub(crate) struct Gen<'p> {
     /// Types that `db.group` fills from the database.
     pub grouped: HashSet<String>,
     /// Types that are read from JSON, and whether that is for a column.
-    readable: BTreeSet<(String, bool)>,
+    readable: BTreeSet<(String, From)>,
     /// Types that a route takes, and as what.
     taken: BTreeSet<(String, String)>,
     /// Other sites that a form can end up at.
@@ -74,6 +81,12 @@ pub(crate) struct Gen<'p> {
     markup: HashSet<Span>,
     /// The route that the last `action` leads to.
     action: Option<&'p Route>,
+    /// Whether it sends mail.
+    mails: bool,
+    /// Whether it makes tokens that work once.
+    pub tokens: bool,
+    /// What those are for: the text, its place, and whether it is where one is made.
+    purposes: Vec<(String, Span, bool)>,
     /// Whether nothing is done with the result of the query that comes next.
     pub unused: bool,
     scopes: Vec<Vec<Var>>,
@@ -118,7 +131,9 @@ pub(crate) fn rust(t: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Text | Ty::Email => "&'a str".into(),
         Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language => format!("{t:?}"),
-        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::Password => format!("{t:?}<'a>"),
+        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Upload | Ty::HttpAnswer => format!("{t:?}<'a>"),
+        Ty::Image => "Upload<'a>".into(),
+        Ty::File => "FileId".into(),
         Ty::Row(n) => format!("T_{n}<'a>"),
         Ty::SignedIn => "T_User<'a>".into(),
         Ty::Enum(n) => format!("E_{n}"),
@@ -188,7 +203,7 @@ fn constant(e: &Expr) -> bool {
 /// list of Text. Rust has the same type for both.
 pub(crate) fn also(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
-        (Ty::Email, Ty::Text) => true,
+        (Ty::Email, Ty::Text) | (Ty::Image, Ty::Upload) => true,
         (Ty::SignedIn, Ty::Row(n)) => n == "User",
         (Ty::List(a), Ty::List(b)) | (Ty::Opt(a), Ty::Opt(b)) => also(a, b),
         (Ty::Map(k, v), Ty::Map(l, w)) => also(k, l) && also(v, w),
@@ -352,7 +367,7 @@ fn escape(s: &str) -> String {
 }
 
 const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details dfn div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
-const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media ";
+const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang accept capture controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media ";
 /// Attributes that are there or not. All others have a value.
 const FLAGS: &str = " hidden required disabled checked selected readonly multiple autofocus open controls autoplay loop muted playsinline default download ";
 /// Attributes that hold an address.
@@ -427,6 +442,10 @@ impl<'p> Gen<'p> {
                 self.unknown("OP101", "type", n, self.word(n, s), &best.map_or(ours, |b| vec![b]))
             }
             Ty::SignedIn => self.needs_user(s),
+            Ty::HttpAnswer if self.p.services.is_empty() => {
+                self.err("OP101", "Only a call to a `service` gives an HttpAnswer, and there is none here.", s).help =
+                    Some("Declare one, like `service github \"https://api.github.com\"`.".into());
+            }
             _ => {}
         }
     }
@@ -451,10 +470,19 @@ impl<'p> Gen<'p> {
 
     fn columns(&mut self, cols: &'p [Column], kind: &str) {
         let (table, setting) = (kind == "table", kind == "setting");
-        let mut seen = HashSet::new();
+        let (mut seen, mut sent) = (HashSet::new(), HashSet::new());
         for c in cols {
             if !seen.insert(&c.name) {
                 self.err("OP102", format!("`{}` is declared twice.", c.name), c.s);
+            } else if !sent.insert(c.sent()) {
+                self.err("OP102", format!("Two fields are both sent as `{}`.", c.sent()), c.s);
+            }
+            if let Some((n, s)) = &c.other {
+                if table || setting {
+                    self.err("OP103", format!("A {kind} has no other names."), *s).help = Some("`as` says what a field is called in JSON or in a form. Use it in a `type`, `form`, `query` or `body`.".into());
+                } else if n.is_empty() || n.len() > 100 || n.chars().any(char::is_control) {
+                    self.err("OP103", "This cannot be the name of a field.", *s);
+                }
             }
             self.check_type(&c.ty, c.s);
             let base = bare(&c.ty);
@@ -474,6 +502,8 @@ impl<'p> Gen<'p> {
                 Ty::Id(_) if list => !table,
                 Ty::Bool if list => !single,
                 Ty::Time => !single,
+                Ty::File => table && !list,
+                Ty::Upload | Ty::Image => kind == "form",
                 Ty::Password => table && !list,
                 Ty::Secret => !table && !list,
                 t => plain(t),
@@ -495,6 +525,10 @@ impl<'p> Gen<'p> {
                     Ty::Row(n) if self.is_table(n) => "Use the id of the row, or declare a `type`.",
                     Ty::Row(_) => "A form sends single values. Nested data needs `body { ... }`, which takes JSON.",
                     Ty::Url => "Keep it as Text, and use `url.parse(text)` where you make the link.",
+                    Ty::File if table => "Make a table with a row for each file, like `table Photo { product: Id<Product> cascade file: File }`.",
+                    Ty::File => "Take an `Image` or an `Upload` in a form, like `picture: Image max 5000000`. It becomes a File when it is saved in a column.",
+                    Ty::Upload | Ty::Image if table => "A column has a `File`. It takes what a form sends: `db.insert(Photo { file: form.picture })`.",
+                    Ty::Upload | Ty::Image => "Files come in a form: `form { picture: Image max 5000000 }`.",
                     Ty::Map(..) => "Use a list of a `type` that has the key and the value.",
                     Ty::Opt(_) => "Leave out the values that are missing.",
                     _ => "",
@@ -533,7 +567,7 @@ impl<'p> Gen<'p> {
                 self.err("OP103", "`cascade` only works on an Id.", c.s);
             }
             match item {
-                Ty::Row(n) if ok && kind != "type" => self.reads(n, table),
+                Ty::Row(n) if ok && kind != "type" => self.reads(n, if table { From::Column } else { From::Request }),
                 _ => {}
             }
             if !["table", "type", "setting"].contains(&kind) {
@@ -625,6 +659,8 @@ impl<'p> Gen<'p> {
             let what = match t {
                 Ty::Text | Ty::Secret | Ty::SecretKey if n.parse::<i64>().is_ok_and(|n| n >= 0) => continue,
                 Ty::Text | Ty::Secret | Ty::SecretKey => "a number of characters",
+                Ty::Upload | Ty::Image if n.parse::<i64>().is_ok_and(|n| n >= 0) => continue,
+                Ty::Upload | Ty::Image => "a number of bytes",
                 Ty::List(_) if n.parse::<i64>().is_ok_and(|n| n >= 0) => continue,
                 Ty::List(_) => "a number of values",
                 Ty::Int if n.parse::<i64>().is_ok() => continue,
@@ -634,7 +670,7 @@ impl<'p> Gen<'p> {
                 Ty::Float | Ty::Err => continue,
                 Ty::Row(n) if self.table(n).is_none() => continue,
                 _ => {
-                    self.err("OP103", format!("`min` and `max` do not work on {}, only on numbers, Text, Secret and lists.", show(t)), s);
+                    self.err("OP103", format!("`min` and `max` do not work on {}, only on numbers, Text, Secret, files and lists.", show(t)), s);
                     return;
                 }
             };
@@ -674,15 +710,35 @@ impl<'p> Gen<'p> {
             d.help = Some(format!("Add a limit, for example `{}`.", if list { "[Text max 200]" } else { "max 200" }));
             d.edit = Some(((at, at), " max 200".into()));
         }
+        if let Ty::Upload | Ty::Image = item {
+            let at = if list { self.src[..end].rfind(']').unwrap_or(end) } else { end };
+            match size.max.as_ref().map(|n| n.parse::<u64>().unwrap_or(0)) {
+                None => {
+                    let d = self.err("OP306", format!("`{}` accepts a file of any size.", c.name), c.s);
+                    d.help = Some(format!("Add a limit in bytes. For 5 MB, that is `{}`.", if list { format!("[{} max 5000000]", show(item)) } else { "max 5000000".into() }));
+                    d.edit = Some(((at, at), " max 5000000".into()));
+                }
+                Some(n) if n > LARGEST_FILE => {
+                    self.err("OP306", format!("`{}` accepts files of more than {} MB.", c.name, LARGEST_FILE / 1_000_000), c.s).help =
+                        Some("They stay in memory while they come in, and the database keeps them. Larger ones need a service made for that.".into());
+                }
+                _ => {}
+            }
+        }
     }
 
-    /// Checks that a type can be read from JSON: from a request, or from a column.
-    fn reads(&mut self, name: &str, column: bool) {
+    /// Checks that a type can be read from JSON.
+    fn reads(&mut self, name: &str, from: From) {
         let Some(t) = self.table(name) else { return };
-        if !self.readable.insert((name.into(), column)) {
+        if !self.readable.insert((name.into(), from)) {
             return;
         }
+        let column = from == From::Column;
         for c in &t.cols {
+            if let Some((_, s)) = c.other.as_ref().filter(|_| column) {
+                self.err("OP103", format!("{name} is kept in a column, where its fields have no other names."), *s).help =
+                    Some("Make a `type` of its own for what comes in, and take over the values.".into());
+            }
             let base = bare(&c.ty);
             let item = if let Ty::List(t) = base { &**t } else { base };
             let ok = match item {
@@ -692,18 +748,22 @@ impl<'p> Gen<'p> {
                 t => plain(t),
             };
             if !ok {
-                let from = if column { "kept in a column" } else { "read from a request" };
-                self.err("OP103", format!("{name} is {from} as JSON, so its field `{}` cannot be {}.", c.name, show(&c.ty)), c.s).help = Some(match item {
+                let place = match from {
+                    From::Column => "kept in a column",
+                    From::Request => "read from a request",
+                    From::Service => "read from an answer",
+                };
+                self.err("OP103", format!("{name} is {place} as JSON, so its field `{}` cannot be {}.", c.name, show(&c.ty)), c.s).help = Some(match item {
                     Ty::Id(_) => "The database cannot look after ids inside JSON. Use a table with a row for each.".into(),
                     Ty::Row(_) => "Use a `type` with the fields it needs.".into(),
                     _ => "Use a type that a table column can have.".into(),
                 });
             }
-            if !column {
+            if from == From::Request {
                 self.sized(c);
             }
             match item {
-                Ty::Row(n) if ok => self.reads(n, column),
+                Ty::Row(n) if ok => self.reads(n, from),
                 _ => {}
             }
         }
@@ -852,6 +912,9 @@ impl<'p> Gen<'p> {
         }
         if ["db", "settings"].contains(&name) || NAMESPACES.contains(&name) {
             self.err("OP102", format!("`{name}` is built in. Pick a different name."), s);
+        }
+        if self.p.services.iter().any(|v| v.name == name) {
+            self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
         self.scopes.last_mut().unwrap().push(Var { name: name.into(), ty, code: code.clone(), var });
@@ -1164,7 +1227,9 @@ impl<'p> Gen<'p> {
                 d.help = match (&got, t) {
                     (Ty::Opt(g), t) if **g == *t => Some("Use `if let`, `?` or `?? default` to handle `none`.".into()),
                     (Ty::Secret, _) => Some("A Secret can only go to `password.hash`, `auth.login` or `key.equals`.".into()),
-                    (Ty::SecretKey, _) => Some("A key never leaves the program. It can only sign and check: `key.sign(...)`, `key.verify(...)` and `key.equals(...)`.".into()),
+                    (Ty::SecretKey, _) => Some("A key can only sign and check, with `key.sign(...)`, `key.verify(...)` and `key.equals(...)`, or go into a header of a `service`.".into()),
+                    (Ty::Upload | Ty::Image, Ty::File) => Some("It becomes a File when it is saved in a column: `db.insert(Photo { file: form.picture })`.".into()),
+                    (Ty::Upload, Ty::Image) => Some("Declare it as `Image` where it comes in, like `form { picture: Image max 5000000 }`. Then it is checked.".into()),
                     (_, Ty::SecretKey) => Some("Only the server knows a key. Declare it in `settings { link_key: SecretKey }`.".into()),
                     (Ty::Text, Ty::Secret) => Some("Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged.".into()),
                     (Ty::Text, Ty::Html) => Some("Put the text in an element, like `<p>{text}</p>`.".into()),
@@ -1239,6 +1304,9 @@ impl<'p> Gen<'p> {
             Ty::Xml => ("OP105", "Xml only goes inside other Xml."),
             Ty::List(_) => ("OP105", "Use `for`, or `.join(\", \")` on a list of text."),
             Ty::Map(..) => ("OP105", "Use `for key, value in table`, or `table.get(key)`."),
+            Ty::File => ("OP105", "Make a route that returns `file(photo.file)`, and link to that: `<img src=\"/photos/{photo.id}/file\" alt=\"\">`."),
+            Ty::Upload | Ty::Image => ("OP105", "It has a `.name()`, a `.kind()` and a `.size()`."),
+            Ty::HttpAnswer => ("OP105", "Use `.text()`, or `.read(Type)` for JSON."),
             _ => ("OP105", "Show one of its fields instead."),
         };
         self.err(code, format!("{} cannot be written into {place}.", show(t)), s).help = Some(help.into());
@@ -1816,6 +1884,7 @@ impl<'p> Gen<'p> {
     fn no_equal(&self, t: &Ty) -> Option<Ty> {
         self.part(t, &mut HashSet::new(), &|t| match t {
             Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Html | Ty::Xml | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit => Some(t.clone()),
+            Ty::Upload | Ty::Image | Ty::HttpAnswer => Some(t.clone()),
             _ => None,
         })
     }
@@ -1880,6 +1949,9 @@ impl<'p> Gen<'p> {
                     if NAMESPACES.contains(&ns.as_str()) {
                         return self.namespace(ns, m, a, s);
                     }
+                    if let Some(i) = self.p.services.iter().position(|v| v.name == *ns) {
+                        return self.ask(i, m, a, s);
+                    }
                     if let Some(e) = self.p.enums.iter().find(|e| e.0 == *ns) {
                         if m != "all" || !a.is_empty() {
                             self.err("OP101", format!("The only function of an enum is `{ns}.all()`."), s).help = Some("It gives a list of all choices.".into());
@@ -1932,14 +2004,14 @@ impl<'p> Gen<'p> {
                     self.visit(a);
                     return bad;
                 };
-                let (t, v) = self.expr(x, None);
-                self.clear(&t, x.s);
-                if let Some(why) = self.no_json(&t) {
-                    let code = if hidden(&why) { "OP302" } else { "OP105" };
-                    self.err(code, format!("{} cannot be sent as JSON because it contains {}.", show(&t), show(&why)), x.s).help =
-                        Some("Declare a `type` with only the fields to send.".into());
-                }
-                return (Ty::Reply, format!("rt::json(cx, {v})"));
+                return (Ty::Reply, format!("rt::json(cx, {})", self.as_json(x)));
+            }
+            "file" => {
+                self.use_effect("db.read", s);
+                let Some(a) = self.args(n, &[Ty::File], a, s) else { return (Ty::Reply, String::new()) };
+                let about = self.query("SELECT name, kind, octet_length(data) FROM op_file WHERE id = $1::bigint".into());
+                let piece = self.query("SELECT substring(data FROM $2::int FOR $3::int) FROM op_file WHERE id = $1::bigint".into());
+                return (Ty::Reply, format!("cx.file(&Q{about}, &Q{piece}, {}).await?", a[0]));
             }
             "redirect" | "moved" | "redirect_outside" => return (Ty::Reply, self.redirect(n, a, s)),
             "with_status" => {
@@ -2071,7 +2143,12 @@ impl<'p> Gen<'p> {
             self.err("OP307", format!("`{n}` needs the whole address of another site, like \"https://example.com/pay/{{id}}\"."), s).help =
                 Some("The part before the first `/` is written in place. An address that comes from data is a Url: `url.parse(text)`.".into());
         }
-        let mut path = AddressPath::new(true, false, lit);
+        self.path_of(parts, s, false, o, c, lit);
+    }
+    /// Writes an address that does not end up in a page. `here` says that it only
+    /// is the path.
+    fn path_of(&mut self, parts: &'p [Part], s: Span, here: bool, o: &str, c: &mut String, lit: &mut String) {
+        let mut path = AddressPath::new(true, here, lit);
         for p in parts {
             match p {
                 Part::Lit(l) => {
@@ -2104,8 +2181,20 @@ impl<'p> Gen<'p> {
             // The key of a JSON object is always there.
             Ty::Map(k, _) if matches!(**k, Ty::Opt(_)) => Some((**k).clone()),
             Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Html | Ty::Xml | Ty::Reply | Ty::Input(_) | Ty::Unit => Some(t.clone()),
+            Ty::Upload | Ty::Image | Ty::File | Ty::HttpAnswer => Some(t.clone()),
             _ => None,
         })
+    }
+    /// A value that goes out as JSON.
+    fn as_json(&mut self, x: &'p Expr) -> String {
+        let (t, v) = self.expr(x, None);
+        self.clear(&t, x.s);
+        if let Some(why) = self.no_json(&t) {
+            let code = if hidden(&why) { "OP302" } else { "OP105" };
+            self.err(code, format!("{} cannot be sent as JSON because it contains {}.", show(&t), show(&why)), x.s).help =
+                Some("Declare a `type` with only the fields to send.".into());
+        }
+        v
     }
 
     fn namespace(&mut self, ns: &str, m: &str, a: &'p [Expr], s: Span) -> Typed {
@@ -2120,7 +2209,14 @@ impl<'p> Gen<'p> {
             flush(&o, &mut c, &mut lit);
             return (Ty::Url, format!("{{ let mut {o} = cx.buf(); {c} rt::address(rt::done({o})) }}"));
         }
+        if let Some(r) = self.named(ns, m, a, s) {
+            return r;
+        }
+        let languages = [list(Ty::Language)];
         let (sig, effect, ret, code): (&[Ty], _, _, _) = match (ns, m) {
+            ("request", "language") => (&languages, Some("request"), Ty::Language, "cx.preferred({0})"),
+            ("request", "bearer") => (&[], Some("request"), opt(Ty::Secret), "cx.bearer()"),
+            ("mail", "send") => (&[Ty::Email, Ty::Text, Ty::Html], Some("mail"), Ty::Unit, "mail"),
             ("url", "parse") => (&[Ty::Text], None, opt(Ty::Url), "rt::parse_url({0})"),
             ("time", "now") => (&[], Some("clock"), Ty::Time, "rt::now()"),
             ("time", "zones") => (&[], None, list(Ty::Zone), "rt::zones(cx)"),
@@ -2130,7 +2226,10 @@ impl<'p> Gen<'p> {
             ("auth", "login") => (&[Ty::Email, Ty::Secret], Some("auth"), Ty::Bool, "login"),
             ("auth", "logout") => (&[], Some("auth"), Ty::Unit, "logout"),
             _ => {
-                let known = ["url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout"];
+                let known = [
+                    "url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout", "auth.token", "auth.redeem",
+                    "request.header", "request.language", "request.bearer", "cookie.get", "cookie.set", "cookie.remove", "mail.send",
+                ];
                 self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
                 self.visit(a);
                 return (Ty::Err, String::new());
@@ -2139,8 +2238,15 @@ impl<'p> Gen<'p> {
         if let Some(e) = effect {
             self.use_effect(e, s);
         }
+        let to = a.first().filter(|e| server_says(e));
         let Some(a) = self.args(&format!("{ns}.{m}"), sig, a, s) else { return (ret, String::new()) };
         let code = match code {
+            "mail" => {
+                // Links in it start with the address of this site.
+                (self.mails, self.full) = (true, true);
+                let add = self.query("INSERT INTO op_mail (recipient, subject, html) VALUES ($1, $2, $3)".into());
+                format!("cx.mail(&Q{add}, {}, {}, {}, {}).await?", to.is_none(), a[0], a[1], a[2])
+            }
             "login" => {
                 self.needs_user(s);
                 let find = self.query("SELECT id, \"password\" FROM \"user\" WHERE \"email\" = $1::text".into());
@@ -2158,6 +2264,266 @@ impl<'p> Gen<'p> {
         };
         (ret, code)
     }
+    /// The built-in functions that need a name written in place.
+    fn named(&mut self, ns: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
+        let user = [Ty::Id("User".into()), Ty::Text, Ty::Int];
+        // Which argument that is, the effect, the result, and an example.
+        let (at, sig, effect, ret, like): (usize, &[Ty], _, _, _) = match (ns, m) {
+            ("request", "header") => (0, &[Ty::Text], "request", opt(Ty::Text), "request.header(\"user-agent\")"),
+            ("cookie", "get") => (0, &[Ty::Text], "request", opt(Ty::Text), "cookie.get(\"theme\")"),
+            ("cookie", "set") => (0, &[Ty::Text, Ty::Text, Ty::Int], "cookies", Ty::Unit, "cookie.set(\"theme\", form.theme, 365)"),
+            ("cookie", "remove") => (0, &[Ty::Text], "cookies", Ty::Unit, "cookie.remove(\"theme\")"),
+            ("auth", "token") => (1, &user, "auth", Ty::Text, "auth.token(user.id, \"reset password\", 60)"),
+            ("auth", "redeem") => (1, &[Ty::Text, Ty::Text], "auth", opt(Ty::SignedIn), "auth.redeem(form.token, \"reset password\")"),
+            _ => return None,
+        };
+        self.use_effect(effect, s);
+        // What a token is for can have values in it, such as a new address.
+        let words = match a.get(at) {
+            Some(Expr { k: E::Str(parts), .. }) if ns == "auth" && a.len() == sig.len() => Some(parts),
+            _ => None,
+        };
+        let code = match words {
+            Some(parts) => a.iter().zip(sig).enumerate().map(|(i, (e, t))| if i == at { self.purpose(parts) } else { self.want(e, t) }).collect(),
+            None => match self.args(&format!("{ns}.{m}"), sig, a, s) {
+                Some(code) => code,
+                None => return Some((ret, String::new())),
+            },
+        };
+        let name = match (words, literal(&a[at])) {
+            (Some(parts), _) => &parts.iter().map(|p| match p { Part::Lit(l) => l, Part::Ex(_) => "{...}" }).collect::<String>(),
+            (_, Some(name)) => name,
+            _ => {
+                let what = if ns == "auth" { "written in place" } else { "without values" };
+                self.err("OP105", format!("`{ns}.{m}` needs a text {what} here, like `{like}`."), a[at].s);
+                return Some((ret, String::new()));
+            }
+        };
+        let plain = |more: &str| !name.is_empty() && name.len() <= 60 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || more.as_bytes().contains(&b));
+        let wrong = match (ns, name) {
+            ("request", "cookie") => Some("Read a cookie with `cookie.get(\"theme\")`."),
+            ("request", "authorization") => Some("Use `request.bearer()`, which gives the key in it as a Secret."),
+            ("request", "host") => Some("That is what a visitor says, who can say anything. For the address of this site, use `url.to(\"/\").full()`."),
+            ("request", _) if !plain("-") => Some("The name of a header has small letters here, like `\"user-agent\"`."),
+            ("cookie", "session") => Some("That one is for signing in. Pick a different name."),
+            ("cookie", _) if !plain("-_") => Some("The name of a cookie has small letters, digits, `-` and `_`, like `\"theme\"`."),
+            _ => None,
+        };
+        if let Some(help) = wrong {
+            self.err("OP105", format!("`{ns}.{m}` cannot take `{name}`."), a[at].s).help = Some(help.into());
+        }
+        if ns == "auth" {
+            self.needs_user(s);
+            if !name.chars().any(char::is_alphabetic) {
+                self.err("OP302", "This does not say what the token is for.", a[at].s).help = Some(format!("Say it in words, like `{like}`. A token for one thing must not work for another."));
+            }
+            self.purposes.push((name.into(), a[at].s, m == "token"));
+        }
+        Some((ret, match (ns, m) {
+            ("request", _) => format!("cx.header({name:?})"),
+            ("cookie", "get") => format!("cx.cookie({name:?})"),
+            ("cookie", "set") => format!("cx.keep_cookie({name:?}, {}, {})?", code[1], code[2]),
+            ("cookie", _) => format!("cx.keep_cookie({name:?}, \"\", 0)?"),
+            (_, "token") => {
+                // Also removes expired ones, and the oldest of this account beyond 20.
+                let gone = |which: &str| format!("DELETE FROM op_token WHERE id IN (SELECT id FROM op_token WHERE {which} FOR UPDATE SKIP LOCKED)");
+                let (old, many) = (gone("expires < now() LIMIT 100"), gone("user_id = $2 ORDER BY expires DESC OFFSET 19"));
+                let add = self.query(format!("WITH old AS ({old}), many AS ({many}) INSERT INTO op_token (hash, user_id, purpose, expires) VALUES ($1, $2, $3, $4)"));
+                format!("cx.one_time(&Q{add}, {}, {}, {}).await?", code[0], code[1], code[2])
+            }
+            _ => {
+                let cols = self.user_columns();
+                let take = self.query(format!("WITH gone AS (DELETE FROM op_token WHERE hash = $1 AND purpose = $2 AND expires > now() RETURNING user_id) SELECT u.id{cols} FROM gone g JOIN \"user\" u ON u.id = g.user_id"));
+                format!("cx.redeem::<T_User>(&Q{take}, {}, {}).await?", code[0], code[1])
+            }
+        }))
+    }
+    /// What a token is for. A value in it is encoded and between braces, so it
+    /// cannot look like the words around it, or like a part of another value.
+    fn purpose(&mut self, parts: &'p [Part]) -> String {
+        let fixed = |l: &str| l.replace('{', "{{}");
+        if let [Part::Lit(l)] = parts {
+            return format!("{:?}", fixed(l));
+        }
+        let o = self.tmp();
+        let mut c = format!("{{ let mut {o} = cx.buf();");
+        for p in parts {
+            match p {
+                Part::Lit(l) => _ = write!(c, " {o}.push_str({:?});", fixed(l)),
+                Part::Ex(e) => {
+                    let (t, v) = self.expr(e, None);
+                    self.printable(&t, e.s, "what a token is for");
+                    _ = write!(c, " {{ let t = {v}; {o}.push('{{'); Put::url(&t, &mut {o}); {o}.push('}}'); }}");
+                }
+            }
+        }
+        c + &format!(" rt::done({o}) }}")
+    }
+    /// A token that nothing makes, or that nothing takes, is mostly a typing
+    /// mistake in one of the two texts.
+    fn both_ends(&mut self) {
+        let all = std::mem::take(&mut self.purposes);
+        for (name, s, made) in &all {
+            if all.iter().any(|(n, _, m)| n == name && m != made) {
+                continue;
+            }
+            let others: BTreeSet<_> = all.iter().filter(|o| o.2 != *made).map(|o| format!("`\"{}\"`", o.0)).collect();
+            let what = if *made { "Nothing takes a token for" } else { "Nothing makes a token for" };
+            self.err("OP105", format!("{what} `\"{name}\"`."), *s).help = Some(match others.is_empty() {
+                true if *made => "Take it in a POST route: `let user = auth.redeem(form.token, ...)?`. The text has to be the same.".into(),
+                true => "Make it with `auth.token(user.id, ..., 60)`. The text has to be the same.".into(),
+                false => format!("The text has to be the same in both places. There is {}.", others.into_iter().collect::<Vec<_>>().join(", ")),
+            });
+        }
+    }
+
+    /// Calls another service: `github.get("/users/{name}")`.
+    fn ask(&mut self, i: usize, m: &str, a: &'p [Expr], s: Span) -> Typed {
+        let name = &self.p.services[i].name;
+        let method = match m {
+            "get" => "GET",
+            "post" | "post_form" => "POST",
+            "put" => "PUT",
+            "patch" => "PATCH",
+            "delete" => "DELETE",
+            _ => {
+                self.unknown("OP101", "function", &format!("{name}.{m}"), s, &["get", "post", "post_form", "put", "patch", "delete"].map(|m| format!("{name}.{m}")));
+                self.visit(a);
+                return (Ty::Err, String::new());
+            }
+        };
+        self.use_effect(if m == "get" { "http.read" } else { "http.write" }, s);
+        let bad = (Ty::HttpAnswer, String::new());
+        let (parts, ps, more) = match a {
+            [Expr { k: E::Str(parts), s }, more @ ..] if more.len() == usize::from(!["get", "delete"].contains(&m)) => (parts, *s, more.first()),
+            _ => {
+                let like = match m {
+                    "get" | "delete" => format!("{name}.{m}(\"/items/{{id}}\")"),
+                    "post_form" => format!("{name}.{m}(\"/items\", {{\"name\": form.name}})"),
+                    _ => format!("{name}.{m}(\"/items\", item)"),
+                };
+                self.err("OP105", format!("`{name}.{m}` takes {}, like `{like}`.", if m == "get" || m == "delete" { "a path written in place" } else { "a path written in place, and what to send" }), s);
+                self.visit(a);
+                return bad;
+            }
+        };
+        if !matches!(parts.first(), Some(Part::Lit(l)) if l.starts_with('/') && !l.starts_with("//")) {
+            self.err("OP504", "This starts with a fixed path, like \"/items/{id}\".", ps).help = Some(format!("The rest of the address is in `service {name}`, so that no value can change where this goes."));
+        }
+        let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
+        self.path_of(parts, ps, true, &o, &mut c, &mut lit);
+        flush(&o, &mut c, &mut lit);
+        let sent = match more {
+            None => "None".into(),
+            Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", self.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
+            Some(e) => format!("rt::as_json(cx, {})", self.as_json(e)),
+        };
+        (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; cx.ask(&V{i}, Method::{method}, &{o}, b).await? }}"))
+    }
+    /// `answer.read(Repo)` and `answer.read([Repo])`.
+    fn answer(&mut self, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
+        let well = match m {
+            "read" => true,
+            "read_error" => false,
+            _ => return None,
+        };
+        let (e, many) = match a {
+            [Expr { k: E::List(l), .. }] if l.len() == 1 => (&l[0], true),
+            [e] => (e, false),
+            _ => (a.first().unwrap_or(&NOTHING), false),
+        };
+        let name = if let E::Name(n) = &e.k { self.table(n).filter(|t| !t.stored) } else { None };
+        let Some(t) = name else {
+            self.err("OP105", format!("`{m}` takes a `type`, like `answer.{m}(Repo)`, or `answer.{m}([Repo])` for a list of them."), s).help =
+                Some("Declare it with the fields that you need: `type Repo { name: Text max 200 stars: Int as \"stargazers_count\" }`. All others are left out.".into());
+            return Some((Ty::Err, String::new()));
+        };
+        self.reads(&t.name, From::Service);
+        let n = &t.name;
+        let (ty, read) = match many {
+            false => (Ty::Row(n.clone()), format!("|j| {{ let v = T_{n}::read(j)?; v.check()?; Ok(v) }}")),
+            true => (list(Ty::Row(n.clone())), format!("|j| {{ let v = j.list({MOST_ANSWERS}, T_{n}::read)?; rt::check_each(v, |v| v.check())?; Ok(v) }}")),
+        };
+        Some((opt(ty), format!("({c}).read(cx, {well}, {read})")))
+    }
+    /// Rust that gets the services ready when the server starts.
+    fn services(&mut self, out: &mut String) {
+        out.push_str("fn services(cx: &Ctx) -> Result<(), String> {\n");
+        let mut seen = HashSet::new();
+        for (i, v) in self.p.services.iter().enumerate() {
+            if !seen.insert(&v.name) {
+                self.err("OP102", format!("`{}` is declared twice.", v.name), v.s);
+            }
+            if NAMESPACES.contains(&v.name.as_str()) || ["db", "settings", "form", "query", "body"].contains(&v.name.as_str()) {
+                self.err("OP102", format!("`{}` is built in. Pick a different name.", v.name), v.s);
+            }
+            let address = match literal(&v.address) {
+                Some(l) => {
+                    if let Err(why) = parse::service(l) {
+                        self.err("OP504", format!("The address of a service {why}."), v.address.s);
+                    }
+                    format!("{l:?}")
+                }
+                None if server_says(&v.address) => self.want(&v.address, &Ty::Text),
+                None => {
+                    self.err("OP504", "The address of a service is fixed.", v.address.s).help =
+                        Some(format!("Write it in place, like `service {} \"https://api.example.com\"`, or take it from a setting: `settings.{}_url`.", v.name, v.name));
+                    String::new()
+                }
+            };
+            let (mut headers, mut names) = (String::new(), HashSet::new());
+            for (n, s, e) in &v.headers {
+                let ours = ["host", "content-type", "content-length", "transfer-encoding", "connection", "te", "trailer", "upgrade", "expect"].contains(&n.as_str());
+                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    self.err("OP105", "The name of a header has small letters here, like `\"authorization\"`.", *s);
+                } else if ours {
+                    self.err("OP105", format!("`{n}` is written for you."), *s).help = Some("`post` sends JSON, and `post_form` a form.".into());
+                } else if !names.insert(n) {
+                    self.err("OP102", format!("`{n}` is set twice."), *s);
+                }
+                let code = match &e.k {
+                    E::Call(f, a) if matches!((&f.k, &a[..]), (E::Name(n), [_]) if n == "basic") => format!("rt::basic(&{})", self.header(&a[0])),
+                    _ => self.header(e),
+                };
+                _ = write!(headers, "({n:?}, {code}), ");
+            }
+            _ = writeln!(out, "V{i}.start({address}, &[{headers}])?;");
+        }
+        // Declaring a service says all of this already.
+        self.used.clear();
+        out.push_str("Ok(())\n}\n");
+    }
+    /// The value of a header: fixed text, and what the server says.
+    fn header(&mut self, e: &'p Expr) -> String {
+        let whole = [Part::Ex(e.clone())];
+        let parts = if let E::Str(parts) = &e.k { &parts[..] } else { &whole };
+        let mut c = String::from("{ let mut o = cx.buf(); ");
+        for p in parts {
+            match p {
+                Part::Lit(l) => {
+                    if !l.bytes().all(|b| matches!(b, b' '..=b'~')) {
+                        self.err("OP105", "A header can only have plain letters, digits and signs.", e.s);
+                    }
+                    _ = write!(c, "o.push_str({l:?}); ");
+                }
+                Part::Ex(x) => {
+                    let (E::Field(_, n, _), true) = (&x.k, server_says(x)) else {
+                        self.err("OP105", "What every call says is fixed, or comes from `settings`.", x.s).help =
+                            Some("Write it like `\"authorization\": \"Bearer {settings.github_key}\"`, or `basic(\"{settings.name}:{settings.api_key}\")`.".into());
+                        continue;
+                    };
+                    let (t, v) = self.setting(n, x.s);
+                    if t == Ty::SecretKey {
+                        _ = write!(c, "rt::put_key(&mut o, {v}); ");
+                    } else if self.printable(&t, x.s, "a header") {
+                        _ = write!(c, "{{ let t = {v}; Put::text(&t, &mut o); }} ");
+                    }
+                }
+            }
+        }
+        c + "o.to_string() }"
+    }
+
     pub fn query(&mut self, sql: String) -> usize {
         self.queries.iter().position(|q| *q == sql).unwrap_or_else(|| {
             self.queries.push(sql);
@@ -2181,6 +2547,7 @@ impl<'p> Gen<'p> {
         let special = match t {
             Ty::Text => self.pattern(&c, m, a, s),
             Ty::SecretKey => self.signed(&c, m, a, s),
+            Ty::HttpAnswer => self.answer(&c, m, a, s),
             _ => None,
         };
         if let Some(r) = special {
@@ -2196,6 +2563,17 @@ impl<'p> Gen<'p> {
         type M = (&'static str, Vec<Ty>, Ty, &'static str);
         let all: Vec<M> = match &t {
             Err => vec![],
+            Upload | Image => vec![
+                ("name", vec![], Text, "{s}.name()"),
+                ("kind", vec![], Text, "{s}.kind()"),
+                ("size", vec![], Int, "{s}.size()"),
+                ("text", vec![], opt(Text), "{s}.text()"),
+            ],
+            HttpAnswer => vec![
+                ("status", vec![], Int, "{s}.status()"),
+                ("ok", vec![], Bool, "{s}.ok()"),
+                ("text", vec![], opt(Text), "{s}.text()"),
+            ],
             Text => vec![
                 ("len", vec![], Int, "({s}.chars().count() as i64)"),
                 ("is_empty", vec![], Bool, "{s}.is_empty()"),
@@ -2620,6 +2998,8 @@ impl<'p> Gen<'p> {
                     "OPlang has no scripts yet. Use links and forms."
                 } else if n == "style" {
                     "Use `class` and a `style` block."
+                } else if n == "enctype" {
+                    "Leave it out. It is written for you when the route takes files."
                 } else {
                     "Check the spelling, or use a `data-` attribute."
                 };
@@ -2674,8 +3054,11 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        lit.push('>');
         let action = if name == "form" { self.action.take() } else { None };
+        if action.and_then(|r| r.input.as_ref()).is_some_and(|i| i.cols.iter().any(is_file)) {
+            lit.push_str(" enctype=\"multipart/form-data\"");
+        }
+        lit.push('>');
         if VOID.contains(&name) {
             if !kids.is_empty() {
                 self.err("OP501", format!("<{name}> cannot contain anything."), s);
@@ -2898,8 +3281,8 @@ impl<'p> Gen<'p> {
         let fields = r.input.as_ref().filter(|i| i.kind == "query").map_or(&[][..], |i| &i.cols);
         let route = format!("`{} {}`", r.method, r.path);
         for (i, n) in names.iter().enumerate().filter(|(_, n)| !n.contains('\0')) {
-            let Some(f) = fields.iter().find(|f| f.name == *n) else {
-                let known: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
+            let Some(f) = fields.iter().find(|f| f.sent() == *n) else {
+                let known: Vec<_> = fields.iter().map(|f| f.sent().to_string()).collect();
                 self.unknown("OP506", &format!("query field on {route}"), n, s, &known);
                 // The place is that of the whole address.
                 self.diags.last_mut().unwrap().edit = None;
@@ -2910,8 +3293,8 @@ impl<'p> Gen<'p> {
             }
         }
         // A form with this address adds its inputs to it.
-        for f in fields.iter().filter(|f| place != "action" && needed(f) && !names.iter().any(|n| *n == f.name || n.contains('\0'))) {
-            self.err("OP506", format!("This address has no `{}`, which {route} requires.", f.name), s);
+        for f in fields.iter().filter(|f| place != "action" && needed(f) && !names.iter().any(|n| *n == f.sent() || n.contains('\0'))) {
+            self.err("OP506", format!("This address has no `{}`, which {route} requires.", f.sent()), s);
         }
     }
 
@@ -2938,12 +3321,20 @@ impl<'p> Gen<'p> {
         let (open, off) = (form.open, form.off);
         for i in &found {
             let n = i.name;
-            let Some(f) = fields.iter().find(|f| f.name == n) else {
-                let known: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
+            let Some(f) = fields.iter().find(|f| f.sent() == n) else {
+                let known: Vec<_> = fields.iter().map(|f| f.sent().to_string()).collect();
                 self.unknown("OP506", &format!("field on `{method} {}`", route.path), n, i.s, &known);
                 continue;
             };
             let base = bare(&f.ty);
+            if is_file(f) != (i.kind == "file") {
+                let (msg, help) = match is_file(f) {
+                    true => (format!("`{n}` is a file, so its input needs `type=\"file\"`."), None),
+                    false => (format!("This input sends a file, but `{method} {}` takes {} there.", route.path, show(&f.ty)), Some("Declare it as `Image max 5000000` or `Upload max 5000000`.".into())),
+                };
+                self.err("OP506", msg, i.s).help = help;
+                continue;
+            }
             if *base == Ty::Secret && i.kind != "password" {
                 self.err("OP302", format!("`{n}` is a Secret, so its input needs `type=\"password\"`."), i.s);
             }
@@ -2978,9 +3369,9 @@ impl<'p> Gen<'p> {
             }
         }
         for f in fields {
-            if !open && needed(f) && !found.iter().any(|i| i.name == f.name) {
-                let d = self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.name, route.path), s);
-                if off.contains(&*f.name) {
+            if !open && needed(f) && !found.iter().any(|i| i.name == f.sent()) {
+                let d = self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.sent(), route.path), s);
+                if off.contains(f.sent()) {
                     d.help = Some("Browsers leave out an input that is `disabled`. Use `readonly`, or add a hidden input.".into());
                 }
             }
@@ -3130,6 +3521,43 @@ fn could_be(path: &str, segs: &[(String, Vec<Ty>)]) -> bool {
     })
 }
 
+/// Where JSON comes from. Visitors can send anything, so there the program says
+/// how long each text may be. All of an answer from a service has one limit.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum From {
+    Request,
+    Column,
+    Service,
+}
+
+/// Largest file that a form can take, in bytes, and all files of one form.
+const LARGEST_FILE: u64 = 25_000_000;
+const LARGEST_FORM: u64 = 100_000_000;
+/// Most records in a list that another service answers with.
+const MOST_ANSWERS: usize = 10_000;
+static NOTHING: Expr = Expr { k: E::None, s: (0, 0) };
+
+/// Whether a form sends files for this field.
+fn is_file(c: &Column) -> bool {
+    let t = bare(&c.ty);
+    matches!(if let Ty::List(t) = t { t } else { t }, Ty::Upload | Ty::Image)
+}
+/// A text without any values in it.
+fn literal(e: &Expr) -> Option<&str> {
+    match &e.k {
+        E::Str(parts) => match &parts[..] {
+            [] => Some(""),
+            [Part::Lit(l)] => Some(l),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// Whether `e` is a setting.
+fn server_says(e: &Expr) -> bool {
+    matches!(&e.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if n == "settings"))
+}
+
 /// Whether a form or an address is refused without this field.
 fn needed(f: &Column) -> bool {
     match &f.ty {
@@ -3222,7 +3650,7 @@ impl<'p> Sent<'_, 'p> {
                                     kind,
                                     value: text("value").map(|v| v.0),
                                     step: get("step").is_some(),
-                                    several: name == "select" && get("multiple").is_some(),
+                                    several: (name == "select" || kind == "file") && get("multiple").is_some(),
                                     choice: name == "button" || (name == "input" && ["radio", "submit", "image"].contains(&kind)),
                                 };
                                 add(&mut out, vec![new]);
@@ -3241,7 +3669,7 @@ impl<'p> Sent<'_, 'p> {
 }
 
 fn awaits(u: &Uses) -> bool {
-    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth"].contains(&n.as_str()))
+    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth", "cookies", "http.read", "http.write", "mail"].contains(&n.as_str()))
 }
 
 // ---- whole program ------------------------------------------------------------
@@ -3261,7 +3689,7 @@ fn settle(t: &mut Ty, enums: &HashSet<String>) {
 fn settle_all(p: &mut Program, src: &str) {
     if src.contains("PageInfo") {
         let col = |(name, ty): (&str, Ty)| Column {
-            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None,
+            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None,
         };
         let cols = PAGE_INFO.map(col).into();
         p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, cols, indexes: vec![], uniques: vec![], stored: false });
@@ -3311,17 +3739,19 @@ fn from_text(t: &Ty) -> String {
         Ty::Zone => "rt::in_zone".into(),
         Ty::Language => "rt::in_language".into(),
         Ty::Enum(e) => format!("rt::in_choice::<E_{e}>"),
+        Ty::Upload => "rt::in_upload".into(),
+        Ty::Image => "rt::in_image".into(),
         _ => "rt::in_bool".into(),
     }
 }
 /// Rust that reads one field of a form or an address.
 fn from_form(c: &Column) -> String {
-    let n = &c.name;
+    let (n, input) = (c.sent(), if is_file(c) { "files" } else { "input" });
     match &c.ty {
         Ty::Bool => format!("rt::ticked(input, {n:?})?"),
-        Ty::List(t) => format!("rt::several(cx.arena, input, {n:?}, {}, {})?", c.limits.max.as_deref().unwrap_or("i64::MAX"), from_text(t)),
-        Ty::Opt(t) => format!("rt::maybe(input, {n:?}, {})?", from_text(t)),
-        t => format!("rt::need(input, {n:?}, {})?", from_text(t)),
+        Ty::List(t) => format!("rt::several(cx.arena, {input}, {n:?}, {}, {})?", c.limits.max.as_deref().unwrap_or("i64::MAX"), from_text(t)),
+        Ty::Opt(t) => format!("rt::maybe({input}, {n:?}, {})?", from_text(t)),
+        t => format!("rt::need({input}, {n:?}, {})?", from_text(t)),
     }
 }
 /// The function that reads one value from JSON.
@@ -3344,10 +3774,10 @@ pub(crate) fn from_json(t: &Ty, l: &Limits) -> String {
 /// Rust that reads a whole record from JSON.
 fn reader(name: &str, cols: &[Column]) -> String {
     let places: String = cols.iter().map(|c| format!("let mut c_{} = None; ", c.name)).collect();
-    let arms: String = cols.iter().map(|c| format!("{0:?} => j.member(&mut c_{0}, {0:?}, {1}), ", c.name, from_json(&c.ty, &c.limits))).collect();
+    let arms: String = cols.iter().map(|c| format!("{1:?} => j.member(&mut c_{0}, {1:?}, {2}), ", c.name, c.sent(), from_json(&c.ty, &c.limits))).collect();
     let fields: String = cols.iter().map(|c| match c.ty {
         Ty::Opt(_) => format!("c_{0}: c_{0}.flatten(), ", c.name),
-        _ => format!("c_{0}: rt::given({0:?}, c_{0})?, ", c.name),
+        _ => format!("c_{0}: rt::given({1:?}, c_{0})?, ", c.name, c.sent()),
     }).collect();
     format!("impl<'a> {name}<'a> {{\nfn read(j: &mut Json<'a>) -> Result<Self, Bad> {{ {places}j.object(|j, n| match n {{ {arms}_ => j.skip() }})?; Ok(Self {{ _p: PhantomData, {fields}}}) }}\n}}\n")
 }
@@ -3372,6 +3802,7 @@ pub(crate) fn limit(t: &Ty, l: &Limits, items: &Limits, v: &str) -> Option<Strin
         }
         Ty::Row(_) => Some(format!("{v}.check()")),
         Ty::Secret => Some(format!("rt::check_secret({})", size(LONGEST_SECRET))),
+        Ty::Upload | Ty::Image => Some(format!("rt::check_size({})", size("i64::MAX"))),
         Ty::SecretKey => Some(format!("rt::check_key({v}, {}, {})", l.min.clone().unwrap_or(SHORTEST_KEY.to_string()), l.max.as_deref().unwrap_or(LONGEST_SECRET))),
         _ if !any => None,
         Ty::Text => Some(format!("rt::check_len({})", size("i64::MAX"))),
@@ -3385,7 +3816,7 @@ pub(crate) fn limit(t: &Ty, l: &Limits, items: &Limits, v: &str) -> Option<Strin
 fn checker(name: &str, cols: &[Column]) -> String {
     let all: String = cols.iter().filter_map(|c| {
         let l = limit(&c.ty, &c.limits, &c.items, &format!("self.c_{}", c.name))?;
-        Some(format!("rt::at({:?}, {l})?; ", c.name))
+        Some(format!("rt::at({:?}, {l})?; ", c.sent()))
     }).collect();
     format!("impl {name}<'_> {{ fn check(&self) -> Result<(), Bad> {{ {all}Ok(()) }} }}\n")
 }
@@ -3421,6 +3852,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         xml: false,
         markup: HashSet::new(),
         action: None,
+        mails: false,
+        tokens: calls(p, "auth", "token") || calls(p, "auth", "redeem"),
+        purposes: vec![],
         unused: false,
         scopes: vec![],
         used: BTreeMap::new(),
@@ -3448,11 +3882,12 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
             _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, c_id: r.get(0), {reads}}} }}\n}}\n", t.name);
         }
         if g.no_json(&Ty::Row(t.name.clone())).is_none() {
-            let id = if t.stored { vec!["id"] } else { vec![] };
+            let id = if t.stored { vec![("id", "id")] } else { vec![] };
             let mut body = String::new();
-            for (i, n) in id.into_iter().chain(t.cols.iter().map(|c| c.name.as_str())).enumerate() {
+            for (i, (n, sent)) in id.into_iter().chain(t.cols.iter().map(|c| (c.name.as_str(), c.sent()))).enumerate() {
                 let lead = if i == 0 { "{" } else { "," };
-                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o, exact); ", format!("{lead}\"{n}\":"));
+                let sent = sent.replace('\\', "\\\\").replace('"', "\\\"");
+                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o, exact); ", format!("{lead}\"{sent}\":"));
             }
             let open = if body.is_empty() { "o.push('{'); " } else { "" };
             _ = writeln!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf, exact: bool) {{ {open}{body}o.push('}}'); }} }}", t.name);
@@ -3483,6 +3918,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     for (i, r) in p.routes.iter().enumerate() {
         g.route(i, r, &mut out);
     }
+    g.both_ends();
     g.dispatch(&mut out);
 
     out.push_str("fn tests() -> Vec<(&'static str, fn(&Ctx) -> Result<(), String>)> { vec![");
@@ -3511,6 +3947,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     for (i, c) in p.settings.iter().enumerate() {
         _ = writeln!(out, "static S{i}: Setting<{}> = Setting::new();", rust(&c.ty).replace("'a", "'static"));
     }
+    for (i, v) in p.services.iter().enumerate() {
+        _ = writeln!(out, "static V{i}: Service = Service::new({:?});", v.name);
+    }
     for (i, q) in g.queries.iter().enumerate() {
         _ = writeln!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};");
     }
@@ -3526,7 +3965,15 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
-    (Made { rust: out, patterns: !g.patterns.is_empty() }, g.diags)
+    (Made { rust: out, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: g.mails || p.tables.iter().any(|t| t.stored) }, g.diags)
+}
+/// Whether the program calls `auth.token(...)`, for example.
+fn calls(p: &Program, ns: &str, name: &str) -> bool {
+    let mut found = false;
+    for s in p.routes.iter().flat_map(|r| &r.body).chain(p.funcs.iter().flat_map(|f| &f.body)) {
+        crate::walk::stmt(s, &mut |e| found |= matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, m, _) if m == name && matches!(&b.k, E::Name(n) if n == ns))));
+    }
+    found
 }
 
 /// What a setting is called on the server. There, names like `NAME` and `HOST`
@@ -3593,10 +4040,13 @@ impl<'p> Gen<'p> {
         }
     }
 
+    fn user_columns(&self) -> String {
+        let cols = self.table("User").map_or(&[][..], |t| &t.cols);
+        cols.iter().map(|c| format!(", u.\"{}\"", c.name)).collect()
+    }
     /// The query that finds the user behind a session.
     fn session(&mut self) -> usize {
-        let cols = self.table("User").map_or(&[][..], |t| &t.cols);
-        let cols: String = cols.iter().map(|c| format!(", u.\"{}\"", c.name)).collect();
+        let cols = self.user_columns();
         self.query(format!("SELECT u.id{cols} FROM op_session s JOIN \"user\" u ON u.id = s.user_id WHERE s.token = $1 AND s.expires > now()"))
     }
 
@@ -3622,9 +4072,9 @@ impl<'p> Gen<'p> {
         match &r.access {
             None => {
                 self.err("OP300", format!("{what} does not say who may use it."), r.s).help =
-                    Some("Add `access public` or `access signed_in(user)`.".into());
+                    Some("Add `access public`, `access signed_in(user)`, or `access signed_by(...)` for what another service sends.".into());
             }
-            Some(Access::Public(None)) => {}
+            Some(Access::Public(None) | Access::SignedBy { .. }) => {}
             Some(Access::Public(Some((n, s)))) => {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, opt(Ty::SignedIn), false);
@@ -3644,6 +4094,36 @@ impl<'p> Gen<'p> {
                     _ = writeln!(body, "if !({c}) {{ return Err(Stop::Forbidden); }}");
                 }
             }
+        }
+        if let Some(Access::SignedBy { how, header, s, key }) = &r.access {
+            let by = match how.as_str() {
+                _ if *header && !how.is_empty() && how.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') => format!("Header({how:?})"),
+                _ if *header => {
+                    self.err("OP300", "The name of a header has small letters here, like `\"x-hub-signature-256\"`.", *s);
+                    String::new()
+                }
+                "stripe" => "Stripe".into(),
+                "slack" => "Slack".into(),
+                "standard" => "Standard".into(),
+                _ => {
+                    self.err("OP300", format!("There is no way of signing called `{how}`."), *s).help =
+                        Some("Use `stripe`, `slack`, `standard` for standardwebhooks.com, or the header that has the signature, like `signed_by(\"x-hub-signature-256\", settings.github_key)`.".into());
+                    String::new()
+                }
+            };
+            if !server_says(key) {
+                self.err("OP300", "The key comes from `settings`.", key.s).help = Some("Declare it like `settings { hook_key: SecretKey }`, and write `settings.hook_key` here.".into());
+            }
+            let key = self.want(key, &Ty::SecretKey);
+            // The line itself says that it uses this key.
+            self.used.clear();
+            if r.method == "GET" {
+                self.err("OP300", "A service signs what it sends, and GET sends nothing.", *s).help = Some("Use POST.".into());
+            }
+            if r.input.as_ref().is_some_and(|i| i.cols.iter().any(is_file)) {
+                self.err("OP300", "What a service signs cannot have files in it.", *s);
+            }
+            _ = writeln!(body, "cx.signed_by(Signer::{by}, {key})?;");
         }
         if let Some(Takes { kind, s, cols, of }) = &r.input {
             let (ty, name) = match of {
@@ -3682,7 +4162,16 @@ impl<'p> Gen<'p> {
                 format!("cx.json_body({name}::read)?")
             } else {
                 let fields: String = cols.iter().map(|c| format!("c_{}: {}, ", c.name, from_form(c))).collect();
-                format!("{{ let input = cx.{kind}()?; {name} {{ _p: PhantomData, {fields}}} }}")
+                let number = |n: &Option<String>| n.as_ref().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+                let most = cols.iter().filter(|c| is_file(c)).map(|c| match bare(&c.ty) {
+                    Ty::List(_) => number(&c.limits.max).saturating_mul(number(&c.items.max)),
+                    _ => number(&c.limits.max),
+                }).fold(0, u64::saturating_add);
+                if most > LARGEST_FORM {
+                    self.err("OP306", format!("This form can send {} MB at once.", most.div_ceil(1_000_000)), *s).help = Some(format!("Lower the limits, so that all files together are at most {} MB.", LARGEST_FORM / 1_000_000));
+                }
+                let input = if cols.iter().any(is_file) { format!("(input, files) = cx.upload({most}).await?") } else { format!("input = cx.{kind}()?") };
+                format!("{{ let {input}; {name} {{ _p: PhantomData, {fields}}} }}")
             };
             let v = format!("v_{kind}");
             if self.find(kind).is_some() {
@@ -3691,12 +4180,15 @@ impl<'p> Gen<'p> {
             self.scopes[0].push(Var { name: kind.clone(), ty, code: v.clone(), var: false });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
+        if matches!(r.access, Some(Access::Public(_))) && r.uses.names.iter().any(|n| n.0 == "mail") {
+            body.push_str("cx.anyone_mails()?;\n");
+        }
         body.push_str(&self.block(&r.body));
         if !Self::returns(&r.body) {
             self.err("OP110", format!("{what} can end without a reply."), r.end).help = Some("Return `page(...)`, `redirect(...)` or `json(...)`.".into());
         }
         if r.method == "GET" {
-            for e in ["db.write", "auth"] {
+            for e in CHANGES {
                 if let Some(s) = self.used.get(e).copied() {
                     self.err("OP303", format!("A GET route cannot use `{e}`, because any link could trigger it."), s).help = Some("Use a POST route and a form.".into());
                 }
@@ -3747,12 +4239,18 @@ impl<'p> Gen<'p> {
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
         let zones = self.queries.iter().any(|q| q.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{}];\n", version(style.as_bytes()), self.full, self.patterns.len(), sql::schema(p));
+        let mut tables = sql::schema(p);
+        let more = [(tables.contains("Some((\"op_file\""), "FILES"), (self.tokens, "TOKENS"), (self.mails, "MAIL")];
+        more.iter().filter(|m| m.0).for_each(|m| _ = writeln!(tables, "rt::{}_TABLE,", m.1));
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{tables}];\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails);
         if p.funcs.iter().any(|f| f.name == "error_page") {
             out.push_str("fn error_page<'a>(cx: &'a Ctx<'a>, status: i64, message: &'a str) -> Option<Reply<'a>> { Some(f_error_page(cx, status, message)) }\n");
         }
         if !p.settings.is_empty() {
             self.settings(out);
+        }
+        if !p.services.is_empty() {
+            self.services(out);
         }
         out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()?) {\n");
         for i in order {

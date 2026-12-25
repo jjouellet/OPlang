@@ -28,12 +28,12 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 
 ## 3. The outside world
 - [x] Settings and secret keys, which cannot be shown or logged
-- [ ] Calling other services, limited to the addresses an app declares
-- [ ] Sending email
-- [ ] Password reset and email confirmation
-- [ ] File and image uploads
-- [ ] Reading request headers and setting cookies, for example to follow the language of a visitor's browser, or to remember their choice
-- [ ] Webhooks: checking what another service has signed, such as a payment. Keys can only check what OPlang has signed
+- [x] Calling other services, limited to the addresses an app declares
+- [x] Sending email
+- [x] Password reset and email confirmation
+- [x] File and image uploads
+- [x] Reading request headers and setting cookies, for example to follow the language of a visitor's browser, or to remember their choice
+- [x] Webhooks: checking what another service has signed, such as a payment
 
 ## 4. Deploy
 - [ ] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy (with `OP_PROXIES=1`). Running it again updates the site. Test it on a throwaway server in Docker. Can move up if something should go online sooner.
@@ -63,10 +63,18 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Grow `examples/blog` into a small site like WordPress: pages as well as posts, a menu to edit, more than one author role
 - [ ] Packages. Last, because they are the biggest security risk
 
+## 7. More of the outside world
+- [ ] Making pictures smaller, and taking out where a photo was taken
+- [ ] Files larger than 25 MB, and keeping them outside the database, such as in S3
+- [ ] Colors and fonts in mail, and files that go with it
+- [ ] A header for one call, such as `Idempotency-Key`, so that a payment cannot be made twice
+- [ ] An `access` for programs that send a key in `Authorization: Bearer`, so that no route can forget to check it
+- [ ] The headers of an answer, such as where the next page of a list is, and services that want every call signed, such as AWS
+
 ## Project
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
-- [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again
+- [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
 - [ ] Random programs (`./test random`) with owned tables, accounts and forms too, and running them instead of only compiling them
 - [x] Choose a license: Apache 2.0

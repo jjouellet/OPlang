@@ -32,7 +32,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 20] = [
+const RUNTIME: [(&str, &str); 24] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
@@ -44,14 +44,18 @@ const RUNTIME: [(&str, &str); 20] = [
     ("src/language.rs", include_str!("../../runtime/src/language.rs")),
     ("src/languages.txt", parse::LANGUAGES),
     ("src/limits.rs", include_str!("../../runtime/src/limits.rs")),
+    ("src/mail.rs", include_str!("../../runtime/src/mail.rs")),
     ("src/map.rs", include_str!("../../runtime/src/map.rs")),
+    ("src/outside.rs", include_str!("../../runtime/src/outside.rs")),
     ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
     ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
     ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
     ("src/settings.rs", include_str!("../../runtime/src/settings.rs")),
     ("src/time.rs", include_str!("../../runtime/src/time.rs")),
+    ("src/upload.rs", include_str!("../../runtime/src/upload.rs")),
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
+    ("src/visit.rs", include_str!("../../runtime/src/visit.rs")),
     ("src/zones.txt", parse::ZONES),
 ];
 const LOCK: &str = include_str!("../app.lock");
@@ -83,8 +87,6 @@ strip = true
 overflow-checks = true
 "#;
 
-/// The parts of the runtime that only some programs need.
-const PATTERNS: &str = r#"path = "rt", features = ["patterns"] }"#;
 
 /// What browsers call each kind of file, by the end of its name.
 const KINDS: [(&str, &str); 43] = [
@@ -396,7 +398,9 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
         r.map_err(|e| format!("{}: {e}", p.display()))
     };
     put(dir.join(".gitignore"), "*\n")?;
-    put(dir.join("Cargo.toml"), &if made.patterns { MANIFEST.replace("path = \"rt\" }", PATTERNS) } else { MANIFEST.into() })?;
+    // The parts of the runtime that only some programs need.
+    let parts: Vec<_> = [(made.patterns, "patterns"), (made.outside, "outside")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    put(dir.join("Cargo.toml"), &MANIFEST.replace("path = \"rt\" }", &format!("path = \"rt\", features = {parts:?} }}")))?;
     put(dir.join("Cargo.lock"), LOCK)?;
     put(dir.join("src/main.rs"), &made.rust)?;
     for (n, t) in RUNTIME {
@@ -555,7 +559,7 @@ fn run() -> Result<bool, String> {
                 c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
                 c
             };
-            if p.tables.iter().any(|t| t.stored) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
+            if made.stores && !command("migrate").status().map_err(|e| e.to_string())?.success() {
                 return Ok(false);
             }
             use std::os::unix::process::CommandExt;
@@ -632,6 +636,8 @@ mod tests {
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
         let without = shared.lines().filter(|l| !l.starts_with("settings ")).collect::<Vec<_>>().join("\n");
         assert_eq!(codes([&without, whole("settings {"), whole("// Sign something.")].concat()), Vec::<String>::new());
+        let more = ["table Photo owned", "fn languages()", "route POST \"/forgot\"", "route POST \"/email\"", "settings { github_key", "settings { stripe_hook", "settings { office"];
+        assert_eq!(codes(more.iter().fold(without, |all, start| all + "\n" + whole(start))), Vec::<String>::new());
         let table = GUIDE.split_once("| Not this | This |").unwrap().1.split_once("\n\n").unwrap().0;
         let mut rows = 0;
         for row in table.lines().filter(|l| l.starts_with("| `")) {
@@ -930,6 +936,73 @@ SETTINGS OF THE SERVER
     used by nothing
 
 CROSSES"), "{said}");
+    }
+
+    /// Who else a program talks to, and who else can talk to it.
+    #[test]
+    fn explains_the_outside() {
+        let text = "settings { hub_url: Text = \"https://hub.example\" hub_key: SecretKey hook_key: SecretKey }
+service hub settings.hub_url { \"authorization\": \"Bearer {settings.hub_key}\" }
+service rates \"https://rates.example/v1\"
+type Event { kind: Text max 50 as \"type\" }
+table Photo { file: File }
+fn rate() -> Text? uses http.read { return rates.get(\"/usd\").text() }
+route GET \"/\" access public uses http.read, request { return json([rate() ?? \"\", request.header(\"user-agent\") ?? \"\"]) }
+route POST \"/stripe\" access signed_by(stripe, settings.hook_key) body Event { return json(body.kind) }
+route POST \"/other\" access signed_by(\"x-sig\", settings.hook_key) body Event uses cookies { cookie.set(\"a\", \"b\", 1) return json(body.kind) }
+route POST \"/photos\" access public form { file: Image max 1000, to: Email } uses db.write, mail, http.write {
+  db.insert(Photo { file: form.file })
+  mail.send(form.to, \"Hi\", <p>There // you
+    are</p>)
+  return json(hub.post(\"/new\", {\"to\": form.to}).ok())
+}";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)), "DATA
+  Photo
+    file: File
+
+PAGES AND ACTIONS
+  GET /
+    who:   anyone
+    does:  asks other services, reads what the browser says
+  POST /stripe
+    who:   whoever signs it with APP_HOOK_KEY, the way Stripe does
+    does:  only shows a page
+    takes: type (Text)
+  POST /other
+    who:   whoever signs it with APP_HOOK_KEY, in the header x-sig
+    does:  sets cookies
+    takes: type (Text)
+  POST /photos
+    who:   anyone
+    does:  changes the database, sends mail, sends to other services
+    takes: file (Image), to (Email)
+
+SETTINGS OF THE SERVER
+  APP_HUB_URL: Text, \"https://hub.example\" if not set
+  APP_HUB_KEY: SecretKey, required
+    used by service hub, which it is sent to
+  APP_HOOK_KEY: SecretKey, required
+    used by POST /stripe, POST /other
+
+OTHER SERVICES
+  hub: APP_HUB_URL
+    every call says authorization: \"Bearer {settings.hub_key}\"
+    POST /photos (a.opl:14)
+      hub.post(\"/new\", {\"to\": form.to})
+  rates: \"https://rates.example/v1\"
+    function rate (a.opl:6)
+      rates.get(\"/usd\")
+
+SENDS MAIL
+  POST /photos (a.opl:12)
+    mail.send(form.to, \"Hi\", <p>There // you are</p>)
+
+CROSSES ACCOUNTS (worth a human look)
+  nothing
+");
     }
 
     /// Nothing in a program can pass for something that `explain` says.

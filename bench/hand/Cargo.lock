@@ -483,6 +483,7 @@ name = "oplang-rt"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64",
  "bumpalo",
  "bytes",
  "futures-util",
@@ -492,6 +493,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "itoa",
+ "memchr",
  "rlimit",
  "sha2",
  "socket2",

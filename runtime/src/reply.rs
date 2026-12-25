@@ -9,6 +9,8 @@ pub enum Kind {
     Json,
     Text,
     Xml,
+    /// What it is about is in the request's `sending`.
+    File,
     Redirect,
     Error,
 }
@@ -61,7 +63,7 @@ pub fn xml<'a>(cx: &Ctx<'a>, x: Xml) -> Reply<'a> {
 /// went wrong cannot turn into a success.
 pub fn with_status(status: u16, r: Reply<'_>) -> Reply<'_> {
     match r.kind {
-        Kind::Redirect => r,
+        Kind::Redirect | Kind::File => r,
         Kind::Error if status < 400 => r,
         _ => Reply { status, ..r },
     }

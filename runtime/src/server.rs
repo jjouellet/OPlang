@@ -1,10 +1,11 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
 use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
+use crate::upload::Sending;
 use crate::{Buf, Ctx, Kind, Pool, Reply, Settings, Stop, Table, ToJson};
 use bumpalo::Bump;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
+use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
@@ -24,15 +25,17 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Notify, Semaphore};
-use tokio::time::{timeout, Sleep};
+use tokio::time::{sleep_until, timeout, Sleep};
 
 const MAX_BODY: usize = 1 << 20;
 /// Largest head of a request, and largest piece of an answer that goes out at once.
 const PIECE: usize = 32 << 10;
 const MAX_ARENA: usize = 64 << 20;
 const KEEP_ARENA: usize = 1 << 20;
-const BODY_TIME: Duration = Duration::from_secs(15);
-const REQUEST_TIME: Duration = Duration::from_secs(30);
+pub(crate) const BODY_TIME: Duration = Duration::from_secs(15);
+pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(30);
+/// Answers that must not say what happened take this long, or twice as long.
+const STEADY: Duration = Duration::from_millis(300);
 /// Arenas kept for reuse, per thread.
 const KEEP_ARENAS: usize = 64;
 /// Most connections each thread keeps open, if there may be that many files.
@@ -59,8 +62,14 @@ pub trait App: 'static {
     const FULL: bool = false;
     /// How many patterns it looks for in text.
     const PATTERNS: usize = 0;
+    /// Whether it sends mail.
+    const MAIL: bool = false;
     /// Gives its settings their values.
     fn settings(_: &Settings) {}
+    /// Gets the services that it calls ready.
+    fn services(_: &Ctx) -> Result<(), String> {
+        Ok(())
+    }
     fn handle<'a>(cx: &'a Ctx<'a>) -> impl Future<Output = Result<Reply<'a>, Stop>>;
     /// The program's own page for errors, if it has one.
     fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
@@ -127,7 +136,7 @@ struct Worker {
 struct Guest(Rc<Worker>, IpAddr);
 impl Drop for Guest {
     fn drop(&mut self) {
-        self.0.guests.borrow_mut().leave(self.1);
+        self.0.guests.borrow_mut().leave(self.1, 1);
     }
 }
 
@@ -222,17 +231,18 @@ fn send<A: App>(f: &'static File, parts: &Parts) -> Out {
     let policy = file::policy(f.kind, A::POLICY);
     let whole = |status: u16, data: &'static [u8]| respond(status, f.kind, policy, Bytes::from_static(data));
     let mut keep = file::keep(f, parts.uri.query());
-    let mut out = match file::part(f, parts.method == Method::GET, &parts.headers) {
+    let tag = file::tag(f);
+    let mut out = match file::part(&tag, f.data.len(), parts.method == Method::GET, &parts.headers) {
         Part::All => whole(200, f.data),
         Part::Same => whole(304, &[]),
         Part::Some(r) => {
             let mut out = whole(206, &f.data[r.clone()]);
-            place(&mut out, format!("bytes {}-{}/{}", r.start, r.end - 1, f.data.len()));
+            put(&mut out, header::CONTENT_RANGE, &format!("bytes {}-{}/{}", r.start, r.end - 1, f.data.len()));
             out
         }
         Part::Beyond => {
             let mut out = whole(416, &[]);
-            place(&mut out, format!("bytes */{}", f.data.len()));
+            put(&mut out, header::CONTENT_RANGE, &format!("bytes */{}", f.data.len()));
             // Or a cache in front of the server could give everyone this answer.
             keep = NEVER;
             out
@@ -241,50 +251,92 @@ fn send<A: App>(f: &'static File, parts: &Parts) -> Out {
     let h = out.headers_mut();
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CACHE_CONTROL, keep);
-    if let Ok(tag) = HeaderValue::from_str(&file::tag(f)) {
-        h.insert(header::ETAG, tag);
-    }
+    put(&mut out, header::ETAG, &tag);
     out
 }
-fn place(out: &mut Out, text: String) {
-    if let Ok(v) = HeaderValue::from_str(&text) {
-        out.headers_mut().insert(header::CONTENT_RANGE, v);
+fn put(out: &mut Out, name: HeaderName, text: &str) {
+    if let Ok(v) = HeaderValue::from_str(text) {
+        out.headers_mut().insert(name, v);
     }
+}
+/// What a browser may do in a file that a visitor uploaded: show it.
+const UPLOADED: &str = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
+/// Sends a file that a visitor uploaded.
+fn deliver(f: Sending, private: bool) -> Out {
+    let mut out = respond(f.status, f.kind, UPLOADED, f.data);
+    put(&mut out, header::ETAG, &f.tag);
+    put(&mut out, header::CONTENT_DISPOSITION, &f.place);
+    put(&mut out, header::ACCEPT_RANGES, "bytes");
+    if let Some(r) = f.range {
+        put(&mut out, header::CONTENT_RANGE, &r);
+    }
+    // They ask every time, so whoever may no longer see it does not. It costs
+    // little, because the answer is mostly that nothing changed.
+    let keep = match (f.status, private) {
+        (416, _) => NEVER,
+        (_, true) => HeaderValue::from_static("private, no-cache"),
+        _ => HeaderValue::from_static("public, no-cache"),
+    };
+    out.headers_mut().insert(header::CACHE_CONTROL, keep);
+    out
 }
 
 /// Runs a handler. A panic (overflow, bad index, loop budget, memory limit)
 /// ends that request only.
 async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, f: impl Future<Output = Result<T, Stop>>) -> Result<T, Stop> {
-    let mut f = std::pin::pin!(f);
-    let run = std::future::poll_fn(|c| {
+    cx.until.set(tokio::time::Instant::now() + REQUEST_TIME);
+    let (mut f, mut end) = (std::pin::pin!(f), std::pin::pin!(sleep_until(cx.until.get())));
+    std::future::poll_fn(|c| {
         cx.paused();
         match catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(c))) {
             Ok(Poll::Pending) if !held.set(cx.arena.allocated_bytes()) => Poll::Ready(Err(Stop::Busy)),
+            Ok(Poll::Pending) => {
+                // Reading files gives it more time.
+                if end.deadline() != cx.until.get() {
+                    end.as_mut().reset(cx.until.get());
+                }
+                end.as_mut().poll(c).map(|_| Err(Stop::Busy))
+            }
             Ok(p) => p,
             Err(_) => Poll::Ready(Err(Stop::Internal("the handler panicked".into()))),
         }
-    });
-    timeout(REQUEST_TIME, run).await.unwrap_or(Err(Stop::Busy))
+    })
+    .await
 }
 
 const BUSY: &str = "The server is busy. Try again soon.";
 const WRONG: &str = "Something went wrong.";
+pub(crate) const SLOW: (u16, &str) = (408, "The request took too long.");
 
-/// Reads what a request sends. Fails with the status and text to answer.
-async fn receive(body: Incoming, held: &mut Held) -> Result<Bytes, (u16, &'static str)> {
-    let (mut body, mut all) = (Limited::new(body, MAX_BODY), Vec::new());
+/// Reads what someone sends, up to `max` bytes. Fails with the status and text
+/// to answer.
+pub(crate) async fn receive(body: &mut Incoming, max: usize, held: &mut Held) -> Result<Bytes, (u16, &'static str)> {
+    let mut all: Vec<u8> = Vec::new();
     while let Some(part) = body.frame().await {
-        let part = part.map_err(|_| (413, "The request is too large."))?;
-        all.extend_from_slice(part.data_ref().map_or(&[], |d| d));
+        let part = part.map_err(|_| (400, "The request broke off."))?;
+        let data = part.data_ref().map_or(&[][..], |d| d);
+        if all.len() + data.len() > max {
+            return Err((413, "The request is too large."));
+        }
+        if all.capacity() - all.len() < data.len() {
+            // It would double by itself, which is much for a large file.
+            all.reserve_exact(data.len().max(all.len() / 4));
+        }
+        all.extend_from_slice(data);
         if !held.set(all.capacity()) {
             return Err((503, BUSY));
         }
     }
     Ok(all.into())
 }
+/// Throws away what is still coming. Browsers look at the answer when they have
+/// sent everything, and show an error of their own if they cannot.
+async fn drain(mut body: Incoming) {
+    let _ = timeout(BODY_TIME, async { while let Some(Ok(_)) = body.frame().await {} }).await;
+}
 
 async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
-    let (parts, body) = req.into_parts();
+    let (parts, mut body) = req.into_parts();
     let writes = parts.method != Method::GET && parts.method != Method::HEAD;
     let style: &'static File = const { &A::STYLE };
     let file = Some(style).filter(|f| f.path == parts.uri.path()).or_else(|| file::find(A::FILES, parts.uri.path()));
@@ -292,15 +344,22 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
         return send::<A>(f, &parts);
     }
     let mut req = Req { parts, body: Bytes::new(), ip };
-    let mut held = Held::default();
-    if writes {
-        if req.cross_site() {
-            return failed::<A>(&req, &w.pool, 403, "This request came from another site.");
-        }
-        match timeout(BODY_TIME, receive(body, &mut held)).await {
-            Ok(Ok(b)) => req.body = b,
-            Ok(Err((status, why))) => return failed::<A>(&req, &w.pool, status, why),
-            Err(_) => return failed::<A>(&req, &w.pool, 408, "The request took too long."),
+    let (mut held, mut later) = (Held::default(), None);
+    if writes && req.cross_site() {
+        return failed::<A>(&req, &w.pool, 403, "This request came from another site.");
+    }
+    // Files can be large, so their route first looks at who sends them.
+    if writes && req.header("content-type").is_some_and(|c| c.get(..19).is_some_and(|c| c.eq_ignore_ascii_case("multipart/form-data"))) {
+        later = Some(body);
+    } else if writes {
+        match timeout(BODY_TIME, receive(&mut body, MAX_BODY, &mut held)).await.unwrap_or(Err(SLOW)) {
+            Ok(b) => req.body = b,
+            Err((status, why)) => {
+                if status == 413 {
+                    drain(body).await;
+                }
+                return failed::<A>(&req, &w.pool, status, why);
+            }
         }
     }
     if tight() {
@@ -310,6 +369,7 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr) -> Out {
     arena.set_allocation_limit(Some(MAX_ARENA));
     let out = {
         let cx = Ctx::new(&arena, &req, &w.pool);
+        *cx.incoming.borrow_mut() = later;
         finish::<A>(&cx).await
     };
     let mut spare = w.arenas.borrow_mut();
@@ -337,11 +397,23 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     if let Some(tx) = tx {
         // Commit before answering, so success is never reported for lost work.
         if ok {
-            if let Err(e) = tx.commit().await {
-                result = Err(e);
-                ok = false;
+            match tx.commit().await {
+                Ok(()) if cx.mailed.get() => MAILED.notify_one(),
+                Ok(()) => {}
+                Err(e) => {
+                    result = Err(e);
+                    ok = false;
+                }
             }
         }
+    }
+    // Files that nobody asked for, or from someone who may not send them.
+    if let Some(body) = cx.incoming.take() {
+        drain(body).await;
+    }
+    if let Some(since) = cx.steady.get() {
+        let steps = since.elapsed().as_millis() / STEADY.as_millis() + 1;
+        sleep_until((since + STEADY * steps as u32).into()).await;
     }
     let failed = |status: u16, message: &str| failed::<A>(cx.req, cx.pool, status, message);
     let page = |status: u16, kind: &'static str| match status {
@@ -358,6 +430,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             Kind::Json => page(status, JSON),
             Kind::Text => page(status, "text/plain; charset=utf-8"),
             Kind::Xml => page(status, "application/xml; charset=utf-8"),
+            Kind::File => cx.sending.take().map_or_else(|| failed(500, WRONG), |f| deliver(f, cx.private.get())),
             Kind::Redirect => redirect::<A>(status, t).unwrap_or_else(|| failed(500, WRONG)),
             Kind::Error => failed(status, t),
         },
@@ -369,6 +442,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             failed(503, BUSY)
         }
         Err(Stop::Invalid(m)) => failed(400, &m),
+        Err(Stop::Refused(status, m)) => failed(status, m),
         Err(Stop::SignIn) => {
             let login = A::LOGIN.filter(|_| *cx.method() == Method::GET && cx.req.person());
             login.and_then(|to| redirect::<A>(303, to)).unwrap_or_else(|| failed(401, "You need to sign in."))
@@ -384,12 +458,13 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     if !cx.req.parts.headers.get(header::HOST).is_some_and(|h| h.as_bytes().starts_with(b"localhost")) {
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=2592000"));
     }
-    if cx.private.get() || !ok {
+    // A file says itself how long it may be kept.
+    if (cx.private.get() || !ok) && !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, NEVER);
     }
-    if let (true, Some(c)) = (ok, cx.cookie.borrow_mut().take()) {
-        if let Ok(v) = HeaderValue::from_str(&c) {
-            h.insert(header::SET_COOKIE, v);
+    for c in cx.cookies.take().iter().filter(|_| ok) {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            h.append(header::SET_COOKIE, v);
             h.insert(header::CACHE_CONTROL, NEVER);
         }
     }
@@ -490,7 +565,7 @@ async fn work<A: App>(listener: std::net::TcpListener, w: Rc<Worker>, places: us
         // Behind a proxy, all connections are the proxy's.
         let guest = if PROXIES.load(Relaxed) > 0 {
             None
-        } else if w.guests.borrow_mut().enter(who, places) {
+        } else if w.guests.borrow_mut().enter(who, 1, places) {
             Some(Guest(w.clone(), who))
         } else {
             continue;
@@ -563,6 +638,14 @@ fn run<A: App>() -> Result<(), String> {
         let all = Settings::new(std::env::vars_os());
         A::settings(&all);
         all.done()?;
+        #[cfg(feature = "outside")]
+        {
+            crate::outside::trust()?;
+            if A::MAIL {
+                crate::mail::start()?;
+            }
+            crate::alone(A::services)?;
+        }
     }
     let main = rt()?;
     // Database connections. Without a database there is nothing to divide.
@@ -659,17 +742,87 @@ fn run<A: App>() -> Result<(), String> {
             tokio::task::LocalSet::new().block_on(&rt, work::<A>(listener, w, places, limit, stop))
         });
     }
-    drop(stopping);
     println!("Listening on http://{addr} with {threads} threads");
-    main.block_on(async {
+    let done = main.block_on(async {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
         let mut told = async || tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} };
-        told().await;
+        let mut chores = Box::pin(chores::<A>(&config, stopping));
+        tokio::select! { _ = told() => {}, _ = &mut chores => {} }
         stop.send_replace(true);
-        // Until every thread is done, or someone insists.
-        tokio::select! { _ = stop.closed() => {}, _ = told() => {} }
+        // Until every thread is done, or someone insists. `chores` moves in here,
+        // because `stop` waits for it too, until its time is up and it is dropped.
+        let done = async { tokio::join!(stop.closed(), timeout(STOP_TIME, chores)) };
+        tokio::select! { _ = done => {}, _ = told() => {} }
         Ok(())
+    });
+    // Dropping it would wait for the name of a server that is still looked up.
+    main.shutdown_background();
+    done
+}
+
+/// Set when there is new mail to send.
+static MAILED: Notify = Notify::const_new();
+/// How often to look for mail that is due again, or that a server left behind
+/// when it stopped.
+const LOOK_AGAIN: Duration = Duration::from_secs(20);
+const TIDY_AGAIN: Duration = Duration::from_secs(1800);
+/// The first wait after something failed.
+const RETRY: Duration = Duration::from_secs(5);
+
+/// Runs `f`. `None` if it panics, which then ends nothing else.
+async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|c| catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(c))).map_or(Poll::Ready(None), |p| p.map(Some))).await
+}
+
+/// The work besides answering: sending mail, and removing files that no row
+/// refers to any more. It has a connection of its own, and ends when the server
+/// stops, but not in the middle of a message.
+async fn chores<A: App>(config: &tokio_postgres::Config, mut stop: watch::Receiver<bool>) {
+    let files = A::TABLES.iter().any(|t| t.name == crate::FILES_TABLE.name);
+    if !files && !A::MAIL {
+        let _ = stop.wait_for(|s| *s).await;
+        return;
+    }
+    let (mut client, mut tidied, mut pause) = (None::<tokio_postgres::Client>, None::<Instant>, RETRY);
+    loop {
+        let work = async {
+            if client.as_ref().is_none_or(|c| c.is_closed()) {
+                client = Some(crate::connect(config).await?);
+            }
+            let Some(db) = &client else { return Ok(()) };
+            if files && tidied.is_none_or(|t| t.elapsed() > TIDY_AGAIN) {
+                tidied = Some(Instant::now());
+                crate::upload::tidy(db).await.map_err(|e| format!("files that nobody needs stay for now: {e}"))?;
+            }
+            #[cfg(feature = "outside")]
+            if A::MAIL {
+                crate::mail::deliver(db, &stop).await?;
+            }
+            Ok::<(), String>(())
+        };
+        let done = caught(work).await.unwrap_or(Err("this work crashed".into()));
+        let failed = done.map_err(|why| eprintln!("[later] {}", why.escape_debug())).is_err();
+        // Mail servers shut out who keeps on knocking, so each time it waits longer.
+        let wait = if failed { pause } else { LOOK_AGAIN };
+        pause = if failed { (pause * 2).min(RETRY * 32) } else { RETRY };
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return,
+            _ = MAILED.notified(), if !failed => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_crash_ends_only_that_work() {
+    let run = |f| tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f);
+    run(async {
+        assert_eq!(caught(async { 5 }).await, Some(5));
+        assert_eq!(caught(async { [5][std::env::args().count() + 1] }).await, None);
     })
 }
 

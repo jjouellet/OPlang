@@ -48,11 +48,14 @@ impl Time {
     }
     /// `Wed, 23 Dec 2026 14:30:00 +0000`, for feeds and emails.
     pub fn rfc2822<'a>(self, cx: &Ctx<'a>) -> &'a str {
+        let mut o = cx.buf();
+        self.write_rfc2822(&mut o);
+        crate::done(o)
+    }
+    pub(crate) fn write_rfc2822(self, o: &mut Buf) {
         let ((y, m, d), s) = (self.date().civil(), self.0.rem_euclid(DAY) / SECOND);
         let (day, month) = (&self.date().weekday_name()[..3], &MONTHS[m as usize - 1][..3]);
-        let mut o = cx.buf();
         let _ = write!(o, "{day}, {d:02} {month} {y:04} {:02}:{:02}:{:02} +0000", s / 3600, s / 60 % 60, s % 60);
-        crate::done(o)
     }
     pub fn date_in(self, z: Zone) -> Date {
         Time(self.0 + z.ahead(self.0)).date()

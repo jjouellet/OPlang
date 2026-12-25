@@ -66,21 +66,24 @@ impl Drop for Held {
 
 /// A large answer on its way out.
 struct Outgoing {
-    text: Box<[u8]>,
+    data: Box<[u8]>,
     _held: Held,
 }
 impl AsRef<[u8]> for Outgoing {
     fn as_ref(&self) -> &[u8] {
-        &self.text
+        &self.data
     }
 }
 /// Copies an answer out of the request's arena. `None` if there is no room.
 pub fn outgoing(text: &str) -> Option<Bytes> {
-    if text.len() <= SMALL {
-        return Some(Bytes::copy_from_slice(text.as_bytes()));
+    outgoing_bytes(text.as_bytes())
+}
+pub fn outgoing_bytes(data: &[u8]) -> Option<Bytes> {
+    if data.len() <= SMALL {
+        return Some(Bytes::copy_from_slice(data));
     }
     let mut held = Held::default();
-    held.set(text.len()).then(|| Bytes::from_owner(Outgoing { text: text.as_bytes().into(), _held: held }))
+    held.set(data.len()).then(|| Bytes::from_owner(Outgoing { data: data.into(), _held: held }))
 }
 
 // ---- visitors ---------------------------------------------------------------
@@ -118,22 +121,23 @@ pub struct Shares {
     each: HashMap<IpAddr, usize>,
 }
 impl Shares {
-    /// Takes one of the places, unless they are gone or `who` has a quarter.
-    pub fn enter(&mut self, who: IpAddr, places: usize) -> bool {
+    /// Takes `n` of the places, unless they are gone or `who` then has more than
+    /// a quarter. Only the first thing of someone may be larger than that.
+    pub fn enter(&mut self, who: IpAddr, n: usize, places: usize) -> bool {
         let crowd = PROXIES.load(Relaxed) == 0 && local(who);
         let most = if crowd { places } else { places.div_ceil(4) };
         let mine = self.each.get(&who).copied().unwrap_or(0);
-        let fits = self.all < places && mine < most;
+        let fits = self.all + n <= places && (mine == 0 || mine + n <= most);
         if fits {
-            self.all += 1;
-            self.each.insert(who, mine + 1);
+            self.all += n;
+            self.each.insert(who, mine + n);
         }
         fits
     }
-    pub fn leave(&mut self, who: IpAddr) {
-        self.all -= 1;
+    pub fn leave(&mut self, who: IpAddr, n: usize) {
+        self.all -= n;
         match self.each.get_mut(&who) {
-            Some(n) if *n > 1 => *n -= 1,
+            Some(mine) if *mine > n => *mine -= n,
             _ => _ = self.each.remove(&who),
         }
     }
@@ -160,15 +164,22 @@ mod tests {
     fn nobody_gets_every_place() {
         let mut s = Shares::default();
         let (ann, bob, proxy) = (ip("203.0.113.1"), ip("203.0.113.2"), ip("10.0.0.1"));
-        let mut take = |who| (0..99).filter(|_| s.enter(who, 40)).count();
+        let mut take = |who| (0..99).filter(|_| s.enter(who, 1, 40)).count();
         assert_eq!((take(ann), take(bob)), (10, 10));
         // This could be many people behind one proxy.
         assert_eq!((take(proxy), take(proxy)), (20, 0));
-        s.leave(ann);
-        assert!(!s.enter(bob, 40) && s.enter(ann, 40) && !s.enter(ann, 40));
+        s.leave(ann, 1);
+        assert!(!s.enter(bob, 1, 40) && s.enter(ann, 1, 40) && !s.enter(ann, 1, 40));
         for (who, n) in [(ann, 10), (bob, 10), (proxy, 20)] {
-            (0..n).for_each(|_| s.leave(who));
+            (0..n).for_each(|_| s.leave(who, 1));
         }
+        assert!(s.all == 0 && s.each.is_empty());
+        // Large things take more. Only the first one may be more than a quarter.
+        assert!(s.enter(ann, 25, 40) && !s.enter(ann, 1, 40) && !s.enter(bob, 16, 40) && s.enter(bob, 4, 40) && s.enter(bob, 6, 40) && !s.enter(bob, 1, 40));
+        s.leave(bob, 4);
+        s.leave(ann, 25);
+        assert!(s.all == 6 && s.each.len() == 1);
+        s.leave(bob, 6);
         assert!(s.all == 0 && s.each.is_empty());
     }
 

@@ -38,6 +38,14 @@ pub enum Ty {
     /// A key that only the server knows. Only a setting is one.
     SecretKey,
     Password,
+    /// A file in a form.
+    Upload,
+    /// The same, if it is a picture.
+    Image,
+    /// A file that the database keeps.
+    File,
+    /// What another service answered.
+    HttpAnswer,
     Id(String),
     /// A table row or a declared `type`.
     Row(String),
@@ -197,6 +205,14 @@ pub struct Column {
     pub unique: bool,
     pub cascade: bool,
     pub default: Option<Expr>,
+    /// What others call it, like `kind: Text as "type"`.
+    pub other: Option<(String, Span)>,
+}
+impl Column {
+    /// Its name in JSON and in forms.
+    pub fn sent(&self) -> &str {
+        self.other.as_ref().map_or(&self.name, |o| &o.0)
+    }
 }
 /// `uses a, b`. The span covers the clause, or is empty where one would go.
 #[derive(Debug, Clone)]
@@ -230,6 +246,18 @@ pub enum Access {
     /// The name, if any, is an optional: `none` for people not signed in.
     Public(Option<(String, Span)>),
     SignedIn(String, Span, Option<Expr>),
+    /// How a service signs what it sends, or the header that has the signature,
+    /// and the key.
+    SignedBy { how: String, header: bool, s: Span, key: Expr },
+}
+/// Another service that the program calls.
+#[derive(Debug, Clone)]
+pub struct Service {
+    pub name: String,
+    pub s: Span,
+    pub address: Expr,
+    /// What every call says.
+    pub headers: Vec<(String, Span, Expr)>,
 }
 /// What a route takes besides its path.
 #[derive(Debug, Clone)]
@@ -281,6 +309,7 @@ pub struct Program {
     pub enums: Vec<Enum>,
     /// What the server has to say when the program starts.
     pub settings: Vec<Column>,
+    pub services: Vec<Service>,
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Expr>)>,
@@ -301,7 +330,7 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 8] = ["table", "type", "enum", "settings", "fn", "route", "style", "test"];
+const ITEMS: [&str; 9] = ["table", "type", "enum", "settings", "service", "fn", "route", "style", "test"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
     "table", "type", "enum", "fn", "route", "where",
@@ -558,7 +587,7 @@ impl<'s> Parser<'s> {
             T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
             _ => {
                 let f = self.found();
-                return self.fail(format!("Expected table, type, enum, settings, fn, route, style or test, found {f}."));
+                return self.fail(format!("Expected table, type, enum, settings, service, fn, route, style or test, found {f}."));
             }
         };
         self.next();
@@ -589,6 +618,21 @@ impl<'s> Parser<'s> {
                 p.enums.push((name, s, v));
             }
             "settings" => p.settings.extend(self.columns(None, true)?),
+            "service" => {
+                let (name, s) = self.cased(false, "a name for the service")?;
+                let address = self.expr()?;
+                let mut headers = vec![];
+                if self.eat("{") {
+                    while !self.eat("}") {
+                        let at = self.at;
+                        let name = self.plain("the name of a header")?;
+                        self.expect(":")?;
+                        headers.push((name, at, self.expr()?));
+                        self.eat(",");
+                    }
+                }
+                p.services.push(Service { name, s, address, headers });
+            }
             "fn" => {
                 let (name, s) = self.cased(false, "a function name")?;
                 self.expect("(")?;
@@ -655,7 +699,7 @@ impl<'s> Parser<'s> {
             self.expect(":")?;
             let mut items = Limits::default();
             let ty = self.ty_with(Some(&mut items))?;
-            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, default: None };
+            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, default: None, other: None };
             loop {
                 // `min: Int` and `unique .a, .b` are the next line, not about this field.
                 let after = self.src[self.pos..].trim_start();
@@ -671,6 +715,9 @@ impl<'s> Parser<'s> {
                     c.cascade = true;
                 } else if self.eat("=") {
                     c.default = Some(self.expr()?);
+                } else if self.eat("as") {
+                    let s = self.at;
+                    c.other = Some((self.plain("the name that others use")?, s));
                 } else {
                     break;
                 }
@@ -752,6 +799,10 @@ impl<'s> Parser<'s> {
                     "Secret" => Ty::Secret,
                     "SecretKey" => Ty::SecretKey,
                     "Password" => Ty::Password,
+                    "Upload" => Ty::Upload,
+                    "Image" => Ty::Image,
+                    "File" => Ty::File,
+                    "HttpAnswer" => Ty::HttpAnswer,
                     "SignedIn" => Ty::SignedIn,
                     "Id" => {
                         p.expect("<")?;
@@ -786,7 +837,7 @@ impl<'s> Parser<'s> {
                             ("i64", "Int"), ("bool", "Bool"), ("boolean", "Bool"), ("Boolean", "Bool"), ("float", "Float"),
                             ("DateTime", "Time"), ("LocalTime", "TimeOfDay"), ("TimeZone", "Zone"), ("Timezone", "Zone"), ("Locale", "Language"), ("Lang", "Language"), ("XML", "Xml"),
                             ("Money", "Decimal<2>"), ("Currency", "Decimal<2>"), ("decimal", "Decimal<2>"), ("Numeric", "Decimal<2>"),
-                            ("Page", "Reply"), ("Response", "Reply"), ("ApiKey", "SecretKey"), ("Key", "SecretKey")];
+                            ("Page", "Reply"), ("Response", "Reply"), ("ApiKey", "SecretKey"), ("Key", "SecretKey"), ("Blob", "File"), ("Bytes", "File"), ("Picture", "Image"), ("HttpResponse", "HttpAnswer")];
                         let other = known.iter().find(|k| k.0 == n);
                         let json = ["Json", "JSON", "Object", "Any"].contains(&n.as_str());
                         if other.is_none() && !json || p.declares(&n) {
@@ -933,8 +984,16 @@ impl<'s> Parser<'s> {
                     self.expect(")")?;
                     let when = if self.eat("when") { Some(self.expr()?) } else { None };
                     access = Some(Access::SignedIn(n, ns, when));
+                } else if self.eat("signed_by") {
+                    self.expect("(")?;
+                    let s = self.at;
+                    let header = self.tok == T::Quote;
+                    let how = if header { self.plain("a header")? } else { self.ident("how it is signed")?.0 };
+                    self.expect(",")?;
+                    access = Some(Access::SignedBy { how, header, s, key: self.expr()? });
+                    self.expect(")")?;
                 } else {
-                    return self.fail("Expected `public`, `public(visitor)` or `signed_in(user)`.");
+                    return self.fail("Expected `public`, `public(visitor)`, `signed_in(user)` or `signed_by(stripe, settings.hook_key)`.");
                 }
             } else if self.is("uses") {
                 uses = self.uses()?;

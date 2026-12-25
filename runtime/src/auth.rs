@@ -1,6 +1,6 @@
 //! Passwords and sessions.
 use crate::limits::{share, Shares};
-use crate::{Bump, Col, Ctx, FromRow, Password, Query, Secret, Stop};
+use crate::{Bump, Col, Column, Ctx, FromRow, Password, Query, Secret, Stop, Table};
 use argon2::password_hash::{Output, ParamsString, PasswordHash, SaltString};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use sha2::{Digest, Sha256};
@@ -9,10 +9,27 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 pub(crate) const COOKIE: &str = "__Host-session";
 const SESSION_DAYS: i64 = 30;
+/// How long a token may work, in minutes: 30 days.
+const MAX_MINUTES: i64 = 30 * 24 * 60;
+
+const TOKEN: Column = Column { name: "hash", sql: "bytea", null: false, unique: true, default: None, check: None, refs: None };
+/// Tokens that work once.
+pub const TOKENS_TABLE: Table = Table {
+    name: "op_token",
+    columns: &[
+        TOKEN,
+        Column { name: "user_id", sql: "bigint", unique: false, refs: Some(("user", true)), ..TOKEN },
+        Column { name: "purpose", sql: "text", unique: false, ..TOKEN },
+        Column { name: "expires", sql: "timestamp with time zone", unique: false, ..TOKEN },
+    ],
+    indexes: &["(\"expires\")"],
+    uniques: &[],
+    inserts: true,
+};
 
 /// Hashing is slow and memory-hungry on purpose, so cap how much runs at once:
 /// half of the processors and an eighth of the memory.
@@ -28,18 +45,21 @@ static MEMORY: Mutex<Vec<Vec<Block>>> = Mutex::new(Vec::new());
 /// better to say so at once than to let everyone wait.
 const LINE: usize = 100;
 /// Who is waiting.
-static WAITING: LazyLock<Mutex<Shares>> = LazyLock::new(Default::default);
+static WAITING: Places = LazyLock::new(Default::default);
 
-/// A place in the line. Hanging up also gives it back.
-struct Place(IpAddr);
+pub(crate) type Places = LazyLock<Mutex<Shares>>;
+/// A place in a line. Hanging up also gives it back.
+pub(crate) struct Place(&'static Places, IpAddr, usize);
 impl Place {
-    fn take(who: IpAddr) -> Option<Place> {
-        lock(&WAITING).enter(who, LINE * *SLOTS).then(|| Place(who))
+    /// `n` of all `places`.
+    pub(crate) fn take(line: &'static Places, who: IpAddr, n: usize, places: usize) -> Option<Place> {
+        // Only made if there is room, because each one gives its places back.
+        lock(line).enter(who, n, places).then(|| Place(line, who, n))
     }
 }
 impl Drop for Place {
     fn drop(&mut self) {
-        lock(&WAITING).leave(self.0);
+        lock(self.0).leave(self.1, self.2);
     }
 }
 
@@ -54,7 +74,7 @@ async fn blocking<T: Send + 'static>(slot: OwnedSemaphorePermit, f: impl FnOnce(
     tokio::task::spawn_blocking(work).await.map_err(|_| Stop::Internal("password task failed".into()))
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
     // Without system randomness no secret is safe, so stop the request.
     getrandom::fill(&mut b).expect("system randomness unavailable");
@@ -152,11 +172,7 @@ pub(crate) fn hex(b: &[u8]) -> String {
 
 impl<'a> Ctx<'a> {
     fn token(&self) -> Option<&'a str> {
-        // Cookies of others can have any characters, and a proxy may send them
-        // in more than one line.
-        let all = self.req.parts.headers.get_all("cookie").iter().flat_map(|c| c.as_bytes().split(|b| *b == b';'));
-        let mut ours = all.filter_map(|c| c.trim_ascii().strip_prefix(COOKIE.as_bytes())?.strip_prefix(b"="));
-        ours.next().filter(|v| v.len() == 64).and_then(|v| std::str::from_utf8(v).ok())
+        self.cookie_named(COOKIE).filter(|v| v.len() == 64)
     }
 
     /// The signed-in user, if any.
@@ -171,19 +187,20 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A request with an open transaction keeps a connection from everyone who
+    /// wants to save something, so few of those may wait for something else.
+    pub(crate) fn patience(&self) -> Result<Option<SemaphorePermit<'a>>, Stop> {
+        let open = self.tx.borrow().is_some();
+        open.then(|| self.pool.patience.try_acquire()).transpose().map_err(|_| Stop::Busy)
+    }
+
     /// Waits until it is this request's turn to hash.
     async fn turn(&self) -> Result<OwnedSemaphorePermit, Stop> {
         if let Ok(slot) = HASHING.clone().try_acquire_owned() {
             return Ok(slot);
         }
-        // A request with an open transaction keeps a connection from everyone
-        // who wants to save something, so few of those may wait here.
-        let open = self.tx.borrow().is_some();
-        let patience = open.then(|| self.pool.patience.try_acquire());
-        if matches!(patience, Some(Err(_))) {
-            return Err(Stop::Busy);
-        }
-        let _place = Place::take(self.req.visitor()).ok_or(Stop::Busy)?;
+        let _patience = self.patience()?;
+        let _place = Place::take(&WAITING, self.req.visitor(), 1, LINE * *SLOTS).ok_or(Stop::Busy)?;
         HASHING.clone().acquire_owned().await.map_err(|_| Stop::Busy)
     }
 
@@ -222,7 +239,7 @@ impl<'a> Ctx<'a> {
         let token = hex(&random::<32>());
         let expires = crate::now().plus_days(SESSION_DAYS);
         self.exec(start, &[&Sha256::digest(&token).as_slice(), &user, &expires]).await?;
-        self.set_cookie(&token, SESSION_DAYS * 86_400);
+        self.set_cookie(COOKIE, &token, SESSION_DAYS * 86_400);
         Ok(true)
     }
 
@@ -230,13 +247,39 @@ impl<'a> Ctx<'a> {
         if let Some(t) = self.token() {
             self.exec(end, &[&Sha256::digest(t).as_slice()]).await?;
         }
-        self.set_cookie("", 0);
+        self.set_cookie(COOKIE, "", 0);
         Ok(())
     }
 
-    fn set_cookie(&self, value: &str, age: i64) {
-        *self.cookie.borrow_mut() =
-            Some(format!("{COOKIE}={value}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Lax"));
+    /// Makes a token that works once, for one purpose. Whoever sends it back got
+    /// the message that it was in. As with sessions, only its hash is stored.
+    pub async fn one_time(&self, add: &Query, user: i64, purpose: &str, minutes: i64) -> Result<&'a str, Stop> {
+        let token = hex(&random::<32>());
+        let expires = crate::now().plus_seconds(minutes.clamp(1, MAX_MINUTES) * 60);
+        self.exec(add, &[&Sha256::digest(&token).as_slice(), &user, &purpose, &expires]).await?;
+        Ok(self.arena.alloc_str(&token))
+    }
+    /// Uses it up, and gives whom it was for. If the request fails after this, it
+    /// is not used up, because all of that happens or nothing does.
+    pub async fn redeem<T: FromRow<'a>>(&self, take: &Query, token: &str, purpose: &str) -> Result<Option<T>, Stop> {
+        self.private.set(true);
+        let rows = self.rows(take, &[&Sha256::digest(token.trim()).as_slice(), &purpose]).await?;
+        Ok(rows.first().map(|r| T::from_row(self.arena, r)))
+    }
+
+    /// For routes that send mail to anyone who asks. Counts what a visitor asks
+    /// for, whether or not there is an account, and has the answer take as long
+    /// for both.
+    pub fn anyone_mails(&self) -> Result<(), Stop> {
+        self.steady.set(Some(Instant::now()));
+        if may_try(TRY_KEY.hash_one(("mail from", self.req.visitor()))) { Ok(()) } else { Err(too_many()) }
+    }
+    /// Whether this address may get one more message now. For people who are
+    /// signed in, it counts what each of them has sent there.
+    #[cfg(feature = "outside")]
+    pub(crate) fn may_mail(&self, to: &str) -> bool {
+        let by = if self.steady.get().is_some() { None } else { Some(self.req.visitor()) };
+        may_try(TRY_KEY.hash_one(("mail to", to, by)))
     }
 }
 

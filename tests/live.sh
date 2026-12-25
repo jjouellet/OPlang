@@ -18,7 +18,8 @@ prepare examples/notes t19201 & a=$!
 prepare tests/features t19202 & b=$!
 prepare examples/tracker t19203 & c=$!
 prepare examples/blog t19204 & d=$!
-wait $a; wait $b; wait $c; wait $d
+prepare tests/outside outside & e=$!
+wait $a; wait $b; wait $c; wait $d; wait $e
 for port in 19201 19202 19203 19204; do
   db=t$port
   # Text in the order of English, to notice where a program leaves that to the database.
@@ -127,7 +128,9 @@ sleep 0.7; curl -s -XPOST -H 'content-type: application/json' -d '{"name":"x"}' 
 expect "own schema" "$(ask rules "select count(*) from apart.item")/$(ask rules "select count(*) from public.item")" 1/0
 ln -s /tmp/t19201 /tmp/notes; ln -s /tmp/t19202 /tmp/features
 python3 tests/limits.py /tmp/notes /tmp/features & limits=$!
+python3 tests/outside.py /tmp/outside & outside=$!
 failed=0
 python3 tests/live.py 19201 19202 19203 19204 || { failed=1; tail -n 5 /tmp/t19*.log; }
 wait $limits || { failed=1; tail -n 5 /tmp/limits*.log; }
+wait $outside || failed=1
 exit $failed

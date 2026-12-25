@@ -9,7 +9,7 @@ use std::fmt::Write;
 /// The type of a column, written the way Postgres does.
 fn pg(t: &Ty) -> String {
     match t {
-        Ty::Int | Ty::Id(_) => "bigint".into(),
+        Ty::Int | Ty::Id(_) | Ty::File => "bigint".into(),
         Ty::Float => "double precision".into(),
         Ty::Decimal(n) => format!("numeric({DIGITS},{n})"),
         Ty::Bool => "boolean".into(),
@@ -268,6 +268,7 @@ pub fn schema(p: &Program) -> String {
             let base = bare(&c.ty);
             let refs = match base {
                 Ty::Id(n) => format!("Some(({:?}, {}))", table_name(n), c.cascade),
+                Ty::File => "Some((\"op_file\", false))".into(),
                 _ => "None".into(),
             };
             let def = c.default.as_ref().and_then(|e| default(p, base, e));
@@ -589,6 +590,20 @@ impl<'p> Gen<'p> {
         !has_col(e) && matches!(self.quiet(|g| g.expr(e, None)).0, Ty::Opt(_))
     }
 
+    /// The value for a column with a file. What a visitor sent is saved first.
+    fn saved(&mut self, e: &'p Expr, to: &Ty) -> String {
+        let (t, v) = self.expr(e, Some(to));
+        if !matches!(bare(&t), Ty::Upload | Ty::Image) || matches!((&t, to), (Ty::Opt(_), Ty::File)) {
+            return self.fit(t, v, to, e.s);
+        }
+        let add = self.query("INSERT INTO op_file (name, kind, data) VALUES ($1, $2, $3) RETURNING id".into());
+        match (t, to) {
+            (Ty::Opt(_), _) => format!("match {v} {{ Some(u) => Some(cx.keep(&Q{add}, u).await?), None => None }}"),
+            (_, Ty::Opt(_)) => format!("Some(cx.keep(&Q{add}, {v}).await?)"),
+            _ => format!("cx.keep(&Q{add}, {v}).await?"),
+        }
+    }
+
     /// True if `e` is the id of the person making the request.
     fn is_me(&mut self, e: &'p Expr) -> bool {
         let E::Field(b, n, _) = &e.k else { return false };
@@ -875,6 +890,9 @@ impl<'p> Gen<'p> {
                     }
                 }
                 v
+            } else if *bare(&c.ty) == Ty::File {
+                let v = self.saved(e, &c.ty);
+                ps.add(&c.ty, &v)
             } else {
                 let v = self.want(e, &c.ty);
                 // A value that is too long gets a clear message instead of a database error.
@@ -989,10 +1007,15 @@ impl<'p> Gen<'p> {
             // row that points at this one, and they would wait for each other.
             sql.push_str(" FOR NO KEY UPDATE");
         }
-        // A new password signs that person out everywhere.
-        let password = update && t.name == "User" && t.cols.iter().any(|c| c.ty == Ty::Password && q.fields.iter().any(|f| f.0 == c.name));
-        if password {
-            sql = format!("WITH changed AS ({sql} RETURNING id), gone AS (DELETE FROM op_session WHERE user_id IN (SELECT id FROM changed)) SELECT count(*) FROM changed");
+        // A new password signs that person out everywhere. Tokens went to the old
+        // address, or were for the old password.
+        let sets = |ty: Ty| update && t.name == "User" && t.cols.iter().any(|c| *bare(&c.ty) == ty && q.fields.iter().any(|f| f.0 == c.name));
+        let password = sets(Ty::Password);
+        let tokens = self.tokens && (password || sets(Ty::Email));
+        if password || tokens {
+            let gone = |from: &str| format!(", {from}s AS (DELETE FROM {from} WHERE user_id IN (SELECT id FROM changed))");
+            let gone = [(password, "op_session"), (tokens, "op_token")].map(|(yes, from)| if yes { gone(from) } else { String::new() }).concat();
+            sql = format!("WITH changed AS ({sql} RETURNING id){gone} SELECT count(*) FROM changed");
         }
         let id = self.query(sql);
         let lets: String = ps.0.iter().enumerate().map(|(i, p)| format!("let p{} = {p}; ", i + 1)).collect();
@@ -1010,7 +1033,7 @@ impl<'p> Gen<'p> {
                 let read = value(&result, 0);
                 (result, format!("{{ let rows = {}; let (a, r) = (cx.arena, &rows[0]); {read} }}", run("rows")))
             }
-            _ if password => (Ty::Int, run("count")),
+            _ if password || tokens => (Ty::Int, run("count")),
             _ => (Ty::Int, run("exec")),
         };
         (ty, format!("{{ {lets}{call} }}"))

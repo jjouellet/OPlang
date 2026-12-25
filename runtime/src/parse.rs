@@ -79,6 +79,53 @@ pub fn email(s: &str) -> bool {
         })
 }
 
+/// Where a service is, taken from its address.
+#[derive(Debug, PartialEq)]
+pub struct Where<'a> {
+    pub tls: bool,
+    pub host: &'a str,
+    pub port: u16,
+    /// Host and port as written.
+    pub authority: &'a str,
+    /// What comes before every path, without a `/` at its end.
+    pub base: &'a str,
+}
+/// Reads the address of a service. Fails with what is wrong with it.
+pub fn service(s: &str) -> Result<Where<'_>, &'static str> {
+    let (tls, rest) = match (s.strip_prefix("https://"), s.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ => return Err("has to start with https://"),
+    };
+    let (authority, base) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~/%:@".contains(&b);
+    if !base.bytes().all(plain) || base.contains("//") || base.split('/').any(|p| p == "." || p == "..") {
+        return Err("can have a plain path after the name of the server, and nothing after that");
+    }
+    // The colons of an IPv6 address are between brackets.
+    let end = authority.find(']').map_or(0, |n| n + 1);
+    let (host, port) = authority.split_at(authority[end..].find(':').map_or(authority.len(), |n| end + n));
+    let port = match port.strip_prefix(':') {
+        Some(p) => p.parse().ok().filter(|p| *p > 0).ok_or("has a port that is not a number")?,
+        None => if tls { 443 } else { 80 },
+    };
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
+    let named = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if !(named || host.starts_with('[') && ip.is_some()) {
+        return Err("has no valid name of a server");
+    }
+    // Names without a dot only mean something inside a network.
+    let near = match ip {
+        Some(std::net::IpAddr::V4(a)) => a.is_loopback() || a.is_private(),
+        Some(std::net::IpAddr::V6(a)) => a.is_loopback() || a.is_unique_local(),
+        None => !host.contains('.'),
+    };
+    if !tls && !near {
+        return Err("has to start with https://. Without encryption, others can read and change what is sent, except inside a network of your own");
+    }
+    Ok(Where { tls, host, port, authority, base: base.trim_end_matches('/') })
+}
+
 /// What a form sends for a Bool. A ticked box sends `on`, if it has no value.
 pub fn yes_or_no(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -173,6 +220,28 @@ pub fn decimal(s: &str, places: u32) -> Result<i128, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_of_services() {
+        for (s, tls, host, port, authority, base) in [
+            ("https://api.example.com", true, "api.example.com", 443, "api.example.com", ""),
+            ("https://api.example.com:8443/v1/", true, "api.example.com", 8443, "api.example.com:8443", "/v1"),
+            ("https://203.0.113.7/", true, "203.0.113.7", 443, "203.0.113.7", ""),
+            ("http://hub/a/b", false, "hub", 80, "hub", "/a/b"),
+            ("http://10.1.2.3:81", false, "10.1.2.3", 81, "10.1.2.3:81", ""),
+            ("http://[::1]:9/", false, "[::1]", 9, "[::1]:9", ""),
+        ] {
+            assert_eq!(service(s), Ok(Where { tls, host, port, authority, base }), "{s}");
+        }
+        for s in [
+            "", "ftp://a.example", "//a.example", "HTTPS://a.example", "https://", "https:///x", "https://a b", "https://a@b.example", "https://a:b@c.example",
+            "https://a.example:", "https://a.example:0", "https://a.example:x", "https://a.example:99999", "https://a.example?q", "https://a.example/?q", "https://a.example/#x",
+            "https://a.example//b", "https://a.example/../x", "https://a.example/a/..", "https://a.example/./x", "https://a.example/\r\nX: 1", "https://a.example\r\n", "https://[::1", "https://::1", "https://[::1]x", "https://[a]",
+            "http://a.example", "http://203.0.113.7", "http://[2001:db8::1]", "http://127.0.0.1.example",
+        ] {
+            assert!(service(s).is_err(), "{s}");
+        }
+    }
 
     #[test]
     fn exact_numbers() {

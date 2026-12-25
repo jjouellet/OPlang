@@ -45,6 +45,8 @@ The program that `build` makes is all a server needs, next to Postgres. Run it w
 | `APP_...` | What the app itself asks for in its `settings`, such as `APP_SHOP_NAME`. `oplang explain` lists them. When one is missing or wrong, the app says so and does not start. An empty one counts as not set. A secret key can also be in a file, with `APP_LINK_KEY_FILE=/run/secrets/link_key` |
 | `OP_URL` | What people type to get there, such as `https://example.com`. Feeds, sitemaps and shared links need it, because they hold whole addresses |
 | `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080` |
+| `OP_MAIL`, `OP_MAIL_FROM` | Only for an app that sends mail: the mail server, such as `smtps://name:password@smtp.example.com` (or `smtp://` for port 587), and whom mail is from, such as `Shop <hello@example.com>`. `OP_MAIL=log` writes mail to the log instead, to try things out. In a password, write `%40` for `@`, `%2F` for `/` and `%25` for `%` |
+| `OP_CA` | A file with certificates to trust as well, for services and mail servers inside a company |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows |
 | `OP_MEMORY_MB` | How much memory to count on. Normally all there is, or the limit of the container |
@@ -64,6 +66,7 @@ To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplan
 - A character that nobody can see, because with it a program can look different from what it does
 - Code that uses the database, clock or log without declaring it
 - A link, form or picture that leads to a route or file that does not exist, or a form that lacks a field which the route needs
+- A call to another server that is not declared, or that lets a visitor choose where it goes
 - A link that changes data
 - A database read inside a loop, or one that could load a whole table
 
@@ -92,7 +95,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 - `runtime/` is the web server, database access and sign-in that every program is built with.
 - [SPEC.md](SPEC.md) explains the design, what it protects against and the known gaps.
 
-Missing so far: browser scripts, file uploads, calling other services, packages, and databases other than Postgres.
+Missing so far: browser scripts, packages, and databases other than Postgres.
 
 ## License
 

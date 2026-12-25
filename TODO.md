@@ -45,7 +45,17 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Settings of Postgres that fit the memory of the server. Now only the number of connections does, and the rest is for a small computer
 - [ ] Dozens of sites on one server. Now each keeps the connections to the database that it once needed, also when nobody visits it
 
-## 5. Bigger apps
+## 5. Safer programs
+Found with small programs that the compiler accepts and that still go wrong. These come first, because the compiler will then refuse some programs that it accepts today, and that is best done before the repository is public.
+
+- [ ] Dividing says what happens at zero: `/`, `%` and `divide` give an optional, like `get(i)`, unless they divide by a fixed number. In queries too. Now a page with `total / n` ends in an error 500 as long as there is nothing to count
+- [ ] Numbers from visitors need a `min` and a `max`, as text needs a `max`. Now someone can order -5 pieces, or so many that every page that adds up the orders ends in an error 500
+- [ ] The server ends when one of its threads breaks down outside a request, so that it gets started again. Now it goes on without that thread, and when all are gone, nobody gets in and nothing notices
+- [ ] "Remember me" as a choice when signing in. Without it, the login ends when the browser closes. Now every login lasts 30 days, and the guide does not say so. The privacy regulators of the EU want people to agree to that first (opinion 04/2012, WP 194)
+- [ ] A text for every form field, button and link, for people who cannot see the page, as pictures need an `alt`. The search box of `examples/blog` has none either
+- [ ] What an app knows about people: `explain` names its cookies and how long they stay, where it now only says "sets cookies". And `AGENTS.md` tells the AI to ask which countries the app is for, to name the personal data and the other services that get it, and to leave what the law wants to a person
+
+## 6. Bigger apps
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
 - [ ] Background and scheduled jobs
@@ -60,7 +70,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Reading only the columns that a page uses. Now `db.all` and `db.one` always load whole rows
 - [ ] Caching
 
-## 6. Tools
+## 7. Tools
 - [ ] Tests that request whole pages
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database, like the first pages of a site
@@ -70,7 +80,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Grow `examples/blog` into a small site like WordPress: pages as well as posts, a menu to edit, more than one author role
 - [ ] Packages. Last, because they are the biggest security risk
 
-## 7. More of the outside world
+## 8. More of the outside world
 - [ ] Making pictures smaller, and taking out where a photo was taken
 - [ ] Files larger than 25 MB, and keeping them outside the database, such as in S3
 - [ ] Colors and fonts in mail, and files that go with it
@@ -84,6 +94,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
 - [ ] Random programs (`./test random`) with owned tables, accounts and forms too, and running them instead of only compiling them
+- [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
 - [ ] A security review by someone outside the project

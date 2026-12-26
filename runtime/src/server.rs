@@ -882,20 +882,49 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
         Ok(v) => v.parse().map_err(|_| format!("{name} has an invalid value")),
     }
 }
-/// A number that someone can set, from `least` to `most`. What the server works
-/// out by itself is not looked at.
-fn number(name: &str, default: usize, least: usize, most: usize) -> Result<usize, String> {
+/// A number that someone can set, from the least to the most in `NUMBERS`. What
+/// the server works out by itself is not looked at.
+fn number(name: &str, default: usize) -> Result<usize, String> {
+    let Some(&(_, least, most)) = NUMBERS.iter().find(|n| n.0 == name) else { return Err(format!("{name} is not a number that the server can be told")) };
     let wrong = || format!("{name} has an invalid value. It is a whole number from {least} to {most}");
     match std::env::var(name) {
         Err(_) => Ok(default),
         Ok(v) => v.parse().ok().filter(|n| (least..=most).contains(n)).ok_or_else(wrong),
     }
 }
+/// The address that people type, if the server was told.
+fn site() -> Result<Option<String>, String> {
+    match std::env::var("OP_URL") {
+        Ok(given) => crate::reply::site(&given).map(Some).ok_or_else(|| "OP_URL must be the address of this site and nothing more, like https://example.com".into()),
+        Err(_) => Ok(None),
+    }
+}
+/// What the server itself can be told, apart from the program's own settings.
+/// `check` looks at this too: a deploy asks it before it changes the database.
+fn own_settings() -> Result<(), String> {
+    for (name, ..) in NUMBERS {
+        number(name, 0)?;
+    }
+    setting("HOST", IpAddr::from([127, 0, 0, 1]))?;
+    site().map(|_| ())
+}
 /// Most threads, and most database connections of one kind.
 const MOST: usize = 1024;
 /// The least memory to count on. A request alone may fill an arena, and that
 /// has to leave room for everything else.
 const LEAST_MB: usize = MAX_ARENA >> 19;
+/// Every number that the server can be told, with the least and the most.
+const NUMBERS: [(&str, usize, usize); 9] = [
+    ("PORT", 1, 65535),
+    ("OP_MEMORY_MB", LEAST_MB, 1 << 24),
+    ("OP_THREADS", 1, MOST),
+    ("OP_READERS", 1, MOST),
+    ("OP_WRITERS", 1, MOST),
+    ("OP_EXTRA_READERS", 0, MOST),
+    ("OP_EXTRA_WRITERS", 0, MOST),
+    ("OP_STALL_SECONDS", 1, 3600),
+    ("OP_PROXIES", 0, 16),
+];
 
 fn run<A: App>() -> Result<(), String> {
     let rt = || tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string());
@@ -919,6 +948,7 @@ fn run<A: App>() -> Result<(), String> {
             }
             crate::alone(A::services)?;
         }
+        own_settings()?;
     }
     if command == "check" {
         say!("The settings are right.");
@@ -957,10 +987,10 @@ fn run<A: App>() -> Result<(), String> {
     if command != "serve" {
         return Err(format!("unknown command `{command}`. Use serve, migrate, check or test."));
     }
-    let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, number("PORT", 8080, 1, 65535)? as u16);
-    let site = match std::env::var("OP_URL") {
-        Ok(given) => crate::reply::site(&given).ok_or("OP_URL must be the address of this site and nothing more, like https://example.com")?,
-        Err(_) => {
+    let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, number("PORT", 8080)? as u16);
+    let site = match site()? {
+        Some(site) => site,
+        None => {
             if A::FULL {
                 log!("[note] OP_URL is not set, so full addresses start with http://{addr}. Set it to what people type, like https://example.com.");
             }
@@ -968,7 +998,7 @@ fn run<A: App>() -> Result<(), String> {
         }
     };
     let _ = crate::reply::SITE.set(site);
-    MEMORY.store(number("OP_MEMORY_MB", memory() >> 20, LEAST_MB, 1 << 24)? << 20, Relaxed);
+    MEMORY.store(number("OP_MEMORY_MB", memory() >> 20)? << 20, Relaxed);
     // During an update, the old version and the new one run side by side.
     let room = (allowed / 2).max(2);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -976,17 +1006,17 @@ fn run<A: App>() -> Result<(), String> {
     // to hash a password, keeps a connection. So there are some just for that.
     let least = if A::CALLS { 3 } else { 2 };
     // Each works on one request at a time, which may fill a whole arena.
-    let threads = number("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA), 1, MOST)?.max(1);
+    let threads = number("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA))?.max(1);
     let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS, crate::db::signing_in(A::TABLES));
-    let readers = number("OP_READERS", readers, 1, MOST)?.max(1);
-    let writers = number("OP_WRITERS", writers, 1, MOST)?.max(1);
-    let extra = number("OP_EXTRA_READERS", extra, 0, MOST)?;
-    let waiting = number("OP_EXTRA_WRITERS", waiting, 0, MOST)?;
+    let readers = number("OP_READERS", readers)?.max(1);
+    let writers = number("OP_WRITERS", writers)?.max(1);
+    let extra = number("OP_EXTRA_READERS", extra)?;
+    let waiting = number("OP_EXTRA_WRITERS", waiting)?;
     let patient = crate::db::set_aside(waiting, threads, writers);
-    let limit = Duration::from_secs(number("OP_STALL_SECONDS", 20, 1, 3600)? as u64);
+    let limit = Duration::from_secs(number("OP_STALL_SECONDS", 20)? as u64);
     #[cfg(feature = "patterns")]
     crate::pattern::divide(A::PATTERNS, threads);
-    PROXIES.store(number("OP_PROXIES", 0, 0, 16)?, Relaxed);
+    PROXIES.store(number("OP_PROXIES", 0)?, Relaxed);
     let most = threads * (readers + writers) + extra + waiting;
     if most > allowed {
         log!("[note] This server may open {most} database connections, but the database allows {allowed}. Lower OP_THREADS, OP_READERS or OP_WRITERS.");
@@ -1146,7 +1176,9 @@ fn only_the_whole_name_is_this_computer() {
 #[test]
 fn settings_of_the_server_have_a_range() {
     // No other test reads these names, so setting them here disturbs nobody.
-    assert_eq!(number("OP_TEST_NOT_SET", 7, 1, 5), Ok(7));
+    // Where the tests run, none of these is set, so each gives what the server worked out.
+    assert!(NUMBERS.iter().all(|n| std::env::var_os(n.0).is_some() || number(n.0, 7) == Ok(7)));
+    assert!(number("OP_NO_SUCH_NUMBER", 7).is_err());
     assert_eq!(longest(8192 * 10), BODY_TIME + Duration::from_secs(10));
 }
 

@@ -212,11 +212,12 @@ pub(crate) fn written(e: &Expr) -> Option<u32> {
         _ => None,
     }
 }
-/// Whether `e` is a zero written in code.
+/// Whether `e` is a zero written in code. A Float with so many zeros after the
+/// point that its other digits get lost is one too.
 fn zero(e: &Expr) -> bool {
     match &e.k {
         E::Int(n) => *n == 0,
-        E::Float(n) => n.bytes().all(|b| matches!(b, b'0' | b'.')),
+        E::Float(n) => n.parse::<f64>().is_ok_and(|n| n == 0.0),
         E::Neg(e) => zero(e),
         _ => false,
     }

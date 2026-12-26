@@ -693,7 +693,9 @@ impl<'s> Parser<'s> {
                     return self.fail("This style block has no closing `\"\"\"`.");
                 };
                 p.styles.push((from, from + n));
-                self.pos = from + n + 3;
+                // The closing marks are the last word. Without that, nobody
+                // would notice when this went on into the next file.
+                (self.pos, self.at) = (from + n + 3, (from + n, from + n + 3));
                 self.next();
             }
             _ => {
@@ -980,7 +982,7 @@ impl<'s> Parser<'s> {
                     self.expect_raw("}")?;
                     // "/feed/{id: Int}.xml" would answer at /feed/5/.xml, which nobody asks for.
                     if let Some(c) = self.rest().chars().next().filter(|c| !"/\"\n{".contains(*c)) {
-                        let help = "After the `}` comes a `/` or the end of the path. To answer at an address like /feed/5.xml, take the whole part as a Text.";
+                        let help = "After the `}` comes a `/` or the end of the path. Give the ending a segment of its own, like \"/notes/{id: Int}/feed.xml\".";
                         self.diag("OP001", "A path parameter must be a whole segment, like \"/notes/{id: Int}\".", (self.pos, self.pos + c.len_utf8()), Some(help), None);
                     }
                     segs.push(Seg::Param(n, ps, t));

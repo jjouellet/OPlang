@@ -137,7 +137,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         let does: Vec<_> = r.uses.names.iter().map(|e| match &*e.0 {
             "mail" if trusted => "sends any number of mails",
             "mail" if matches!(&r.access, Some(Access::Public(_)) | None) => "sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address)",
-            "mail" => "sends mail (at most 100 for each person in 5 minutes)",
+            "mail" => "sends mail (at most 100 for each person in 5 minutes, and 10 to each address)",
             e => effect(e),
         }).collect();
         _ = writeln!(out, "    does:  {}", if does.is_empty() { "only shows a page".into() } else { does.join(", ") });

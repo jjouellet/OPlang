@@ -135,9 +135,14 @@ def database_trouble():
         try: r = subprocess.run([FEATURES, command], env=env, capture_output=True, text=True, timeout=30); return r.returncode, r.stderr
         except subprocess.TimeoutExpired: return None, "it still waits"
     silent = [concurrent.futures.ThreadPoolExecutor().submit(run, command) for command in ("serve", "migrate")]  # these take 10 seconds, so the rest goes on meanwhile
-    # A wait for what someone else holds, which the database ends. Here soon, so that this takes no 10 seconds.
-    s = Server(FEATURES, OP_THREADS=1, options="?options=-c%20statement_timeout%3D400")
-    lock = someone(s.db, "lock table item", 2); r = s.ask("POST", "/items", js={"name": "late"}); lock.kill()
+    # A wait for what someone else holds, which the database ends. Someone there does that, and no short
+    # limit for every statement: on a busy computer, what the server asks at its start can take longer.
+    s = Server(FEATURES, OP_THREADS=1); lock = someone(s.db, "lock table item", 8)
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        late = ex.submit(s.ask, "POST", "/items", js={"name": "late"}); until(lambda: waiting(s.db, "Lock"))
+        s.sql("select pg_cancel_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")
+        r = late.result()
+    lock.kill()
     check("a wait that the database ends is busy, not broken", r[0] == 503 and "57014" in s.said(), (r[:2], s.said()))
     s.stop()
     # Someone between the server and its database, who can lose the answer to a commit.
@@ -279,16 +284,25 @@ def migrating():
     check("migrating does not wait long for a table", code == 1 and "kept a table busy" in said and took < 7, (code, said, took))
     s.sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(30)%' and pid <> pg_backend_pid() and datname = current_database()"); time.sleep(0.3)
     code, said, took = migrate(); check("and can be repeated", code == 0, (code, said, took))
-    # A rule that takes a while to check, because every row has a long list.
+    # A rule that takes a while to check, because every row has a long list. The database's
+    # own clean-up is off for the table: it would hold it for a moment, whenever it likes.
+    s.sql('alter table "order" set (autovacuum_enabled = off)')
     s.sql("do $$ begin execute (select 'alter table \"order\" drop constraint ' || conname from pg_constraint where conname like 'op_ck%order_lines'); end $$")
     s.sql("""insert into "order" (code, lines) select 'c' || n, l from generate_series(1, 6000) n, (select jsonb_agg('{"sku": "a", "amount": 1, "price": 1.5, "gift": true, "colors": ["Red"]}'::jsonb) l from generate_series(1, 50)) x""")
-    line, slowest, seen = {"sku": "a", "amount": 1, "price": 1, "gift": True, "colors": []}, 0, []
+    # How long someone stood behind it, as the database saw it. How long an answer took
+    # says little: this computer is busy with the other checks, and then all of it is slow.
+    behind = "select coalesce(max(extract(epoch from clock_timestamp() - waitstart)), 0) from pg_locks where not granted and database = (select oid from pg_database where datname = current_database())"
+    line, seen = {"sku": "a", "amount": 1, "price": 1, "gift": True, "colors": []}, []
     with concurrent.futures.ThreadPoolExecutor() as ex:
         busy = ex.submit(migrate)
-        while not busy.done():
-            start = time.time(); seen.append(s.ask("POST", "/orders", js={"code": f"n{len(seen)}", "lines": [line], "tags": []})[0]); slowest = max(slowest, time.time() - start)
-        code, said, took = busy.result()
-    check("everyone can go on while a new rule is compared with all rows", code == 0 and took > .2 and slowest < took / 3 and set(seen) == {200}, (code, said, took, slowest, len(seen)))
+        def watch():
+            waits = []
+            while not busy.done(): waits += [float(w) for w in [s.sql(behind)] if w]
+            return waits
+        watching = ex.submit(watch)
+        while not busy.done(): seen.append(s.ask("POST", "/orders", js={"code": f"n{len(seen)}", "lines": [line], "tags": []})[0])
+        (code, said, took), waits = busy.result(), watching.result()
+    check("everyone can go on while a new rule is compared with all rows", code == 0 and took > .2 and len(waits) > 0 and max(waits) < took / 3 and set(seen) == {200}, (code, said, took, len(waits), max(waits, default=None), len(seen)))
     s.sql("update \"order\" set code = 'long' where code = 'c1'; alter table \"order\" drop constraint " + s.sql("select conname from pg_constraint where conname like 'op_ck%order_code'") + "; update \"order\" set code = repeat('x', 21) where code = 'long'")
     before = s.sql("select string_agg(oid::text, ',' order by oid) from pg_constraint"); code, said, took = migrate()
     check("a row that breaks a new rule stops all of it", code == 1 and "order.code is violated by some row. Nothing was changed" in said and s.sql("select string_agg(oid::text, ',' order by oid) from pg_constraint") == before, (code, said))
@@ -343,6 +357,12 @@ def server_settings():
     odd = {"PORT": "0", "OP_THREADS": "9223372036854775807", "OP_READERS": "18446744073709551615", "OP_WRITERS": "0", "OP_EXTRA_READERS": "-1", "OP_EXTRA_WRITERS": "1025", "OP_MEMORY_MB": "0", "OP_PROXIES": "17", "OP_STALL_SECONDS": "0"}
     seen = {k: start(**{k: v}).stderr for k, v in odd.items()}
     check("a setting of the server that makes no sense is refused, with what it can be", all(f"error: {k} has an invalid value. It is a whole number from " in said and "panicked" not in said for k, said in seen.items()), seen)
+    # A deploy asks `check` before it changes the database, so that has to say the same.
+    def asked(**env): return subprocess.run([FEATURES, "check"], env={**s.env, **env}, capture_output=True, text=True, timeout=10)
+    seen = {k: asked(**{k: v}) for k, v in {**odd, "HOST": "nowhere", "OP_URL": "https://example.com/shop"}.items()}
+    seen = {k: (r.returncode, r.stdout + r.stderr) for k, r in seen.items()}
+    right = asked()
+    check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
 all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]

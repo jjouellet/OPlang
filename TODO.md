@@ -60,7 +60,9 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] `offset` from a visitor needs a `max` too. Now someone can ask for page 1,000,000 of a list, and the database reads every row before it. And a hint for a list that is sorted or searched by a column without an index
 - [ ] A hint for a secret in the path of a link, like `/reset/{token}`. Paths are written to the log when a request fails, and what comes after `?` is not
 - [ ] A route can see whether its mail went into the queue. Now mail past the limit for one address is dropped, and the route goes on as if it was sent
-- [ ] Mail addresses with letters outside of English after the `@`, like `bücher.example`. Now `Email` refuses them, because the mail code cannot send to them yet. It has to write such a name the way mail servers know it (`xn--bcher-kva.example`)
+- [ ] Mail addresses with letters outside of English after the `@`, like `bücher.example`. Now `Email` refuses them, because the mail code cannot send to them yet. It has to write such a name the way mail servers know it (`xn--bcher-kva.example`). An account that an older version made with such an address cannot sign in until then, because the sign-in form refuses the address
+- [ ] Signing in with a link from a mail, without a password. Now `auth.redeem` says whose link it was, but only `auth.login` with the password signs someone in. An AI with only the guide built such a link, and it did nothing
+- [ ] Ask for a confirmed address where an address picks the owner. Now whoever signs up first with the address in `when user.email == settings.owner` is the owner. The guide says so, and the compiler does not notice
 
 ## 6. Bigger apps
 - [ ] Browser interactivity
@@ -103,7 +105,7 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
 - [ ] Run `./test` on GitHub for every push, and look for known holes in the packages once a week (`cargo audit`, or `cargo deny` with a `deny.toml`). Both use the minutes of the GitHub account, so they wait for a yes
 - [ ] Replace the fixed pauses that are left in `tests/outside.py` by waiting for the thing itself, as `tests/live.py` and `tests/limits.py` do
-- [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead
+- [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead, as "everyone can go on while a new rule is compared with all rows" does now: it asks the database how long someone waited. Two servers in `tests/outside.py` also start with half a second or a second for every statement, and on a busy computer the first questions of a server can take longer
 - [ ] Measure when there is time: the memory of the mail worker, a pattern search in a long text, and packages that are built in two versions (`cargo tree -d`)
 - [ ] Random programs (`./test random`) with owned tables, accounts and forms too, and running them instead of only compiling them
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values

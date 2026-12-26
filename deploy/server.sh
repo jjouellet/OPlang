@@ -55,7 +55,8 @@ trap clean EXIT
 trap '' HUP PIPE
 [ "$(id -u)" = 0 ] || fail "only root can do this."
 # Where the line broke before this began, such a folder with settings stayed.
-find /tmp -maxdepth 1 -type d -name 'oplang.??????????' \( -user root -o -user "${SUDO_USER:-root}" \) -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+# Not the one that this runs from: it has the date of the computer that sent it.
+find /tmp -maxdepth 1 -type d -name 'oplang.??????????' ! -path "$here" \( -user root -o -user "${SUDO_USER:-root}" \) -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 look
 cd "$here"
 # Whoever can open this could keep everyone from updating anything.

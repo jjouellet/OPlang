@@ -94,6 +94,14 @@ expect "a new column waits for who reads" "$(/tmp/t19202 migrate 2>&1 | grep -c 
 expect "and the index is there already" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")/$(ask rules "select count(*) from information_schema.columns where table_name = 'pair' and column_name = 'note'")" 1/0
 wait $reader
 /tmp/t19202 migrate >/dev/null
+# When the step after it fails for another reason, the version that runs goes on,
+# and a new `unique` must not refuse what it saves. So the index goes again.
+ask rules "insert into item (name) values ('kept'); alter table item drop column name; do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'); end \$\$"
+expect "a column that the rows there cannot get" "$(/tmp/t19202 migrate 2>&1 | grep -c 'contains null values')" 1
+expect "and nothing of it stays" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")/$(ask rules "select count(*) from information_schema.columns where table_name = 'item' and column_name = 'name'")" 0/0
+ask rules "delete from item"
+/tmp/t19202 migrate >/dev/null
+expect "and later all of it comes" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")/$(ask rules "select count(*) from information_schema.columns where table_name = 'item' and column_name = 'name'")" 1/1
 # A new column gets its default in the rows that are there. An optional one does
 # not keep it in the database, where it would outlive the one in the program.
 ask rules "alter table pair drop column note; insert into pair (x_y) values ('old')"

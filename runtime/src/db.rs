@@ -746,9 +746,12 @@ pub(crate) async fn unknown_zones(client: &Client) -> Vec<String> {
     client.query(sql, &[&ours]).await.map_or(vec![], |all| all.iter().map(|r| r.get(0)).collect())
 }
 
+/// What `migrate` says when it did not get to a table in time.
+const BUSY: &str = "migration refused: other programs kept a table busy. Try again.";
+
 fn refused(e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
-        Some(d) if d.code().code() == "55P03" => "migration refused: other programs kept a table busy. Try again.".into(),
+        Some(d) if d.code().code() == "55P03" => BUSY.into(),
         Some(d) => format!("migration refused: {}", d.message()),
         None => why(&e),
     }
@@ -789,7 +792,6 @@ async fn add_functions(client: &mut Client, tables: &[Table]) -> Result<(), Stri
 /// update, the version that still has the visitors needs its own rules until the
 /// new one has shown that it works. A plain `migrate` after that takes them out.
 pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -> Result<(), String> {
-    use std::fmt::Write;
     let only_add = match how {
         None => false,
         Some("add") => true,
@@ -825,14 +827,59 @@ pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -
         let mut on = r.sql.split('"').skip(5).step_by(2).peekable();
         r.about.is_none() && on.peek().is_some() && on.all(|c| columns.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == c))
     };
-    let early: String = rules.iter().filter(|r| !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name)).filter(ready).map(|r| format!("{};\n", r.sql)).collect();
+    let early: Vec<&Rule> = rules.iter().filter(|r| !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name)).filter(ready).collect();
     if !early.is_empty() {
-        tx.batch_execute(&early).await.map_err(refused)?;
+        tx.batch_execute(&early.iter().map(|r| format!("{};\n", r.sql)).collect::<String>()).await.map_err(refused)?;
         tx.commit().await.map_err(refused)?;
     } else {
         drop(tx);
     }
 
+    let files = tables.iter().any(|t| t.name == crate::FILES_TABLE.name);
+    if let Err(e) = change(client, tables, &rules, only_add, files).await {
+        // After a busy table, whoever tries again finds these indexes made. After
+        // anything else, the version of the program that runs goes on as it is,
+        // and a new `unique` would refuse what it saves. So they go again.
+        if e != BUSY && !early.is_empty() {
+            let undo: String = early.iter().map(|r| format!("DROP INDEX IF EXISTS \"{}\";\n", r.name)).collect();
+            // In a turn of its own, which does not wait long for a table either.
+            let undone = async {
+                let tx = turn(client).await?;
+                tx.batch_execute(&undo).await.map_err(refused)?;
+                tx.commit().await.map_err(refused)
+            };
+            if undone.await.is_err() {
+                return Err(format!("{}. The indexes that were made before it are still there. `migrate` of the version that runs now takes them out.", e.trim_end_matches('.')));
+            }
+        }
+        return Err(e);
+    }
+    // Every time, because an earlier run may have been interrupted.
+    if signing_in(tables) {
+        client.batch_execute("UPDATE op_session s SET password = sha256(convert_to(u.\"password\", 'UTF8')) FROM \"user\" u WHERE u.id = s.user_id AND s.password = '\\x00'").await.map_err(refused)?;
+    }
+    // Files from before still are.
+    if files {
+        client.batch_execute("UPDATE op_file SET data = data || '' WHERE pg_column_size(data) < octet_length(data)").await.map_err(refused)?;
+    }
+
+    // Others can read and save while this looks at all rows. It also finishes
+    // what an earlier run did not get to.
+    loop {
+        let tx = turn(client).await?;
+        let found = tx.query(EXISTING, &[]).await.map_err(refused)?;
+        let unsure = |r: &&Rule| found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name && !f.get::<_, bool>(3));
+        let Some(r) = rules.iter().find(unsure) else { break };
+        tx.batch_execute(&format!("ALTER TABLE \"{}\" VALIDATE CONSTRAINT \"{}\"", r.table, r.name)).await.map_err(refused)?;
+        tx.commit().await.map_err(refused)?;
+    }
+    verify(client, tables).await
+}
+
+/// The step of `migrate` that changes tables: new ones, new columns, and the
+/// rules. All of it happens, or none.
+async fn change(client: &mut Client, tables: &[Table], rules: &[Rule], only_add: bool, files: bool) -> Result<(), String> {
+    use std::fmt::Write;
     let tx = turn(client).await?;
     let found = tx.query(COLUMNS, &[]).await.map_err(refused)?;
     let exists = |t: &Table, c: &Column| found.iter().any(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name);
@@ -880,7 +927,6 @@ pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -
     }
     // Compressed, Postgres would have to unpack a file from its start for every
     // piece that someone asks for.
-    let files = tables.iter().any(|t| t.name == crate::FILES_TABLE.name);
     if files {
         let packed = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('op_file') AND attname = 'data' AND attstorage = 'e')";
         if !tx.query_one(packed, &[]).await.map_err(refused)?.get::<_, bool>(0) {
@@ -910,27 +956,7 @@ pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -
         }
     }
     tx.batch_execute(&sql).await.map_err(refused)?;
-    tx.commit().await.map_err(refused)?;
-    // Every time, because an earlier run may have been interrupted.
-    if signing_in(tables) {
-        client.batch_execute("UPDATE op_session s SET password = sha256(convert_to(u.\"password\", 'UTF8')) FROM \"user\" u WHERE u.id = s.user_id AND s.password = '\\x00'").await.map_err(refused)?;
-    }
-    // Files from before still are.
-    if files {
-        client.batch_execute("UPDATE op_file SET data = data || '' WHERE pg_column_size(data) < octet_length(data)").await.map_err(refused)?;
-    }
-
-    // Others can read and save while this looks at all rows. It also finishes
-    // what an earlier run did not get to.
-    loop {
-        let tx = turn(client).await?;
-        let found = tx.query(EXISTING, &[]).await.map_err(refused)?;
-        let unsure = |r: &&Rule| found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name && !f.get::<_, bool>(3));
-        let Some(r) = rules.iter().find(unsure) else { break };
-        tx.batch_execute(&format!("ALTER TABLE \"{}\" VALIDATE CONSTRAINT \"{}\"", r.table, r.name)).await.map_err(refused)?;
-        tx.commit().await.map_err(refused)?;
-    }
-    verify(client, tables).await
+    tx.commit().await.map_err(refused)
 }
 
 /// Whether people can sign in to this program.

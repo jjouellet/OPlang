@@ -966,7 +966,7 @@ mod tests {
         let (good, open) = ("fn b() -> Int { return 2 }\nfn c() -> Int { return 3 }", "What starts here is not finished where its file ends.");
         assert_eq!(said(&["fn a() -> Int { return 1 }", good]), Vec::<String>::new());
         for (unfinished, line) in [("fn a() -> Int { return 1", 1), ("fn z() -> Int { return 0 }\nfn a() -> Int {\n  if true { return 1 }\n  return (2", 2), ("fn a() -> Int { return 1 }\ntable", 2),
-            ("fn a() -> Html { return <p>a }", 1), ("fn a() -> [Int] { return [1,", 1), ("fn a() -> Text { return \"a }", 1), ("fn a() -> Text { return \"\"\"a }", 1)] {
+            ("fn a() -> Html { return <p>a }", 1), ("fn a() -> [Int] { return [1,", 1), ("fn a() -> Text { return \"a }", 1), ("fn a() -> Text { return \"\"\"a }", 1), ("style \"\"\"\np { color: red }", 1)] {
             let all = said(&[unfinished, good]);
             assert!(all.len() == 1 && all[0].starts_with(&format!("a.opl:{line} ")), "{unfinished}: {all:?}");
             assert_eq!(said(&[good, unfinished, good]).len(), 1, "{unfinished}");
@@ -982,6 +982,9 @@ mod tests {
         assert_eq!(through.iter().map(|l| &l[..7]).collect::<Vec<_>>(), ["a.opl:1", "b.opl:1", "b.opl:2", "c.opl:2"], "{through:?}");
         // A closing brace in the next file does not make one program of the two.
         assert_eq!(said(&["fn a() -> Int { return 1", "}\nfn b() -> Int { return 2 }"])[0], format!("a.opl:1 {open}"));
+        // A style block that would only end at the marks of one in a later file.
+        let style = said(&["style \"\"\"\np { color: red }", good, "style \"\"\"\"\"\"\nfn d() -> Int { return 4 }"]);
+        assert_eq!(style, [format!("a.opl:1 {open}")]);
         // In the last file, the end of the program is where it stops.
         assert_eq!(said(&[good, "fn a() -> Int { return 1"]).iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["b.opl:"]);
     }
@@ -1352,7 +1355,7 @@ PAGES AND ACTIONS
     does:  only shows a page
   POST /invite
     who:   signed-in users
-    does:  handles passwords or sessions, sends mail (at most 100 for each person in 5 minutes)
+    does:  handles passwords or sessions, sends mail (at most 100 for each person in 5 minutes, and 10 to each address)
   POST /join
     who:   anyone
     does:  handles passwords or sessions
@@ -1408,7 +1411,7 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
             assert!(diags.is_empty(), "{when}: {diags:?}");
             let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
             let any = made.rust.contains("cx.some_mail();");
-            assert_eq!((said.contains("does:  sends any number of mails\n"), said.contains("does:  sends mail (at most 100 for each person in 5 minutes)\n")), (any, !any), "{when}");
+            assert_eq!((said.contains("does:  sends any number of mails\n"), said.contains("does:  sends mail (at most 100 for each person in 5 minutes, and 10 to each address)\n")), (any, !any), "{when}");
             any
         };
         for (when, any) in [
@@ -1619,6 +1622,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             ("settings { a: Text unique = \"a\" }", "`unique` and `cascade` only work in a table, and defaults also in `settings`. -"),
             ("fn config() -> Int { return 1 }\nfn f() -> Int { return config }", "`config` is a function, not a value. Call it: `config(...)`."),
             ("fn f(configs: Int) -> Int { return config }", "There is no name `config`. Did you mean `configs`?"),
+            ("route GET \"/x/{id: Int}.xml\" access public { return not_found() }", "A path parameter must be a whole segment, like \"/notes/{id: Int}\". After the `}` comes a `/` or the end of the path. Give the ending a segment of its own, like \"/notes/{id: Int}/feed.xml\"."),
             ("table Photo { file: File max 100 }", "The limit of a file goes where it comes in. Leave it out here, and write it in the form: `form { picture: Image max 5000000 }`."),
             ("settings { a_key: SecretKey }\nroute POST \"/x\" access public uses request, secrets { return json(settings.a_key.equals(request.header(\"x-api-key\") ?? \"\")) }", "Expected Secret, found Text. Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged. In a header, that is `request.bearer()`, for `Authorization: Bearer ...`."),
             ("service big_hub \"https://hub.example\" { \"authorization\": \"Bearer abc\" }", "`authorization` is where a key goes, and only a `SecretKey` stays secret. Take it from a setting: `settings { big_hub_key: SecretKey }`, and `settings.big_hub_key` here. If everyone may know it: `settings { public_big_hub_key: Text = \"...\" }`."),

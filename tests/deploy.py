@@ -20,6 +20,11 @@ case "$1 $*" in
   run*) while [ "$1" != oplang ]; do case $1 in *:/out) ln -sfn "${{1%:/out}}" /out ;; esac; shift; done; exec flock {BUILT}/lock "$@" ;;
 esac
 """, 0o755)
+# A computer whose clock is two days behind sends files with that date.
+put(f"{W}/bin/tar", """#!/bin/bash
+[ -z "${OLD_CLOCK:-}" ] || set -- --mtime='2 days ago' "$@"
+exec /usr/bin/tar "$@"
+""", 0o755)
 put(f"{W}/key", open("/k/key").read(), 0o600)
 put("/root/.ssh/config", f"Host *\n  IdentityFile {W}/key\n  StrictHostKeyChecking accept-new\n  LogLevel ERROR\n", 0o600)
 put(f"{W}/site/site.opl", open("tests/server/site.opl", encoding="utf-8").read())
@@ -28,10 +33,10 @@ os.makedirs(f"{BUILT}/site", exist_ok=True); os.symlink(f"{BUILT}/site", f"{W}/s
 COMMAND, ENV = ["/w/oplang", "deploy"], {**os.environ, "PATH": f"{W}/bin:{os.environ['PATH']}", "CURL_CA_BUNDLE": f"{W}/root.crt", "LANG": "nl_NL.UTF-8", "LC_CTYPE": "UTF-8"}
 LINE = ["-o", "ControlMaster=auto", "-o", f"ControlPath={W}/line-%r", "-o", "ControlPersist=60"]
 
-def deploy(site=SHOP, settings=None, who="root"):
+def deploy(site=SHOP, settings=None, who="root", **more):
     """What it says, and how it ends."""
     if settings is not None: put(f"{W}/site/.env.{site}", settings)
-    r = subprocess.run([*COMMAND, f"{who}@{SERVER}", site, "site"], cwd=W, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=ENV)
+    r = subprocess.run([*COMMAND, f"{who}@{SERVER}", site, "site"], cwd=W, capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**ENV, **more})
     return r.stdout + r.stderr, r.returncode
 def there(command, away=False, **k):
     """What a command says on the server. `away`: the server may be gone just now."""
@@ -85,8 +90,10 @@ def new():
     check("what a broken line left behind goes, and what someone is just sending stays", there("ls -d /tmp/oplang.*; rmdir /tmp/oplang.bbbbbbbbbb") == "/tmp/oplang.bbbbbbbbbb")
     check("runs, and says what is left to do", code == 1 and "Could not resolve host" in said and f"an A record for {SHOP}" in said and SERVER in said, said)
     check("some things are not for the file", "PORT in .env.shop.internal is left out" in said and "line 5: this is left out" in said, said)
-    trust(); os.remove(f"{W}/site/.env.{SHOP}"); said, code = deploy()
+    # This time from a computer with the wrong date: what it sends looks older than a day at once.
+    trust(); os.remove(f"{W}/site/.env.{SHOP}"); said, code = deploy(OLD_CLOCK="1")
     check("online, but not known everywhere yet", code == 0 and "is online. This computer does not know the address yet" in said and "Installing" not in said, said)
+    check("also from a computer whose clock is behind", "No such file" not in said and there("ls -d /tmp/oplang.* 2>/dev/null | wc -l") == "0", said)
     names(f"{SHOP} www.{SHOP}")
     check("every character arrives, and stays without a file", motto() == MOTTO, motto())
     said, code = deploy(settings="APP_MOTTO=One\n")

@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::cell::Cell;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -396,7 +396,9 @@ impl Talk {
 /// What the conversations share.
 struct Shared<'a> {
     config: &'a Config,
-    db: Mutex<Option<Rc<Client>>>,
+    /// One connection for all who are at work, until the last of them is done.
+    /// So nobody keeps one while there is no mail.
+    db: Mutex<Weak<Client>>,
     /// How many of them are only beginning.
     opening: Cell<i64>,
     /// After something failed, nobody does anything until then, and the next time
@@ -407,7 +409,7 @@ struct Shared<'a> {
 /// Sends mail until the server stops, but it does not stop in the middle of a
 /// message.
 pub(crate) async fn work(config: &Config, stop: watch::Receiver<bool>) {
-    let all = Shared { config, db: Mutex::new(None), opening: Cell::new(0), quiet: Cell::new(Instant::now()), pause: Cell::new(RETRY) };
+    let all = Shared { config, db: Mutex::default(), opening: Cell::new(0), quiet: Cell::new(Instant::now()), pause: Cell::new(RETRY) };
     let one = || all.one(stop.clone());
     tokio::join!(one(), one(), one(), one());
 }
@@ -439,10 +441,12 @@ impl Shared<'_> {
     }
     async fn db(&self) -> Result<Rc<Client>, String> {
         let mut db = self.db.lock().await;
-        if let Some(open) = db.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(open.clone());
+        if let Some(open) = db.upgrade().filter(|c| !c.is_closed()) {
+            return Ok(open);
         }
-        Ok(db.insert(Rc::new(crate::connect(self.config).await?)).clone())
+        let new = Rc::new(crate::connect(self.config).await?);
+        *db = Rc::downgrade(&new);
+        Ok(new)
     }
 
     /// Sends everything that is due. Fails if that cannot work now.

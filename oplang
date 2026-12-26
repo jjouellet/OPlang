@@ -5,10 +5,13 @@ set -eu
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # Rebuild whenever the compiler's sources differ from the ones in the image.
 want=$(cd "$here" && find Dockerfile GUIDE.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32)
-if [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' oplang 2>/dev/null)" != "$want" ]; then
+# Builds stage $1 of the Dockerfile as $2, unless that is there.
+image() {
+  [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' "$2" 2>/dev/null)" != "$want" ] || return 0
   echo "Building the toolchain (needed once per version)..." >&2
-  docker build -q --target oplang --label "oplang.sources=$want" -t oplang "$here" >/dev/null
-fi
+  docker build -q --target "$1" --label "oplang.sources=$want" -t "$2" "$here" >/dev/null
+}
+image oplang oplang
 # The folder that a command is about. As in the compiler, options can be anywhere.
 folder() {
   shift; at=.
@@ -21,7 +24,10 @@ kept_out_of_git() {
   [ -f "$1" ] || return 0
   # 1 means no. Everything else: there is no git here, or no repository.
   git -C "$(dirname "$1")" -c core.fsmonitor=false check-ignore -q "$(basename "$1")" 2>/dev/null && said=0 || said=$?
-  if [ $said = 1 ]; then echo "Note: git does not ignore $1, so the keys in it can end up in the repository. Add a line $(basename "$1") to .gitignore. If git has the file already, git rm --cached takes it out." >&2; fi
+  [ $said = 1 ] || return 0
+  # Every backup has another name, and one line will do for all of them.
+  line=$(basename "$1"); case $line in *.sql.gz) line='*.sql.gz' ;; esac
+  echo "Note: git does not ignore $1, so the keys in it can end up in the repository. Add a line $line to .gitignore. If git has the file already, git rm --cached takes it out." >&2
 }
 more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
 # The settings of the program itself.
@@ -32,7 +38,7 @@ built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
 run=(docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
   -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 case ${1:-} in
-  deploy) . "$here/deploy/send.sh" ;;
+  deploy | backup | restore | move | remove) . "$here/deploy/send.sh" ;;
   run) folder "$@"; kept_out_of_git "$at/.env" ;;
 esac
 exec "${run[@]}" oplang "$@"

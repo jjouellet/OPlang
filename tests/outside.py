@@ -394,6 +394,7 @@ def silent_mail_server():
 
 def starting():
     s = app(1, 1, OP_MAIL="log")
+    check("without any mail to send, nobody keeps a connection to the database for it", until(lambda: psql("postgres", f"select count(*) from pg_stat_activity where datname = '{s.db}'") == "0"), s.said())
     check("mail in the log, to try things out", Visitor(s)("POST", "/register", {"email": "l@example.com", "password": "correct horse"})[0] == 200 and until(lambda: "[mail]   Is this your address? Yes (https://shop.example/confirm?token=" in s.said()), s.said())
     s.stop()
     def why(**env):

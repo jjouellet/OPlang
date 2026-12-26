@@ -6,6 +6,12 @@ from client import PG, Server, ask, check, finish, psql, someone, token, until, 
 NOTES, FEATURES = sys.argv[1:3]
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 
+def ready(wait, *all):
+    """Which of these have something to read, after so many seconds at most. Not with select(), which only knows the first 1024 files."""
+    asked = select.poll()
+    for one in all: asked.register(one, select.POLLIN)
+    there = {number for number, _ in asked.poll(wait * 1000)}
+    return [one for one in all if one.fileno() in there]
 def get(path): return f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
 def post(path, **form):
     b = U.urlencode(form).encode()
@@ -69,7 +75,7 @@ def slow_senders():
             due = min(size, int((time.time() - start) * pace)) - sent  # never ahead of the pace
             try: c.sendall(body[sent:sent + due]); sent += max(due, 0)
             except OSError: break
-            if select.select([c], [], [], 0.05)[0]: break  # an answer before everything is sent
+            if ready(0.05, c): break  # an answer before everything is sent
         c.settimeout(40)
         try: return c.recv(4096)[9:12].decode()
         except OSError as e: return str(e)
@@ -134,7 +140,7 @@ def silent_database():
         door, still = socket.socket(), threading.Event(); door.bind(("127.0.0.1", 0)); door.listen()
         def pair(c, d):
             while not still.is_set():
-                for one in select.select([c, d], [], [], .1)[0]:
+                for one in ready(0.1, c, d):
                     data = one.recv(65536)
                     if not data: c.close(); d.close(); return
                     if one is c and word in data: still.set(); break
@@ -177,7 +183,7 @@ def database_trouble():
     def pair(c, d):
         try:
             while True:
-                for one in select.select([c, d], [], [])[0]:
+                for one in ready(60, c, d):
                     data = one.recv(65536)
                     if not data: return
                     if one is c and lose == ["commit"] and b"COMMIT" in data: time.sleep(40); return  # it never gets there, and nobody says so
@@ -219,6 +225,15 @@ def database_trouble():
         lines = [l.split() for l in open("/proc/net/tcp").read().splitlines()[1:]]
         return [(int(when, 16) / 100, kind) for l in lines if f"socket:[{l[9]}]" in ours and l[2].endswith(f":{door.getsockname()[1]:04X}") for kind, when in [l[5].split(":")]]
     seen = timers(); check("a line to the database that has nothing to say is asked about soon", seen and all(kind == "02" and wait <= 30 for wait, kind in seen), seen)
+    s.stop()
+
+def nobody_there():
+    s = Server(FEATURES, OP_THREADS=2, OP_READERS=2, OP_WRITERS=2)
+    def open_now(): return int(psql("postgres", f"select count(*) from pg_stat_activity where datname = '{s.db}'"))
+    def visit(n): return s.ask("POST", "/items", js={"name": f"visit{n}"})[0], s.ask("GET", "/items/all")[0]
+    with concurrent.futures.ThreadPoolExecutor() as ex: seen = set(ex.map(visit, range(40)))
+    busy = open_now(); quiet = until(lambda: open_now() == 0, 100); again = visit(40)
+    check("a site that nobody visits keeps no connections to the database", busy > 4 and quiet and seen == {(200, 200)} and again == (200, 200) and open_now() > 0, (busy, quiet, seen, again, open_now()))
     s.stop()
 
 def few_database_connections():
@@ -410,7 +425,7 @@ def server_settings():
     check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, silent_database, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

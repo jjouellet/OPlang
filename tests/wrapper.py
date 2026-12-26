@@ -1,6 +1,6 @@
 """Checks ./oplang itself, with a `docker`, `git`, `ssh` and `curl` that only write
 down what they are asked. Usage: wrapper.py, from the folder of the project"""
-import os, re, shutil, subprocess, tempfile
+import gzip, os, re, shutil, subprocess, tempfile
 from client import check, finish
 
 W = tempfile.mkdtemp()
@@ -11,7 +11,8 @@ def put(path, text, mode=0o644):
     os.chmod(path, mode)
 for name in ("Dockerfile", "GUIDE.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
 shutil.copy("oplang", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy")
-known = set(re.findall(r"`(OP_[A-Z_]+)`", open("README.md", encoding="utf-8").read()))
+# The ones for `deploy` are in another part of it, and only go to a server.
+known = set(re.findall(r"`(OP_[A-Z_]+)`", open("README.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
 case "$1 $*" in image*Architecture*) echo amd64 ;; image*) ;; *) printf '%s\\0' "$@" >"{W}/$1" ;; esac
@@ -20,13 +21,13 @@ put(f"{BIN}/git", f"""#!/bin/bash
 printf '%s ' "$@" >"{W}/git"; exit "$GIT"
 """, 0o755)
 
-def oplang(*args, git=128, **env):
+def oplang(*args, git=128, typed="", **env):
     """What it says, what `docker run` gets after the name of the image, and all of it."""
     for n in ("run", "build", "git"):
         if os.path.exists(f"{W}/{n}"): os.remove(f"{W}/{n}")
-    r = subprocess.run([f"{PROJECT}/oplang", *args], cwd=WORK, capture_output=True, text=True, stdin=subprocess.DEVNULL, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": str(git), **env})
+    r = subprocess.run([f"{PROJECT}/oplang", *args], cwd=WORK, capture_output=True, text=True, input=typed, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": str(git), **env})
     asked = open(f"{W}/run").read().split("\0")[:-1] if os.path.exists(f"{W}/run") else []
-    return r.stdout + r.stderr, asked[asked.index("oplang") + 1:] if asked else None, asked
+    return r.stdout + r.stderr, asked[next(i for i, a in enumerate(asked) if a in ("oplang", "oplang-both")) + 1:] if asked else None, asked
 def sources(): return next(a for a in open(f"{W}/build").read().split("\0") if a.startswith("oplang.sources="))
 
 put(f"{WORK}/shop/a.opl", ""); put(f"{WORK}/shop/.env", "APP_A_KEY=hunter2\n"); put(f"{WORK}/plain/a.opl", "")
@@ -72,8 +73,13 @@ echo "$*" >>"{W}/ssh"
 case "$*" in
   -G*) echo "hostname ${{ADDRESS:-192.0.2.7}}" ;;
   *look*) echo "Hello from a file that talks too much"; echo "oplang ${{WHO:-0 x86_64}}"; exit ${{LOOK:-0}} ;;
-  *mktemp*) tar -tzf - >"{W}/sent"; echo "Hello again"; echo "${{SENT:-/tmp/oplang.abcDEF1234}}" ;;
+  *mktemp*) tar -tzf - >"{W}/sent"; echo "Hello again"; echo "${{SENT:-/var/tmp/oplang.abcDEF1234}}" ;;
   *put*) exit ${{PUT:-0}} ;;
+  *load*) touch "{W}/before" ;;
+  *forget*) rm "{W}/before" ;;
+  *save*before*) [ -e "{W}/before" ] || exit 5; printf 'PostgreSQL database dump complete\n' | gzip | head -c "${{ROOM:-9999}}" ;;
+  *save*) printf 'x\n%s\n' "${{SAVED:-PostgreSQL database dump complete}}" | gzip | head -c "${{ROOM:-9999}}"; exit ${{SAVE:-0}} ;;
+  *list*) echo "0123abcd  2026-12-26 03:12" ;;
   *sudo*) exit 1 ;;
 esac
 """, 0o755)
@@ -82,11 +88,11 @@ put(f"{BIN}/curl", f"""#!/bin/bash
 echo "$*" >>"{W}/curl"; all="$*"; id=${{all#*Oplang-Deploy: }}
 if [[ -n $FOUND && $all = *$FOUND* ]]; then echo "here ${{id%% *}}"; else echo "${{SAYS:-curl: (6) Could not resolve host}}"; fi
 """, 0o755)
-def deploy(*args, FOUND="https", **env):
+def deploy(*args, does="deploy", FOUND="https", **env):
     """What it says, what the compiler gets, and everything that ssh and curl were asked."""
     for n in ("ssh", "curl", "sent"):
         if os.path.exists(f"{W}/{n}"): os.remove(f"{W}/{n}")
-    said, given, _ = oplang("deploy", *args, FOUND=FOUND, TMPDIR=f"{W}/tmp", **env)
+    said, given, _ = oplang(does, *args, FOUND=FOUND, TMPDIR=f"{W}/tmp", **env)
     return said, given, *(open(f"{W}/{n}").read().splitlines() if os.path.exists(f"{W}/{n}") else [] for n in ("ssh", "curl"))
 os.mkdir(f"{W}/tmp"); put(f"{WORK}/shop/.env.shop.example", "APP_A_KEY=hunter2\n")
 wrong = [[], ["me@server"], ["me@server", "shop"], ["me@server", "https://shop.example", "shop"], ["me@server", "shop.example/x", "shop"], ["me@server", "-shop.example", "shop"], ["me@server", "shop.example;id", "shop"],
@@ -94,8 +100,8 @@ wrong = [[], ["me@server"], ["me@server", "shop"], ["me@server", "https://shop.e
 check("what is wrong is said before anything happens", not [a for a in wrong if (r := deploy(*a))[1:] != (None, [], []) or not re.search("Usage: ./oplang deploy|there is no folder", r[0])])
 said, given, ssh, curl = deploy("me@server", "Shop.Example", "shop", git=1)
 check("deploy, and it is online", "https://shop.example is online.\n" in said and given == ["deploy", "shop", "--site", "shop.example", "-o", "/out"] and len(curl) == 1, (said, given, curl))
-check("its settings have to stay out of git too", "git does not ignore shop/.env.shop.example" in said, said)
-check("the server gets its half", {"./server.sh", "./caddy.sources"} <= set(open(f"{W}/sent").read().split()) and any(re.search("me@server bash /tmp/oplang.abcDEF1234/server.sh put shop.example [0-9a-f]{32}$", l) for l in ssh), ssh)
+check("its settings have to stay out of git too", "git does not ignore shop/.env.shop.example" in said and "a line .env.shop.example to" in said, said)
+check("the server gets its half", {f"./{n}" for n in os.listdir("%s/deploy" % PROJECT) if n != "send.sh"} <= set(open(f"{W}/sent").read().split()) and any(re.search("me@server bash /var/tmp/oplang.abcDEF1234/server.sh put shop.example [0-9a-f]{32}$", l) for l in ssh), ssh)
 check("nothing stays on this computer", os.listdir(f"{W}/tmp") == [] and "-O exit me@server" in ssh[-1], ssh)
 said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="connect-to ::192.0.2.7:")
 check("this computer remembers that there was nothing", "is online. This computer does not know the address yet" in said and len(curl) == 2, (said, curl))
@@ -107,11 +113,51 @@ said = deploy("me@server", "shop.example", "shop", FOUND="", PUT="4", SAYS="<htm
 check("which needs another record", "an AAAA record for shop.example with the address of the server (2001:db8::7), and take out others for that name, also A records." in said, said)
 for put_ends in ("0", "1"):
     ssh = deploy("me@server", "shop.example", "shop", PUT=put_ends)[2]
-    check(f"what was sent does not stay on the server, also when its half never ran ({put_ends})", ssh[-2].endswith("me@server rm -rf /tmp/oplang.abcDEF1234"), ssh)
-said, _, ssh, _ = deploy("me@server", "shop.example", "shop", SENT="/tmp/oplang.abc; id")
+    check(f"what was sent does not stay on the server, also when its half never ran ({put_ends})", "for d in /var/tmp/oplang.abcDEF1234; do" in ssh[-2] and "else rm -rf $d;" in ssh[-2], ssh)
+said, _, ssh, _ = deploy("me@server", "shop.example", "shop", SENT="/var/tmp/oplang.abc; id")
 check("an answer that is no folder of ours is not used for anything", "sending it did not work" in said and not any("oplang.abc" in l for l in ssh), (said, ssh))
 check("which file the settings go in", "Put it in the file shop/.env.shop.example" in deploy("me@server", "shop.example", "shop", PUT="3")[0])
-for name, what, env in [("another kind of processor", "another kind of processor (aarch64)", {"WHO": "0 aarch64"}), ("no bash there", "this server has no bash", {"LOOK": "127"}), ("a server that will not do", "", {"LOOK": "1"}), ("sudo without a terminal", "sudo wants your password", {"WHO": "1000 x86_64"})]:
+for name, what, env in [("a kind of processor that nothing is built for", "a 64-bit ARM processor, and this one has another kind (riscv64)", {"WHO": "0 riscv64"}), ("no bash there", "this server has no bash", {"LOOK": "127"}), ("a server that will not do", "", {"LOOK": "1"}), ("sudo without a terminal", "sudo wants your password", {"WHO": "1000 x86_64"})]:
     said, given, _, curl = deploy("me@server", "shop.example", "shop", **env)
     check(name, what in said and given is None and curl == [] and "Checking" not in said, (said, given))
+said, given, _, _ = deploy("me@server", "shop.example", "shop", WHO="0 aarch64")
+made = open(f"{W}/build").read().split("\0")
+check("for a server with the other kind of processor, another toolchain builds", "is online" in said and given == ["deploy", "shop", "--site", "shop.example", "--for", "aarch64", "-o", "/out"] and "oplang-both" in open(f"{W}/run").read().split("\0") and made[made.index("--target") + 1] == "both" and "oplang-both" in made and any(a.startswith("oplang.sources=") for a in made), (said, given, made))
+
+# ---- backup, restore, move and remove. What they do on a server is in tests/deploy.py too ----
+server = ["me@server", "shop.example"]
+wrong = {"backup": [[], ["me@server"], ["-oProxyCommand=id", "shop.example"], ["me@server", "shop"], [*server, "a", "b"], [*server, "--fix"], [*server, "shop/a.opl"]],
+         "restore": [[], ["me@server"], [*server, "nowhere.sql.gz"], [*server, "0123abc"], [*server, "a", "b"]],
+         "remove": [[], ["me@server"], [*server, "shop"], ["me@server", "shop.example;id"]],
+         "move": [[], ["me@server"], server, ["me@server", "-oProxyCommand=id", "shop.example"], ["me@server", "me@another", "shop"], ["me@server", "me@another", "shop.example", "nowhere"], ["me@server", "me@another", "shop.example", "shop", "more"]]}
+check("the others say what is wrong before anything happens too", not [(d, a) for d in wrong for a in wrong[d] if (r := deploy(*a, does=d))[1:] != (None, [], []) or not re.search(f"Usage: ./oplang {d} you@server|there is no f|there is a file", r[0])])
+said, given, ssh, _ = deploy(*server, "kept/one.sql.gz", does="backup", git=1)
+check("a backup needs a folder that is there", "one.sql.gz" in said and given is None and not os.path.exists(f"{WORK}/kept"), said)
+os.mkdir(f"{WORK}/kept"); said, given, ssh, _ = deploy(*server, "kept/one.sql.gz", does="backup", git=1)
+check("a backup is only for who made it, and has to stay out of git too", given is None and gzip.open(f"{WORK}/kept/one.sql.gz").read().startswith(b"x\nPostgreSQL") and os.stat(f"{WORK}/kept/one.sql.gz").st_mode & 0o777 == 0o600 and "git does not ignore kept/one.sql.gz" in said and "a line *.sql.gz to" in said and "only its settings" not in said, said)
+said = deploy(*server, "kept/two.sql.gz", does="backup", SAVED="-- It has no database on this server.")[0]
+check("without a database, it says so", "only its settings" in said and os.path.exists(f"{WORK}/kept/two.sql.gz"), said)
+deploy(*server, "kept/three.sql.gz", does="backup", SAVE="1")
+said = [deploy(*server, "kept/three.sql.gz", does="backup", ROOM=n)[0] for n in ("0", "30")] + [deploy(*server, "kept/three.sql.gz", does="backup", SAVED="no")[0]]
+check("half a backup does not stay, also when ssh does not notice", sorted(os.listdir(f"{WORK}/kept")) == ["one.sql.gz", "two.sql.gz"] and all("Is the disk of this computer full?" in s and "is in the file" not in s for s in said), (os.listdir(f"{WORK}/kept"), said))
+said, _, ssh, _ = deploy(*server, does="restore")
+check("without a file, it shows which backups there are", "0123abcd  2026-12-26 03:12" in said and "./oplang restore me@server shop.example" in said and not any("load" in l for l in ssh), (said, ssh))
+said, _, ssh, _ = deploy(*server, "kept/two.sql.gz", does="restore")
+check("a file without a database puts nothing back", "there is no whole backup of a database in kept/two.sql.gz" in said and not any("load" in l for l in ssh), (said, ssh))
+# What a site had goes from the server once it is here, and not before. It is made when nobody can save anything more.
+kept, bring = "All that shop.example had before on me@server is in the file shop.example-", ["save before", "forget"]
+for does, args, last, first, then in (("restore", ["kept/one.sql.gz"], kept, ["save before"], ["load"]), ("restore", ["0123abcd"], kept, ["save before"], ["load"]),
+                                      ("remove", [], kept.replace("had before", "keeps"), [], ["shut", "save before", "save last"])):
+    def answer(typed, **env):
+        said, _, ssh, _ = deploy(*server, *args, does=does, typed=typed, **env)
+        return said, [f"{a} {b}".strip() for a, b in re.findall("server.sh (\\w+) shop.example ?(before|last|)", "\n".join(ssh))]
+    said, did = answer("shop\n")
+    check(f"{does} {' '.join(args)} asks first", "nothing has changed" in said and did == first, (said, did))
+    said, did = answer("shop.example\n", ROOM="30")
+    check("and takes nothing away when a copy of that does not fit here", "Is the disk of this computer full?" in said and "is still on the server" in said and did == first + then + ["save before"] * (does == "restore"), (said, did))
+    said, did = answer("shop.example\n")
+    check("but gets it the next time, before it goes on", last in said and did == (bring + then + bring if does == "restore" else then + ["remove"]), (said, did))
+said, did = answer("shop.example\n", SAVE="5")
+check("what never ran has nothing to save", did == ["shut", "save before", "save last", "remove"] and "is not on me@server any more" in said, (said, did))
+check("nothing of all that stays here", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
 finish("checks of ./oplang")

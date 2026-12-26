@@ -744,6 +744,10 @@ impl Door {
 /// Serves connections, at most `places` at a time, until `stop` says so.
 async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration, mut stop: watch::Receiver<bool>) {
     let slots = Arc::new(Semaphore::new(places));
+    if !A::TABLES.is_empty() {
+        let pool = w.pool.clone();
+        tokio::task::spawn_local(async move { pool.rest().await });
+    }
     // Set when the server stops. Then only those get in who have connected
     // already: `late` of them so far, until a look at the door finds it `empty`.
     let (mut last, mut late, mut empty) = (false, 0, false);

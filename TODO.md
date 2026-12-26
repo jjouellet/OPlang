@@ -37,14 +37,14 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 
 ## 4. Deploy
 - [x] `./oplang deploy you@server yourdomain.com`: build, upload, set up Postgres, migrate, keep it running after a crash or reboot (systemd), HTTPS through Caddy (with `OP_PROXIES=1`). Running it again updates the site
-- [ ] Backups by themselves, to somewhere else than that server
-- [ ] A command that takes a site off a server, and one that moves it to another
-- [ ] A server with another kind of processor than the computer that builds (x86-64 and ARM)
-- [ ] Other systems than Debian and Ubuntu
-- [ ] Sites behind Cloudflare or another proxy, where the app still knows who its visitors are
-- [ ] Settings of Postgres that fit the memory of the server. Now only the number of connections does, and the rest is for a small computer
-- [ ] Dozens of sites on one server. Now each keeps the connections to the database that it once needed, also when nobody visits it
-- [ ] The old and the new version of a site as two users. Now both run as the same one, so whoever breaks into the old version during an update can read what the new one has. It takes a user for each of the two places, both let into one database role (`pg_ident`), and new commands in the README
+- [x] Backups by themselves, to somewhere else than that server (`OP_BACKUP`), and `./oplang backup` and `restore`
+- [x] A command that takes a site off a server (`./oplang remove`), and one that moves it to another (`./oplang move`)
+- [x] A server with another kind of processor than the computer that builds (x86-64 and ARM)
+- [x] Other systems than Debian and Ubuntu: AlmaLinux, Rocky Linux, CentOS Stream and Fedora
+- [x] Sites behind Cloudflare or another proxy, where the app still knows who its visitors are (`OP_BEHIND`)
+- [x] Settings of Postgres that fit the memory of the server
+- [x] Dozens of sites on one server: one that nobody visits lets go of its connections to the database
+- [x] The old and the new version of a site as two users, so that whoever breaks into the old one during an update cannot look into the new one
 
 ## 5. Safer programs
 Found with small programs that the compiler accepts and that still go wrong. These come first, because the compiler will then refuse some programs that it accepts today, and that is best done before the repository is public.
@@ -104,9 +104,11 @@ Found with small programs that the compiler accepts and that still go wrong. The
 
 ## Project
 - [x] Build apps with a ready-made recording of real use (PGO)
+- [ ] A speed recording for ARM too, and for programs that are built on one kind of processor for the other. It knows functions by names that Rust makes from both, so the one from x86-64 fits none of those programs
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
+- [ ] Once a year: compare `deploy/cloudflare` with https://www.cloudflare.com/ips/, and try `tests/deploy.sh` on the newest versions of all systems that the README names. The key in `deploy/caddy.repo` ends in October 2028
 - [ ] Run `./test` on GitHub for every push, and look for known holes in the packages once a week (`cargo audit`, or `cargo deny` with a `deny.toml`). Both use the minutes of the GitHub account, so they wait for a yes
 - [ ] Replace the fixed pauses that are left in `tests/outside.py` by waiting for the thing itself, as `tests/live.py` and `tests/limits.py` do
 - [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead, as "everyone can go on while a new rule is compared with all rows" does now: it asks the database how long someone waited. Two servers in `tests/outside.py` also start with half a second or a second for every statement, and on a busy computer the first questions of a server can take longer
@@ -115,5 +117,6 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
+- [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] A security review by someone outside the project
 - [ ] Regular scans for known security holes: `cargo audit` on `compiler/app.lock`, `runtime/Cargo.lock` and `bench/*/Cargo.lock`, `npm audit` in `bench/node`, and the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand

@@ -8,8 +8,8 @@ def check(name, ok, detail=""):
     with one_at_a_time:
         count += 1
         if not ok:
-            bad.append(name)
-            print("FAIL", name, str(detail)[:300], flush=True)
+            bad.append(name); detail = str(detail)
+            print("FAIL", name, detail if len(detail) < 2000 else detail[:400] + " ... " + detail[-1600:], flush=True)
 
 def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=None, timeout=40):
     h, body = {"Accept": "text/html", **headers}, raw  # like a browser

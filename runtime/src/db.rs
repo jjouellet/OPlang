@@ -32,7 +32,8 @@ pub struct Conn {
     client: Client,
     prepared: RefCell<Vec<Option<Statement>>>,
     /// Queries waiting for an answer, and when the last answer came (or, with
-    /// nothing waiting before, when the first query was sent).
+    /// nothing waiting before, when the first query was sent). For one that saves,
+    /// when it was last put back.
     busy: Cell<usize>,
     since: Cell<Instant>,
     extra: bool,
@@ -48,6 +49,10 @@ static EXTRA: AtomicUsize = AtomicUsize::new(0);
 /// long, new reads go elsewhere.
 const STUCK: Duration = Duration::from_millis(20);
 const EXTRA_IDLE: Duration = Duration::from_secs(30);
+/// After this long without any visitor, a thread closes all its connections.
+/// With dozens of sites on one database, it has no room for what each of them
+/// needed once.
+const UNUSED: Duration = Duration::from_secs(60);
 /// How long to wait for a connection to save something with.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -279,9 +284,25 @@ impl Pool {
         }
         Ok(fate)
     }
+    /// Closes the connections that nobody has used for a while, for as long as this
+    /// thread runs. It only takes a few milliseconds to open one again.
+    pub(crate) async fn rest(&self) {
+        loop {
+            sleep(UNUSED / 4).await;
+            let now = Instant::now();
+            let unused = |c: &Rc<Conn>| c.busy.get() == 0 && now.saturating_duration_since(c.since.get()) > UNUSED;
+            // While one of these has work, the next visitor may need the others.
+            let mut readers = self.readers.borrow_mut();
+            if readers.iter().all(unused) {
+                readers.clear();
+            }
+            self.idle.borrow_mut().retain(|c| !unused(c));
+        }
+    }
     /// Keeps a connection for the next one who saves something. Without the
     /// place of a writer, only if there would be too few of them.
     fn put_back(&self, conn: Rc<Conn>, writer: bool) {
+        conn.since.set(Instant::now());
         let mut idle = self.idle.borrow_mut();
         if !conn.large.get() && (writer || idle.len() < self.writers.available_permits()) {
             idle.push(conn);

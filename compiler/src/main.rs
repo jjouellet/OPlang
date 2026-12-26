@@ -29,6 +29,15 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang deploy you@server yourdomain.com [path]
                                          put it on a server, or update it there
                                          (with the settings in .env.yourdomain.com)
+  oplang backup you@server yourdomain.com [file]
+                                         save all that a site keeps on this computer
+  oplang restore you@server yourdomain.com [file]
+                                         put that back, or choose one of its daily
+                                         backups
+  oplang move you@server you@another yourdomain.com [path]
+                                         take a site to another server
+  oplang remove you@server yourdomain.com
+                                         take a site off a server, with all it keeps
   oplang explain [path]                  say in plain English what the program can do
   oplang guide                           print the language guide
 
@@ -67,7 +76,8 @@ const LOCK: &str = include_str!("../app.lock");
 /// with bench/more.opl. Release builds use it to put the busy parts together.
 /// bench/record.sh makes it.
 const RECORDING: &[u8] = include_bytes!("../app.profdata");
-/// The Rust version it is for, then a hash of the code it was made from.
+/// The Rust version it is for, a hash of the code it was made from, and the kind of
+/// computer it was made on.
 const RECORDED: &str = include_str!("../app.profdata.txt");
 const GUIDE: &str = include_str!("../../GUIDE.md");
 const MANIFEST: &str = r#"[package]
@@ -402,19 +412,30 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     write().inspect_err(|_| _ = fs::remove_file(&new))
 }
 
-/// The compiler setting that uses the recording, if it fits this Rust version.
+/// The compiler setting that uses the recording, if it fits this Rust version and
+/// this computer, and the program is for this one, not for another `processor`.
 /// `OP_RECORDING=off` builds without it, any other value is a folder to record to.
-fn recording(dir: &Path) -> Result<Option<String>, String> {
+fn recording(dir: &Path, processor: Option<&str>) -> Result<Option<String>, String> {
     match std::env::var("OP_RECORDING") {
         Ok(v) if v == "off" => return Ok(None),
         Ok(v) => return Ok(Some(format!("-Cprofile-generate={v}"))),
         Err(_) => {}
     }
-    let want = RECORDED.lines().next().unwrap_or_default();
-    let have = Command::new("rustc").current_dir(AWAY).arg("--version").output().map_err(|e| format!("cannot run rustc: {e}"))?;
+    let mut recorded = RECORDED.lines();
+    let (want, on) = (recorded.next().unwrap_or_default(), recorded.nth(1).unwrap_or_default());
+    let have = Command::new("rustc").current_dir(AWAY).arg("-vV").output().map_err(|e| format!("cannot run rustc: {e}"))?;
     let have = String::from_utf8_lossy(&have.stdout);
-    if have.split(' ').nth(1) != Some(want) {
+    let says = |what: &str| have.lines().find_map(|l| l.strip_prefix(what)).unwrap_or_default();
+    if says("release: ") != want {
         eprintln!("Note: built without the speed recording, which needs Rust {want}. The program works the same.");
+        return Ok(None);
+    }
+    // It knows functions by their names, and Rust gives them other ones when it runs
+    // on another kind of computer, or builds for one. Then none of it fits, and the
+    // program is slower with it than without.
+    if processor.is_some() || says("host: ") != on {
+        let kind = on.split('-').next().unwrap_or_default();
+        eprintln!("Note: built without the speed recording, which is only for programs that are built on {kind} for {kind}. The program works the same.");
         return Ok(None);
     }
     // The name changes with the content, so cargo notices a new recording.
@@ -501,8 +522,9 @@ fn leads_into(link: &Path, named: Option<std::ffi::OsString>) -> bool {
     })
 }
 
-/// Writes the Rust project and builds it. Returns the program's path.
-fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
+/// Writes the Rust project and builds it, for this computer or for one with that
+/// `processor`. Returns the program's path.
+fn build(s: &Source, made: &Made, release: bool, processor: Option<&str>) -> Result<PathBuf, String> {
     let dir = s.root.join(".oplang");
     // Through a link, all of this would be written somewhere else, and what is
     // there would be removed.
@@ -538,7 +560,7 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
     c.current_dir(AWAY).args(["build", "--quiet", "--locked", "--manifest-path"]).arg(dir.join("Cargo.toml"));
     if release {
         c.arg("--release");
-        if let Some(flag) = recording(&dir)? {
+        if let Some(flag) = recording(&dir, processor)? {
             let own = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
             let own = own.or_else(|| std::env::var("RUSTFLAGS").ok().map(|f| f.split_whitespace().collect::<Vec<_>>().join("\x1f")));
             let flags: Vec<String> = own.into_iter().filter(|f| !f.is_empty()).chain([flag]).collect();
@@ -546,6 +568,11 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
         }
     }
     c.env("CARGO_TARGET_DIR", &target);
+    // Cargo puts what it builds for another one in a folder of its own.
+    let kind = processor.map_or(String::new(), |p| format!("{p}-unknown-linux-gnu"));
+    if !kind.is_empty() {
+        c.args(["--target", &kind]);
+    }
     let out = c.output().map_err(|e| format!("cannot run cargo: {e}"))?;
     if !out.status.success() {
         let log = String::from_utf8_lossy(&out.stderr);
@@ -555,7 +582,7 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
         };
         return Err(format!("{why}\n{log}"));
     }
-    Ok(target.join(if release { "release/app" } else { "debug/app" }))
+    Ok(target.join(kind).join(if release { "release/app" } else { "debug/app" }))
 }
 
 /// What a file with settings says, for trying a program out: the number of each
@@ -585,6 +612,10 @@ fn env_file(text: &str) -> Result<Vec<(usize, String, String)>, String> {
             None if value.contains('#') => return wrong("a value with `#` in it needs quotes"),
             None => value,
         };
+        // For some programs, such a character ends the line, and what follows is a setting too.
+        if value.chars().any(|c| c.is_control() && c != '\t') {
+            return wrong("there is a character in it that nobody can see. Type it again");
+        }
         out.push((n + 1, name.to_string(), value.to_string()));
     }
     Ok(out)
@@ -615,6 +646,19 @@ fn for_systemd(all: &[(String, String)]) -> String {
 }
 /// What `deploy` sets itself, because only it knows how visitors get there.
 const DEPLOYED: [&str; 4] = ["HOST", "PORT", "OP_URL", "OP_PROXIES"];
+/// Whether this names the proxy in front of a server: Cloudflare, or the addresses
+/// of another one. Everyone who comes from there may say who a visitor is. So a
+/// range of half the world is a mistake.
+fn is_proxy(given: &str) -> bool {
+    let address = |one: &str| {
+        let (ip, bits) = one.split_once('/').map_or((one, None), |(ip, bits)| (ip, Some(bits)));
+        let Ok(ip) = ip.parse::<std::net::IpAddr>() else { return false };
+        let (least, most) = if ip.is_ipv4() { (8, 32) } else { (16, 128) };
+        bits.is_none_or(|b| b.parse().is_ok_and(|b: u8| (least..=most).contains(&b)))
+    };
+    let mut all = given.split([' ', ',']).filter(|one| !one.is_empty()).peekable();
+    given == "cloudflare" || all.peek().is_some() && all.all(address)
+}
 
 /// Whether Rust found an error in code from us. Otherwise something else went
 /// wrong, such as a full disk or no way to download the libraries.
@@ -625,7 +669,7 @@ fn our_fault(log: &str) -> bool {
 fn run() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
-    let (mut json, mut fix, mut output, mut site, mut path) = (false, false, None, None, None);
+    let (mut json, mut fix, mut output, mut site, mut processor, mut path) = (false, false, None, None, None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => json = true,
@@ -633,6 +677,7 @@ fn run() -> Result<bool, String> {
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o needs a file name")?)),
             // For the script ./oplang, whose other half needs ssh.
             "--site" => site = args.next(),
+            "--for" => processor = args.next(),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             a => path = Some(PathBuf::from(a)),
         }
@@ -640,7 +685,7 @@ fn run() -> Result<bool, String> {
     match command.as_str() {
         "check" | "test" | "build" | "run" | "explain" => {}
         "deploy" if site.is_some() && output.is_some() => {}
-        "deploy" => return Err("`deploy` is a part of the script ./oplang, because it needs ssh. Run that".into()),
+        c @ ("deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs ssh. Run that")),
         "guide" => {
             print!("{GUIDE}");
             return Ok(true);
@@ -686,11 +731,11 @@ fn run() -> Result<bool, String> {
         "check" if !json => println!("No problems."),
         "explain" => print!("{}", explain::explain(&p, &s.text, &s.public, &|at| s.line(at))),
         "test" => {
-            let app = build(&s, &made, false)?;
+            let app = build(&s, &made, false, None)?;
             return Ok(Command::new(app).arg("test").status().map_err(|e| e.to_string())?.success());
         }
         "build" => {
-            let app = build(&s, &made, true)?;
+            let app = build(&s, &made, true, None)?;
             let to = output.unwrap_or_else(|| s.root.join(".oplang/app"));
             fs::copy(&app, &to).map_err(|e| format!("{}: {e}", to.display()))?;
             println!("Built {}", to.display());
@@ -705,17 +750,24 @@ fn run() -> Result<bool, String> {
                 }
                 ours(n)
             })?;
+            if let Some((n, _)) = settings.iter().find(|(n, v)| n == "OP_BEHIND" && !v.is_empty() && !is_proxy(v)) {
+                return Err(format!("{n} in {file} has to be cloudflare, or the addresses of the proxy that this site is behind, like 203.0.113.0/24"));
+            }
+            // The program does not get to know where its backups are. Whoever breaks
+            // into it could remove them all.
+            let (backup, settings): (Vec<_>, Vec<_>) = settings.into_iter().partition(|(n, _)| n.starts_with("OP_BACKUP"));
             if !p.tests.is_empty() {
-                let r = Command::new(build(&s, &made, false)?).arg("test").output().map_err(|e| e.to_string())?;
+                let r = Command::new(build(&s, &made, false, None)?).arg("test").output().map_err(|e| e.to_string())?;
                 if !r.status.success() {
                     let failed: String = String::from_utf8_lossy(&r.stdout).lines().filter(|l| !l.starts_with("pass  ")).map(|l| format!("{l}\n")).collect();
                     return Err(format!("the program's own tests fail, so it stays here.\n{failed}"));
                 }
             }
-            let app = build(&s, &made, true)?;
+            let app = build(&s, &made, true, processor.as_deref())?;
             let wrong = |e: std::io::Error| format!("{}: {e}", to.display());
             fs::copy(&app, to.join("app")).map_err(wrong)?;
             fs::write(to.join("settings"), for_systemd(&settings)).map_err(wrong)?;
+            fs::write(to.join("backup"), for_systemd(&backup)).map_err(wrong)?;
             if made.stores {
                 fs::write(to.join("stores"), "").map_err(wrong)?;
             }
@@ -723,7 +775,7 @@ fn run() -> Result<bool, String> {
         "run" => {
             // For a program, an empty setting is one that is not there.
             let local = settings_in(".env", &s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
-            let app = build(&s, &made, false)?;
+            let app = build(&s, &made, false, None)?;
             let command = |what: &str| {
                 let mut c = Command::new(&app);
                 c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
@@ -934,7 +986,7 @@ mod tests {
         fs::remove_dir_all(&at).unwrap();
         symlink(base.join("far"), &at).unwrap();
         let s = load(&dir.join("a.opl")).unwrap();
-        assert!(build(&s, &Made::default(), false).unwrap_err().contains(".oplang is a link"));
+        assert!(build(&s, &Made::default(), false, None).unwrap_err().contains(".oplang is a link"));
         assert_eq!(fs::read_dir(base.join("far")).unwrap().count(), 1);
         // Not to a folder with something else in it, wherever that is. Only where oplang built before, or where nothing is yet.
         assert!(!leads_into(&at, Some(base.clone().into())));
@@ -1028,14 +1080,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oplang-recording-{}", std::process::id()));
         fs::create_dir_all(dir.join("a\x1fb")).unwrap();
         // With another Rust, or when someone records, there is nothing to look at.
-        if let Some(flag) = recording(&dir).unwrap().filter(|_| std::env::var_os("OP_RECORDING").is_none()) {
+        if let Some(flag) = recording(&dir, None).unwrap().filter(|_| std::env::var_os("OP_RECORDING").is_none()) {
             let path = PathBuf::from(flag.strip_prefix("-Cprofile-use=").unwrap());
             assert!(fs::read(&path).unwrap() == RECORDING);
             // Damaged, with the size that it should have.
             fs::write(&path, vec![0; RECORDING.len()]).unwrap();
-            assert_eq!(recording(&dir).unwrap(), Some(flag));
+            assert_eq!(recording(&dir, None).unwrap(), Some(flag));
             assert!(fs::read(&path).unwrap() == RECORDING);
-            assert_eq!(recording(&dir.join("a\x1fb")).unwrap(), None);
+            assert_eq!(recording(&dir, Some("aarch64")).unwrap(), None);
+            assert_eq!(recording(&dir.join("a\x1fb"), None).unwrap(), None);
             assert_eq!(fs::read_dir(dir.join("a\x1fb")).unwrap().count(), 0);
         }
         fs::remove_dir_all(&dir).unwrap();
@@ -1822,13 +1875,24 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         assert_eq!(Keys::new("a program without keys", &[("a.opl".into(), 0)]).hide(shown), shown);
     }
 
+    /// Whoever comes from there is believed about who a visitor is.
+    #[test]
+    fn the_proxy_in_front() {
+        for right in ["cloudflare", "203.0.113.7", "203.0.113.0/24", "10.0.0.0/8", "203.0.113.0/24, 2001:db8::/32", "2001:db8::1 203.0.113.7"] {
+            assert!(is_proxy(right), "{right}");
+        }
+        for wrong in ["", " ", ",", "Cloudflare", "cloudflare 203.0.113.7", "proxy.example.com", "0.0.0.0/0", "128.0.0.0/1", "::/0", "203.0.113.0/33", "203.0.113.0/", "203.0.113.7:443", "203.0.113.7;", "1.2.3.4 { respond }"] {
+            assert!(!is_proxy(wrong), "{wrong}");
+        }
+    }
+
     #[test]
     fn local_settings_from_a_file() {
         let read = |t: &str| env_file(t).map(|all| all.iter().map(|(l, n, v)| format!("{l} {n}:{v}")).collect::<Vec<_>>().join("|"));
         assert_eq!(read("\u{feff}# mine\n\nAPP_A=1\r\n APP_B = two words \nAPP_C=\"a # b\"\nAPP_D='it is \"x\"'\nAPP_E=a=b==\nAPP_F=\n"),
             Ok("3 APP_A:1|4 APP_B:two words|5 APP_C:a # b|6 APP_D:it is \"x\"|7 APP_E:a=b==|8 APP_F:".into()));
         for (text, line) in [
-            ("hunter2", 1), ("\n=hunter2", 2), ("export APP_A=hunter2", 1), ("APP_A=1\n\nAPP_B=\"hunter2", 3), ("APP_A=\"hunter2\" # y", 1), ("APP_A=hunter2 # y", 1), ("APP_A='hunter2'y'", 1), ("APP_A=\"", 1),
+            ("hunter2", 1), ("\n=hunter2", 2), ("export APP_A=hunter2", 1), ("APP_A=1\n\nAPP_B=\"hunter2", 3), ("APP_A=\"hunter2\" # y", 1), ("APP_A=hunter2 # y", 1), ("APP_A='hunter2'y'", 1), ("APP_A=\"", 1), ("APP_A=hunter2\rAPP_B=1", 1), ("APP_A='\u{1b}hunter2'", 1),
             // Long keys that came with a line break in them.
             ("APP_A=x\nhunter2hunter2A==", 2), ("APP_A=x\nhunter2/+", 2), ("APP_A=x\n2HUNTER2=", 2), ("APP_A=-----BEGIN KEY-----\nhunter2", 2),
         ] {

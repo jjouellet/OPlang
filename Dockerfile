@@ -18,6 +18,14 @@ RUN cargo install --quiet --locked --path compiler \
 WORKDIR /work
 ENTRYPOINT ["oplang"]
 
+# What it takes to build for servers with the other kind of processor, x86-64 or ARM.
+# ./oplang only makes this when it is needed.
+FROM oplang AS both
+RUN set -e; case $(dpkg --print-architecture) in amd64) kind=aarch64 also=arm64 ;; *) kind=x86_64 also=amd64 ;; esac \
+ && apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-$(echo $kind | tr _ -)-linux-gnu libc6-dev-$also-cross >/dev/null \
+ && rustup target add $kind-unknown-linux-gnu \
+ && printf '[target.%s-unknown-linux-gnu]\nlinker = "%s-linux-gnu-gcc"\n' $kind $kind >>/usr/local/cargo/config.toml
+
 # Adds what the tests, the benchmark and the recording need. These come first,
 # so a change to the compiler does not install them again.
 FROM rust AS tools

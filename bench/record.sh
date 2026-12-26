@@ -22,5 +22,6 @@ docker run -d --name oplang-record-db --network host --cpus 4 -m 1g -e POSTGRES_
 docker run --rm --init --network host --cpus 8 -m 8g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev bash bench/record-inside.sh >"$out/new"
 [ "$(stat -c %s "$out/new")" -gt 100000 ] || { echo "The recording is too small, keeping the old one."; exit 1; }
 cp "$out/new" compiler/app.profdata
-printf '%s\n%s\n' "$(docker run --rm oplang-dev rustc --version | cut -d' ' -f2)" "$sources" >compiler/app.profdata.txt
+kind=$(docker run --rm oplang-dev rustc -vV)
+printf '%s\n' "$(sed -n 's/^release: //p' <<<"$kind")" "$sources" "$(sed -n 's/^host: //p' <<<"$kind")" >compiler/app.profdata.txt
 echo "Recorded $(stat -c %s compiler/app.profdata) bytes. Now run ./test and bench/run.sh."

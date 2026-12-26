@@ -15,6 +15,10 @@ route POST "/register" access public form { email: Email, password: Secret min 1
   }
   return bad_request("That email is already in use.")
 }
+route POST "/login" access public form { email: Email, password: Secret } uses auth {
+  if auth.login(form.email, form.password) { return redirect("/notes") }
+  return bad_request("Wrong email or password.")
+}
 route GET "/notes" access signed_in(user) uses db.read {
   return json(db.count(Note where .owner == user.id))
 }

@@ -54,6 +54,8 @@ trap clean EXIT
 # This goes on to its end when the line breaks.
 trap '' HUP PIPE
 [ "$(id -u)" = 0 ] || fail "only root can do this."
+# Where the line broke before this began, such a folder with settings stayed.
+find /tmp -maxdepth 1 -type d -name 'oplang.??????????' \( -user root -o -user "${SUDO_USER:-root}" \) -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 look
 cd "$here"
 # Whoever can open this could keep everyone from updating anything.
@@ -72,8 +74,19 @@ name=op_${domain//./_}
 [ ${#name} -le 32 ] || name=${name:0:23}_$(printf %s "$domain" | sha256sum | cut -c1-8)
 # The way from Caddy to the program: a socket, with .a or .b behind this name.
 door=/run/oplang/$name
-# Runs the new program with its settings, as the user that it will have.
-run() { systemd-run --quiet --wait --pipe --collect -p User="$name" -p EnvironmentFile="$to/settings" -p EnvironmentFile="$to/own" "$to/app" "$1" </dev/null; }
+# Runs the program in place $1, a or b, with its settings, as the user that it has.
+run() { local at=$home/$1; shift; systemd-run --quiet --wait --pipe --collect -p User="$name" -p EnvironmentFile="$at/settings" -p EnvironmentFile="$at/own" "$at/app" "$@" </dev/null; }
+# Ends an update that does not work, while the old version still has the visitors.
+# By then the database can have rules of the new version, which are in the way of
+# the old one. Its own `migrate` takes them out again.
+changed=
+give_up() {
+  local said
+  [ -n "$old" ] || fail "$1."
+  if [ -z "$changed" ] || said=$(run "$old" migrate 2>&1); then fail "$1. The old version goes on."; fi
+  say "$said" >&2
+  fail "$1. The old version still has the visitors, but the database could not be put back for it, for the reason above. Like this it may not start again. So put a version online that works, or do what it says there."
+}
 # Does something that says a lot, which only matters if it fails.
 quietly() { "$@" >>"$log" 2>&1 </dev/null 9>&- || { tail -n 15 "$log" >&2; fail "this did not work: $*. All of it is in $log on the server."; }; }
 # Keeps what comes in, in a file that only root can read.
@@ -86,13 +99,14 @@ place() { install -m 644 "$1" "${2%/*}/.oplang" && mv "${2%/*}/.oplang" "$2"; }
 [ ! -e "/etc/systemd/system/$unit.service" ] || systemctl stop "$unit$new".{socket,service}
 id -u "$name" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$name"
 mkdir -p "$to"
-install -m 755 app "$to/app"
+# Only its own user has to run it.
+install -m 750 -g "$name" app "$to/app"
 # What the file does not mention stays as it is.
 { [ -z "$old" ] || cat "$home/$old/settings"; cat settings; } | awk -F= '{ all[$1] = $0 } END { for (n in all) print all[n] }' | sort | secret "$to/settings"
 printf %s $new >"$to/place"
 printf %s "$id" >"$to/id"
 printf '%s\n' OP_PROXIES=1 "OP_URL=https://$domain" | secret "$to/own"
-run check >/dev/null || exit 3
+run $new check >/dev/null || exit 3
 
 # ---- Caddy, for HTTPS, and Postgres ----
 ours=; [ ! -e stores ] || grep -q '^DATABASE_URL="..*"$' "$to/settings" || ours=yes
@@ -171,7 +185,10 @@ if [ -n "$ours" ]; then
 fi
 if [ -e stores ]; then
   say "Updating the database..."
-  run migrate >/dev/null || fail "the database could not be updated. ${old:+The old version goes on.}"
+  # The old version needs its rules in there for as long as it has the visitors,
+  # or it would not start again. So this only adds, and the rest follows below.
+  changed=yes
+  run $new migrate ${old:+add} >/dev/null || give_up "the database could not be updated"
 fi
 
 # ---- the new version, next to the old one ----
@@ -261,7 +278,7 @@ fi
 if [ -n "$why" ]; then
   systemctl stop "$unit$new".{socket,service}
   heard "$unit$new.*" | tail -n 15 >&2
-  fail "$why. ${old:+The old version goes on.}"
+  give_up "$why"
 fi
 
 # ---- visitors ----
@@ -314,7 +331,7 @@ if ! cmp -s site "$site" || ! systemctl -q is-active caddy || ! certified; then
     [ ! -e twin ] || place twin "$sites/$twin"
     systemctl stop "$unit$new".{socket,service}
     heard caddy | grep '"level":"error"' >&2 || true
-    fail "Caddy does not take the new site. ${old:+The old version goes on.}"
+    give_up "Caddy does not take the new site"
   fi
 fi
 # From here on, visitors get the new version, all at once. If the power fails
@@ -323,12 +340,19 @@ sync -f "$home" /etc
 systemctl -q enable caddy "$unit$new".{socket,service}
 ln -sfn "$new" "$home/next" && mv -T "$home/next" "$home/current"
 sync -f "$home"
+# What only the old version needed in the database is in the way of the new one
+# now. Someone who is just saving can keep a table busy, so this tries twice.
+left=
 if [ -n "$old" ]; then
+  # First, so that the old version does not come back after a restart of the
+  # server. Without its rules it would try to start forever.
   systemctl -q disable "$unit$old".{socket,service}
+  [ -z "$changed" ] || run $new migrate >/dev/null 2>&1 || run $new migrate >/dev/null || left=yes
   # Until the last request on the way to it has arrived. It finishes them all.
   sleep 1
   systemctl stop --no-block "$unit$old".{socket,service}
 fi
+[ -z "$left" ] || fail "the new version is online, but the database still has rules that only the old one needed, for the reason above. They can refuse what the new one allows. Run this again."
 
 certified && exit
 trap - INT

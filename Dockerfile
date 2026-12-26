@@ -12,7 +12,9 @@ COPY GUIDE.md .
 RUN cargo install --quiet --locked --path compiler \
  && oplang check examples/notes \
  && cd runtime && cargo fetch --quiet --locked \
- && rm -rf /src/compiler/target && chmod -R a+rwX /usr/local/cargo
+ && rm -rf /src/compiler/target && chmod -R a+rwX /usr/local/cargo \
+ && mkdir -m 1777 /build
+# Where ./oplang keeps what it builds, for every user of this computer: the volume oplang-build.
 WORKDIR /work
 ENTRYPOINT ["oplang"]
 

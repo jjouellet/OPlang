@@ -75,17 +75,17 @@ class Post(socketserver.StreamRequestHandler):
         while line := self.rfile.readline():
             line = line.decode().rstrip("\r\n"); word = line.split(" ")[0].upper(); s.heard.append(word)
             if word in ("EHLO", "RSET"): mail_from = None
-            if word == "EHLO": self.say("250-post.example", *(["250-STARTTLS"] if s.starttls and not tls else [f"250-AUTH {s.ways}"]), "250 8BITMIME")
+            if word == "EHLO": self.say("250-post.example", *(["250-STARTTLS"] if s.starttls and not tls else [f"250-AUTH {s.ways}"] if s.ways else []), "250 8BITMIME")
             elif word == "STARTTLS" and s.starttls:
                 self.say("220 go on", *(["250 trust me"] if s.sly else []))
                 self.connection = s.starttls.wrap_socket(self.connection, server_side=True)
                 self.rfile, self.wfile, tls = self.connection.makefile("rb"), self.connection.makefile("wb", 0), True
             elif line.startswith("AUTH PLAIN "):
-                known = base64.b64decode(line[11:]) == b"\0me@shop.example\0pass:w@rd"; self.say("235 hi" if known else "535 no")
+                known = base64.b64decode(line[11:]) == b"\0me@shop.example\0pass:w@rd" and not s.echo; self.say("235 hi" if known else f"535 5.7.8 no: {line}" if s.echo else "535 no")
             elif line == "AUTH LOGIN":
                 self.say("334 " + base64.b64encode(b"Username:").decode()); user = base64.b64decode(self.rfile.readline())
-                self.say("334 " + base64.b64encode(b"Password:").decode()); known = (user, base64.b64decode(self.rfile.readline())) == (b"me@shop.example", b"pass:w@rd")
-                self.say("235 hi" if known else "535 no")
+                self.say("334 " + base64.b64encode(b"Password:").decode()); word = self.rfile.readline().decode().strip(); known = (user, base64.b64decode(word)) == (b"me@shop.example", b"pass:w@rd") and not s.echo
+                self.say("235 hi" if known else f"535 5.7.8 no: {word}" if s.echo else "535 no")
             elif not known and word in ("MAIL", "RCPT", "DATA"): self.say("530 who are you?")
             elif word == "MAIL" and mail_from: self.say("503 one at a time")
             elif word == "MAIL": mail_from = line; self.say("553 5.7.1 not your address" if s.refuse else "250 ok")
@@ -103,6 +103,7 @@ class Mailbox(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 def post(host="127.0.0.1", port=0, starttls=None, tls=None, ways="LOGIN PLAIN"):
     s = Mailbox((host, port), Post); s.got, s.heard, s.starttls, s.ways, s.refuse, s.sly, s.pace = [], [], starttls, ways, False, False, 0
+    s.echo = False  # Whether it repeats a name and password that it does not like.
     if tls: s.socket = tls.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
@@ -275,7 +276,7 @@ def mailing(s, p):
     check("nor markup", "&lt;b&gt;Hi&lt;/b&gt;" in m.get_body(("html",)).get_content() and "<b>Hi</b>" in m.get_body(("plain",)).get_content() and 'href="mailto:eve%40example.com"' in m.get_body(("html",)).get_content())
     check("lines are short", max(map(len, got[0][3].split(b"\r\n"))) <= 78 and b"\n" not in got[0][3].replace(b"\r\n", b""))
     codes = [v("POST", "/forgot", {"email": f"n{i}@example.com"})[0] for i in range(10)]
-    check("a visitor cannot ask for much mail", codes == [200] * 8 + [400] * 2, codes)
+    check("a visitor cannot ask for much mail", codes == [200] * 8 + [429] * 2, codes)
     with concurrent.futures.ThreadPoolExecutor(13) as ex: codes = list(ex.map(lambda i: Visitor(s)("POST", "/ask", {"text": f"question {i}"})[0], range(13)))
     check("whoever runs the site gets everything", codes == [200] * 13 and len(mail_to(p, "office@shop.example", 14)) == 14, (codes, len(mail_to(p, "office@shop.example"))))
     # An address that many ask mail for.
@@ -305,7 +306,9 @@ def much_mail():
     place = [m[0] for m in p.got].index("new@example.com")
     check("someone who sends much does not hold up others", code == 200 and place < 40, (code, place))
     r = v("POST", "/invite", to("b", 2), eve)
-    check("nobody writes to everyone", r[0] == 400 and "a lot of mail" in r[1] and s.sql("select count(*) from op_mail where recipient like 'b_@%'") == "0" and "asked for more than 100" in s.said(), r[:2])
+    check("nobody writes to everyone", r[0] == 429 and "a lot of mail" in r[1] and s.sql("select count(*) from op_mail where recipient like 'b_@%'") == "0" and "asked for more than 100" in s.said(), r[:2])
+    more = [v("POST", "/invite", to(name, 2), eve)[0] for name in "fg"]
+    check("and the log says so once", more == [429] * 2 and s.said().count("asked for more than 100") == 1, (more, s.said().count("asked for more than 100")))
     r = v("POST", "/buy/mail", {"item": "ok"}, eve)
     check("but that is no reason to lose what someone paid for", r[:2] == (200, "1") and s.sql("select paid from \"order\"") == "t" and len(mail_to(p, "eve@example.com")) == 1, r[:2])
     p.pace = 0; codes = [w("POST", "/invite/all", to(name), boss)[0] for name in "cde"]
@@ -319,6 +322,26 @@ def much_mail():
     plan = s.sql("select indexdef from pg_indexes where tablename = 'op_mail'")
     check("the next one is found with an index", "(due, id)" in plan, plan)
     s.stop()
+
+def mail_passwords():
+    send = lambda s, who: Visitor(s)("POST", "/register", {"email": who, "password": "correct horse"})[0]
+    # The password only goes to a mail server that offers a way to sign in, and one that we know.
+    for ways, says in ((None, "does not offer to sign in"), ("CRAM-MD5 GSSAPI", "only offers to sign in with CRAM-MD5 GSSAPI")):
+        p = post(ways=ways); s = app(1, p.server_address[1])
+        check(f"no password for a mail server that {says[:24]}", send(s, "g@example.com") == 200 and until(lambda: says in s.said()) and "AUTH" not in p.heard and s.sql("select tries from op_mail") == "0", (p.heard, s.said()))
+        s.stop(); p.shutdown()
+    # Some repeat what they did not like. That must not end up in the log.
+    for ways in ("PLAIN", "LOGIN"):
+        p = post(ways=ways); p.echo = True; s = app(1, p.server_address[1])
+        secrets = [base64.b64encode(x).decode() for x in (b"\0me@shop.example\0pass:w@rd", b"pass:w@rd", b"me@shop.example")]
+        done = send(s, "h@example.com") == 200 and until(lambda: "the mail server answers 535 5.7.8 to the" in s.said())
+        check(f"the log does not get what a mail server repeats after {ways}", done and not [x for x in secrets if x in s.said()] and "AUTH" in p.heard, s.said())
+        s.stop(); p.shutdown()
+    # Another program can have written anything into the table of mail.
+    p = post(); s = app(1, p.server_address[1])
+    s.sql("insert into op_mail (recipient, subject, html, tries, due) values ('big@example.com', 'x', '<p>x</p>', 9223372036854775807, now() - interval '1 hour')")
+    check("a row with an impossible number does not hold up all mail", send(s, "i@example.com") == 200 and len(mail_to(p, "i@example.com")) == 1 and until(lambda: s.sql("select count(*) from op_mail") == "0"), s.said())
+    s.stop(); p.shutdown()
 
 def mail_server_down():
     closed = post(); port = closed.server_address[1]; closed.shutdown(); closed.server_close()
@@ -545,14 +568,14 @@ def payments():
 def buy(s, path, ip=1, **form): return s.ask("POST", path, form, headers={"X-Forwarded-For": f"198.51.100.{ip}"}, timeout=60)[:2]
 def paid(s): return s.sql("select string_agg(item, ',' order by id) from \"order\" where paid")
 def limits_of_the_database():
-    # What a service did cannot be undone. So whatever ends other requests, someone who paid gets to save that.
+    # What a service did cannot be undone. So whatever ends other requests, someone who paid gets to save that. A wait that the database ends is "busy" for everyone else.
     h = hub(); s = app(h.server_port, 1, options="?options=-c%20statement_timeout%3D500%20-c%20idle_in_transaction_session_timeout%3D500")
     s.sql("insert into \"order\" (item) values ('a'), ('b')")
     busy = someone(s.db, "lock table \"order\"", 1.5)
     picture = files([("id", "2"), ("picture", ("a.png", "", PNG + os.urandom(1_000_000)))])
     with concurrent.futures.ThreadPoolExecutor() as ex:
         seen = [ex.submit(buy, s, "/pay", items="ok", id=1), ex.submit(buy, s, "/pay", id=2), ex.submit(s.ask, "POST", "/buy/print", **picture)]; seen = [r.result()[0] for r in seen]
-    busy.wait(); check("a statement that takes long, also after a large file", seen == [200, 500, 200] and paid(s) == "201;,print", (seen, paid(s), s.said()))
+    busy.wait(); check("a statement that takes long, also after a large file", seen == [200, 503, 200] and paid(s) == "201;,print", (seen, paid(s), s.said()))
     check("a call that takes long", buy(s, "/buy", item="wait") == (200, "3") and paid(s) == "201;,print,wait", (paid(s), s.said()))
     # Nobody else knows that someone has to look at this.
     check("what goes wrong after paying is in the log", buy(s, "/pay", items="ok", id=99)[0] == 404 and s.said().count("POST /pay: it told a service to do something, and then it failed") == 1, s.said())
@@ -571,7 +594,7 @@ def waiting_after_paying():
     other.wait(); s.stop()
 
 def no_memory_after_paying():
-    h = hub(); s = app(h.server_port, 1, OP_MEMORY_MB=64); crowd = []
+    h = hub(); s = app(h.server_port, 1, OP_MEMORY_MB=128); crowd = []
     for i in range(20):  # They read nothing of a page of 3 MB.
         c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); c.connect(("127.0.0.1", s.port)); crowd.append(c)
         c.sendall(f"POST /pay HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.9.3.{i}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 20\r\n\r\nitems=ok&rows=200000".encode())
@@ -711,7 +734,7 @@ def slow_lines():
 
 h, p = hub(), post()
 s, s2 = [app(h.server_port, p.server_address[1]) for _ in range(2)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, mail_passwords, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

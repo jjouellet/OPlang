@@ -263,7 +263,8 @@ impl<'a> Ctx<'a> {
         };
         let mut room = Room::new(&COMING, self.req.visitor(), share(8));
         // `receive` has limits of its own, which depend on how fast it comes in.
-        self.until.set(Instant::now() + Duration::from_secs(3600));
+        // This is longer than it lets anyone take, with time to wait for room.
+        self.until.set(Instant::now() + crate::server::longest(max + MORE) + Duration::from_secs(3600));
         let all = receive(&mut body, max + MORE, &mut room).await;
         self.until.set(Instant::now() + REQUEST_TIME);
         let all = all.map_err(|(status, why)| {

@@ -51,18 +51,18 @@ route POST "/tasks"
 
 ## Files
 
-- All `.opl` files in the folder are one program. There are no imports. Names are global.
+- All `.opl` files in the folder are one program. There are no imports. Names are global. Every file is whole on its own: nothing starts in one file and ends in the next. A file that is a link to somewhere outside the folder is refused.
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
 - Top-level items: `table`, `type`, `enum`, `settings`, `service`, `fn`, `route`, `style`, `test`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
-- Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`.
+- Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`. Emoji and languages that are written with a joiner (U+200C, U+200D) or a variation selector stay as they are, because there it follows a character that English is not written with: `"❤️"` is fine, and a joiner after `admin` is not.
 
 ## Types
 
 | Type | Notes |
 | --- | --- |
 | `Int` `Float` `Bool` `Text` | No automatic conversion. `n.to_float()`, `f.round()`, `t.to_int()` (gives `Int?`), `"{n}"` |
-| `Email` | A valid, lowercase address. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
+| `Email` | A valid, lowercase address that mail can go to: plain letters, digits and signs like `.` `+` `-` `_` `'`, which every mail server takes. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
 | `Decimal<2>` | An exact number with 2 decimals (0 to 12 are possible). For money, because a Float is not exact |
 | `Time` | A moment. `time.now()`. Not a form field, so ask for a `Date` and a `TimeOfDay` |
 | `Date` | A calendar day, like a birthday or a due date. Shown and read as `2026-01-31` |
@@ -106,7 +106,7 @@ return value
 
 ## Expressions
 
-- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing by zero ends the request with status 500, and so does a result that is too large, so check first and give numbers in input a `max`. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
+- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing by zero ends the request with status 500, and so does a result that is too large, so check first and give numbers in input a `max`. That goes for a Float too: there is no `Infinity` and no `NaN`, not in a program and not in the database, and `f.round()` ends the request when the result does not fit an Int. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
 - Text: `"Hello {name}, {n + 1}"`. Escapes: `\n \t \" \\ \{ \}`.
 - Between three quotes, text is exactly what is written, without escapes or values: `"""\d{4} "x" {y}"""`. If it starts on a new line, that line break and the indentation are left out.
 - Fixed days, times, zones and languages: `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")`, `language("nl")`. The compiler checks that they exist.
@@ -129,6 +129,7 @@ Methods:
 - TimeOfDay: `hour() minute() am_pm()` (`2:30 PM`), `plus_minutes(n)` (after midnight it goes on at 00:00), `minutes_until(t)` (below 0 for an earlier one).
 - Time: `date_in(zone) time_in(zone) plus_days(n) plus_seconds(n) seconds_until(time)`. In UTC: `date() time() hour() minute() iso() rfc2822()` (`Wed, 23 Dec 2026 14:30:00 +0000`, for feeds).
 - Compare dates and times with `<`, `==` and so on. They cannot be subtracted: use `days_until` or `seconds_until`.
+- Dates and times stay within the years 1 to 9999. When `plus_days`, `plus_months` or `plus_seconds` would leave them, the request ends with status 500, like for a number that is too large.
 - Url: `full()` is the whole address as Text, for places outside of this site: `url.to("/posts/{id}").full()`. For pages of this site it starts with what the server has in `OP_URL`, like `https://example.com`. Without that, it only works on the server itself.
 
 Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. Keep a `zone: Zone` in the User table, and let people choose: `<select name="zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
@@ -168,7 +169,7 @@ Exact numbers: a number in the code is a Decimal where one is needed (`price * 1
 
 - `+ - *` lose nothing, so a product has the decimals of both sides: `Decimal<2>` times `Decimal<4>` gives `Decimal<6>`. Where fewer are expected, round: `(price * rate).round(2)`. Halves go away from zero.
 - There is no `/`, because the result may never end. `a.divide(b, 2)` says how many decimals to keep.
-- With other Ints and Floats, convert first: `n.to_decimal(2)`.
+- With other Ints and Floats, convert first: `n.to_decimal(2)`. A Float is rounded as it reads, like the database does: `1.005.to_decimal(2)` is `1.01`.
 
 ## Functions and effects
 
@@ -388,6 +389,7 @@ Everything in the folder `public` becomes part of the program, and anyone can op
 - Use it like any address: `<img src="/img/logo.png" alt="Logo"/>`, `href="/manual.pdf"`, `url.to("/img/logo.png")`, or `url("/img/back.jpg")` in a style. The compiler checks that the file exists. Browsers keep it until it changes.
 - An address can have a value in it, like `src="/flags/{country.code}.svg"`, as long as some file fits. A file wins from a route with a parameter.
 - `favicon.svg`, `favicon.png` or `favicon.ico`, directly in `public`, is the icon of every page.
+- A `.css` file in there is not part of any page, and no page can link to one: styles go in a `style` block.
 - Nothing in there is secret, so never put a key in one of these files.
 - Names have letters without accents, digits, `-`, `_` and `.`, and no spaces. Files and folders that start with a dot are left out, except a folder `.well-known`. All files together can be 100 MB.
 - Pictures, video and sound can also have an `https://` address. Styles and fonts cannot, so put a font in `public`: `@font-face { font-family: "Inter"; src: url("/inter.woff2") }`.
@@ -443,7 +445,7 @@ route POST "/language" access public form { to: Language } uses cookies {
 
 ## Accounts
 
-Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page in a browser, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes.
+Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page in a browser, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes. After that the answer is status 429. A `Password` that another program stored works too, if it is an Argon2 hash that takes at most 128 MB to check, and at most a quarter of the server's memory.
 
 ```
 route GET "/login" access public {
@@ -629,7 +631,7 @@ route POST "/contact" access public form { from: Email, text: Text max 2000 } us
 - `mail.send(to, subject, html)` sends to an `Email`. People who do not see markup get the same as plain text. Links to your own pages become whole addresses. There are no styles in mail yet.
 - Mail goes out when the route has ended well, so an error sends none. When the mail server does not answer, it is tried again for two days. After that it is gone, and the log says so.
 - The server needs `OP_MAIL=smtps://name:password@smtp.example.com`, `OP_MAIL_FROM="Shop <hello@example.com>"` and `OP_URL`. While trying things out, `OP_MAIL=log` writes mail to the log instead.
-- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each person can send 10 messages in 5 minutes to the same address. Nobody can send more than 100 in that time: the request that wants to ends in an error, and sends none. Only a route for people that someone picked can write to everyone: `when user.admin` for a `Bool` that is not on from the start, `when user.role == Role.Editor` for a choice that nobody starts with, or `when user.email == settings.owner`. After a call to a service, a mail that is too much is left out, and the route goes on. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
+- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each person can send 10 messages in 5 minutes to the same address. Nobody can send more than 100 in that time: the request that wants to ends in an error, and sends none. Only a route for people that someone picked can write to everyone: `when user.admin` for a `Bool` that is not on from the start, `when user.role == Role.Editor` for a choice that nobody starts with, or `when user.email == settings.owner`. What everyone can get picks nobody: when a `public` route, or one for every signed-in person, sets `.confirmed = true` or makes accounts with `role: Role.Editor`, then `when user.confirmed` and `when user.role == Role.Editor` keep the limit. `explain` says which routes send any number of mails. After a call to a service, a mail that is too much is left out, and the route goes on. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
 
 ## Habits from other languages that do not work here
 

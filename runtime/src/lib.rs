@@ -108,8 +108,14 @@ pub struct Ctx<'a> {
     /// The last password this request hashed, and the hash.
     pub(crate) made: RefCell<Option<(String, String)>>,
     budget: Cell<u64>,
-    /// When the loop that is running now was first looked at.
+    /// Since when this request has had its turn, which is what its loops may
+    /// take time from.
     looping: Cell<Option<Instant>>,
+    /// The number of turns left at which a loop looks at the clock again, how
+    /// many turns that is from the look before, and when that was.
+    next: Cell<u64>,
+    stride: Cell<u64>,
+    looked: Cell<Option<Instant>>,
 }
 
 /// Loop iterations one request may run before it is stopped.
@@ -140,6 +146,9 @@ impl<'a> Ctx<'a> {
             made: RefCell::new(None),
             budget: Cell::new(LOOP_BUDGET),
             looping: Cell::new(None),
+            next: Cell::new(u64::MAX),
+            stride: Cell::new(1),
+            looked: Cell::new(None),
         }
     }
 
@@ -157,7 +166,7 @@ impl<'a> Ctx<'a> {
         let left = self.budget.get().wrapping_sub(1);
         self.budget.set(left);
         // Looking at the clock costs more than most turns do.
-        if left.is_multiple_of(256) {
+        if left <= self.next.get() {
             self.look(left);
         }
     }
@@ -174,15 +183,27 @@ impl<'a> Ctx<'a> {
         if left == 0 {
             panic!("loop budget exceeded");
         }
-        let start = self.looping.get().unwrap_or_else(Instant::now);
-        if start.elapsed() > LOOP_TIME {
+        let now = Instant::now();
+        let start = self.looping.get().unwrap_or(now);
+        if now.duration_since(start) > LOOP_TIME {
             panic!("a loop ran for more than {LOOP_TIME:?}");
         }
         self.looping.set(Some(start));
+        // Quick turns look again after twice as many, up to 256. Slow ones look
+        // every time, or 255 of them could go by unseen.
+        let quick = self.looked.replace(Some(now)).is_some_and(|last| now.duration_since(last) < Duration::from_millis(1));
+        let stride = if quick { (self.stride.get() * 2).min(256) } else { 1 };
+        self.stride.set(stride);
+        self.next.set(left.saturating_sub(stride));
     }
-    /// The request had to wait for something, so others got their turn.
+    /// The request gets its turn, after others had theirs while it waited for
+    /// something. The time of its loops counts from here, and not from the first
+    /// look at the clock, which comes late when every turn of a loop is slow.
     pub(crate) fn paused(&self) {
-        self.looping.set(None);
+        self.looping.set(Some(Instant::now()));
+        self.next.set(u64::MAX);
+        self.stride.set(1);
+        self.looked.set(None);
     }
 
     /// Whether this request has told a service to do something. Nobody can undo

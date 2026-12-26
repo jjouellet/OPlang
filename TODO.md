@@ -44,6 +44,7 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [ ] Sites behind Cloudflare or another proxy, where the app still knows who its visitors are
 - [ ] Settings of Postgres that fit the memory of the server. Now only the number of connections does, and the rest is for a small computer
 - [ ] Dozens of sites on one server. Now each keeps the connections to the database that it once needed, also when nobody visits it
+- [ ] The old and the new version of a site as two users. Now both run as the same one, so whoever breaks into the old version during an update can read what the new one has. It takes a user for each of the two places, both let into one database role (`pg_ident`), and new commands in the README
 
 ## 5. Safer programs
 Found with small programs that the compiler accepts and that still go wrong. These come first, because the compiler will then refuse some programs that it accepts today, and that is best done before the repository is public.
@@ -54,6 +55,12 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] "Remember me" as a choice when signing in. Without it, the login ends when the browser closes. Now every login lasts 30 days, and the guide does not say so. The privacy regulators of the EU want people to agree to that first (opinion 04/2012, WP 194)
 - [ ] A text for every form field, button and link, for people who cannot see the page, as pictures need an `alt`. The search box of `examples/blog` has none either
 - [ ] What an app knows about people: `explain` names its cookies and how long they stay, where it now only says "sets cookies". And `AGENTS.md` tells the AI to ask which countries the app is for, to name the personal data and the other services that get it, and to leave what the law wants to a person
+- [ ] A hint for a route that loads a row, changes it and saves it without `lock`. When two visitors do that at once, one of the two changes is lost
+- [ ] A stored list needs a `max` when visitors can add to it. Now it can grow until the row is too large to load
+- [ ] `offset` from a visitor needs a `max` too. Now someone can ask for page 1,000,000 of a list, and the database reads every row before it. And a hint for a list that is sorted or searched by a column without an index
+- [ ] A hint for a secret in the path of a link, like `/reset/{token}`. Paths are written to the log when a request fails, and what comes after `?` is not
+- [ ] A route can see whether its mail went into the queue. Now mail past the limit for one address is dropped, and the route goes on as if it was sent
+- [ ] Mail addresses with letters outside of English after the `@`, like `bücher.example`. Now `Email` refuses them, because the mail code cannot send to them yet. It has to write such a name the way mail servers know it (`xn--bcher-kva.example`)
 
 ## 6. Bigger apps
 - [ ] Browser interactivity
@@ -62,9 +69,10 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] Database joins
 - [ ] Migrations that rename or remove a column
 - [ ] Existing databases that do not follow OPlang's own table layout
+- [ ] Database rules for the limits inside lists and stored types, and for the form of an `Email`. Now only the program checks those, so another program that writes to the same database is not held to them
 - [ ] Databases other than Postgres, and encrypted database connections
 - [ ] Sign-in with Google and others, two-factor codes, API keys
-- [ ] Check ownership through links between tables, like comments on a private note
+- [ ] Check ownership through links between tables, like comments on a private note. Now a row of one's own can point to the row of someone else, when the visitor sends that id
 - [x] The visitor's real address behind a proxy, for the login limit
 - [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of a transaction)
 - [ ] Reading only the columns that a page uses. Now `db.all` and `db.one` always load whole rows
@@ -93,6 +101,10 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
+- [ ] Run `./test` on GitHub for every push, and look for known holes in the packages once a week (`cargo audit`, or `cargo deny` with a `deny.toml`). Both use the minutes of the GitHub account, so they wait for a yes
+- [ ] Replace the fixed pauses that are left in `tests/outside.py` by waiting for the thing itself, as `tests/live.py` and `tests/limits.py` do
+- [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead
+- [ ] Measure when there is time: the memory of the mail worker, a pattern search in a long text, and packages that are built in two versions (`cargo tree -d`)
 - [ ] Random programs (`./test random`) with owned tables, accounts and forms too, and running them instead of only compiling them
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0

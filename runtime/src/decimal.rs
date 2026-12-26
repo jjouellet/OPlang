@@ -48,10 +48,24 @@ impl Decimal<0> {
         self.0.try_into().expect("this number is too large for an Int")
     }
 }
+/// Rounds like the database does: it goes by the 15 digits that every Float
+/// holds, so 1.005 becomes 1.01, although the Float is a little less than that.
 pub fn float_to_decimal<const N: u32>(f: f64) -> Decimal<N> {
-    let n = (f * unit(N) as f64).round();
-    assert!(n.abs() < 1e37, "this number is too large for a Decimal");
-    Decimal(n as i128)
+    assert!(f.is_finite(), "this number is too large for a Decimal");
+    let text = format!("{f:.14e}");
+    let (digits, exponent) = text.split_once('e').expect("a number");
+    let digits = digits.bytes().filter(u8::is_ascii_digit).fold(0, |n, b| n * 10 + i128::from(b - b'0'));
+    // The 15 digits stand for `digits` times ten to the power of this.
+    let shift = exponent.parse::<i64>().expect("a number") - 14 + i64::from(N);
+    let n = match shift {
+        _ if digits == 0 => 0,
+        0..=22 => digits * unit(shift as u32),
+        23.. => panic!("this number is too large for a Decimal"),
+        -15..=-1 => divide(digits, unit(-shift as u32)),
+        _ => 0,
+    };
+    assert!(n < unit(37), "this number is too large for a Decimal");
+    Decimal(if f < 0.0 { -n } else { n })
 }
 pub fn int_to_decimal<const N: u32>(n: i64) -> Decimal<N> {
     Decimal(i128::from(n) * unit(N))
@@ -191,6 +205,18 @@ mod tests {
 
     fn d<const N: u32>(s: &str) -> Decimal<N> {
         parse_decimal(s).unwrap()
+    }
+
+    #[test]
+    fn floats_round_like_the_database() {
+        let cents = |f: f64| float_to_decimal::<2>(f).0;
+        let got = [1.005, 0.285, 2.675, -1.005, 0.1 + 0.2, 1e-20, -0.0, 0.005, 0.004999, 123456789.125, 1e15, 0.2849999999999999].map(cents);
+        assert_eq!(got, [101, 29, 268, -101, 30, 0, 0, 1, 0, 12345678913, 10i128.pow(17), 29]);
+        assert_eq!((float_to_decimal::<0>(2.5).0, float_to_decimal::<0>(-0.5).0, float_to_decimal::<0>(0.49).0, float_to_decimal::<6>(1.0000005).0), (3, -1, 0, 1_000_001));
+        assert_eq!((cents(1e34), cents(-1e34), float_to_decimal::<38>(0.05).0), (10i128.pow(36), -(10i128.pow(36)), 5 * 10i128.pow(36)));
+        for too_large in [1e35, -1e35, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(std::panic::catch_unwind(|| cents(too_large)).is_err(), "{too_large}");
+        }
     }
 
     #[test]

@@ -61,6 +61,12 @@ enum Ret {
 
 pub(crate) struct Gen<'p> {
     pub p: &'p Program,
+    /// Tables and functions by name, and routes by their method and the fixed
+    /// word that their path starts with, if any. A large program has thousands,
+    /// and each use of one would look at all of them.
+    by_table: HashMap<&'p str, &'p Table>,
+    by_func: HashMap<&'p str, &'p Func>,
+    by_start: HashMap<(&'p str, Option<&'p str>), Vec<usize>>,
     src: &'p str,
     files: &'p [Public],
     pub diags: Vec<Diag>,
@@ -85,6 +91,8 @@ pub(crate) struct Gen<'p> {
     action: Option<&'p Route>,
     /// Whether it sends mail.
     mails: bool,
+    /// Who may send any number of them. Made when the first route asks.
+    picks: Option<Picks<'p>>,
     /// Whether it makes tokens that work once.
     pub tokens: bool,
     /// What those are for: the text, its place, and whether it is where one is made.
@@ -422,7 +430,15 @@ impl<'p> Gen<'p> {
         format!("t{}", self.count)
     }
     pub fn table(&self, n: &str) -> Option<&'p Table> {
-        self.p.tables.iter().find(|t| t.name == n)
+        self.by_table.get(n).copied()
+    }
+    /// The routes that an address leads to, in the order of the program. Only
+    /// those are tried that start with the same fixed word, or with a value.
+    fn goes(&self, method: &str, segs: &[(String, Vec<Ty>)]) -> Vec<&'p Route> {
+        let word = segs.first().filter(|s| s.1.is_empty()).map(|s| s.0.as_str());
+        let mut found: Vec<usize> = word.map(Some).into_iter().chain([None]).filter_map(|start| self.by_start.get(&(method, start))).flatten().copied().collect();
+        found.sort_unstable();
+        found.into_iter().map(|i| &self.p.routes[i]).filter(|r| goes_to(r, segs)).collect()
     }
     fn is_table(&self, n: &str) -> bool {
         self.table(n).is_some_and(|t| t.stored)
@@ -893,6 +909,9 @@ impl<'p> Gen<'p> {
             if t.stored && sql.starts_with("op_") {
                 self.err("OP102", "Table names starting with `Op` are reserved.", t.s);
             }
+            if t.stored && sql.starts_with("pg_") {
+                self.err("OP102", format!("Postgres keeps names that start with `pg_` for itself, and this table is `{sql}` there."), t.s).help = Some("Pick a name that does not start with `Pg`.".into());
+            }
         }
         let mut fns = HashSet::new();
         for f in &p.funcs {
@@ -1214,7 +1233,7 @@ impl<'p> Gen<'p> {
             return;
         }
         let known: Vec<_> = self.scopes.iter().flatten().map(|v| v.name.clone()).collect();
-        let func = self.p.funcs.iter().any(|f| f.name == n);
+        let func = self.by_func.contains_key(n);
         if n == "settings" || ["env", "process", "config", "secrets"].contains(&n) && !func && closest(n, &known).is_none() {
             let help = match self.p.settings.first() {
                 Some(c) if n == "settings" => format!("Read one of them, like `settings.{}`.", c.name),
@@ -1352,7 +1371,18 @@ impl<'p> Gen<'p> {
             Ty::Token if self.sends_token() => return true,
             Ty::Token => ("OP302", ONLY_SENT),
             t if hidden(t) => ("OP302", "Secrets can never be shown, logged or sent."),
-            Ty::Opt(_) => ("OP105", "Give it a default with `?? \"\"`, or use `if let`."),
+            Ty::Opt(of) => {
+                // What stands in for nothing has to be of the same type.
+                let other = match &**of {
+                    Ty::Text => Some("\"\"".to_string()),
+                    Ty::Int => Some("0".into()),
+                    Ty::Enum(n) => self.p.enums.iter().find(|e| e.0 == *n).and_then(|e| Some(format!("{n}.{}", e.2.first()?.0))),
+                    _ => None,
+                };
+                let help = other.map_or("Use `if let`, which leaves it out when there is none.".into(), |o| format!("Give it a default with `?? {o}`, or use `if let`."));
+                self.err("OP105", format!("{} cannot be written into {place}.", show(t)), s).help = Some(help);
+                return false;
+            }
             Ty::Time => ("OP105", "Use `.date_in(zone)` and `.time_in(zone)`, or `.date()` and `.iso()` for UTC."),
             Ty::Url => ("OP105", "A Url goes in an attribute, like `href={link}`. As text, use `.full()`."),
             Ty::Xml => ("OP105", "Xml only goes inside other Xml."),
@@ -1912,11 +1942,17 @@ impl<'p> Gen<'p> {
         if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text) {
             self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
         }
+        let mut y = y;
         if matches!(op, Op::Div | Op::Rem) {
             self.no_zero(b);
             if t == Ty::Float && written(b).is_none() {
-                return (t, format!("({x} {o} rt::not_zero({y}))"));
+                y = format!("rt::not_zero({y})");
             }
+        }
+        // Two Floats can give one that is too large to be a number. What is left
+        // after dividing cannot.
+        if math && t == Ty::Float && op != Op::Rem {
+            return (t, format!("rt::finite({x} {o} {y})"));
         }
         (if math { t } else { Ty::Bool }, format!("({x} {o} {y})"))
     }
@@ -2049,7 +2085,7 @@ impl<'p> Gen<'p> {
                 return bad;
             }
         };
-        if let Some(f) = self.p.funcs.iter().find(|f| f.name == *n) {
+        if let Some(f) = self.by_func.get(n.as_str()).copied() {
             if n == "error_page" {
                 // Its page would go out with status 200.
                 self.err("OP105", "`error_page` runs by itself when something goes wrong.", s).help =
@@ -2733,7 +2769,7 @@ impl<'p> Gen<'p> {
                 ("max", vec![Int], Int, "({s}).max({0})"),
             ],
             Float => vec![
-                ("round", vec![], Int, "({s}.round() as i64)"),
+                ("round", vec![], Int, "rt::round({s})"),
                 ("min", vec![Float], Float, "({s}).min({0})"),
                 ("max", vec![Float], Float, "({s}).max({0})"),
             ],
@@ -2801,7 +2837,7 @@ impl<'p> Gen<'p> {
                     ("concat", vec![t.clone()], t.clone(), "rt::concat(cx, {s}, {0})"),
                 ];
                 if matches!(**i, Int | Float | Decimal(_)) {
-                    v.push(("sum", vec![], (**i).clone(), "rt::sum({s})"));
+                    v.push(("sum", vec![], (**i).clone(), if **i == Float { "rt::finite(rt::sum({s}))" } else { "rt::sum({s})" }));
                 }
                 if matches!(**i, Int | Float | Decimal(_) | Time | Date | TimeOfDay | Text | Email) {
                     v.push(("min", vec![], opt((**i).clone()), "rt::lowest({s})"));
@@ -3102,7 +3138,8 @@ impl<'p> Gen<'p> {
                 "script" => "OPlang has no scripts yet. Use links and forms.",
                 "iframe" | "embed" | "object" => "Link to it instead.",
                 "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
-                "html" | "head" | "body" | "title" | "meta" | "link" => "`page(title, body)` writes this for you.",
+                "html" | "head" | "body" | "title" | "meta" => "`page(title, body)` writes this for you.",
+                "link" => "`page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.",
                 _ => "Check the spelling, or use a `div`.",
             };
             self.err("OP501", format!("<{name}> is not allowed."), s).help = Some(help.into());
@@ -3263,7 +3300,7 @@ impl<'p> Gen<'p> {
         if address.starts_with('/') && !address.starts_with("//") && !address.starts_with("/\\") {
             let path = address.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
             let segs: Vec<_> = path.split('/').filter(|_| !path.is_empty()).map(|p| (p.to_string(), vec![])).collect();
-            if !self.p.routes.iter().any(|r| r.method == "GET" && goes_to(r, &segs)) {
+            if self.goes("GET", &segs).is_empty() {
                 self.nowhere("GET", "address", address, s);
             }
         } else if !address.starts_with("https://") {
@@ -3390,7 +3427,7 @@ impl<'p> Gen<'p> {
             segs.clear();
         }
         // Fixed segments win over parameters, as they do in the server.
-        if let Some(r) = self.p.routes.iter().filter(|r| r.method == method && goes_to(r, &segs)).min_by_key(|r| params(r)) {
+        if let Some(r) = self.goes(method, &segs).into_iter().min_by_key(|r| params(r)) {
             if place == "action" {
                 self.action = Some(r);
             }
@@ -3691,29 +3728,99 @@ fn server_says(e: &Expr) -> bool {
     matches!(&e.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if n == "settings"))
 }
 
-/// Whether only people who were picked meet this condition of a route: it asks
-/// for a `Bool` of theirs, for one of several choices, or for who they are. What
-/// a new account has from the start picks nobody.
-pub(crate) fn picked(p: &Program, who: &str, e: &Expr) -> bool {
-    let of = |e: &Expr| match &e.k {
-        E::Field(b, n, _) if matches!(&b.k, E::Name(u) if u == who) => p.tables.iter().find(|t| t.name == "User")?.cols.iter().find(|c| c.name == *n),
-        _ => None,
-    };
-    let only = |a: &Expr, b: &Expr| {
-        of(a).is_some_and(|c| match (&c.ty, &b.k) {
-            (Ty::Enum(_), E::Field(_, n, _)) => !matches!(&c.default, Some(Expr { k: E::Field(_, d, _), .. }) if d == n),
-            (Ty::Email, E::Str(parts)) => matches!(&parts[..], [Part::Lit(_)]),
-            (Ty::Email, _) => server_says(b),
+/// What the routes that everyone can get to write into the accounts: the
+/// column, and the value if it is written in place. Whoever has such a value was
+/// not picked by anyone.
+pub(crate) struct Picks<'p> {
+    p: &'p Program,
+    given: Vec<(&'p str, Option<String>)>,
+}
+/// What one route or function writes into the accounts, and what it calls.
+#[derive(Default)]
+struct Gives<'p> {
+    given: Vec<(&'p str, Option<String>)>,
+    calls: Vec<&'p str>,
+}
+impl<'p> Gives<'p> {
+    fn of(p: &'p Program, body: &'p [Stmt]) -> Self {
+        let mut all = Gives::default();
+        let mut look = |e: &'p Expr| match &e.k {
+            E::Db(op, q) if q.table == "User" && ["insert", "update"].contains(&op.as_str()) => {
+                all.given.extend(q.fields.iter().map(|f| (f.0.as_str(), match &f.2.k {
+                    E::Bool(b) => Some(b.to_string()),
+                    E::Field(of, n, _) if matches!(&of.k, E::Name(t) if p.enums.iter().any(|e| e.0 == *t)) => Some(n.clone()),
+                    _ => None,
+                })));
+                // A change inside a column can be anything.
+                all.given.extend(q.paths.iter().filter_map(|p| Some((p.names.first()?.0.as_str(), None))));
+            }
+            E::Call(c, _) => if let E::Name(n) = &c.k {
+                all.calls.push(n);
+            },
+            _ => {}
+        };
+        body.iter().for_each(|s| crate::walk::stmt(s, &mut look));
+        all
+    }
+}
+impl<'p> Picks<'p> {
+    pub(crate) fn new(p: &'p Program) -> Self {
+        let mut all = Picks { p, given: vec![] };
+        let funcs: HashMap<&str, &'p Func> = p.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+        // A route that asks for nothing is open to everyone. One that asks for
+        // something is too, once everyone can get what it asks for.
+        let mut open: Vec<bool> = p.routes.iter().map(|r| !matches!(&r.access, Some(Access::SignedIn(_, _, Some(_)) | Access::SignedBy { .. }))).collect();
+        let mut next: Vec<&'p [Stmt]> = p.routes.iter().zip(&open).filter(|r| *r.1).map(|r| &r.0.body[..]).collect();
+        let mut seen = HashSet::new();
+        loop {
+            while let Some(body) = next.pop() {
+                let found = Gives::of(p, body);
+                all.given.extend(found.given);
+                next.extend(found.calls.iter().filter_map(|n| funcs.get(n).filter(|f| seen.insert(&f.name)).map(|f| &f.body[..])));
+            }
+            for (r, open) in p.routes.iter().zip(&mut open) {
+                if let (false, Some(Access::SignedIn(who, _, Some(e)))) = (*open, &r.access) {
+                    if !all.picked(who, e) {
+                        *open = true;
+                        next.push(&r.body);
+                    }
+                }
+            }
+            if next.is_empty() {
+                return all;
+            }
+        }
+    }
+
+    /// Whether only people who were picked meet this condition of a route: it asks
+    /// for a `Bool` of theirs, for one of several choices, or for who they are. What
+    /// a new account has from the start picks nobody, and neither does what a route
+    /// that is open to everyone gives.
+    pub(crate) fn picked(&self, who: &str, e: &Expr) -> bool {
+        let of = |e: &Expr| match &e.k {
+            E::Field(b, n, _) if matches!(&b.k, E::Name(u) if u == who) => self.p.tables.iter().find(|t| t.name == "User")?.cols.iter().find(|c| c.name == *n),
+            _ => None,
+        };
+        let kept = |c: &Column, v: &str| !self.given.iter().any(|g| g.0 == c.name && g.1.as_ref().is_none_or(|g| g == v));
+        let only = |a: &Expr, b: &Expr| {
+            of(a).is_some_and(|c| match (&c.ty, &b.k) {
+                (Ty::Enum(t), E::Field(of, n, _)) => {
+                    let choice = matches!(&of.k, E::Name(o) if o == t) && self.p.enums.iter().any(|e| e.0 == *t && e.2.iter().any(|c| c.0 == *n));
+                    choice && !matches!(&c.default, Some(Expr { k: E::Field(_, d, _), .. }) if d == n) && kept(c, n)
+                }
+                (Ty::Email, E::Str(parts)) => matches!(&parts[..], [Part::Lit(_)]),
+                (Ty::Email, _) => server_says(b),
+                _ => false,
+            })
+        };
+        match &e.k {
+            E::Field(..) => of(e).is_some_and(|c| c.ty == Ty::Bool && !matches!(&c.default, Some(Expr { k: E::Bool(true), .. })) && kept(c, "true")),
+            E::Bin(Op::Eq, a, b) => only(a, b) || only(b, a),
+            E::Bin(Op::In, a, b) => matches!(&b.k, E::List(all) if !all.is_empty() && all.iter().all(|b| only(a, b))),
+            E::Bin(Op::And, a, b) => self.picked(who, a) || self.picked(who, b),
+            E::Bin(Op::Or, a, b) => self.picked(who, a) && self.picked(who, b),
             _ => false,
-        })
-    };
-    match &e.k {
-        E::Field(..) => of(e).is_some_and(|c| c.ty == Ty::Bool && !matches!(&c.default, Some(Expr { k: E::Bool(true), .. }))),
-        E::Bin(Op::Eq, a, b) => only(a, b) || only(b, a),
-        E::Bin(Op::In, a, b) => matches!(&b.k, E::List(all) if all.iter().all(|b| only(a, b))),
-        E::Bin(Op::And, a, b) => picked(p, who, a) || picked(p, who, b),
-        E::Bin(Op::Or, a, b) => picked(p, who, a) && picked(p, who, b),
-        _ => false,
+        }
     }
 }
 
@@ -3996,8 +4103,20 @@ fn structure(name: &str, cols: &[Column], id: bool, equal: bool) -> String {
 pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> (Made, Vec<Diag>) {
     settle_all(p, src);
     let p = &*p;
+    let mut by_start: HashMap<_, Vec<usize>> = HashMap::new();
+    for (i, r) in p.routes.iter().enumerate() {
+        let start = match r.segs.first() {
+            Some(Seg::Lit(word)) => Some(word.as_str()),
+            _ => None,
+        };
+        by_start.entry((r.method.as_str(), start)).or_default().push(i);
+    }
     let mut g = Gen {
         p,
+        // The first of a name counts, as it does for whoever reads the program.
+        by_table: p.tables.iter().rev().map(|t| (t.name.as_str(), t)).collect(),
+        by_func: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
+        by_start,
         src,
         files,
         diags: vec![],
@@ -4012,6 +4131,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         markup: HashSet::new(),
         action: None,
         mails: false,
+        picks: None,
         tokens: calls(p, "auth", "token") || calls(p, "auth", "redeem"),
         purposes: vec![],
         unused: false,
@@ -4349,7 +4469,7 @@ impl<'p> Gen<'p> {
         if r.uses.names.iter().any(|n| n.0 == "mail") {
             match &r.access {
                 Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
-                Some(Access::SignedIn(who, _, Some(e))) if picked(self.p, who, e) => body.push_str("cx.some_mail();\n"),
+                Some(Access::SignedIn(who, _, Some(e))) if self.picks.get_or_insert_with(|| Picks::new(self.p)).picked(who, e) => body.push_str("cx.some_mail();\n"),
                 _ => {}
             }
         }

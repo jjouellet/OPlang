@@ -116,6 +116,8 @@ fn choices(p: &Program, name: &str) -> String {
 fn unusual(t: &Ty) -> &'static [&'static str] {
     match t {
         Ty::Decimal(_) => &["'NaN' <>"],
+        // For Postgres `NaN` is larger than everything, so this keeps that out too.
+        Ty::Float => &["'-Infinity' <", "'Infinity' >"],
         Ty::TimeOfDay => &["'24:00' >"],
         Ty::Date => &["'0001-01-01' <=", "'9999-12-31' >="],
         Ty::Time => &["'0001-01-01Z' <=", "'10000-01-01Z' >"],
@@ -167,6 +169,9 @@ pub fn check(p: &Program, c: &Column) -> Option<Option<String>> {
 
 /// Longest condition for one JSON column.
 const MAX_SHAPE: usize = 30_000;
+/// How deep an unknown field in saved JSON can be nested: `MAX_DEPTH` in the
+/// runtime's `json.rs`, which a test compares.
+const DEEPEST: usize = 64;
 
 /// A condition, as a Postgres JSON path, that only JSON meets that `from_json`
 /// can read. `at` is the value it is about. Every part is true or false, never
@@ -197,6 +202,7 @@ fn shape(p: &Program, t: &Ty, at: &str, whole: &str, out: &mut String, names: &m
     _ = write!(out, "{at}.type() == \"{kind}\"");
     match t {
         Ty::Row(n) => {
+            let mut others = String::new();
             for c in p.tables.iter().filter(|t| t.name == *n).flat_map(|t| &t.cols) {
                 let field = format!("{at}.\"{}\"", c.name);
                 let missing = format!("({field}.type() == \"\") is unknown");
@@ -206,7 +212,17 @@ fn shape(p: &Program, t: &Ty, at: &str, whole: &str, out: &mut String, names: &m
                 }
                 shape(p, bare(&c.ty), &field, &format!("{whole}.\"{}\"", c.name), out, names)?;
                 out.push(')');
+                _ = write!(others, "{}@.key != \"{}\"", if others.is_empty() { " ? (" } else { " && " }, c.name);
             }
+            if !others.is_empty() {
+                others.push(')');
+            }
+            // A field that the program does not know is passed over when a row is
+            // read, but only this many levels deep. Level 0 is the field itself.
+            // Looking at the names of all fields takes long, so that only happens
+            // when something in the record is that deep at all.
+            let deep = format!(".**{{{DEEPEST} to last}}");
+            _ = write!(out, " && !(exists({at}.*{deep}) && exists({at}.keyvalue(){others}.value{deep}))");
         }
         Ty::List(t) => {
             _ = write!(out, " && !exists({at}[*] ? (!(");
@@ -583,7 +599,12 @@ impl<'p> Gen<'p> {
             self.err("OP105", format!("{} has no order to compare.", show(&ta)), s);
         }
         let order = if has_col(a) && has_col(b) { order(base) } else { "" };
-        let c = format!("({x} {word} {y}{order})");
+        let mut c = format!("({x} {word} {y}{order})");
+        if word == "IS NOT DISTINCT FROM" && !not {
+            // That cannot use an index. Where unknown is as good as false, this
+            // says the same and can.
+            c = format!("(({x} = {y}{order}) OR ({x} IS NULL AND {y} IS NULL))");
+        }
         let coalesce = not && nullable && word != "IS NOT DISTINCT FROM" && op != Op::Ne;
         (Ty::Bool, if coalesce { format!("COALESCE({c}, false)") } else { c })
     }

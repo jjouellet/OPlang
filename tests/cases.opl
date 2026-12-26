@@ -345,10 +345,25 @@ fn f() -> Range { return Range { max: 1, unique: true } }
 fn f() -> Html { return <p é>a</p> }
 //# OP001 an unknown escape of a letter outside English
 fn f() -> Text { return "a\é" }
+//# OP001 a character that nobody sees after a plain letter
+fn f() -> Text { return "admin‍" }
+//# OP001 a mark that turns the direction of a text
+fn f() -> Text { return "ad‎min" }
+//# OP001 OP001 two characters that nobody sees in a row
+fn f() -> Text { return "café‍‍ ⠀" }
+//# ok emoji and languages that are written with such characters
+// ❤️ and می‌خواهم
+fn f() -> Html { return <p title="1️⃣">{"❤️ 👨‍👩‍👧 👁️‍🗨️"} می‌خواهم</p> }
 //# ok spaces inside the braces of a path parameter
 route GET "/x/{ id: Id<Tag> }" access public { return not_found() }
 //# OP001 a path parameter that is only part of a segment
 route GET "/x/a{id: Id<Tag>}" access public { return not_found() }
+//# OP001 something after a path parameter in the same segment
+route GET "/x/{id: Id<Tag>}.xml" access public { return not_found() }
+//# OP001 two path parameters in one segment
+route GET "/x/{id: Id<Tag>}{n: Int}" access public { return not_found() }
+//# ok a path parameter in the middle and one at the end
+route GET "/x/{id: Id<Tag>}/y/{n: Int}" access public { return not_found() }
 
 //# ok times of day, time zones and names
 table Shop { zone: Zone = zone("Europe/Paris") opens: TimeOfDay = time_of_day("09:00") closed: Date? since: Date = date("2020-01-01") }
@@ -725,6 +740,10 @@ test "all of them" {
 fn every(all: [[Int]]) -> [Int] { return [n for l in all if l.len() > 1 for n in l] }
 //# OP001 too many loops
 fn every(a: [Int]) -> [Int] { return [1 for a1 in a for a2 in a for a3 in a for a4 in a for a5 in a for a6 in a] }
+//# OP001 an if in a page that is nested too deeply
+fn f(on: Bool) -> Html { return <p>{if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { "x" } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }}</p> }
+//# ok an if in a page, nested as deeply as anyone would
+fn f(on: Bool) -> Html { return <p>{if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { if on { "x" } } } } } } } } } } } } } } } } } } } }}</p> }
 //# OP402 a query in the second loop
 route GET "/x" access public uses db.read { return json([n.title for i in range(0, 3) for n in db.all(Note any_owner limit 5)]) }
 //# OP102 the same name in both loops
@@ -1247,6 +1266,13 @@ table Page { a: Text max 9000 b: Text max 2600 unique c: Text max 1300 d: Text m
 table Spot { xmin: Int }
 //# ok the same name where it is not a column
 type Spot { xmin: Int }
+//# OP102 a table that Postgres would take for one of its own
+table PgClass { name: Text max 9 }
+//# ok names that only look like that
+table Pg { name: Text max 9 }
+table Pgx { name: Text max 9 }
+table Page { name: Text max 9 }
+type PgClass { name: Text max 9 }
 //# OP504 a picture that browsers do not load
 fn f() -> Html { return <img src="http://example.com/a.png" alt=""/> }
 //# OP504 a poster that browsers do not load

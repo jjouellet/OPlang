@@ -35,6 +35,10 @@ pub struct Conn {
     busy: Cell<usize>,
     since: Cell<Instant>,
     extra: bool,
+    /// Whether it has read a very large row. The driver keeps the room that its
+    /// largest row took for as long as the connection lives, so this one is not
+    /// used again, and a new one takes its place.
+    large: Cell<bool>,
 }
 
 /// Spare read connections open right now, over all threads.
@@ -65,6 +69,8 @@ pub(crate) fn set_aside(connections: usize, threads: usize, writers: usize) -> u
 }
 /// Most data one query may load. Rows live outside the request's arena.
 const MAX_ROWS_SIZE: usize = 64 << 20;
+/// After a row of this size, its connection is closed.
+const LARGE_ROW: usize = 1 << 20;
 
 impl Drop for Conn {
     fn drop(&mut self) {
@@ -176,7 +182,7 @@ impl Pool {
             let _ = connection.await;
         });
         let (busy, since) = (Cell::new(0), Cell::new(Instant::now()));
-        Ok(Rc::new(Conn { client, prepared: RefCell::new(Vec::new()), busy, since, extra }))
+        Ok(Rc::new(Conn { client, prepared: RefCell::new(Vec::new()), busy, since, extra, large: Cell::new(false) }))
     }
 
     /// The least busy read connection, or `None` if one should be opened.
@@ -186,7 +192,7 @@ impl Pool {
         let mut all = self.readers.borrow_mut();
         all.retain(|c| {
             let unused = c.extra && c.busy.get() == 0 && now.saturating_duration_since(c.since.get()) > EXTRA_IDLE;
-            !c.client.is_closed() && !unused
+            !c.client.is_closed() && !unused && !c.large.get()
         });
         let best = all.iter().min_by_key(|c| (c.stuck(now), c.busy.get()))?;
         let enough = all.len() >= self.base && (!best.stuck(now) || EXTRA.load(Relaxed) >= self.extra);
@@ -237,7 +243,7 @@ impl Pool {
     /// place of a writer, only if there would be too few of them.
     fn put_back(&self, conn: Rc<Conn>, writer: bool) {
         let mut idle = self.idle.borrow_mut();
-        if writer || idle.len() < self.writers.available_permits() {
+        if !conn.large.get() && (writer || idle.len() < self.writers.available_permits()) {
             idle.push(conn);
         }
     }
@@ -252,12 +258,24 @@ impl Drop for Spare {
     }
 }
 
+/// What a visitor hears when the database did not say whether it saved their
+/// work. Not a 503, because then many programs try again by themselves.
+pub(crate) const UNSURE: &str = "The server does not know whether this was saved. Look before you try again.";
+
 impl Tx {
     /// Postgres only waits for the disk when there is something to keep. How long
     /// that takes would tell that something was saved, so for a `steady` answer
     /// there always is.
     pub(crate) async fn commit(mut self, steady: bool) -> Result<(), Stop> {
-        self.conn.client.batch_execute(if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" }).await?;
+        let saved = self.conn.client.batch_execute(if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" }).await;
+        if let Err(e) = saved {
+            // An answer that got lost: the database may have saved it all the same.
+            if e.as_db_error().is_none() {
+                log!("[error] database: {} while saving. It did not say whether that is saved, so it may be", why(&e).escape_debug());
+                return Err(Stop::Refused(500, UNSURE));
+            }
+            return Err(e.into());
+        }
         self.open = false;
         self.pool.put_back(self.conn.clone(), self.permit.is_some());
         Ok(())
@@ -299,8 +317,9 @@ impl From<tokio_postgres::Error> for Stop {
             Some("23503") => Stop::Invalid("This refers to something that does not exist or is still in use.".into()),
             // An index has little room for a text.
             Some("54000") => Stop::Invalid("A value is too long.".into()),
-            // Too many connections, or it is just starting.
-            Some("53300" | "57P03") => {
+            // Too many connections, or it is just starting. Or it ended a wait for
+            // what someone else holds, or a query that took too long.
+            Some("53300" | "57P03" | "57014" | "55P03") => {
                 log!("[busy] database: {}", why(&e).escape_debug());
                 Stop::Busy
             }
@@ -459,6 +478,9 @@ async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>], sure: bool) -> Result<V
     let more = 128 + 24 * s.columns().len();
     let (mut out, mut size, mut held) = (Vec::new(), 0, Held::default());
     while let Some(r) = rows.try_next().await.map_err(|e| q.failed(&c.conn, e))? {
+        if r.raw_size_bytes() > LARGE_ROW {
+            c.conn.large.set(true);
+        }
         size += r.raw_size_bytes() + more;
         if size > MAX_ROWS_SIZE {
             return Err(Stop::Internal("a query returned more than 64 MB".into()));
@@ -695,8 +717,13 @@ const REQUIRED: &str = "SELECT t.relname::text, a.attname::text FROM pg_attribut
      AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND y.typdefault IS NULL \
      AND NOT EXISTS (SELECT FROM pg_trigger g WHERE g.tgrelid = t.oid AND NOT g.tgisinternal AND (g.tgtype & 7) = 7)";
 
+/// How long the database gets to let us in. One that accepts a connection and
+/// then says nothing would keep us waiting forever.
+const CONNECT_TIME: Duration = Duration::from_secs(10);
+
 pub async fn connect(config: &Config) -> Result<Client, String> {
-    let (client, connection) = config.connect(NoTls).await.map_err(|e| format!("cannot reach the database: {}", why(&e)))?;
+    let silent = |_| format!("cannot reach the database: it did not answer within {} seconds", CONNECT_TIME.as_secs());
+    let (client, connection) = tokio::time::timeout(CONNECT_TIME, config.connect(NoTls)).await.map_err(silent)?.map_err(|e| format!("cannot reach the database: {}", why(&e)))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -758,9 +785,16 @@ async fn add_functions(client: &mut Client, tables: &[Table]) -> Result<(), Stri
 }
 
 /// Adds what is missing, and replaces our own indexes and constraints that
-/// changed. Never drops a table or a column.
-pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String> {
+/// changed. Never drops a table or a column. `migrate add` only adds: during an
+/// update, the version that still has the visitors needs its own rules until the
+/// new one has shown that it works. A plain `migrate` after that takes them out.
+pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -> Result<(), String> {
     use std::fmt::Write;
+    let only_add = match how {
+        None => false,
+        Some("add") => true,
+        Some(other) => return Err(format!("there is no `migrate {other}`. Use `migrate`, or `migrate add`, which leaves what an older version of the program needs.")),
+    };
     let rules = rules(tables);
     let (columns, found) = (client.query(COLUMNS, &[]).await.map_err(refused)?, client.query(EXISTING, &[]).await.map_err(refused)?);
     let unfit = unfit(&columns, tables);
@@ -779,6 +813,24 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
         if client.query_one(wrong, &[]).await.map_err(refused)?.get(0) {
             return Err(format!("migration refused: what the program needs in {}.{column} is violated by some row. Nothing was changed. Correct those rows, or change the program.", r.table));
         }
+    }
+
+    // An index on columns that are there comes first, in a step of its own. On a
+    // large table that takes long, and meanwhile others can still read it. In
+    // one step with a new column they could not: that keeps everyone out.
+    let tx = turn(client).await?;
+    let (columns, found) = (tx.query(COLUMNS, &[]).await.map_err(refused)?, tx.query(EXISTING, &[]).await.map_err(refused)?);
+    let ready = |r: &&Rule| {
+        // The names in quotes after the table.
+        let mut on = r.sql.split('"').skip(5).step_by(2).peekable();
+        r.about.is_none() && on.peek().is_some() && on.all(|c| columns.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == c))
+    };
+    let early: String = rules.iter().filter(|r| !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name)).filter(ready).map(|r| format!("{};\n", r.sql)).collect();
+    if !early.is_empty() {
+        tx.batch_execute(&early).await.map_err(refused)?;
+        tx.commit().await.map_err(refused)?;
+    } else {
+        drop(tx);
     }
 
     let tx = turn(client).await?;
@@ -850,7 +902,7 @@ pub async fn migrate(client: &mut Client, tables: &[Table]) -> Result<(), String
         let _ = writeln!(sql, "{}{};", r.sql, if filled(r.table) { " NOT VALID" } else { "" });
     }
     for (table, name, constraint) in &found {
-        if tables.iter().any(|t| t.name == *table) && !rules.iter().any(|r| r.name == *name) {
+        if !only_add && tables.iter().any(|t| t.name == *table) && !rules.iter().any(|r| r.name == *name) {
             let _ = match constraint {
                 true => writeln!(sql, "ALTER TABLE \"{table}\" DROP CONSTRAINT \"{name}\";"),
                 false => writeln!(sql, "DROP INDEX \"{name}\";"),

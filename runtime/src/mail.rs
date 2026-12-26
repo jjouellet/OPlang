@@ -42,7 +42,7 @@ const MAX_AGE: i64 = 2 * 24 * 60;
 /// The next one is not due any more for as long as sending it can take. If this
 /// server stops halfway, another one, or the next one, takes over then. New mail
 /// does not wait until it is due: that is only for the order.
-const CLAIM: &str = "UPDATE op_mail SET tries = tries + 1, due = now() + interval '30 minutes' \
+const CLAIM: &str = "UPDATE op_mail SET tries = least(tries, 1000) + 1, due = now() + interval '30 minutes' \
      WHERE id = (SELECT id FROM op_mail WHERE (due <= now() OR tries = 0) AND created > now() - interval '2 days' \
                  ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
      RETURNING id, recipient, subject, html, created, tries";
@@ -136,11 +136,13 @@ impl<'a> Ctx<'a> {
         // to the visitor, who may not own the address. Services that sign what
         // they send are no strangers.
         if !ours && !self.signed.get() {
+            // First what the sender may still send. Whoever is over that adds
+            // nothing more, also not to what is remembered about addresses.
+            let Some(n) = self.mails_before()? else { return Ok(()) };
             if !self.may_mail(to) {
                 log!("[mail] not sent, because the same address already got 10 in 5 minutes");
                 return Ok(());
             }
-            let Some(n) = self.mails_before()? else { return Ok(()) };
             before = before.max(n);
         }
         let mut one_line = self.buf();
@@ -340,14 +342,35 @@ impl Talk {
         }
         Ok(t)
     }
+    /// For a line with a name or a password in it. Some mail servers repeat
+    /// what they did not like, so of their answer only the numbers are kept.
+    async fn secret(&mut self, text: &str, what: &str, want: u16) -> Result<(), Failed> {
+        let (code, said) = self.say(text, STEP).await?;
+        if code == want {
+            return Ok(());
+        }
+        let second = said.get(4..).and_then(|s| s.split_whitespace().next()).filter(|s| s.len() <= 8 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        Err(refused(code, &format!("{code} {}", second.unwrap_or("")), what))
+    }
+    /// Only in a way that the mail server offers. To one that offers none, or
+    /// none of ours, the password is not sent.
     async fn sign_in(&mut self, can: &str, user: &str, password: &str) -> Result<(), Failed> {
-        let ways = can.lines().find_map(|l| l.get(4..)?.strip_prefix("AUTH ")).unwrap_or("PLAIN").to_ascii_uppercase();
-        if ways.split_whitespace().any(|w| w == "PLAIN") {
-            self.must(&format!("AUTH PLAIN {}", STANDARD.encode(format!("\0{user}\0{password}"))), "the name and password", 235).await?;
-        } else {
+        let ways = can.lines().find_map(|l| {
+            let l = l.get(4..)?.to_ascii_uppercase();
+            l.strip_prefix("AUTH ").or(l.strip_prefix("AUTH=")).map(String::from)
+        });
+        let offers = |way: &str| ways.as_deref().is_some_and(|all| all.split_whitespace().any(|w| w == way));
+        if offers("PLAIN") {
+            self.secret(&format!("AUTH PLAIN {}", STANDARD.encode(format!("\0{user}\0{password}"))), "the name and password", 235).await?;
+        } else if offers("LOGIN") {
             self.must("AUTH LOGIN", "AUTH LOGIN", 334).await?;
-            self.must(&STANDARD.encode(user), "the name", 334).await?;
-            self.must(&STANDARD.encode(password), "the password", 235).await?;
+            self.secret(&STANDARD.encode(user), "the name", 334).await?;
+            self.secret(&STANDARD.encode(password), "the password", 235).await?;
+        } else {
+            return Err(Failed::Later(match ways {
+                None => "the mail server does not offer to sign in, and OP_MAIL has a name and a password. They are not sent to it".into(),
+                Some(ways) => format!("the mail server only offers to sign in with {}, and this program does that with PLAIN or LOGIN. The name and the password are not sent to it", ways.chars().take(100).collect::<String>()),
+            }));
         }
         Ok(())
     }

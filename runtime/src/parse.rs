@@ -70,10 +70,12 @@ pub fn known(zones: bool) -> (String, String) {
 pub fn small(s: &str) -> impl Iterator<Item = char> + '_ {
     s.trim().chars().flat_map(char::to_lowercase)
 }
-/// Whether that is an email address.
+/// Whether that is an email address that mail can be sent to. Only the letters
+/// that every mail server takes: others are often not delivered, and some of
+/// them cannot be seen, or look like another letter.
 pub fn email(s: &str) -> bool {
     s.len() <= 254
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"',;:\\()[]".contains(c))
+        && s.bytes().all(|b| b.is_ascii_graphic() && !b"<>\",;:\\()[]".contains(&b))
         && s.split_once('@').is_some_and(|(a, b)| {
             !a.is_empty() && !b.contains('@') && b.contains('.') && !b.starts_with('.') && !b.ends_with('.')
         })
@@ -220,6 +222,18 @@ pub fn decimal(s: &str, places: u32) -> Result<i128, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_addresses() {
+        for good in ["a@b.co", "o'brien@example.com", "first.last+tag@sub.example.com", "x_y-z!#$%&*=?^`{|}~/@example.org"] {
+            assert!(email(good), "{good}");
+        }
+        // Also what no mail server takes, and what looks like another address.
+        let bad = ["", "a", "a@b", "@b.co", "a@@b.co", "a@.b.co", "a@b.co.", "a b@c.de", "a@b.co\n", "<a@b.co>", "a,b@c.de", "j\u{f6}rg@example.com", "a@b\u{fc}cher.de"];
+        for bad in bad.into_iter().chain(["admin\u{200d}@example.com", "\u{430}dmin@example.com", "a\u{ad}b@example.com", "a@b.co\u{2028}", "a\u{0}@b.co"]) {
+            assert!(!email(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn addresses_of_services() {

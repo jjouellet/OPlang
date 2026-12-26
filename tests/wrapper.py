@@ -50,6 +50,15 @@ named = [b for a, b in zip(asked, asked[1:]) if a == "-e"]
 check("every setting in the README goes along", len(known) > 10 and known <= set(named), known - set(named))
 check("settings go along by name, so that no list of programs shows a key", {"APP_B_KEY", "APP_NAME", "DATABASE_URL"} <= set(named) and "OTHER" not in named and "hunter2" not in " ".join(asked) + said, asked)
 
+# ---- a program is built outside its folder, so a build that came with the folder is never used ----
+def built():
+    asked = oplang("build", ".")[2]
+    return next((b for a, b in zip(asked, asked[1:]) if a == "-e" and b.startswith("OPLANG_BUILD=")), ""), "oplang-build:/build" in [b for a, b in zip(asked, asked[1:]) if a == "-v"]
+here = built()
+os.chdir(f"{WORK}/shop"); inside, WORK = WORK, f"{WORK}/shop"; there = built()
+os.chdir(inside); WORK = inside
+check("programs are built outside their folder, each folder in a place of its own", re.fullmatch("OPLANG_BUILD=/build/[0-9a-f]{16}", here[0]) and here[1] and there[1] and here == built() and there[0] != here[0], (here, there))
+
 # ---- when to build the toolchain again ----
 before = sources()
 put(f"{PROJECT}/examples/notes/.env", "APP_A_KEY=hunter2\n"); put(f"{PROJECT}/runtime/.env.local", "x"); put(f"{PROJECT}/compiler/target/a", "x"); put(f"{PROJECT}/examples/notes/.oplang/a", "x")
@@ -61,9 +70,9 @@ check("only for what is in it, and never for keys", same == before != sources(),
 put(f"{BIN}/ssh", f"""#!/bin/bash
 echo "$*" >>"{W}/ssh"
 case "$*" in
-  -G*) echo "hostname 192.0.2.7" ;;
+  -G*) echo "hostname ${{ADDRESS:-192.0.2.7}}" ;;
   *look*) echo "Hello from a file that talks too much"; echo "oplang ${{WHO:-0 x86_64}}"; exit ${{LOOK:-0}} ;;
-  *mktemp*) tar -tzf - >"{W}/sent"; echo "Hello again"; echo /tmp/oplang.abcDEF1234 ;;
+  *mktemp*) tar -tzf - >"{W}/sent"; echo "Hello again"; echo "${{SENT:-/tmp/oplang.abcDEF1234}}" ;;
   *put*) exit ${{PUT:-0}} ;;
   *sudo*) exit 1 ;;
 esac
@@ -81,7 +90,7 @@ def deploy(*args, FOUND="https", **env):
     return said, given, *(open(f"{W}/{n}").read().splitlines() if os.path.exists(f"{W}/{n}") else [] for n in ("ssh", "curl"))
 os.mkdir(f"{W}/tmp"); put(f"{WORK}/shop/.env.shop.example", "APP_A_KEY=hunter2\n")
 wrong = [[], ["me@server"], ["me@server", "shop"], ["me@server", "https://shop.example", "shop"], ["me@server", "shop.example/x", "shop"], ["me@server", "-shop.example", "shop"], ["me@server", "shop.example;id", "shop"],
-         ["-oProxyCommand=id", "shop.example", "shop"], ["me@server", "shop.example", "shop", "more"], ["me@server", "shop.example", "--fix"], ["me@server", "shop.example", "nowhere/at/all"]]
+         ["-oProxyCommand=id", "shop.example", "shop"], ["me@server", "shop.example", "shop", "more"], ["me@server", "shop.example", "--fix"], ["me@server", "shop.example", "nowhere/at/all"], ["me@server", "shop.example", "nowhere"]]
 check("what is wrong is said before anything happens", not [a for a in wrong if (r := deploy(*a))[1:] != (None, [], []) or not re.search("Usage: ./oplang deploy|there is no folder", r[0])])
 said, given, ssh, curl = deploy("me@server", "Shop.Example", "shop", git=1)
 check("deploy, and it is online", "https://shop.example is online.\n" in said and given == ["deploy", "shop", "--site", "shop.example", "-o", "/out"] and len(curl) == 1, (said, given, curl))
@@ -92,6 +101,15 @@ said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="connect-to
 check("this computer remembers that there was nothing", "is online. This computer does not know the address yet" in said and len(curl) == 2, (said, curl))
 said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="", PUT="4", SAYS="<html>")
 check("without a certificate, one look is enough", "another site answers there" in said and "an A record for shop.example with the address of the server (192.0.2.7)" in said and len(curl) == 1, (said, curl))
+said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="connect-to ::\\[2001:db8::7\\]:", ADDRESS="2001:db8::7")
+check("also at an address of the newer kind", "is online. This computer does not know the address yet" in said and len(curl) == 2, (said, curl))
+said = deploy("me@server", "shop.example", "shop", FOUND="", PUT="4", SAYS="<html>", ADDRESS="2001:db8::7")[0]
+check("which needs another record", "an AAAA record for shop.example with the address of the server (2001:db8::7), and take out others for that name, also A records." in said, said)
+for put_ends in ("0", "1"):
+    ssh = deploy("me@server", "shop.example", "shop", PUT=put_ends)[2]
+    check(f"what was sent does not stay on the server, also when its half never ran ({put_ends})", ssh[-2].endswith("me@server rm -rf /tmp/oplang.abcDEF1234"), ssh)
+said, _, ssh, _ = deploy("me@server", "shop.example", "shop", SENT="/tmp/oplang.abc; id")
+check("an answer that is no folder of ours is not used for anything", "sending it did not work" in said and not any("oplang.abc" in l for l in ssh), (said, ssh))
 check("which file the settings go in", "Put it in the file shop/.env.shop.example" in deploy("me@server", "shop.example", "shop", PUT="3")[0])
 for name, what, env in [("another kind of processor", "another kind of processor (aarch64)", {"WHO": "0 aarch64"}), ("no bash there", "this server has no bash", {"LOOK": "127"}), ("a server that will not do", "", {"LOOK": "1"}), ("sudo without a terminal", "sudo wants your password", {"WHO": "1000 x86_64"})]:
     said, given, _, curl = deploy("me@server", "shop.example", "shop", **env)

@@ -13,7 +13,8 @@ fi
 folder() {
   shift; at=.
   for a; do case $a in -*) ;; *) at=$a ;; esac; done
-  [ -d "$at" ] || at=$(dirname "$at")
+  # A file of the program stands for its folder. A name that is not there stays, to be refused.
+  [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
 }
 # Keys in these files must not end up in the repository. Only git knows about that.
 kept_out_of_git() {
@@ -25,7 +26,10 @@ kept_out_of_git() {
 more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
 # The settings of the program itself.
 for name in $(compgen -e APP_); do more+=(-e "$name"); done
-run=(docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work
+# A program is built outside its folder, in a place that belongs to this folder alone.
+# What came with a folder could be a ready-made build of something else.
+built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
+run=(docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
   -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 case ${1:-} in
   deploy) . "$here/deploy/send.sh" ;;

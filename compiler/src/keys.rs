@@ -27,7 +27,10 @@ pub fn find(text: &[u8]) -> Vec<Span> {
         // end they have no digits, and do not mix large and small letters.
         let (found, tail) = (k.as_bytes(), &k.as_bytes()[k.len().saturating_sub(20)..]);
         let has = |f: fn(&u8) -> bool| tail.iter().any(f);
-        let real = has(u8::is_ascii_digit) || has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase);
+        // One key id of AWS in thirty is capitals without a digit. Unlike words, it
+        // is letters in no order, so it has few vowels: under 6 in 16 for 13 of 14.
+        let aws = found.len() <= 22 && (tail.starts_with(b"AKIA") || tail.starts_with(b"ASIA")) && tail[4..].iter().filter(|b| b"AEIOU".contains(b)).count() < 6;
+        let real = has(u8::is_ascii_digit) || has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) || aws;
         if !real {
             continue;
         }

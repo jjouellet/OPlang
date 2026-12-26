@@ -2,6 +2,7 @@
 import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, someone, token
+from client import until, waiting
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 def notes(*a, **k): return ask(NOTES, *a, **k)
@@ -55,6 +56,11 @@ check("security headers", "default-src 'none'" in csp and "frame-ancestors 'none
 check("private pages not cached", "no-store" in (r.getheader("cache-control") or ""))
 hsts = lambda host: notes("GET", "/login", headers={"Host": host})[2].getheader("strict-transport-security")
 check("browsers stay on HTTPS, except on localhost", hsts("notes.example") == "max-age=2592000" and hsts(f"localhost:{NOTES}") is None, hsts("notes.example"))
+seen = {h: hsts(h) is None for h in ["localhost", "LocalHost:80", "app.localhost", "127.0.0.1:8080", "[::1]", "[::1]:8080", "localhost.example.org", "localhost.example.org:443", "notlocalhost", "localhost:x", "127.0.0.10"]}
+check("only the whole name counts as localhost", list(seen.values()) == [True] * 6 + [False] * 5, seen)
+early = {"Host": "notes.example", "Content-Type": "application/x-www-form-urlencoded"}
+seen = [r.getheader("strict-transport-security") for r in (notes("GET", "/_op/style.css", headers=early)[2], notes("POST", "/login", {}, headers={**early, "Sec-Fetch-Site": "cross-site"})[2], notes("POST", "/login", raw="x" * (2 << 20), headers=early)[2])]
+check("a file and an early refusal say it too", seen == ["max-age=2592000"] * 3, seen)
 
 # ---- SQL injection ----
 for q in ["' OR 1=1 --", "'; DROP TABLE note; --", "%", "_", "\\", "$1"]:
@@ -82,7 +88,9 @@ f = {"title": "forged", "body": "x", "color": "Plain"}
 for h in [{"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}, {"Origin": "https://evil.example"}, {"Origin": "null"}]:
     check(f"cross-site refused {h}", notes("POST", "/notes", f, ann, h)[0] == 403)
 check("nothing forged", sql("select count(*) from note") == n)
-check("same-origin allowed", notes("POST", "/notes", f, ann, {"Origin": f"http://127.0.0.1:{NOTES}"})[0] == 303)
+check("same-origin allowed", notes("POST", "/notes", f, ann, {"Origin": f"https://127.0.0.1:{NOTES}"})[0] == 303)
+# The servers here are told that people reach them over HTTPS (OP_URL). A page that came without it has our name, but is not ours.
+check("our name without HTTPS is another site", [notes("POST", "/notes", f, ann, {"Origin": o})[0] for o in (f"http://127.0.0.1:{NOTES}", f"127.0.0.1:{NOTES}")] == [403, 403])
 check("GET cannot delete", notes("GET", own + "/delete", cookie=ann)[0] == 404)
 
 # ---- bad input ----
@@ -90,6 +98,10 @@ for name, form in {
     "title too long": {**f, "title": "x" * 201}, "title empty": {**f, "title": ""}, "missing title": {"body": "x", "color": "Plain"},
     "unknown choice": {**f, "color": "Red"}, "NUL byte": {**f, "title": "a\0b"}}.items():
     check(name + " refused", notes("POST", "/notes", form, ann)[0] == 400)
+# An address is one that mail can go to: letters that every mail server takes, and an apostrophe is one of them.
+signs_up = lambda email: notes("POST", "/register", {"name": "x", "email": email, "password": "correct horse"})[0]
+check("an address with an apostrophe", signs_up("O'Brien@example.com") == 303)
+check("not one with letters that cannot be seen, or that look like others", [signs_up(e) for e in ("j\u00f6rg@example.com", "admin\u200d@example.com", "\u0430dmin@example.com", "a@b\u00fccher.example")] == [400] * 4)
 hdr = {"Content-Type": "application/x-www-form-urlencoded"}
 check("invalid UTF-8 refused", notes("POST", "/notes", raw="title=%ff%fe&body=x&color=Plain", cookie=ann, headers=hdr)[0] == 400)
 check("huge body refused", notes("POST", "/notes", raw="title=" + "x" * (2 << 20), cookie=ann, headers=hdr)[0] == 413)
@@ -122,7 +134,8 @@ known, missing = map(sum, zip(*[(work("bob@example.com"), work("nobody@example.c
 check("login time does not reveal accounts", missing and 0.5 < known / missing < 2, (known, missing))
 for _ in range(5): login("bob@example.com", "wrong")
 s, t = login("bob@example.com", "correct horse")
-check("guessing is limited", s == 400 and "Too many" in t, (s, t))
+check("guessing is limited", s == 429 and "Too many" in t, (s, t))
+check("and says for how long", notes("POST", "/login", {"email": "bob@example.com", "password": "x"})[2].getheader("retry-after") == "300")
 with concurrent.futures.ThreadPoolExecutor(60) as ex:
     tries = [ex.submit(login, "ann@example.com", f"guess{i}") for i in range(120)]
     open_tx = 0
@@ -141,6 +154,15 @@ for i in range(300):
         time.sleep(0.001)
 print("peak memory after 300 abandoned sign-ups:", memory(), "MB")
 check("hanging up does not pile up memory", memory() < 400, f"{memory()} MB")
+# A password that another program stored can ask for more memory or work than ours: PHP for 64 MB and 3 rounds.
+def kept(): return int(next(l for l in open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/status") if l.startswith("VmRSS")).split()[1]) // 1024
+def asks(memory, rounds): return f"$argon2id$v=19$m={memory},t={rounds},p=1$c29tZXNhbHRzb21lc2FsdA${'A' * 43}"
+others = {"php": "$argon2id$v=19$m=65536,t=3,p=4$MDEyMzQ1Njc4OWFiY2RlZg$L1b1NjppUoj/KIEORq1pof4waLxklM0mqKZzt9nCsKI", "greedy": asks(262144, 1), "slow": asks(19456, 200)}
+for who, stored in others.items():
+    join(who, f"{who}@example.com"); sql(f"update \"user\" set password = '{stored}' where email = '{who}@example.com'")
+check("a password that another program stored", login("php@example.com", "correct horse")[0] == 303 and "wrong" in login("php@example.com", "incorrect horse")[1])
+before, start = kept(), spent(); answers = [login(f"{who}@example.com", "correct horse") for who in ("greedy", "slow")]
+check("but not one that asks for all the memory, or for hours", all("wrong" in t for _, t in answers) and kept() - before < 100 and spent() - start < 100, (answers, kept() - before, spent() - start))
 sql("insert into op_session select sha256(i::text::bytea), 1, now() - interval '1 day' from generate_series(1, 5) i")
 join("Cleo", "cleo@example.com")
 check("expired sessions are removed", sql("select count(*) from op_session where expires < now()") == "0")
@@ -185,14 +207,14 @@ idle, lazy = connections(), []
 for _ in range(20):
     c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); c.connect(("127.0.0.1", FEATURES))
     c.sendall(b"GET /big?n=100000 HTTP/1.1\r\nHost: x\r\n\r\n"); lazy.append(c)
-lazy_since = time.time(); time.sleep(0.5)
-check("lazy clients connected", connections() >= idle + 20, connections())
+lazy_since = time.time()
+check("lazy clients connected", until(lambda: connections() >= idle + 20), connections())
 lock = someone(f"t{FEATURES}", "lock table item", 3)
 with concurrent.futures.ThreadPoolExecutor(12) as ex:
     slow = [ex.submit(feat, "GET", "/items/all") for _ in range(8)]
     for _ in range(4):  # these ask and hang up
         with socket.create_connection(("127.0.0.1", FEATURES)) as c: c.sendall(b"GET /items/all HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(0.02)
-    time.sleep(0.3); a = time.time()
+    until(lambda: waiting(f"t{FEATURES}", "Lock"), 2); a = time.time()  # a slow read has reached the locked table
     ok = [feat("GET", "/who", cookie="b" * 64)[0] for _ in range(10)]; took = time.time() - a
     check("slow reads do not hold up others", ok == [200] * 10 and took < 2 and lock.poll() is None, (ok, took))
     check("slow reads still finish", all(f.result()[0] == 200 for f in slow))
@@ -202,7 +224,7 @@ check("lazy clients are dropped", connections() <= idle, connections())
 check("fixed path beats parameter", "one" in feat("GET", "/items/all")[1])
 check("error answer rolls back", feat("POST", "/undo", {})[0] == 400)
 check("crash answers 500", feat("POST", "/crash", {"by": 0})[0] == 500)
-time.sleep(0.2)
+until(lambda: sql(f"select count(*) from pg_stat_activity where datname = 't{FEATURES}' and xact_start is not null and pid <> pg_backend_pid()") == "0")  # its change has ended, one way or the other
 check("nothing left behind", "undone" not in feat("GET", "/items/all")[1] and "crashed" not in feat("GET", "/items/all")[1])
 check("same route works after", feat("POST", "/crash", {"by": 5})[1] == "2")
 check("overflow is an error", feat("GET", "/overflow?n=9999999999")[0] == 500)
@@ -218,7 +240,9 @@ sql("update word set tags = '{A b,x}' where text in ('A b', '_'); update word se
 pairs = [feat("GET", "/words/pairs")[1] for _ in range(4)]
 # As if another program made these two columns, for people in Sweden.
 sql("alter table word alter low type text collate \"sv-SE-x-icu\", alter tags type text[] collate \"sv-SE-x-icu\"", FEATURES)
-later = [feat("GET", "/words/pairs")[1] for _ in range(12)]
+# Every connection that had asked this before fails once. How many of those come first depends on who is busy.
+later = []
+while later[-4:] != ["6"] * 4 and len(later) < 60: later.append(feat("GET", "/words/pairs")[1])
 check("columns with different orders, and changed while the server runs", pairs + later[-4:] == ["6"] * 8, pairs + later)
 check("runaway loop stopped", feat("GET", "/spin?n=1000000")[0] == 500)
 check("memory limit", feat("GET", "/memory?n=100000000")[0] == 500)
@@ -271,6 +295,12 @@ check("money in JSON is text", (saved["total"], saved["rate"]) == ("40.00", "0.2
 at = f"/orders/{saved['id']}"
 def stored(): return json.loads(feat("GET", at)[1])
 check("the same from the database", stored() == saved, stored())
+# A row that another program wrote can be very large. The connection that read it is closed afterwards, because it keeps the room for its largest row.
+from client import until
+def room(): return int(next(l for l in open(f"/proc/{open(f'/tmp/t{FEATURES}.pid').read().strip()}/status") if l.startswith("VmRSS")).split()[1]) // 1024
+def street(text): sql(f"update \"order\" set address = address || jsonb_build_object('street', {text}) where id = {saved['id']}", FEATURES)
+small = room(); street("repeat('x', 40000000)"); big = feat("GET", at)[0]; street("'Main 1'")
+check("the room for a very large row is given back", big != 200 and until(lambda: stored() == saved and room() - small < 30), (big, small, room()))
 def order_with(**k): return feat("POST", "/orders", js={n: v for n, v in {**order, "code": "B", **k}.items() if v != "GONE"})
 def line_with(**k): return order_with(lines=[line, {n: v for n, v in {**line, **k}.items() if v != "GONE"}])
 def raw_order(b): return feat("POST", "/orders", raw=b, headers={"Content-Type": "application/json"})
@@ -568,7 +598,24 @@ check("comparing empty values, in the database and in the program", (s, json.loa
 odd = [feat("POST", "/long", {"text": x})[:2] for x in ("".join(chr(97 + (i * i * 7 + i // 3) % 26) for i in range(2600)), "".join(chr(0x4e00 + (i * i * 31 + i * 7) % 20000) for i in range(2600)), "short")]
 check("a text that does not fit in an index", odd[0] == (200, "2600") and odd[1][0] == 400 and "A value is too long." in odd[1][1] and odd[2] == (200, "5"), odd)
 check("dividing by zero", [feat("GET", f"/share?a={a}&b={b}")[:2] for a, b in ((7, 2), (1, 0), (0, 0), (1, "-0"))][0] == (200, "[3.5,1]") and [feat("GET", f"/share?a={a}&b={b}")[0] for a, b in ((1, 0), (0, 0), (1, "-0"))] == [500] * 3)
+floats = ["1.005", "0.285", "2.675", "-1.005", "0.30000000000000004", "0.28499999999999992", "1.0049999999999999", "123456789.125", "1e-20", "0.005", "0.045", "99.995", "1234567.895", "-0.5", "1e15", "8.345", "-0"]
+mine, theirs = [feat("GET", f"/cents?a={x}")[1].strip('"') for x in floats], [sql(f"select ('{x}'::float8)::numeric(38,2)", FEATURES) for x in floats]
+check("a Float becomes a Decimal like in the database", mine == theirs and mine[:2] == ["1.01", "0.29"], list(zip(floats, mine, theirs)))
+later = lambda days, months: feat("GET", f"/later?day=2026-01-01&days={days}&months={months}")[:2]
+far, near = 2932896 - 20454, -719162 - 20454
+check("dates up to the year 9999 and back to the year 1", [later(1, 1), later(far, 95687), later(near, -24300)] == [(200, '["2026-01-02","2026-02-01"]'), (200, '["9999-12-31","9999-12-01"]'), (200, '["0001-01-01","0001-01-01"]')], [later(1, 1), later(far, 95687), later(near, -24300)])
+check("and no further", [later(d, m)[0] for d, m in ((far + 1, 0), (0, 95688), (near - 1, 0), (0, -24301), (9223372036854775807, 0), (0, -9223372036854775808))] == [500] * 6)
+large = lambda how, a, b=1: feat("GET", f"/large?how={how}&a={a}&b={b}")[:2]
+check("a Float that fits", [large("times", "1e308", 1.5), large("sum", 1.5, 2), large("round", 2.5), large("round", "-9.2e18"), large("over", 1, 4)] == [(200, "15" + "0" * 307), (200, "3.5"), (200, "3"), (200, "-9200000000000000000"), (200, "0.25")])
+check("a Float that got too large ends the request", [large(*x)[0] for x in (("times", "1e308", 10), ("plus", "1e308", "1e308"), ("minus", "-1e308", "1e308"), ("over", "1e308", "1e-10"), ("sum", "1e308", "1e308"), ("round", "9.3e18"), ("round", "-9.3e18"))] == [500] * 7)
+check("and none comes in", [large("times", x)[0] for x in ("nan", "NaN", "inf", "-Infinity", "1e999")] == [400] * 5)
+for n, what in enumerate(("NaN", "Infinity", "-Infinity")): sql(f"insert into item (name, price) values ('no number {n}', '{what}')", FEATURES)
+check("the database keeps out what is no number", sql("insert into item (name, price) values ('no number 3', 1e308) returning price", FEATURES) == "1e+308" and sql("select count(*) from item where name like 'no number %'", FEATURES) == "1")
+sql("delete from item where name like 'no number %'", FEATURES)
 check("a time of day in a list of records", json.loads(feat("POST", "/weeks")[1]) == [{"from": "14:30:15", "zone": None}], feat("POST", "/weeks")[1])
+for n in (64, 65): sql(f"""insert into week (slots) values ('[{{"from": "10:00", "later": {"[" * n + "]" * n}}}]')""", FEATURES)
+check("a field that the program does not know is saved as deep as it can be read", (sql("select count(*) from week where slots::text like '%later%'", FEATURES), feat("GET", "/weeks")[0]) == ("1", 200), feat("GET", "/weeks")[:2])
+sql("delete from week where slots::text like '%later%'", FEATURES)
 
 # ---- patterns ----
 def search(text): a = time.time(); s, t, _ = feat("POST", "/find", {"text": text}); return s, t, time.time() - a
@@ -582,8 +629,9 @@ with concurrent.futures.ThreadPoolExecutor(32) as ex:
 size = json.loads(feat("GET", f"/items/{one['id']}")[1])["size"]
 check("no lost updates", done.count(200) == size == 400, (done.count(200), size))
 OURS = "from pg_stat_activity where datname like 't19___' and pid <> pg_backend_pid()"  # limits.py runs at the same time
+cut = sql("select clock_timestamp()")
 sql(f"select pg_terminate_backend(pid) {OURS}")
-time.sleep(0.3)
+until(lambda: sql(f"select count(*) {OURS} and backend_start < '{cut}'") == "0")  # they are gone, not only told to go
 check("recovers from lost connections", [feat("GET", "/items/all")[0] for _ in range(20)][-1] == 200)
 check("writes recover too", [feat("POST", f"/bump/{one['id']}", {})[0] for _ in range(20)][-1] == 200)
 check("no transactions left open", sql(f"select count(*) {OURS} and state like 'idle in transaction%'") == "0")

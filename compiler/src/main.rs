@@ -1,4 +1,5 @@
 //! The `oplang` command.
+#![forbid(unsafe_code)]
 mod check;
 mod explain;
 mod keys;
@@ -73,6 +74,17 @@ const MANIFEST: &str = r#"[package]
 name = "app"
 version = "0.1.0"
 edition = "2021"
+# Only what is named here is built, whatever else is in the folder.
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[[bin]]
+name = "app"
+path = "src/main.rs"
 
 [dependencies]
 rt = { package = "oplang-rt", path = "rt" }
@@ -197,17 +209,35 @@ fn load(path: &Path) -> Result<Source, String> {
         path.parent().filter(|p| *p != Path::new("")).unwrap_or(Path::new(".")).to_path_buf()
     };
     paths.sort();
-    if paths.is_empty() {
+    // A link can lead out of the folder: to a file that `--fix` would change, or
+    // one whose lines nobody should see in a message.
+    let mut links = vec![];
+    if path.is_dir() {
+        let inside = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (stay, leave) = paths.into_iter().partition(|p| !p.is_symlink() || fs::canonicalize(p).is_ok_and(|to| to.starts_with(&inside)));
+        (paths, links) = (stay, leave);
+    }
+    if paths.is_empty() && links.is_empty() {
         return Err(format!("no .opl files in {}", path.display()));
     }
     let (mut text, mut files) = (String::new(), vec![]);
+    let (dir, mut all, mut wrong) = (root.join("public"), vec![], vec![]);
     for p in paths {
-        let t = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", name(&p)))?;
+        let t = match fs::read_to_string(&p) {
+            // A problem like the others, which a program that reads them gets too.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                wrong.push((p, "OP001", "This file is not text in UTF-8.".into(), "Save it as UTF-8. Every .opl file is read that way."));
+                continue;
+            }
+            r => r.map_err(|e| format!("{}: {e}", name(&p)))?,
+        };
         files.push((p, text.len()));
         text.push_str(&t);
         text.push('\n');
     }
-    let (dir, mut all, mut wrong) = (root.join("public"), vec![], vec![]);
+    for p in links {
+        wrong.push((p, "OP001", "This is a link to a file outside the folder, or to nothing.".into(), "A program is the files in its folder. Copy the file here."));
+    }
     if dir.is_symlink() {
         wrong.push((dir.clone(), "OP308", "The folder `public` cannot be a link.".into(), "Make it a folder of its own, next to the .opl files."));
     } else if dir.is_dir() {
@@ -234,10 +264,10 @@ fn load(path: &Path) -> Result<Source, String> {
 }
 
 fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
-    let (mut p, mut all) = syntax::Parser::new(&s.text).program();
+    let (mut p, mut all) = syntax::Parser::new(&s.text).files(s.files.iter().map(|f| f.1).collect()).program();
     let mut made = Made::default();
     // Otherwise the rest of the program would only produce confusing follow-ups.
-    if !all.iter().any(|d| d.code == "OP001") {
+    if !all.iter().chain(&s.problems).any(|d| d.code == "OP001") {
         let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
         made = rust;
         all.extend(more);
@@ -272,25 +302,17 @@ impl Source {
         let (from, to) = (self.text.floor_char_boundary(d.span.0), self.text.ceil_char_boundary(d.span.1));
         let start = self.text[..from].rfind('\n').map_or(0, |n| n + 1);
         let line = self.text[start..].lines().next().unwrap_or("");
-        let line: String = line.char_indices().map(|(i, c)| if self.keys.at(start + i).is_some() { '*' } else { keys::shown(c) }).collect();
+        let mut unseen = syntax::unseen_in(line).map(|u| u.0).peekable();
+        let line: String = line.char_indices().map(|(i, c)| {
+            while unseen.next_if(|u| *u < i).is_some() {}
+            if self.keys.at(start + i).is_some() { '*' } else if c == '\r' || unseen.peek() == Some(&i) { '\u{fffd}' } else { c }
+        }).collect();
         let width = self.text[from..to].lines().next().map_or(1, |s| s.chars().count().max(1));
         let help = d.help.as_ref().map_or(String::new(), |h| format!("\n    help: {}", self.keys.hide(h)));
         format!("{}:{l}:{c}: {}: {}\n    {line}\n    {}{}{help}", name(f), d.code, self.keys.hide(&d.msg), " ".repeat(c - 1), "^".repeat(width))
     }
     fn json(&self, diags: &[Diag]) -> String {
-        let q = |s: &str| {
-            let mut o = String::from("\"");
-            for c in s.chars() {
-                match c {
-                    '"' => o.push_str("\\\""),
-                    '\\' => o.push_str("\\\\"),
-                    '\n' => o.push_str("\\n"),
-                    c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => o.push(c),
-                }
-            }
-            o + "\""
-        };
+        let q = quoted;
         let at = |n: usize| {
             let (_, l, c) = self.place(n);
             format!("{{\"line\":{l},\"column\":{c}}}")
@@ -339,6 +361,21 @@ impl Source {
     }
 }
 
+/// A text the way JSON has it.
+fn quoted(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o + "\""
+}
+
 /// What a file is called, on one line of what we say.
 fn name(p: &Path) -> String {
     p.display().to_string().chars().map(|c| if c.is_control() { '\u{fffd}' } else { keys::shown(c) }).collect()
@@ -374,7 +411,7 @@ fn recording(dir: &Path) -> Result<Option<String>, String> {
         Err(_) => {}
     }
     let want = RECORDED.lines().next().unwrap_or_default();
-    let have = Command::new("rustc").arg("--version").output().map_err(|e| format!("cannot run rustc: {e}"))?;
+    let have = Command::new("rustc").current_dir(AWAY).arg("--version").output().map_err(|e| format!("cannot run rustc: {e}"))?;
     let have = String::from_utf8_lossy(&have.stdout);
     if have.split(' ').nth(1) != Some(want) {
         eprintln!("Note: built without the speed recording, which needs Rust {want}. The program works the same.");
@@ -383,16 +420,103 @@ fn recording(dir: &Path) -> Result<Option<String>, String> {
     // The name changes with the content, so cargo notices a new recording.
     let hash = RECORDING.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
     let path = dir.join(format!("{hash:016x}.profdata"));
-    if !fs::metadata(&path).is_ok_and(|m| m.len() == RECORDING.len() as u64) {
+    // Cargo takes this character for the end of a setting.
+    let Some(flag) = path.to_str().filter(|p| !p.contains('\x1f')).map(|p| format!("-Cprofile-use={p}")) else {
+        eprintln!("Note: built without the speed recording, because the name of the folder has a character that cannot be passed on. The program works the same.");
+        return Ok(None);
+    };
+    // A damaged file can have the right size, and would be used without a word.
+    if !fs::read(&path).is_ok_and(|old| old == RECORDING) {
         fs::write(&path, RECORDING).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    let path = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-    Ok(Some(format!("-Cprofile-use={}", path.display())))
+    Ok(Some(flag))
+}
+
+/// Where cargo and rustc are started. In the folder they are started in, and in
+/// every folder above it, they read files that say which programs to build with:
+/// `.cargo/config.toml` and `rust-toolchain.toml`. A program's folder must not
+/// decide that.
+const AWAY: &str = "/";
+
+/// Removes from a folder of the build what oplang did not put there, and every
+/// link. Cargo would use it: a `build.rs` is run on this computer, the files in
+/// `src/bin` are built, and what is written to a link ends up somewhere else.
+fn only(dir: &Path, ours: impl Fn(&str, bool) -> bool) -> Result<(), String> {
+    let Ok(all) = fs::read_dir(dir) else { return Ok(()) };
+    for e in all {
+        let wrong = |e: std::io::Error| format!("{}: {e}", dir.display());
+        let e = e.map_err(wrong)?;
+        // A link is neither of the two.
+        let kind = e.file_type().map_err(wrong)?;
+        if (kind.is_file() || kind.is_dir()) && ours(&e.file_name().to_string_lossy(), kind.is_dir()) {
+            continue;
+        }
+        let path = e.path();
+        let gone = if kind.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        gone.map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("Note: removed {}, which oplang did not put there.", name(&path));
+    }
+    Ok(())
+}
+
+/// Where cargo keeps what it builds. `./oplang` names a place outside of every
+/// program's folder, and each program gets a part of it for itself, or two of
+/// them would take each other's work for their own. What is in the folder could
+/// have come with it: a ready-made build of other Rust than oplang makes, which
+/// cargo takes for its own work as long as the dates fit.
+fn build_folder(dir: &Path, named: Option<PathBuf>, outside: Option<PathBuf>) -> PathBuf {
+    match (named, outside) {
+        (Some(named), _) => named,
+        (None, Some(all)) => all.join(dir.strip_prefix("/").unwrap_or(dir)),
+        (None, None) => dir.join("target"),
+    }
+}
+
+/// The same for all of `.oplang`. What a build makes stays: the program, the
+/// recordings, and `target` when that is where this build goes.
+fn only_ours(dir: &Path, built_here: bool) -> Result<(), String> {
+    let old = dir.join("target");
+    if !built_here && old.is_dir() && !old.is_symlink() {
+        fs::remove_dir_all(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+        eprintln!("Note: removed {}. Programs are built outside of their folder now.", name(&old));
+    }
+    only(dir, |n, folder| match folder {
+        true => ["src", "rt"].contains(&n) || (built_here && n == "target"),
+        false => [".gitignore", "Cargo.toml", "Cargo.lock", "app"].contains(&n) || n.ends_with(".profdata"),
+    })?;
+    only(&dir.join("src"), |n, folder| !folder && n == "main.rs")?;
+    only(&dir.join("rt"), |n, folder| if folder { n == "src" } else { n == "Cargo.toml" })?;
+    only(&dir.join("rt/src"), |n, folder| !folder && RUNTIME.iter().any(|f| f.0.strip_prefix("src/") == Some(n)))
+}
+
+/// Whether a link leads into the folder that was named for what a build makes,
+/// to a folder with nothing in it or one that oplang built in before. That is
+/// the one place where the build folder can be instead: the person chose it, a
+/// program's folder cannot set it, and nothing of another project is removed.
+fn leads_into(link: &Path, named: Option<std::ffi::OsString>) -> bool {
+    let named = named.filter(|t| !t.is_empty()).and_then(|t| fs::canonicalize(t).ok());
+    fs::canonicalize(link).ok().zip(named).is_some_and(|(to, named)| {
+        let ours = fs::read(to.join(".gitignore")).is_ok_and(|g| g == b"*\n") || fs::read_dir(&to).is_ok_and(|mut all| all.next().is_none());
+        to != named && to.starts_with(named) && ours
+    })
 }
 
 /// Writes the Rust project and builds it. Returns the program's path.
 fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
     let dir = s.root.join(".oplang");
+    // Through a link, all of this would be written somewhere else, and what is
+    // there would be removed.
+    if dir.is_symlink() && !leads_into(&dir, std::env::var_os("CARGO_TARGET_DIR")) {
+        return Err(format!("{} is a link. The program is built in a folder of its own, so remove the link", dir.display()));
+    }
+    let wrong = |e: std::io::Error| format!("{}: {e}", dir.display());
+    fs::create_dir_all(&dir).map_err(wrong)?;
+    // The whole path, because cargo is started somewhere else.
+    let dir = fs::canonicalize(&dir).map_err(wrong)?;
+    let named = |n: &str| std::env::var_os(n).filter(|t| !t.is_empty()).map(PathBuf::from);
+    let target = build_folder(&dir, named("CARGO_TARGET_DIR"), named("OPLANG_BUILD"));
+    let target = std::path::absolute(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    only_ours(&dir, target == dir.join("target"))?;
     let put = |p: PathBuf, t: &str| -> Result<(), String> {
         // Leave unchanged files alone, so cargo does not rebuild them.
         if fs::read_to_string(&p).is_ok_and(|old| old == t) {
@@ -411,7 +535,7 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
         put(dir.join("rt").join(n), t)?;
     }
     let mut c = Command::new("cargo");
-    c.args(["build", "--quiet", "--locked", "--manifest-path"]).arg(dir.join("Cargo.toml"));
+    c.current_dir(AWAY).args(["build", "--quiet", "--locked", "--manifest-path"]).arg(dir.join("Cargo.toml"));
     if release {
         c.arg("--release");
         if let Some(flag) = recording(&dir)? {
@@ -421,7 +545,6 @@ fn build(s: &Source, made: &Made, release: bool) -> Result<PathBuf, String> {
             c.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
         }
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR").map_or(dir.join("target"), PathBuf::from);
     c.env("CARGO_TARGET_DIR", &target);
     let out = c.output().map_err(|e| format!("cannot run cargo: {e}"))?;
     if !out.status.success() {
@@ -529,7 +652,14 @@ fn run() -> Result<bool, String> {
         c => return Err(format!("unknown command `{c}`. Run `oplang help`.")),
     }
     let path = path.unwrap_or_else(|| ".".into());
-    let mut s = load(&path)?;
+    let mut s = match load(&path) {
+        // Who reads the problems as JSON gets an answer in every case.
+        Err(e) if json => {
+            println!("{{\"ok\":false,\"problems\":[],\"error\":{}}}", quoted(&e));
+            return Err(e);
+        }
+        r => r?,
+    };
     let (mut p, mut made, mut diags) = analyze(&s);
     if fix {
         for _ in 0..10 {
@@ -742,6 +872,182 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn links_out_of_the_folder() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("oplang-links-{}", std::process::id()));
+        let dir = base.join("app");
+        fs::create_dir_all(dir.join(".oplang/rt/src")).unwrap();
+        fs::create_dir_all(dir.join(".oplang/src/bin")).unwrap();
+        fs::create_dir_all(base.join("far")).unwrap();
+        let fixable = "fn far() -> Int { return 1 };";
+        fs::write(base.join("far.opl"), fixable).unwrap();
+        fs::write(dir.join("a.opl"), "fn a() -> Int { return 1 };").unwrap();
+        fs::write(dir.join("near.txt"), "fn near() -> Int { return 1 };").unwrap();
+        symlink("near.txt", dir.join("b.opl")).unwrap();
+        symlink("../far.opl", dir.join("c.opl")).unwrap();
+        symlink("nothing", dir.join("d.opl")).unwrap();
+        fs::write(dir.join("e.opl"), b"fn e() -> Text { return \"caf\xe9\" }").unwrap();
+
+        // A program is not read through a link that leaves its folder, and not fixed through one.
+        let s = load(&dir).unwrap();
+        let all = analyze(&s).2;
+        let said: Vec<_> = all.iter().map(|d| format!("{} {}", d.code, s.line(d.span.0).rsplit('/').next().unwrap())).collect();
+        assert_eq!(said, ["OP002 a.opl:1", "OP002 b.opl:1", "OP001 c.opl:1", "OP001 d.opl:1", "OP001 e.opl:1"]);
+        assert!(s.json(&all).contains("\"message\":\"This file is not text in UTF-8.\",\"file\":\"") && s.json(&all).contains("e.opl\",\"start\":{\"line\":1,\"column\":1}"));
+        assert_eq!(s.fix(&all), Ok(2));
+        assert_eq!(fs::read_to_string(base.join("far.opl")).unwrap(), fixable);
+        assert_eq!(fs::read_to_string(dir.join("near.txt")).unwrap(), "fn near() -> Int { return 1 }");
+
+        // Nothing in the build folder is used that oplang did not put there, and nothing is written through a link.
+        let at = dir.join(".oplang");
+        for n in [".gitignore", "Cargo.toml", "Cargo.lock", "app", "0123.profdata", "src/main.rs", "rt/Cargo.toml", "rt/src/lib.rs", "rt/src/zones.txt", "target"] {
+            fs::write(at.join(n), "ours").unwrap();
+        }
+        for n in ["build.rs", "rust-toolchain.toml", "src/lib.rs", "src/bin/more.rs", "rt/build.rs", "rt/src/more.rs", ".cargo"] {
+            fs::write(at.join(n), "planted").unwrap();
+        }
+        fs::create_dir_all(at.join("rt/src/auth")).unwrap();
+        fs::remove_file(at.join("rt/src/zones.txt")).unwrap();
+        fs::remove_file(at.join("app")).unwrap();
+        symlink(base.join("far.opl"), at.join("rt/src/zones.txt")).unwrap();
+        symlink(base.join("far.opl"), at.join("app")).unwrap();
+        symlink(base.join("far"), at.join("tests")).unwrap();
+        fs::write(base.join("far/kept"), "").unwrap();
+        only_ours(&at, true).unwrap();
+        let mut left = vec![];
+        let mut look = vec![at.clone()];
+        while let Some(d) = look.pop() {
+            for e in fs::read_dir(&d).unwrap().map(|e| e.unwrap()) {
+                match e.file_type().unwrap().is_dir() {
+                    true => look.push(e.path()),
+                    false => left.push(e.path().strip_prefix(&at).unwrap().display().to_string()),
+                }
+            }
+        }
+        left.sort();
+        // `target` was a file here, and a build makes a folder of that name.
+        assert_eq!(left, [".gitignore", "0123.profdata", "Cargo.lock", "Cargo.toml", "rt/Cargo.toml", "rt/src/lib.rs", "src/main.rs"]);
+        assert!(base.join("far/kept").exists() && fs::read_to_string(base.join("far.opl")).unwrap() == fixable);
+
+        // And the build folder itself is not a link, except into the folder that was named for what a build makes.
+        fs::remove_dir_all(&at).unwrap();
+        symlink(base.join("far"), &at).unwrap();
+        let s = load(&dir.join("a.opl")).unwrap();
+        assert!(build(&s, &Made::default(), false).unwrap_err().contains(".oplang is a link"));
+        assert_eq!(fs::read_dir(base.join("far")).unwrap().count(), 1);
+        // Not to a folder with something else in it, wherever that is. Only where oplang built before, or where nothing is yet.
+        assert!(!leads_into(&at, Some(base.clone().into())));
+        fs::write(base.join("far/.gitignore"), "*\n").unwrap();
+        assert!(leads_into(&at, Some(base.clone().into())));
+        fs::create_dir(base.join("new")).unwrap();
+        fs::remove_file(&at).unwrap();
+        symlink(base.join("new"), &at).unwrap();
+        assert!(leads_into(&at, Some(base.clone().into())));
+        for named in [Some(base.join("new")), Some(dir.clone()), Some(base.join("nowhere")), Some("".into()), None] {
+            assert!(!leads_into(&at, named.clone().map(Into::into)), "{named:?}");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A file is blamed for what is wrong in it, and not for the one before it.
+    #[test]
+    fn every_file_is_whole() {
+        let said = |files: &[&str]| {
+            let (mut text, mut starts) = (String::new(), vec![]);
+            for (n, f) in files.iter().enumerate() {
+                starts.push((PathBuf::from(format!("{}.opl", (b'a' + n as u8) as char)), text.len()));
+                text += &format!("{f}\n");
+            }
+            let s = Source::new(text, starts, ".".into());
+            s.json(&analyze(&s).2);
+            analyze(&s).2.iter().map(|d| format!("{} {}", s.line(d.span.0), d.msg)).collect::<Vec<_>>()
+        };
+        let (good, open) = ("fn b() -> Int { return 2 }\nfn c() -> Int { return 3 }", "What starts here is not finished where its file ends.");
+        assert_eq!(said(&["fn a() -> Int { return 1 }", good]), Vec::<String>::new());
+        for (unfinished, line) in [("fn a() -> Int { return 1", 1), ("fn z() -> Int { return 0 }\nfn a() -> Int {\n  if true { return 1 }\n  return (2", 2), ("fn a() -> Int { return 1 }\ntable", 2),
+            ("fn a() -> Html { return <p>a }", 1), ("fn a() -> [Int] { return [1,", 1), ("fn a() -> Text { return \"a }", 1), ("fn a() -> Text { return \"\"\"a }", 1)] {
+            let all = said(&[unfinished, good]);
+            assert!(all.len() == 1 && all[0].starts_with(&format!("a.opl:{line} ")), "{unfinished}: {all:?}");
+            assert_eq!(said(&[good, unfinished, good]).len(), 1, "{unfinished}");
+        }
+        assert_eq!(said(&["fn a() -> Int { return 1", good]), [format!("a.opl:1 {open}")]);
+        // The next file is read from its start, so what is wrong there is found too.
+        assert_eq!(said(&["fn a() -> Int { return 1", "fn b() -> Int { return 2 }\nfn c() -> Int { return 3 ) }"]).iter().map(|l| &l[..7]).collect::<Vec<_>>(), ["a.opl:1", "b.opl:2"]);
+        // What is wrong with the first word of a file is not about the file before it.
+        assert_eq!(said(&[good, ";fn a() -> Int { return 1 }", "fn z() -> Bool { return !true }"]).iter().map(|l| &l[..7]).collect::<Vec<_>>(), ["b.opl:1", "c.opl:1"]);
+        assert!(said(&[good, "'a'"]).iter().all(|l| l.starts_with("b.opl:1 ")));
+        // One that runs through a whole file into the third: the second is read from its start, and all of it.
+        let through = said(&["fn a() -> Int {", "return 1\nfn b() -> Int { return 2 ) }", "fn c() -> Int { return 3 }\nfn d() -> Int { return 4 ) }"]);
+        assert_eq!(through.iter().map(|l| &l[..7]).collect::<Vec<_>>(), ["a.opl:1", "b.opl:1", "b.opl:2", "c.opl:2"], "{through:?}");
+        // A closing brace in the next file does not make one program of the two.
+        assert_eq!(said(&["fn a() -> Int { return 1", "}\nfn b() -> Int { return 2 }"])[0], format!("a.opl:1 {open}"));
+        // In the last file, the end of the program is where it stops.
+        assert_eq!(said(&[good, "fn a() -> Int { return 1"]).iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["b.opl:"]);
+    }
+
+    /// A ready-made build that came with a folder is not used: `./oplang` builds
+    /// outside of the folder, and then what is in it goes.
+    #[test]
+    fn where_a_program_is_built() {
+        let (dir, all) = (Path::new("/work/shop/.oplang"), Some(PathBuf::from("/build/0123")));
+        assert_eq!(build_folder(dir, None, None), Path::new("/work/shop/.oplang/target"));
+        assert_eq!(build_folder(dir, None, all.clone()), Path::new("/build/0123/work/shop/.oplang"));
+        assert_eq!(build_folder(Path::new("/work/.oplang"), None, all.clone()), Path::new("/build/0123/work/.oplang"));
+        assert_eq!(build_folder(dir, Some("/t/mine".into()), all), Path::new("/t/mine"));
+
+        let at = std::env::temp_dir().join(format!("oplang-built-{}", std::process::id())).join(".oplang");
+        fs::create_dir_all(at.join("target/release")).unwrap();
+        fs::write(at.join("target/release/app"), "planted").unwrap();
+        fs::write(at.join("Cargo.toml"), "ours").unwrap();
+        only_ours(&at, true).unwrap();
+        assert!(at.join("target/release/app").exists());
+        only_ours(&at, false).unwrap();
+        assert!(!at.join("target").exists() && at.join("Cargo.toml").exists());
+        fs::remove_dir_all(at.parent().unwrap()).unwrap();
+    }
+
+    /// Cargo runs a `build.rs` that it finds, and builds what is in `src/bin`.
+    #[test]
+    fn manifests_name_what_is_built() {
+        let runtime = RUNTIME.iter().find(|f| f.0 == "Cargo.toml").unwrap().1;
+        for text in [MANIFEST, runtime] {
+            for key in ["build", "autobins", "autoexamples", "autotests", "autobenches"] {
+                assert!(text.split("\n[").next().unwrap().contains(&format!("\n{key} = false\n")), "{key} in {text}");
+            }
+        }
+        assert!(MANIFEST.contains("\nautolib = false\n") && MANIFEST.contains("[[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n"));
+    }
+
+    /// The recording is only used whole, and only where its path can be passed on.
+    #[test]
+    fn the_recording_is_checked() {
+        let dir = std::env::temp_dir().join(format!("oplang-recording-{}", std::process::id()));
+        fs::create_dir_all(dir.join("a\x1fb")).unwrap();
+        // With another Rust, or when someone records, there is nothing to look at.
+        if let Some(flag) = recording(&dir).unwrap().filter(|_| std::env::var_os("OP_RECORDING").is_none()) {
+            let path = PathBuf::from(flag.strip_prefix("-Cprofile-use=").unwrap());
+            assert!(fs::read(&path).unwrap() == RECORDING);
+            // Damaged, with the size that it should have.
+            fs::write(&path, vec![0; RECORDING.len()]).unwrap();
+            assert_eq!(recording(&dir).unwrap(), Some(flag));
+            assert!(fs::read(&path).unwrap() == RECORDING);
+            assert_eq!(recording(&dir.join("a\x1fb")).unwrap(), None);
+            assert_eq!(fs::read_dir(dir.join("a\x1fb")).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An `&` that starts an entity stays one, and the others are written out.
+    #[test]
+    fn text_in_a_page() {
+        for (text, want) in [("a & b < c > d", "a &amp; b &lt; c &gt; d"), ("&amp; &#38; &#x26; &x; &lt;", "&amp; &#38; &#x26; &x; &lt;"), ("&; & ; &a b; &thisisnotanentity; &twelveletter;", "&amp;; &amp; ; &amp;a b; &amp;thisisnotanentity; &amp;twelveletter;"),
+            ("&tenletters; &elevenlette; &é; &", "&tenletters; &amp;elevenlette; &amp;é; &amp;")] {
+            assert_eq!(syntax::escaped(text), want);
+        }
+        assert_eq!(syntax::escaped(&"&".repeat(100_000)).len(), 500_000);
+    }
+
     /// Changes a program the way all suggestions together say.
     fn followed(code: &str) -> (String, Vec<&'static str>) {
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
@@ -767,6 +1073,17 @@ mod tests {
             let (text, left) = followed(code);
             assert_eq!(text, want);
             assert!(left.is_empty() || code.contains("unique"), "{left:?} in {text}");
+        }
+    }
+
+    /// A fix must not change what a program means: without its braces, `n {-n}` is
+    /// the one value `n - n`.
+    #[test]
+    fn braces_after_a_value_stay() {
+        for (code, want, left) in [("{ n {-n} }", "{ n {-n} }", 1), ("{ n {(n)} }", "{ n {(n)} }", 1), ("{ {n} {-n} }", "{ <>{n}</> -n }", 0), ("{ {-n} }", "{ -n }", 0),
+            ("{ <b>a</b> {-n} }", "{ <b>a</b> -n }", 0), ("{ n {if n > 1 { n }} }", "{ n if n > 1 { n } }", 0), ("{ {n} <b>x</b> }", "{ <>{n}</> <b>x</b> }", 0)] {
+            let (text, problems) = followed(&format!("fn f(n: Int) -> Html {{ return <p>{{if n > 0 {code}}}</p> }}"));
+            assert_eq!((text.as_str(), problems.len()), (format!("fn f(n: Int) -> Html {{ return <p>{{if n > 0 {want}}}</p> }}").as_str(), left), "{code}");
         }
     }
 
@@ -1028,7 +1345,7 @@ PAGES AND ACTIONS
     takes: type (Text)
   POST /photos
     who:   anyone
-    does:  changes the database, sends mail (at most 100 for each person in 5 minutes), sends to other services
+    does:  changes the database, sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address), sends to other services
     takes: file (Image), to (Email)
   GET /login
     who:   anyone
@@ -1076,24 +1393,143 @@ CROSSES ACCOUNTS (worth a human look)
     #[test]
     fn who_sends_any_number_of_mails() {
         let most = "const MAX_MAILS: u32 = 100;";
-        assert!(include_str!("../../runtime/src/auth.rs").contains(most));
+        assert!(include_str!("../../runtime/src/auth.rs").contains(most) && include_str!("../../runtime/src/auth.rs").contains("const MAX_TRIES: u32 = 10;"));
+        let said = |when: &str, more: &str| {
+            let text = format!("enum Role {{ Member, Editor, Boss }}
+enum Kind {{ Reader, Writer }}
+settings {{ owner: Email }}
+table User {{ email: Email unique password: Password name: Text max 9 age: Int admin: Bool = false blocked: Bool = false active: Bool = true role: Role = Role.Member
+  confirmed: Bool = false paid: Bool = false kind: Kind = Kind.Reader }}
+route GET \"/login\" access public {{ return not_found() }}
+{more}
+route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses mail {{ mail.send(form.to, \"x\", <p>x</p>) return json(1) }}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{when}: {diags:?}");
+            let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+            let any = made.rust.contains("cx.some_mail();");
+            assert_eq!((said.contains("does:  sends any number of mails\n"), said.contains("does:  sends mail (at most 100 for each person in 5 minutes)\n")), (any, !any), "{when}");
+            any
+        };
         for (when, any) in [
             ("user.admin", true), ("user.admin and not user.blocked", true), ("user.age > 18 and user.admin", true), ("user.admin or user.role == Role.Boss", true),
             ("user.role == Role.Boss", true), ("Role.Boss == user.role", true), ("user.role in [Role.Boss, Role.Editor]", true), ("user.email == settings.owner", true), ("user.email == \"a@example.com\"", true),
             // Everyone has this from the start, or can get it.
             ("true", false), ("not user.blocked", false), ("user.active", false), ("user.role == Role.Member", false), ("user.role in [Role.Boss, Role.Member]", false), ("user.role != Role.Boss", false),
             ("user.admin or user.age > 18", false), ("user.age == 18", false), ("user.name == \"a\"", false), ("user.email == user.email", false), ("user.email == \"{user.name}@example.com\"", false), ("not user.admin", false),
+            // This asks for nothing.
+            ("user.role == user.role", false), ("user.kind == user.kind", false), ("user.role in [user.role]", false),
         ] {
-            let text = format!("enum Role {{ Member, Editor, Boss }}
-settings {{ owner: Email }}
-table User {{ email: Email unique password: Password name: Text max 9 age: Int admin: Bool = false blocked: Bool = false active: Bool = true role: Role = Role.Member }}
+            assert_eq!(said(when, ""), any, "{when}");
+        }
+        // What a route gives that everyone can get to picks nobody: a page that confirms
+        // an address, an account that says what it is, or a change that anyone can make.
+        let me = "access signed_in(me) uses db.write { db.update(User where .id == me.id set";
+        let join = |takes: &str, with: &str| format!("route POST \"/join\" access public form {{ email: Email, password: Secret min 10{takes} }} uses db.write, auth {{
+  return json(db.insert(User {{ email: form.email, password: password.hash(form.password), name: \"a\", age: 1, {with} }}) != none) }}");
+        for (when, more, any) in [
+            ("user.confirmed", "route POST \"/ask\" access signed_in(me) uses auth, mail { let t = auth.token(me.id, \"confirm\", 60) mail.send(me.email, \"x\", <p><a href=\"/confirm?token={t}\">x</a></p>) return json(1) }
+route GET \"/confirm\" access public query { token: Text max 100 } { return json(1) }
+route POST \"/confirm\" access public form { token: Text max 100 } uses db.write, auth { let u = auth.redeem(form.token, \"confirm\")?  db.update(User where .id == u.id set .confirmed = true) return json(1) }".to_string(), false),
+            ("user.confirmed", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}"), false),
+            ("user.confirmed", "route POST \"/confirm\" access signed_in(me) when not me.blocked uses db.write { db.update(User where .id == me.id set .confirmed = true) return json(1) }".to_string(), false),
+            ("user.confirmed", "route POST \"/confirm\" access signed_in(me) form { on: Bool } uses db.write { db.update(User where .id == me.id set .confirmed = form.on) return json(1) }".to_string(), false),
+            ("user.confirmed", "fn yes(id: Id<User>) uses db.write { db.update(User any_owner where .id == id set .confirmed = true) }\nfn sure(id: Id<User>) uses db.write { yes(id) }\nroute POST \"/confirm\" access signed_in(me) uses db.write { sure(me.id) return json(1) }".to_string(), false),
+            ("user.confirmed", join("", "confirmed: true"), false),
+            ("user.role == Role.Editor", join("", "role: Role.Editor"), false),
+            ("user.role == Role.Editor", join(", role: Role", "role: form.role"), false),
+            ("user.role in [Role.Boss, Role.Editor]", format!("route POST \"/up\" {me} .role = Role.Editor) return json(1) }}"), false),
+            ("user.confirmed and user.admin", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}"), true),
+            ("user.confirmed or user.admin", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}"), false),
+            // One step further: everyone can confirm, and whoever has can then call themselves a writer.
+            ("user.kind == Kind.Writer", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}\nroute POST \"/write\" access signed_in(me) when me.confirmed uses db.write {{ db.update(User where .id == me.id set .kind = Kind.Writer) return json(1) }}"), false),
+            // What still picks: another value, a change that only picked people make, and what a service signs.
+            ("user.confirmed", format!("route POST \"/leave\" {me} .confirmed = false) return json(1) }}"), true),
+            ("user.role == Role.Boss", join("", "role: Role.Editor"), true),
+            ("user.confirmed", "route POST \"/confirm\" access signed_in(me) when me.admin form { who: Id<User> } uses db.write { db.update(User any_owner where .id == form.who set .confirmed = true) return json(1) }".to_string(), true),
+            ("user.admin", "route POST \"/more\" access signed_in(me) when me.admin form { who: Id<User> } uses db.write { db.update(User any_owner where .id == form.who set .admin = true) return json(1) }".to_string(), true),
+            ("user.paid", "settings { pay_key: SecretKey }\nroute POST \"/paid\" access signed_by(\"stripe\", settings.pay_key) body { who: Id<User> } uses db.write { db.update(User any_owner where .id == body.who set .paid = true) return json(1) }".to_string(), true),
+        ] {
+            assert_eq!(said(when, &more), any, "{when} with {more}");
+        }
+        // A column without a value from the start: what counts is what an account is made with.
+        for (made, when, any) in [("false", "user.staff", true), ("true", "user.staff", false), ("form.staff", "user.staff", false), ("false", "not user.staff", false)] {
+            let text = format!("table User {{ email: Email unique password: Password staff: Bool }}
 route GET \"/login\" access public {{ return not_found() }}
+route POST \"/join\" access public form {{ email: Email, password: Secret min 10, staff: Bool }} uses db.write, auth {{ return json(db.insert(User {{ email: form.email, password: password.hash(form.password), staff: {made} }}) != none) }}
 route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses mail {{ mail.send(form.to, \"x\", <p>x</p>) return json(1) }}");
             let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
-            let (p, made, diags) = analyze(&s);
-            assert!(diags.is_empty(), "{when}: {diags:?}");
-            let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
-            assert_eq!((made.rust.contains("cx.some_mail();"), said.contains("does:  sends any number of mails\n"), said.contains("does:  sends mail (at most 100 for each person in 5 minutes)\n")), (any, any, !any), "{when}");
+            let (p, rust, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{made}: {diags:?}");
+            assert_eq!(rust.rust.contains("cx.some_mail();"), any, "{made} {when}");
+            assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)).contains("sends any number of mails"), any, "{made} {when}");
+        }
+    }
+
+    /// The advice for a value that can be missing has to work for its type, and `explain`
+    /// says the limit that a route for everyone has.
+    #[test]
+    fn hints_for_what_can_be_missing() {
+        let said = |code: &str| {
+            let s = Source::new(format!("enum Kind {{ Match, Training }}\ntable Spot {{ name: Text max 9 }}\n{code}"), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, diags) = analyze(&s);
+            (diags.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join("\n"), explain::explain(&p, &s.text, &[], &|at| s.line(at)))
+        };
+        for (takes, like) in [("Kind?", Some("Kind.Match")), ("Text? max 9", Some("\"\"")), ("Int?", Some("0")), ("Date?", None), ("Id<Spot>?", None)] {
+            let route = |value: &str| format!("route GET \"/\" access public query {{ a: {takes} }} {{ return page(\"Hi\", <main><a href=\"/?a={{{value}}}\">next</a></main>) }}");
+            let help = said(&route("query.a")).0;
+            match like {
+                Some(like) => {
+                    assert!(help.ends_with(&format!("cannot be written into an address. Give it a default with `?? {like}`, or use `if let`.")), "{takes}: {help}");
+                    assert_eq!(said(&route(&format!("query.a ?? {like}"))).0, "", "{takes}");
+                }
+                None => assert!(help.ends_with("cannot be written into an address. Use `if let`, which leaves it out when there is none."), "{takes}: {help}"),
+            }
+        }
+        assert_eq!(said("route GET \"/\" access public { return page(\"Hi\", <main><link rel=\"stylesheet\" href=\"/\"/></main>) }").0,
+            "<link> is not allowed. `page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.");
+        let does = said("route POST \"/\" access public form { to: Email } uses mail { mail.send(form.to, \"x\", <p>x</p>) return json(1) }").1;
+        assert!(does.contains("    does:  sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address)\n"), "{does}");
+    }
+
+    /// Looking for a value that can be missing, in a column that can be empty, is
+    /// written so that Postgres can use an index. Where false and unknown differ, it
+    /// is not.
+    #[test]
+    fn a_missing_value_can_use_an_index() {
+        let text = "table Item { code: Text? max 40 unique other: Text? max 40 }
+route GET \"/a\" access public query { code: Text? max 40 } uses db.read { return json(db.count(Item where .code == query.code)) }
+route GET \"/b\" access public query { code: Text? max 40 } uses db.read { return json(db.count(Item where not (.code == query.code))) }
+route GET \"/c\" access public uses db.read { return json(db.count(Item where .code == .other)) }
+route GET \"/d\" access public query { code: Text max 40 } uses db.read { return json(db.count(Item where .code == query.code)) }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (_, made, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        for sql in [
+            r#"WHERE ((\"code\" = $1::text) OR (\"code\" IS NULL AND $1::text IS NULL))""#,
+            r#"WHERE (NOT (\"code\" IS NOT DISTINCT FROM $1::text))""#,
+            r#"WHERE ((\"code\" = \"other\" COLLATE \"C\") OR (\"code\" IS NULL AND \"other\" IS NULL))""#,
+            r#"WHERE (\"code\" = $1::text)""#,
+        ] {
+            assert!(made.rust.contains(sql), "{sql} is not in:\n{}", made.rust.lines().filter(|l| l.contains("SELECT")).collect::<Vec<_>>().join("\n"));
+        }
+    }
+
+    /// What the program passes over when it reads a saved record can only be so deep.
+    /// The database refuses more, so that no row is saved that cannot be read.
+    #[test]
+    fn unknown_fields_are_not_too_deep() {
+        assert!(include_str!("../../runtime/src/json.rs").contains("const MAX_DEPTH: usize = 64;"));
+        let text = "type Inner { n: Int }\ntype Slot { from: TimeOfDay inner: Inner? }\ntable Week { slots: [Slot] max 9 }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let rule = sql::check(&p, &p.tables.iter().find(|t| t.name == "Week").unwrap().cols[0]).unwrap().unwrap();
+        for part in [
+            r#"!(exists(@.*.**{64 to last}) && exists(@.keyvalue() ? (@.key != "from" && @.key != "inner").value.**{64 to last}))"#,
+            r#"!(exists(@."inner".*.**{64 to last}) && exists(@."inner".keyvalue() ? (@.key != "n").value.**{64 to last}))"#,
+        ] {
+            assert!(rule.contains(part), "{part} is not in {rule}");
         }
     }
 
@@ -1131,7 +1567,8 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
     fn characters_that_nobody_sees() {
         let of = |text: String| Source::new(text, vec![("a.opl".into(), 0)], ".".into());
         let places = ["// a?b\nfn f() {}", "fn f() -> Text { return \"a?b\" }", "fn f() -> Text { return \"\"\"a?b\"\"\" }", "fn f() -> Html { return <p title=\"a?b\">a</p> }", "fn f() -> Html { return <p>a?b</p> }", "fn f()? {}", "?fn f() {}"];
-        for c in ['\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{ad}', '\u{200b}', '\u{2028}', '\u{202e}', '\u{2060}', '\u{2069}', '\u{feff}', '\u{fff9}', '\u{1d173}', '\u{e0041}', '\u{e0fff}', '\r'] {
+        for c in ['\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{ad}', '\u{34f}', '\u{61c}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{180b}', '\u{180e}', '\u{180f}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}',
+            '\u{2028}', '\u{202e}', '\u{2060}', '\u{2069}', '\u{2800}', '\u{fe00}', '\u{fe0f}', '\u{feff}', '\u{fff9}', '\u{1d159}', '\u{1d173}', '\u{e0041}', '\u{e0100}', '\u{e01ef}', '\u{e0fff}', '\r'] {
             for place in places {
                 let s = of(place.replace('?', &c.to_string()));
                 let all = analyze(&s).2;
@@ -1148,11 +1585,20 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
                 assert_eq!(analyze(&of(format!("fn{c}f() {{}}"))).2[0].edit, Some(((2, 2 + c.len_utf8()), " ".into())));
             }
         }
-        // Languages and emoji are written with these.
-        for c in ["\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{61c}", "\u{115f}", "\u{180b}", "\u{fe0f}", "\u{e0100}", "\u{a0}", "\t", "\r\n"] {
+        // Languages and emoji are written with some of them, after a character that English is not written with.
+        for c in ["\u{2764}\u{fe0f}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}", "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}", "1\u{fe0f}\u{20e3}", "\u{845b}\u{e0100}",
+            "\u{a0}", "\u{2003}", "\u{3000}", "\t", "\r\n"] {
             let from = usize::from(c == "\r\n");
             assert!(places[from..5].iter().all(|p| analyze(&of(p.replace('?', c))).2.is_empty()), "{c:?}");
         }
+        // But not anywhere else, and not two in a row: how many in each text are not fine.
+        for (text, wrong) in [("admin\u{200d}", 1), ("\u{200d}admin", 1), ("\u{e9}\u{200d}", 0), ("\u{e9}\u{200d}\u{200d}", 1), ("\u{e9} \u{200d}", 1), ("\u{e9}\u{a0}\u{200c}", 1), ("1\u{fe0f}", 1), ("a\u{fe0f}\u{20e3}", 1),
+            ("\u{2764}\u{fe0f}\u{fe0f}", 1), ("\u{2764}\u{200d}\u{fe0f}", 1), ("a\u{fe0f}\u{200d}", 2), ("\u{2764}\u{fe0f}\u{200d}\u{200d}", 1)] {
+            assert_eq!(syntax::unseen_in(text).count(), wrong, "{text:?}");
+            assert_eq!(analyze(&of(places[1].replace("a?b", text))).2.len(), wrong, "{text:?}");
+        }
+        // Between the words of a program, an unusual space is a space.
+        assert!(analyze(&of("fn\u{a0}f()\u{3000}{}".into())).2.is_empty());
     }
 
     /// What someone gets to read after a mistake that is easy to make.
@@ -1212,7 +1658,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         let body = format!("MIIEvQ{a}{a}");
         let real = [
             format!("sk_live_{}", &a[..24]), format!("rk_test_{}", &a[..24]), format!("whsec_{}", &a[..32]), format!("sk-ant-api03-{}", &a[..40]), format!("sk-proj-{}", &a[..48]), format!("sk-svcacct-{}", &a[..48]), format!("sk-{}", &a[..48]),
-            format!("ghp_{}", &a[..36]), format!("github_pat_{}", &a[..22]), format!("glpat-{}", &a[..20]), format!("xoxb-123456789012-{}", &a[..24]), format!("xapp-1-A0{}", &a[..24]), format!("AKIA{}", a[..16].to_uppercase()), format!("AIza{}", &a[..35]),
+            format!("ghp_{}", &a[..36]), format!("github_pat_{}", &a[..22]), format!("glpat-{}", &a[..20]), format!("xoxb-123456789012-{}", &a[..24]), format!("xapp-1-A0{}", &a[..24]), format!("AKIA{}", a[..16].to_uppercase()), format!("ASIA{}", letters[..16].to_uppercase()), format!("AIza{}", &a[..35]),
             format!("GOCSPX-{}", &a[..28]), format!("SG.{}.{}", &a[..22], &a[..43]), format!("hf_{}", &a[..34]), format!("hf_{}", &letters[..34]), format!("npm_{}", &a[..36]), format!("pypi-{}{a}", &a[..20]), format!("shpat_{}", &h[..32]), format!("dop_v1_{h}"), format!("SK{}", &h[..32]),
             format!("key-{}", &h[..32]), format!("{}-us14", &h[..32]), format!("-----BEGIN RSA PRIVATE KEY-----\\n{body}"), format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n{body}"),
         ];
@@ -1240,7 +1686,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             }
         }
         // Most services can make their keys longer.
-        for key in real.iter().filter(|k| !["AKIA", "SK0", "key-", "0123"].iter().any(|s| k.starts_with(s))) {
+        for key in real.iter().filter(|k| !["AKIA", "ASIA", "SK0", "key-", "0123"].iter().any(|s| k.starts_with(s))) {
             let key = format!("{key}0a1b2c3d4");
             assert_eq!(codes_of(&key, format!("// {key}")), ["OP302"]);
         }

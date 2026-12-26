@@ -1,6 +1,6 @@
 """Checks that no visitor, and no number of them, can take the servers down.
-Every check here gets a server of its own. Usage: limits.py notes_program features_program"""
-import asyncio, concurrent.futures, http.client, itertools, os, random, resource, signal, socket, subprocess, sys, time, urllib.parse as U
+Every check here gets a server of its own. Usage: limits.py notes_program features_program [-v] [names of checks]"""
+import asyncio, concurrent.futures, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
 from client import PG, Server, ask, check, finish, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
@@ -59,11 +59,32 @@ def slow_readers():
     for c, _ in slow: c.close()
     s.stop()
 
+def slow_senders():
+    s = Server(FEATURES, OP_THREADS=1)
+    def send(size, pace):
+        """A form of this many bytes, at this many bytes a second. Returns the status."""
+        c = s.connect(f"POST /yes HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {size}\r\n\r\n".encode())
+        start, sent, body = time.time(), 0, b"ok=on&more=" + b"x" * size
+        while sent < size:
+            due = min(size, int((time.time() - start) * pace)) - sent  # never ahead of the pace
+            try: c.sendall(body[sent:sent + due]); sent += max(due, 0)
+            except OSError: break
+            if select.select([c], [], [], 0.05)[0]: break  # an answer before everything is sent
+        c.settimeout(40)
+        try: return c.recv(4096)[9:12].decode()
+        except OSError as e: return str(e)
+    # The first is a phone on a weak network. The second sends too little to be anyone.
+    with concurrent.futures.ThreadPoolExecutor() as ex: seen = list(ex.map(send, (200_000, 60_000), (10_000, 1_000)))
+    check("a slow visitor can send a form, and a trickle runs out of time", seen == ["200", "408"], seen)
+    s.stop()
+
 def long_loop():
     s = Server(FEATURES, OP_THREADS=1)
     start = time.time(); status = s.ask("GET", "/scan?n=99999999", timeout=20)[0]; took = time.time() - start
     check("a loop with costly turns is stopped", status == 500 and took < 9, (status, took))
     check("a loop that ends in time is not", s.ask("GET", "/scan?n=500")[:2] == (200, "0"))
+    few, many = s.ask("GET", "/crawl?n=2"), s.ask("GET", "/crawl?n=200", timeout=120)
+    check("a loop with few turns that are each very slow is stopped too", few[:2] == (200, "2") and many[0] == 500 and s.said().count("a loop ran for more than") == 2, (few[:2], many[:2], s.said()))
     # A column that someone made required while the server runs is not the visitor's fault.
     s.sql("alter table vote add column old text not null")
     r = s.ask("POST", "/vote", {"item": "a", "voter": 1, "tag": ""})
@@ -77,16 +98,78 @@ def clean_stop():
     lock = someone(s.db, "lock table item", 2)
     with concurrent.futures.ThreadPoolExecutor() as ex:
         saving = ex.submit(s.ask, "POST", "/items", js={"name": "last"}); until(lambda: waiting(s.db, "Lock"))
-        start = time.time(); s.p.send_signal(signal.SIGTERM); time.sleep(0.3)
+        start = time.time(); s.p.send_signal(signal.SIGTERM)
         check("idle connections close at once", used.recv(9) == silent.recv(9) == b"")
-        try: s.connect(); check("nobody new gets in", False)
-        except ConnectionRefusedError: check("nobody new gets in", True)
+        def shut():
+            try: s.connect().close()
+            except ConnectionRefusedError: return True
+        check("nobody new gets in, while a request still runs", until(shut) and not saving.done())
         try: status = saving.result()[0]
         except OSError as e: status = e
     check("a request that is running may finish", status == 200, status)
     code = s.p.wait(20)
     check("then the server stops", code == 0 and time.time() - start < 5, (code, time.time() - start))
     lock.wait()
+
+def waiting_at_the_stop():
+    s = Server(FEATURES, OP_THREADS=1)
+    def spent(): return sum(map(int, open(f"/proc/{s.p.pid}/stat").read().rsplit(")", 1)[1].split()[11:13]))
+    def answer(c):
+        c.settimeout(30)
+        try: return c.recv(4096)[9:12]
+        except OSError as e: return e
+    used = s.connect(get("/who")); used.recv(4096)
+    before = spent(); long = s.connect(get("/scan?n=99999999"))
+    until(lambda: spent() - before > 20)  # the only thread is at work on it now, for 5 seconds
+    new = s.connect(get("/who")); used.sendall(get("/who"))
+    s.p.send_signal(signal.SIGTERM)
+    seen = [answer(long), answer(new), answer(used)]
+    check("requests that had arrived when it was told to stop get an answer", seen == [b"500", b"200", b"200"], seen)
+    check("and then it stops", s.p.wait(20) == 0)
+
+def database_trouble():
+    # One that takes a connection and then says nothing, as when it is stuck.
+    mute = socket.socket(); mute.bind(("127.0.0.1", 0)); mute.listen()
+    def run(command):
+        env = {**os.environ, "DATABASE_URL": f"postgres://postgres:test@127.0.0.1:{mute.getsockname()[1]}/x"}
+        try: r = subprocess.run([FEATURES, command], env=env, capture_output=True, text=True, timeout=30); return r.returncode, r.stderr
+        except subprocess.TimeoutExpired: return None, "it still waits"
+    silent = [concurrent.futures.ThreadPoolExecutor().submit(run, command) for command in ("serve", "migrate")]  # these take 10 seconds, so the rest goes on meanwhile
+    # A wait for what someone else holds, which the database ends. Here soon, so that this takes no 10 seconds.
+    s = Server(FEATURES, OP_THREADS=1, options="?options=-c%20statement_timeout%3D400")
+    lock = someone(s.db, "lock table item", 2); r = s.ask("POST", "/items", js={"name": "late"}); lock.kill()
+    check("a wait that the database ends is busy, not broken", r[0] == 503 and "57014" in s.said(), (r[:2], s.said()))
+    s.stop()
+    # Someone between the server and its database, who can lose the answer to a commit.
+    door, lose = socket.socket(), []; door.bind(("127.0.0.1", 0)); door.listen()
+    def pair(c, d):
+        try:
+            while True:
+                for one in select.select([c, d], [], [])[0]:
+                    data = one.recv(65536)
+                    if not data: return
+                    if one is c and lose == ["commit"] and b"COMMIT" in data: time.sleep(40); return  # it never gets there, and nobody says so
+                    (d if one is c else c).sendall(data)
+                    if one is c and lose == ["answer"] and b"COMMIT" in data:
+                        d.recv(65536); return  # the database has saved it and says so, but nobody hears that
+        except OSError: pass
+        finally: c.close(); d.close()
+    def between():
+        while True: threading.Thread(target=pair, args=(door.accept()[0], socket.create_connection(PG.split(":"))), daemon=True).start()
+    threading.Thread(target=between, daemon=True).start()
+    s = Server(FEATURES, OP_THREADS=1); s.stop()
+    s.env["DATABASE_URL"] = f"postgres://postgres:test@127.0.0.1:{door.getsockname()[1]}/{s.db}"
+    s.p = subprocess.Popen([FEATURES, "serve"], env=s.env, stdout=open(s.log, "w"), stderr=subprocess.STDOUT)
+    until(lambda: "Listening" in s.said())
+    lose.append("answer"); r = s.ask("POST", "/items", js={"name": "kept"}, headers={"Accept": "application/json"}); lose.clear()
+    saved = s.sql("select count(*) from item where name = 'kept'")
+    check("when the answer to a commit is lost, nobody is told that it failed", r[0] == 500 and "does not know whether this was saved" in r[1] and saved == "1" and "It did not say whether that is saved" in s.said(), (r[:2], saved, s.said()))
+    check("and the next one can save", s.ask("POST", "/items", js={"name": "next"})[0] == 200, s.said())
+    lose.append("commit"); r = s.ask("POST", "/items", js={"name": "never"}, headers={"Accept": "application/json"}); lose.clear()
+    check("a commit that the database says nothing about is not waited for forever", r[0] == 500 and "does not know whether this was saved" in r[1] and "did not say within 15 seconds" in s.said(), (r[:2], s.said()))
+    s.stop()
+    seen = [run.result() for run in silent]
+    check("nobody waits forever for a database that says nothing", all(code == 1 and "did not answer within" in said for code, said in seen), seen)
 
 def few_database_connections():
     psql("postgres", "create role few login password 'few' connection limit 8")
@@ -148,7 +231,8 @@ def sign_up_flood():
     end = time.time() + 6
     with concurrent.futures.ThreadPoolExecutor() as ex:
         crowd = ex.submit(asyncio.run, flood(s, 60, end, lambda i, n: post("/register", name="x", email=f"{i}.{n}@example.com", password="correct horse")))
-        time.sleep(1.5); seen = []
+        # Until the crowd is there: more have signed up than the server hashes at once.
+        until(lambda: int(s.sql('select count(*) from "user"') or 0) > 10); seen = []
         while time.time() < end - 0.5: seen.append(s.ask("POST", "/notes", {"title": "t", "body": "b", "color": "Plain"}, me)[0])
         crowd = crowd.result()
     # In line behind everyone who signs up, 2 or 3 would fit in this time. Usually it is over a thousand.
@@ -171,14 +255,15 @@ def sign_in_flood():
     end = time.time() + 6
     with concurrent.futures.ThreadPoolExecutor() as ex:
         crowd = ex.submit(asyncio.run, flood(s, 300, end, lambda i, n: post("/login", email=f"{i}.{n}@example.com", password="x")))
-        time.sleep(1.5)
+        # Until the crowd is there: the line is full, and the first ones are sent away.
+        until(lambda: "[busy]" in s.said())
         for _ in range(20): s.connect(post("/login", **mine)).close()
         seen, slowest = [], 0
         while time.time() < end - 0.5:
             start = time.time(); seen.append(s.ask("POST", "/login", {**mine, "email": "other@example.com"})[0])
             slowest = max(slowest, time.time() - start)
         crowd = crowd.result()
-    check("a crowd at the sign-in is told at once", slowest < 5 and set(seen) <= {400, 503} and "503" in crowd, (seen, slowest, crowd.count("503")))
+    check("a crowd at the sign-in is told at once", slowest < 5 and set(seen) <= {400, 429, 503} and "503" in crowd, (seen, slowest, crowd.count("503")))
     check("tries that never ran do not count", s.ask("POST", "/login", mine)[0] == 303)
     s.stop()
 
@@ -254,9 +339,15 @@ def server_settings():
     check("a key has the length that it needs, and nothing around it", seen == want, seen)
     r = start(APP_LINK_KEY="a key of enough letters")
     check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
+    # What the server itself can be told. Too much of it used to crash, and nothing of it went unnoticed.
+    odd = {"PORT": "0", "OP_THREADS": "9223372036854775807", "OP_READERS": "18446744073709551615", "OP_WRITERS": "0", "OP_EXTRA_READERS": "-1", "OP_EXTRA_WRITERS": "1025", "OP_MEMORY_MB": "0", "OP_PROXIES": "17", "OP_STALL_SECONDS": "0"}
+    seen = {k: start(**{k: v}).stderr for k, v in odd.items()}
+    check("a setting of the server that makes no sense is refused, with what it can be", all(f"error: {k} has an invalid value. It is a whole number from " in said and "panicked" not in said for k, said in seen.items()), seen)
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, long_loop, clean_stop, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+only = [a for a in sys.argv[3:] if a != "-v"]
+all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):
     start = time.time()
     try: f()

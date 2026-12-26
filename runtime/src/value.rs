@@ -291,6 +291,24 @@ pub fn not_zero(n: f64) -> f64 {
     }
     n
 }
+/// What arithmetic on Floats gave. A result that is too large to be a number
+/// ends the request, like a whole number that is too large does.
+pub fn finite(n: f64) -> f64 {
+    if !n.is_finite() {
+        panic!("attempt to calculate a Float that is too large");
+    }
+    n
+}
+/// The whole number nearest to a Float. An Int cannot hold all of them: `as`
+/// would quietly give the largest one that there is.
+pub fn round(n: f64) -> i64 {
+    let n = n.round();
+    // 2 to the power 63 is the first that is too large. Its negative still fits.
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&n) {
+        panic!("attempt to round a Float that is too large for an Int");
+    }
+    n as i64
+}
 impl<T: Order> Order for Option<T> {
     fn order(&self, o: &Self) -> Ordering {
         match (self, o) {
@@ -320,6 +338,19 @@ pub fn highest<T: Order + Copy>(l: &[T]) -> Option<T> {
 mod tests {
     use super::*;
     use crate::Bump;
+
+    /// A Float is always a number, and a rounded one an Int that it fits in.
+    #[test]
+    fn floats_stay_numbers() {
+        let stops = |f: fn() -> f64| std::panic::catch_unwind(f).is_err();
+        assert_eq!((finite(1e308 + 7e307), finite(-f64::MAX), finite(0.0)), (1.7e308, -f64::MAX, 0.0));
+        assert!(stops(|| finite(1e308 * 10.0)) && stops(|| finite(-1e308 - 1e308)) && stops(|| finite(f64::NAN)) && stops(|| finite(1.0 / 0.0)));
+        assert_eq!([2.5, -2.5, 2.4, -0.4, 9007199254740993.0, 9.2e18].map(round), [3, -3, 2, 0, 9007199254740992, 9_200_000_000_000_000_000]);
+        // The largest and the smallest that fit, and the first on each side that do not.
+        assert_eq!((round(9_223_372_036_854_774_784.0), round(-9_223_372_036_854_775_808.0)), (9_223_372_036_854_774_784, i64::MIN));
+        assert!(stops(|| round(9_223_372_036_854_775_808.0) as f64) && stops(|| round(-9_223_372_036_854_777_856.0) as f64));
+        assert!(stops(|| round(9.3e18) as f64) && stops(|| round(f64::NAN) as f64) && stops(|| round(f64::INFINITY) as f64) && stops(|| round(f64::NEG_INFINITY) as f64));
+    }
 
     #[test]
     fn values_do_not_change_where_an_address_leads() {

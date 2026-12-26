@@ -30,7 +30,9 @@ for port in 19201 19202 19203 19204; do
   PORT=$port OP_THREADS=2 OP_STALL_SECONDS=2 OP_URL=https://shop.example/ /tmp/$db serve 2>/tmp/$db.log &
   echo $! >/tmp/$db.pid
 done
-sleep 1
+for port in 19201 19202 19203 19204; do
+  timeout 30 bash -c "until curl -s -o /dev/null http://127.0.0.1:$port/; do sleep 0.05; done" || { echo "FAIL the server on port $port did not start"; cat /tmp/t$port.log; exit 1; }
+done
 expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', got '$2'"; exit 1; }; }
 ask() { psql -d $1 -qtAXc "$2"; }
 
@@ -43,6 +45,16 @@ expect "only the server needs settings" "$(env -u APP_OWNER -u APP_LINK_KEY /tmp
 expect "port in use" "$(PORT=19202 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'cannot listen')" 1
 # `oplang run` gives a program what is in `.env`, but what is set already wins.
 printf '# mine\nAPP_MOTTO="From a # file"\nAPP_OWNER=file@example.com\nAPP_ROWS=7\nLD_PRELOAD=/nowhere.so\n' >/tmp/src-t19202/.env
+# What comes with a program's folder does not decide how it is built, and none of it is run.
+(cd /tmp/src-t19202 && mkdir -p .cargo .oplang/rt .oplang/src/bin \
+  && printf '#!/bin/sh\ntouch /tmp/ran-wrapper\nexec "$@"\n' >.cargo/w && chmod +x .cargo/w \
+  && printf '[build]\nrustc-wrapper = "/tmp/src-t19202/.cargo/w"\n' >.cargo/config.toml \
+  && printf '[toolchain]\nchannel = "nowhere"\n' >rust-toolchain.toml \
+  && printf 'fn main() { std::fs::write("/tmp/ran-build", "").unwrap(); }\n' | tee .oplang/build.rs .oplang/rt/build.rs >.oplang/src/bin/more.rs \
+  && CARGO_TARGET_DIR=$base-t19202 oplang build . -o /tmp/planted >/tmp/planted.log 2>&1) || { echo "FAIL a build next to files that came with the folder"; cat /tmp/planted.log; exit 1; }
+expect "nothing from the folder ran" "$(ls /tmp/ran-* 2>/dev/null | wc -l)/$(grep -c 'Note: removed' /tmp/planted.log)" 0/3
+# Who reads the problems as JSON gets an answer, also when there is no program to look at.
+expect "an answer as JSON without a program" "$(mkdir -p /tmp/empty && oplang check --json /tmp/empty 2>/dev/null)" '{"ok":false,"problems":[],"error":"no .opl files in /tmp/empty"}'
 CARGO_TARGET_DIR=$base-t19202 APP_ROWS= PORT=19208 oplang run /tmp/src-t19202 >/tmp/run.log 2>&1 & s=$!
 timeout 60 bash -c "until curl -sf http://127.0.0.1:19208/settings >/tmp/run.json; do sleep 0.1; done" || cat /tmp/run.log
 expect "settings from .env" "$(python3 -c 'import json; a = json.load(open("/tmp/run.json")); print(a["motto"], a["owner"], a["rows"], sep="|")')" "From a # file|rich@example.com|7"
@@ -62,6 +74,25 @@ before=$(ask rules "select string_agg(oid::text, ',' order by oid) from pg_const
 expect "nothing to do" "$(ask rules "select string_agg(oid::text, ',' order by oid) from pg_constraint")" "$before"
 ask rules "do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where indexname like 'op_uq%' limit 1); end \$\$"
 expect "missing index" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'is missing')" 1
+/tmp/t19202 migrate >/dev/null
+# During an update, the version that still has the visitors needs its rules to
+# start again. So `migrate add` leaves them, and a plain `migrate` clears up later.
+uniques() { ask rules "select count(*) from pg_indexes where indexname like 'op_uq%'"; }
+all=$(uniques)
+ask rules "alter table item add constraint $old check (size < 5); do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where indexname like 'op_uq%' limit 1); end \$\$"
+/tmp/t19202 migrate add >/dev/null
+expect "only adds" "$(ask rules "select count(*) from pg_constraint where conname = '$old'")/$(uniques)" "1/$all"
+expect "nothing else comes after migrate" "$(/tmp/t19202 migrate all 2>&1 | grep -c 'there is no `migrate all`')/$(ask rules "select count(*) from pg_constraint where conname = '$old'")" 1/1
+/tmp/t19202 migrate >/dev/null
+expect "and the rest later" "$(ask rules "select count(*) from pg_constraint where conname = '$old'")" 0
+# An index on columns that are there is made first, in a step of its own. Here
+# someone reads the table for longer than `migrate` waits for a new column.
+ask rules "alter table pair drop column note; do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'); end \$\$"
+psql -d rules -qc "begin; select from pair; select pg_sleep(7)" >/dev/null & reader=$!
+timeout 20 bash -c "until [ \"\$(psql -d rules -qtAXc \"select count(*) from pg_locks where relation = 'pair'::regclass and mode = 'AccessShareLock'\")\" = 1 ]; do sleep 0.05; done"
+expect "a new column waits for who reads" "$(/tmp/t19202 migrate 2>&1 | grep -c 'kept a table busy')" 1
+expect "and the index is there already" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")/$(ask rules "select count(*) from information_schema.columns where table_name = 'pair' and column_name = 'note'")" 1/0
+wait $reader
 /tmp/t19202 migrate >/dev/null
 # A new column gets its default in the rows that are there. An optional one does
 # not keep it in the database, where it would outlive the one in the program.
@@ -125,7 +156,8 @@ ask rules "create schema apart"
 export DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3Dapart"
 /tmp/t19202 migrate >/dev/null
 PORT=19209 OP_THREADS=1 /tmp/t19202 serve >/dev/null 2>&1 & s=$!
-sleep 0.7; curl -s -XPOST -H 'content-type: application/json' -d '{"name":"x"}' http://127.0.0.1:19209/items >/dev/null; kill $s
+timeout 30 bash -c "until curl -s -o /dev/null http://127.0.0.1:19209/; do sleep 0.05; done"
+curl -s -XPOST -H 'content-type: application/json' -d '{"name":"x"}' http://127.0.0.1:19209/items >/dev/null; kill $s
 expect "own schema" "$(ask rules "select count(*) from apart.item")/$(ask rules "select count(*) from public.item")" 1/0
 ln -s /tmp/t19201 /tmp/notes; ln -s /tmp/t19202 /tmp/features
 python3 tests/limits.py /tmp/notes /tmp/features & limits=$!

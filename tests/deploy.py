@@ -33,8 +33,12 @@ def deploy(site=SHOP, settings=None, who="root"):
     if settings is not None: put(f"{W}/site/.env.{site}", settings)
     r = subprocess.run([*COMMAND, f"{who}@{SERVER}", site, "site"], cwd=W, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=ENV)
     return r.stdout + r.stderr, r.returncode
-def there(command, **k):
-    r = subprocess.run(["ssh", *LINE, f"root@{SERVER}", command], capture_output=True, text=True, **k); return (r.stdout + r.stderr).strip()
+def there(command, away=False, **k):
+    """What a command says on the server. `away`: the server may be gone just now."""
+    r = subprocess.run(["ssh", *LINE, f"root@{SERVER}", command], capture_output=True, text=True, **k); said = (r.stdout + r.stderr).strip()
+    # 255 is ssh itself. What it says then is not what the command said, so nothing after this would mean anything.
+    if r.returncode == 255 and not away: print("FAIL the server cannot be reached:", said[:300], flush=True); sys.exit(1)
+    return said
 def names(all):
     """From now on, these lead to the server."""
     with open("/etc/hosts", "a") as f: f.write(f"{SERVER} {all}\n")
@@ -76,7 +80,9 @@ def new():
     check("and changes nothing until it is there", "none" in there("command -v caddy psql || echo none"))
 
     # ---- the first time ----
+    there("mkdir /tmp/oplang.aaaaaaaaaa /tmp/oplang.bbbbbbbbbb && touch -d '2 days ago' /tmp/oplang.aaaaaaaaaa")
     said, code = deploy(settings=f"# mine\nAPP_MOTTO='{MOTTO}'\nAPP_LINK_KEY={KEY}\nPORT=1\nLD_PRELOAD=/x.so\n")
+    check("what a broken line left behind goes, and what someone is just sending stays", there("ls -d /tmp/oplang.*; rmdir /tmp/oplang.bbbbbbbbbb") == "/tmp/oplang.bbbbbbbbbb")
     check("runs, and says what is left to do", code == 1 and "Could not resolve host" in said and f"an A record for {SHOP}" in said and SERVER in said, said)
     check("some things are not for the file", "PORT in .env.shop.internal is left out" in said and "line 5: this is left out" in said, said)
     trust(); os.remove(f"{W}/site/.env.{SHOP}"); said, code = deploy()
@@ -102,6 +108,7 @@ def new():
     # ---- how safe it is ----
     name, unit = "op_shop_internal", f"oplang-{SHOP}@{current()}"
     check("nobody else can read the settings", there(f"runuser -u {name} -- cat /opt/oplang/{SHOP}/current/settings /opt/oplang/{SHOP}/current/own").count("Permission denied") == 2)
+    check("only the site itself can run its program, and it cannot change it", there(f"stat -L -c '%a %U %G' /opt/oplang/{SHOP}/current/app") == f"750 root {name}")
     check("nor can they be found elsewhere", there(f"grep -rl {KEY} /etc /var/log /run /tmp; journalctl -o cat | grep -c {KEY}; systemctl show 'oplang-{SHOP}@*' | grep -c {KEY}") == "0\n0")
     check("nothing is left of what was sent", there("ls -d /tmp/oplang.*").endswith("No such file or directory"))
     knock = lambda who: there(f"runuser -u {who} -- curl -s -m 5 --unix-socket /run/oplang/{name}.{current()} http://x/motto; echo ' '$?; runuser -u {who} -- rm -f /run/oplang/{name}.{current()} 2>&1 | grep -c denied")
@@ -147,9 +154,16 @@ def new():
     broken = ask("/notes", "POST", {"body": "y"}, cookie)[0]; said += readme("Put it back")
     check("a backup brings everything back", broken == 500 and said == "" and until(lambda: motto() == "One") and ask("/notes", "POST", {"body": "y"}, cookie)[:2] == (200, b"2"), (broken, said, ask("/notes", cookie=cookie)))
 
+    # A backup from before an update, when the program had another rule for a column.
+    there("sed -i -E 's/op_ck_[0-9a-f]{16}_note_body/op_ck_0123456789abcdef_note_body/' /root/backup.sql"); said = readme("Put it back")
+    stuck = until(lambda: "is missing" in there(f"journalctl -u 'oplang-{SHOP}@*' -o cat -n 9"), 20); again = deploy(); saved = ask("/notes", "POST", {"body": "y"}, cookie)[:2]
+    rules = there(f"cd /; runuser -u {name} -- psql -tAc \"select count(*), count(*) filter (where conname ~ '_0123456789abcdef_') from pg_constraint where conname ~ '^op_ck_.*_note_body'\"")
+    check("an older backup needs `deploy` again, as README.md says", "failed" in said and stuck and again[1] == 0 and rules == "1|0" and motto() == "One" and saved == (200, b"2")
+          and "the program does not start: run `deploy` again" in next(l for l in open("README.md", encoding="utf-8") if l.startswith("| Put it back")), (said, stuck, again, rules, saved))
+
     # ---- the server starts again ----
-    born = there("cut -d' ' -f22 /proc/1/stat"); there("systemctl reboot"); LINE.clear()
-    until(lambda: (now := there("cut -d' ' -f22 /proc/1/stat")).isdigit() and now != born, 30)
+    born = there("cut -d' ' -f22 /proc/1/stat"); there("systemctl reboot", away=True); LINE.clear()
+    until(lambda: (now := there("cut -d' ' -f22 /proc/1/stat", away=True)).isdigit() and now != born, 30)
     check("a restart of the server brings everything back", until(lambda: (motto(), motto(OTHER)) == ("One", "Other"), 40) and ask("/notes", cookie=cookie)[1] == b"2", (motto(), motto(OTHER)))
     check("only one of each", sorted(re.findall(r"oplang-\S+@[ab]\.(\w+)", there("systemctl list-units --no-legend 'oplang-*@*'"))) == ["service"] * 2 + ["socket"] * 2, there("systemctl list-units --no-legend 'oplang-*'"))
     said = readme("Take the site off")
@@ -243,6 +257,42 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     check("what a crash interrupts is not done a second time", (saving.result()[0], ask("/notes", cookie=cookie)[1]) == (502, had), (saving.result(), had))
     there("systemctl kill -s KILL caddy")
     check("Caddy comes back too", until(lambda: motto() == "Two") and there("systemctl reload caddy && systemctl show -p NRestarts --value caddy") == "1", there("systemctl status caddy | head -n 5"))
+
+    # ---- an update that needs other rules in the database, and does not work at first ----
+    # Version 2 takes longer notes, and has a column that every row must have.
+    put(f"{W}/site2/site.opl", open("tests/server/site.opl", encoding="utf-8").read().replace("cascade body: Text max 200 }", 'cascade body: Text max 300 kind: Text max 9 = "plain" }').replace("form { body: Text max 200 }", "form { body: Text max 300 }"))
+    os.makedirs(f"{BUILT}/site2", exist_ok=True); os.symlink(f"{BUILT}/site2", f"{W}/site2/.oplang")
+    # Built the quick way: it only has to run here.
+    r = subprocess.run(["flock", f"{BUILT}/lock", "oplang", "build", f"{W}/site2", "-o", f"{W}/v2"], capture_output=True, text=True, env={**os.environ, "CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"})
+    check("version 2 builds", r.returncode == 0, r.stdout + r.stderr)
+    subprocess.run(["scp", "-q", f"{W}/v2", f"root@{SERVER}:/opt/v2"], check=True)
+    def update(first=""):
+        """The server's half with version 2, or with something that does `first` and then is version 2."""
+        d = there("mktemp -d /tmp/oplang.XXXXXXXXXX")
+        subprocess.run(["scp", "-q", "deploy/server.sh", "deploy/caddy.sources", f"root@{SERVER}:{d}"], check=True)
+        there(f"cat >{d}/app; touch {d}/settings {d}/stores", input=f"#!/bin/sh\n{first}\nexec /opt/v2 \"$@\"\n")
+        return there(f"bash {d}/server.sh put {SHOP} 2 2>&1; echo code $?")
+    rules = lambda: sql("select string_agg(conname, ' ' order by conname) from pg_constraint where conname ~ '^op_ck_.*_note_'")
+    long = lambda: ask("/notes", "POST", {"body": "y" * 250}, cookie)[0]
+    # While someone keeps the table busy, the old version's `migrate` cannot take the new rules out again. Here the version that fails does that itself.
+    busy = "select count(*) from pg_locks where relation = 'note'::regclass and mode = 'AccessShareLock'"
+    reads = 'psql "$DATABASE_URL" -qc "begin; select from note; select pg_sleep(40)" >/dev/null 2>&1 & until [ "$(psql "$DATABASE_URL" -qtAXc "' + busy + '")" != 0 ]; do sleep 0.1; done'
+    def free(): sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(40)%' and pid <> pg_backend_pid()"); return until(lambda: sql(busy) == "0")
+    old, said = rules(), update('[ "$1" != serve ] || { ' + reads + '; echo out of order >&2; exit 1; }'); freed = free()
+    check("when the database cannot be put back for the old version, it says so", "kept a table busy" in said and "could not be put back for it" in said and "goes on" not in said and said.endswith("code 1") and current() == now and motto() == "Two" and freed, said)
+    said = update('[ "$1" != serve ] || { echo out of order >&2; exit 1; }')
+    check("a version that changed the database and then does not start", "out of order" in said and "does not start. The old version goes on." in said and said.endswith("code 1") and current() == now, said)
+    there(f"systemctl restart oplang-{SHOP}@{now}")
+    check("leaves the database as the old one needs it, which can start again and save", rules() == old and len(old.split()) == 1 and until(lambda: motto() == "Two") and (ask("/notes", "POST", {"body": "y"}, cookie)[0], long()) == (200, 400)
+          and there(f"systemctl is-active oplang-{SHOP}@{now}") == "active", (old, rules(), there(f"journalctl -u 'oplang-{SHOP}@*' -o cat -n 5")))
+    # The same at the end: version 2 gets the visitors, but what only version 1 needed cannot go yet.
+    said, left = update('[ "$1" != serve ] || { ' + reads + '; }'), rules(); freed = free()
+    check("when the old rules cannot go yet, it says so, and the new version is online", "kept a table busy" in said and "the new version is online, but the database still has rules that only the old one needed" in said and said.endswith("code 1")
+          and current() != now and motto() == "Two" and old in left and len(left.split()) == 3 and freed, (said, left))
+    now = current(); said = update()
+    check("when it works, the rules of the old version go", said.endswith("code 0") and current() != now and motto() == "Two" and len(rules().split()) == 2 and old not in rules() and long() == 200, (said, old, rules()))
+    # Version 1 comes back below, and has no room for a note like that.
+    sql("delete from note where length(body) > 200"); now = current()
     hold = subprocess.Popen(["ssh", f"root@{SERVER}", "flock /run/oplang-deploy.lock sleep 4"])
     until(lambda: there("flock -n /run/oplang-deploy.lock true || echo held") == "held")
     p = subprocess.Popen([*COMMAND, f"root@{SERVER}", SHOP, "site"], cwd=W, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL, env=ENV)

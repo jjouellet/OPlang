@@ -35,9 +35,16 @@ const PIECE: usize = 32 << 10;
 const MAX_ARENA: usize = 64 << 20;
 const KEEP_ARENA: usize = 1 << 20;
 /// How long something may take to come in, and the speed in bytes a second that
-/// gives it more time.
+/// gives it more time. A phone on a weak network sends about this much. Whoever
+/// sends less runs out of time, so nobody keeps a place with a trickle. What has
+/// come in is counted for each visitor, so being slow does not give anyone more
+/// memory, only for longer.
 const BODY_TIME: Duration = Duration::from_secs(15);
-const SLOWEST: f64 = 65_536.0;
+const SLOWEST: f64 = 8_192.0;
+/// The longest that this many bytes may take to come in.
+pub(crate) fn longest(bytes: usize) -> Duration {
+    BODY_TIME + Duration::from_secs_f64(bytes as f64 / SLOWEST)
+}
 /// What visitors send, other than files.
 static BODIES: Places = LazyLock::new(Default::default);
 pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(30);
@@ -115,10 +122,12 @@ impl Req {
         if let Some(s) = self.header("sec-fetch-site") {
             return s != "same-origin" && s != "none";
         }
-        match self.header("origin") {
-            None => false,
-            Some(o) => o.split_once("://").map(|(_, h)| h) != self.header("host"),
-        }
+        let Some(from) = self.header("origin") else { return false };
+        let Some((scheme, host)) = from.split_once("://") else { return true };
+        // The proxy speaks HTTPS for us, so only OP_URL can say that it does. Then
+        // a page that came without it is not ours, even with our name.
+        let secure = crate::reply::SITE.get().is_some_and(|s| s.starts_with("https://"));
+        Some(host) != self.header("host") || secure && !scheme.eq_ignore_ascii_case("https")
     }
     /// Whom to count this request for, where each visitor has a limit.
     pub(crate) fn visitor(&self) -> IpAddr {
@@ -398,6 +407,9 @@ const WRONG: &str = "Something went wrong.";
 /// Not a 503, because then many programs try again by themselves.
 const UNSEEN: Stop = Stop::Refused(500, "This is done, but the server cannot show the answer now.");
 const SLOW: (u16, &str) = (408, "The request took too long.");
+/// How long the database gets to say that everything is saved. It gives up by
+/// itself after 10 seconds, and then says so.
+const COMMIT_TIME: Duration = Duration::from_secs(15);
 
 /// Reads what someone sends, up to `max` bytes. Fails with the status and text
 /// to answer. It takes memory for what is there, and not for what was announced,
@@ -438,7 +450,27 @@ async fn drain(mut body: Incoming) {
     let _ = timeout(BODY_TIME, async { while let Some(Ok(_)) = body.frame().await {} }).await;
 }
 
+/// Whether a request names this computer itself, with or without a port.
+fn at_home(host: Option<&HeaderValue>) -> bool {
+    let Some(host) = host.and_then(|h| h.to_str().ok()) else { return false };
+    let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let name = host.rsplit_once(':').filter(|(_, p)| port(p)).map_or(host, |(name, _)| name);
+    let ends = |end: &str| name.len().checked_sub(end.len()).and_then(|at| name.get(at..)).is_some_and(|e| e.eq_ignore_ascii_case(end));
+    name.eq_ignore_ascii_case("localhost") || ends(".localhost") || name == "127.0.0.1" || name == "[::1]"
+}
+
 async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Sure>>) -> Out {
+    let home = at_home(req.headers().get(header::HOST));
+    let mut out = reply::<A>(w, req, ip, sure).await;
+    // Browsers only listen to this when it comes over HTTPS. Not for
+    // localhost, where it would also apply to every other program there.
+    if !home {
+        out.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=2592000"));
+    }
+    out
+}
+
+async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Sure>>) -> Out {
     let (parts, mut body) = req.into_parts();
     let writes = parts.method != Method::GET && parts.method != Method::HEAD;
     let style: &'static File = const { &A::STYLE };
@@ -512,11 +544,18 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     if let Some(tx) = tx {
         // Commit before answering, so success is never reported for lost work.
         if ok {
-            match tx.commit(cx.steady.get().is_some()).await {
-                Ok(()) if cx.mails.get() > 0 => MAILED.notify_one(),
-                Ok(()) => {}
-                Err(e) => {
+            // Whoever told a service to do something gets as long as anything of theirs can.
+            let limit = if cx.sure() { LAST_TIME } else { COMMIT_TIME };
+            match timeout(limit, tx.commit(cx.steady.get().is_some())).await {
+                Ok(Ok(())) if cx.mails.get() > 0 => MAILED.notify_one(),
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
                     result = Err(e);
+                    ok = false;
+                }
+                Err(_) => {
+                    log!("[error] {} {}: the database did not say within {} seconds whether this is saved. It may be", cx.method(), cx.req.parts.uri.path().escape_debug(), limit.as_secs());
+                    result = Err(Stop::Refused(500, crate::db::UNSURE));
                     ok = false;
                 }
             }
@@ -524,7 +563,8 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     }
     // Someone has to look at what the service did, and nobody else knows of it.
     if cx.sure() && !ok && result.is_err() {
-        log!("[error] {} {}: it told a service to do something, and then it failed. Nothing of that is saved here", cx.method(), cx.req.parts.uri.path().escape_debug());
+        let saved = if matches!(result, Err(Stop::Refused(_, m)) if m == crate::db::UNSURE) { "Nobody knows whether that is saved here" } else { "Nothing of that is saved here" };
+        log!("[error] {} {}: it told a service to do something, and then it failed. {saved}", cx.method(), cx.req.parts.uri.path().escape_debug());
     }
     // Files that nobody asked for, or from someone who may not send them.
     if let Some(body) = cx.incoming.take() {
@@ -562,7 +602,14 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             if cx.sure() { failed(500, WRONG) } else { failed(503, BUSY) }
         }
         Err(Stop::Invalid(m)) => failed(400, &m),
-        Err(Stop::Refused(status, m)) => failed(status, m),
+        Err(Stop::Refused(status, m)) => {
+            let mut out = failed(status, m);
+            // Tries and mails are counted over 5 minutes.
+            if status == 429 {
+                out.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("300"));
+            }
+            out
+        }
         Err(Stop::SignIn) => {
             let login = A::LOGIN.filter(|_| *cx.method() == Method::GET && cx.req.person());
             login.and_then(|to| redirect::<A>(303, to)).unwrap_or_else(|| failed(401, "You need to sign in."))
@@ -573,11 +620,6 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         }
     };
     let h = out.headers_mut();
-    // Browsers only listen to this when it comes over HTTPS. Not for
-    // localhost, where it would also apply to every other program there.
-    if !cx.req.parts.headers.get(header::HOST).is_some_and(|h| h.as_bytes().starts_with(b"localhost")) {
-        h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=2592000"));
-    }
     // A file says itself how long it may be kept.
     if (cx.private.get() || !ok) && !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, NEVER);
@@ -701,19 +743,52 @@ impl Door {
 /// Serves connections, at most `places` at a time, until `stop` says so.
 async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration, mut stop: watch::Receiver<bool>) {
     let slots = Arc::new(Semaphore::new(places));
+    // Set when the server stops. Then only those get in who have connected
+    // already: `late` of them so far, until a look at the door finds it `empty`.
+    let (mut last, mut late, mut empty) = (false, 0, false);
     loop {
         let next = async { (slots.clone().acquire_owned().await, door.next().await) };
         let (slot, (stream, from)) = tokio::select! {
             biased;
-            _ = stop.wait_for(|s| *s) => break,
+            _ = stop.wait_for(|s| *s), if !last => {
+                // Idle connections close, the others finish first.
+                last = true;
+                w.stopping.set(true);
+                w.stop.notify_waiters();
+                // A socket from systemd keeps whoever waits there for the next
+                // start of this program. A port of our own would turn them away.
+                if matches!(door, Door::Socket(_)) {
+                    break;
+                }
+                // What came in while this thread was busy shows up when the
+                // runtime has looked, which it does before it goes on here.
+                tokio::task::yield_now().await;
+                continue;
+            }
             next = next => match next {
-                (Ok(slot), Ok(c)) => (slot, c),
+                (Ok(slot), Ok(c)) if !last => (slot, c),
+                // As many as there are places at most, or this would never end
+                // while people keep coming.
+                (Ok(slot), Ok(c)) if late < places => {
+                    (late, empty) = (late + 1, false);
+                    (slot, c)
+                }
+                _ if last => break,
                 // Usually out of file handles. Give connections time to close.
                 _ => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             },
+            // Nobody else is waiting at the door. Or the runtime wants others to
+            // have their turn first, which is over after one more look.
+            _ = std::future::ready(()), if last => {
+                if std::mem::replace(&mut empty, true) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                continue;
+            }
         };
         let who = owner(from);
         // Behind a proxy, all connections are the proxy's.
@@ -755,6 +830,7 @@ async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration,
                 .writev(false)
                 .serve_connection(TokioIo::new(patient), service);
             let (mut conn, mut stop) = (std::pin::pin!(conn), std::pin::pin!(w.stop.notified()));
+            let mut looked = std::pin::pin!(tokio::task::yield_now());
             let (mut waiting, mut told) = (false, false);
             std::future::poll_fn(|c| {
                 if !waiting {
@@ -763,6 +839,15 @@ async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration,
                     let _ = stop.as_mut().poll(c);
                 }
                 if w.stopping.get() && !told {
+                    // A request that has arrived still gets its answer. hyper sees
+                    // it once the runtime has looked at the connections, which it
+                    // does before it comes back here.
+                    if looked.as_mut().poll(c).is_pending() {
+                        return Poll::Pending;
+                    }
+                    if conn.as_mut().poll(c).is_ready() {
+                        return Poll::Ready(());
+                    }
                     told = true;
                     conn.as_mut().graceful_shutdown();
                 }
@@ -773,10 +858,8 @@ async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration,
             .await;
         });
     }
-    // Nobody new gets in. Idle connections close, the others finish first.
+    // Nobody new gets in.
     drop(door);
-    w.stopping.set(true);
-    w.stop.notify_waiters();
     let _ = timeout(STOP_TIME, slots.acquire_many(places as u32)).await;
     // What a service did cannot be undone. So whoever told one to do something
     // also gets to save that, unless the system ends us first.
@@ -799,6 +882,20 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
         Ok(v) => v.parse().map_err(|_| format!("{name} has an invalid value")),
     }
 }
+/// A number that someone can set, from `least` to `most`. What the server works
+/// out by itself is not looked at.
+fn number(name: &str, default: usize, least: usize, most: usize) -> Result<usize, String> {
+    let wrong = || format!("{name} has an invalid value. It is a whole number from {least} to {most}");
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(v) => v.parse().ok().filter(|n| (least..=most).contains(n)).ok_or_else(wrong),
+    }
+}
+/// Most threads, and most database connections of one kind.
+const MOST: usize = 1024;
+/// The least memory to count on. A request alone may fill an arena, and that
+/// has to leave room for everything else.
+const LEAST_MB: usize = MAX_ARENA >> 19;
 
 fn run<A: App>() -> Result<(), String> {
     let rt = || tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string());
@@ -836,7 +933,7 @@ fn run<A: App>() -> Result<(), String> {
         config = url.parse().map_err(|_| "DATABASE_URL is not a valid Postgres address")?;
         let mut client = main.block_on(crate::connect(&config))?;
         if command == "migrate" {
-            main.block_on(crate::migrate(&mut client, A::TABLES))?;
+            main.block_on(crate::migrate(&mut client, A::TABLES, std::env::args().nth(2).as_deref()))?;
             say!("The database is up to date.");
             return Ok(());
         }
@@ -860,7 +957,7 @@ fn run<A: App>() -> Result<(), String> {
     if command != "serve" {
         return Err(format!("unknown command `{command}`. Use serve, migrate, check or test."));
     }
-    let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, setting("PORT", 8080)?);
+    let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, number("PORT", 8080, 1, 65535)? as u16);
     let site = match std::env::var("OP_URL") {
         Ok(given) => crate::reply::site(&given).ok_or("OP_URL must be the address of this site and nothing more, like https://example.com")?,
         Err(_) => {
@@ -871,7 +968,7 @@ fn run<A: App>() -> Result<(), String> {
         }
     };
     let _ = crate::reply::SITE.set(site);
-    MEMORY.store(setting("OP_MEMORY_MB", memory() >> 20)?.saturating_mul(1 << 20), Relaxed);
+    MEMORY.store(number("OP_MEMORY_MB", memory() >> 20, LEAST_MB, 1 << 24)? << 20, Relaxed);
     // During an update, the old version and the new one run side by side.
     let room = (allowed / 2).max(2);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -879,17 +976,17 @@ fn run<A: App>() -> Result<(), String> {
     // to hash a password, keeps a connection. So there are some just for that.
     let least = if A::CALLS { 3 } else { 2 };
     // Each works on one request at a time, which may fill a whole arena.
-    let threads = setting("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA))?.max(1);
+    let threads = number("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA), 1, MOST)?.max(1);
     let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS, crate::db::signing_in(A::TABLES));
-    let readers = setting("OP_READERS", readers)?.max(1);
-    let writers = setting("OP_WRITERS", writers)?.max(1);
-    let extra = setting("OP_EXTRA_READERS", extra)?;
-    let waiting = setting("OP_EXTRA_WRITERS", waiting)?;
+    let readers = number("OP_READERS", readers, 1, MOST)?.max(1);
+    let writers = number("OP_WRITERS", writers, 1, MOST)?.max(1);
+    let extra = number("OP_EXTRA_READERS", extra, 0, MOST)?;
+    let waiting = number("OP_EXTRA_WRITERS", waiting, 0, MOST)?;
     let patient = crate::db::set_aside(waiting, threads, writers);
-    let limit = Duration::from_secs(setting("OP_STALL_SECONDS", 20u64)?.max(1));
+    let limit = Duration::from_secs(number("OP_STALL_SECONDS", 20, 1, 3600)? as u64);
     #[cfg(feature = "patterns")]
     crate::pattern::divide(A::PATTERNS, threads);
-    PROXIES.store(setting("OP_PROXIES", 0)?, Relaxed);
+    PROXIES.store(number("OP_PROXIES", 0, 0, 16)?, Relaxed);
     let most = threads * (readers + writers) + extra + waiting;
     if most > allowed {
         log!("[note] This server may open {most} database connections, but the database allows {allowed}. Lower OP_THREADS, OP_READERS or OP_WRITERS.");
@@ -1030,6 +1127,27 @@ fn a_crash_ends_only_that_work() {
         assert_eq!(caught(async { 5 }).await, Some(5));
         assert_eq!(caught(async { [5][std::env::args().count() + 1] }).await, None);
     })
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_whole_name_is_this_computer() {
+    let at = |host: &str| at_home(Some(&HeaderValue::from_str(host).unwrap()));
+    for host in ["localhost", "LOCALHOST:8080", "app.localhost", "127.0.0.1", "127.0.0.1:80", "[::1]", "[::1]:8080"] {
+        assert!(at(host), "{host}");
+    }
+    for host in ["localhost.example.org", "localhost.example.org:443", "notlocalhost", "localhost:x", "example.org", "", "127.0.0.10", "[::2]"] {
+        assert!(!at(host), "{host}");
+    }
+    assert!(!at_home(None));
+}
+
+#[cfg(test)]
+#[test]
+fn settings_of_the_server_have_a_range() {
+    // No other test reads these names, so setting them here disturbs nobody.
+    assert_eq!(number("OP_TEST_NOT_SET", 7, 1, 5), Ok(7));
+    assert_eq!(longest(8192 * 10), BODY_TIME + Duration::from_secs(10));
 }
 
 fn test<A: App>() -> Result<(), String> {

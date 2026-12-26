@@ -357,13 +357,22 @@ pub struct Parser<'s> {
     /// Whether elements are XML here.
     xml: bool,
     comments: Vec<Span>,
+    /// The names of the program's own types, once someone has asked for them.
+    declared: std::cell::OnceCell<std::collections::HashSet<&'s str>>,
+    /// Where each file of the program starts.
+    files: Vec<usize>,
     pub diags: Vec<Diag>,
 }
 type P<T> = Result<T, ()>;
 
 impl<'s> Parser<'s> {
     pub fn new(src: &'s str) -> Self {
-        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, xml: false, comments: vec![], diags: vec![] }
+        Parser { src, pos: 0, tok: T::End, at: (0, 0), prev: 0, depth: 0, xml: false, comments: vec![], declared: Default::default(), files: vec![], diags: vec![] }
+    }
+    /// A program in several files, one after the other in the text.
+    pub fn files(mut self, starts: Vec<usize>) -> Self {
+        self.files = starts;
+        self
     }
 
     fn rest(&self) -> &'s str {
@@ -554,20 +563,38 @@ impl<'s> Parser<'s> {
 
     pub fn program(mut self) -> (Program, Vec<Diag>) {
         let mut p = Program::default();
-        for (at, c) in self.src.char_indices() {
-            // On its own, `\r` ends a line for some editors, but not for us.
-            if unseen(c) || c == '\r' && !self.src[at..].starts_with("\r\n") {
-                let (s, n) = ((at, at + c.len_utf8()), c as u32);
-                let on_a_page = if c.is_control() { String::new() } else { format!(" Where a page needs it, write `&#{n};`.") };
-                let help = format!("Take it out. With it, a program can look different from what it does.{on_a_page}");
-                // Not a line break, which would make a program of the rest of a comment.
-                let instead = if c.is_whitespace() { " " } else { "" };
-                self.diag("OP001", format!("Nobody can see this character: U+{n:04X}."), s, Some(&help), Some((s, instead)));
-            }
+        let src = self.src;
+        // On its own, `\r` ends a line for some editors, but not for us.
+        let alone = src.match_indices('\r').filter(|r| !src[r.0..].starts_with("\r\n")).map(|r| (r.0, '\r'));
+        for (at, c) in unseen_in(src).chain(alone) {
+            let (s, n) = ((at, at + c.len_utf8()), c as u32);
+            let on_a_page = if c.is_control() { String::new() } else { format!(" Where a page needs it, write `&#{n};`.") };
+            let help = format!("Take it out. With it, a program can look different from what it does.{on_a_page}");
+            // Not a line break, which would make a program of the rest of a comment.
+            let instead = if c.is_whitespace() { " " } else { "" };
+            self.diag("OP001", format!("Nobody can see this character: U+{n:04X}."), s, Some(&help), Some((s, instead)));
         }
         self.next();
         while self.tok != T::End {
-            if self.item(&mut p).is_err() {
+            let (first, said) = (self.at, self.diags.len());
+            let failed = self.item(&mut p).is_err();
+            // Where this got to. In the next file, it stopped at something that is
+            // not there, like a `}`, and the next file would get the blame. After
+            // an item that is whole, a message can be about the word that follows it.
+            let far = self.diags[said..].iter().map(|d| d.span.0).max().unwrap_or(0);
+            let reached = self.prev.saturating_sub(1).max(if failed { far.max(self.at.0) } else { 0 });
+            if let Some(&file) = self.files.iter().find(|f| first.0 < **f && **f <= reached) {
+                let here: Vec<Diag> = self.diags.drain(said..).filter(|d| d.span.0 < file).collect();
+                let known = here.iter().any(|d| d.code == "OP001");
+                self.diags.extend(here);
+                if !known {
+                    self.diag("OP001", "What starts here is not finished where its file ends.", first, Some("Look for a `{`, a `(` or a text that is not closed. Every file is whole on its own."), None);
+                }
+                // Nothing of the next file is read yet, and that is where the last word ended.
+                (self.depth, self.xml, self.pos, self.at) = (0, false, file, (file, file));
+                self.comments.truncate(self.comments.partition_point(|c| c.0 < self.pos));
+                self.next();
+            } else if failed {
                 // Carry on at the next line that starts an item.
                 self.depth = 0;
                 self.xml = false;
@@ -876,8 +903,12 @@ impl<'s> Parser<'s> {
     }
     /// Whether the program has a type of its own with this name.
     fn declares(&self, name: &str) -> bool {
-        let words = || self.src.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
-        words().zip(words().skip(1)).any(|(a, b)| b == name && ["table", "type", "enum"].contains(&a))
+        // Looked up once: a program can ask this for every place where it uses a type.
+        let all = self.declared.get_or_init(|| {
+            let words = || self.src.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+            words().zip(words().skip(1)).filter(|(a, _)| ["table", "type", "enum"].contains(a)).map(|(_, b)| b).collect()
+        });
+        all.contains(name)
     }
 
     fn uses(&mut self) -> P<Uses> {
@@ -947,6 +978,11 @@ impl<'s> Parser<'s> {
                     self.expect(":")?;
                     let t = self.ty()?;
                     self.expect_raw("}")?;
+                    // "/feed/{id: Int}.xml" would answer at /feed/5/.xml, which nobody asks for.
+                    if let Some(c) = self.rest().chars().next().filter(|c| !"/\"\n{".contains(*c)) {
+                        let help = "After the `}` comes a `/` or the end of the path. To answer at an address like /feed/5.xml, take the whole part as a Text.";
+                        self.diag("OP001", "A path parameter must be a whole segment, like \"/notes/{id: Int}\".", (self.pos, self.pos + c.len_utf8()), Some(help), None);
+                    }
                     segs.push(Seg::Param(n, ps, t));
                 }
                 c if c.is_ascii_alphanumeric() || "-_.~".contains(c) => cur.push(c),
@@ -1620,7 +1656,7 @@ impl<'s> Parser<'s> {
             let yes = self.nodes()?;
             let no = match self.eat("else") {
                 false => vec![],
-                true if self.is("if") => vec![self.node()?],
+                true if self.is("if") => vec![self.deeper(Self::node)?],
                 true => self.nodes()?,
             };
             return Ok(Node::If { cond, yes, no });
@@ -1628,13 +1664,20 @@ impl<'s> Parser<'s> {
         Ok(Node::Ex(self.expr()?))
     }
     fn nodes(&mut self) -> P<Vec<Node>> {
+        self.deeper(Self::block)
+    }
+    /// What is in the braces of an `if` or a `for` in HTML.
+    fn block(&mut self) -> P<Vec<Node>> {
         self.expect("{")?;
         let mut out = vec![];
+        // Whether the last thing was a value without braces.
+        let mut bare = false;
         while !self.eat("}") {
             if self.is("<") {
                 self.pos = self.at.0;
                 out.extend(self.element()?);
                 self.next();
+                bare = false;
             } else if self.is("{") {
                 let start = self.at.0;
                 self.next();
@@ -1648,11 +1691,16 @@ impl<'s> Parser<'s> {
                 // A value would run into what comes after it: `n <b>`, `a -b`.
                 let alone = !matches!(node, Node::Ex(_)) || self.is("}");
                 let (help, group) = ("To put a value next to something else, group them: `<>{n} <b>x</b></>`.", format!("<>{{{inside}}}</>"));
-                let edit = clean.then_some((s, if alone { inside } else { &group }));
-                self.diag("OP002", "Directly inside a block, `if`, `for` and values take no braces.", s, (!alone).then_some(help), edit);
+                // And the value before it would run into this one, whatever is put here: `n -n`, `n <>`.
+                let after = bare && matches!(node, Node::Ex(_));
+                let edit = (clean && !after).then_some((s, if alone { inside } else { &group }));
+                self.diag("OP002", "Directly inside a block, `if`, `for` and values take no braces.", s, (!alone || after).then_some(help), edit);
                 out.push(node);
+                bare = false;
             } else {
-                out.push(self.node()?);
+                let node = self.node()?;
+                bare = matches!(node, Node::Ex(_));
+                out.push(node);
             }
         }
         Ok(out)
@@ -1661,15 +1709,40 @@ impl<'s> Parser<'s> {
 
 /// Whether nobody can see a character, or it puts those around it in another
 /// order. With one of them, a program can look different from what it does.
-/// These are the ones that Unicode calls "default ignorable", without those that
-/// languages and emoji are written with, like U+200D.
+/// These are the ones that Unicode calls "default ignorable", and two more that
+/// show as nothing. Languages and emoji are written with a few of them, which
+/// `unseen_in` knows about.
 pub fn unseen(c: char) -> bool {
     match c {
         '\n' | '\r' | '\t' => false,
-        '\u{ad}' | '\u{200b}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' => true,
-        '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}' | '\u{e01f0}'..='\u{e0fff}' => true,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' => true,
+        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' => true,
+        '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d159}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}' => true,
         c => c.is_control(),
     }
+}
+/// Where a text has such characters, and which ones. Three kinds are left out
+/// where emoji and languages need them: a heart as an emoji ends with one that
+/// picks how it is drawn (U+FE0F), a family is people with U+200D between them,
+/// and Persian keeps two letters apart with U+200C. They are fine after a
+/// character that people see and that English is not written with. After
+/// "admin", one would only make a second text that looks the same.
+pub fn unseen_in(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    // The character before, and whether it picked how the one before it is drawn.
+    let (mut before, mut picked) = (' ', false);
+    text.char_indices().filter(move |&(at, c)| {
+        let seen = !before.is_ascii() && !before.is_whitespace() && !unseen(before);
+        let picks = matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+        // The keys of a phone as emoji: a digit, this, and a box around both.
+        let key = c == '\u{fe0f}' && matches!(before, '0'..='9' | '#' | '*') && text[at + c.len_utf8()..].starts_with('\u{20e3}');
+        let fine = match c {
+            _ if picks => seen || key,
+            '\u{200c}' | '\u{200d}' => seen || picked,
+            _ => !unseen(c),
+        };
+        (before, picked) = (c, picks && fine);
+        !fine
+    })
 }
 /// A piece of a program on one line and without its comments, so that nothing
 /// in it can pass for something that we say.
@@ -1738,7 +1811,8 @@ pub fn escaped(mut rest: &str) -> String {
     while let Some(i) = rest.find(['&', '<', '>']) {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let entity = tail.find(';').is_some_and(|n| (2..12).contains(&n) && tail[1..n].chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
+        // Only as far as an entity can go, and not through all of a long text for every `&`.
+        let entity = tail.bytes().take(12).position(|b| b == b';').is_some_and(|n| n >= 2 && tail[1..n].chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
         out.push_str(match tail.as_bytes()[0] {
             b'<' => "&lt;",
             b'>' => "&gt;",

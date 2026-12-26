@@ -105,6 +105,21 @@ route GET "/scan" access public query { n: Int } {
   for i in range(0, query.n) { if text contains "{i}x" { t = t + 1 } }
   return json(t)
 }
+// So few turns that all of them could be over before anyone looked at the clock,
+// when that only happened every so many turns. The loop starts after a question
+// to the database, as most do.
+fn misses(text: Text, i: Int) -> Bool {
+  return not (text contains "{i}a" or text contains "{i}b" or text contains "{i}c" or text contains "{i}d" or text contains "{i}e" or text contains "{i}f" or text contains "{i}g" or text contains "{i}h")
+}
+fn all_miss(text: Text, i: Int) -> Bool {
+  return misses(text, i) and misses(text, i + 1000) and misses(text, i + 2000) and misses(text, i + 3000) and misses(text, i + 4000) and misses(text, i + 5000) and misses(text, i + 6000) and misses(text, i + 7000)
+}
+route GET "/crawl" access public query { n: Int max 250 } uses db.read {
+  let text = ["0123456789" for i in range(0, 500_000)].join("")
+  var t = db.count(Item where .tag == "no such tag")
+  for i in range(0, query.n) { if all_miss(text, i) and all_miss(text, i + 10_000) and all_miss(text, i + 20_000) and all_miss(text, i + 30_000) { t = t + 1 } }
+  return json(t)
+}
 route GET "/memory" access public query { n: Int max 1_000_000_000 } {
   let big = ["{i} some text to fill memory" for i in range(0, query.n)]
   return json(big.len())

@@ -7,6 +7,12 @@ use std::sync::LazyLock;
 
 const SECOND: i64 = 1_000_000;
 const DAY: i64 = 86_400 * SECOND;
+/// The first day of the year 1 and the last one of 9999, in days since 1970.
+/// Nothing that a program works out leaves these years: a browser, a mail and
+/// most other programs could not read such a date.
+const FIRST_DAY: i64 = -719_162;
+const LAST_DAY: i64 = 2_932_896;
+const OUTSIDE: &str = "this date is outside the years 1 to 9999";
 
 /// Microseconds since 1970-01-01 UTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,10 +25,11 @@ pub fn now() -> Time {
 
 impl Time {
     pub fn plus_seconds(self, n: i64) -> Time {
-        Time(self.0 + n * SECOND)
+        let t = n.checked_mul(SECOND).and_then(|n| self.0.checked_add(n));
+        Time(t.filter(|t| (FIRST_DAY * DAY..(LAST_DAY + 1) * DAY).contains(t)).expect(OUTSIDE))
     }
     pub fn plus_days(self, n: i64) -> Time {
-        self.plus_seconds(n * 86_400)
+        self.plus_seconds(n.checked_mul(86_400).expect(OUTSIDE))
     }
     pub fn date(self) -> Date {
         Date(self.0.div_euclid(DAY))
@@ -88,12 +95,12 @@ impl Date {
         WEEKDAYS[self.weekday() as usize - 1]
     }
     pub fn plus_days(self, n: i64) -> Date {
-        Date(self.0 + n)
+        Date(self.0.checked_add(n).filter(|d| (FIRST_DAY..=LAST_DAY).contains(d)).expect(OUTSIDE))
     }
     /// The same day of another month, or its last day if it is shorter.
     pub fn plus_months(self, n: i64) -> Date {
         let (y, m, d) = self.civil();
-        let months = y * 12 + m - 1 + n;
+        let months = (y * 12 + m - 1).checked_add(n).filter(|m| (12..10_000 * 12).contains(m)).expect(OUTSIDE);
         let (y, m) = (months.div_euclid(12), months.rem_euclid(12) + 1);
         let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
         Date((parse::days(y, m, 1) + d - 1).min(parse::days(ny, nm, 1) - 1))
@@ -236,6 +243,23 @@ impl Put for Zone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_leaves_the_years_1_to_9999() {
+        let (first, last) = (parse_date("0001-01-01").unwrap(), parse_date("9999-12-31").unwrap());
+        assert_eq!((first.0, last.0), (FIRST_DAY, LAST_DAY));
+        assert_eq!((first.plus_days(LAST_DAY - FIRST_DAY), last.plus_days(FIRST_DAY - LAST_DAY)), (last, first));
+        assert_eq!((last.plus_months(-9998 * 12 - 11).civil(), first.plus_months(9999 * 12 - 1).civil()), ((1, 1, 31), (9999, 12, 1)));
+        assert_eq!((first.start().plus_seconds(0).date(), last.start().plus_seconds(86_399).date(), first.start().plus_days(LAST_DAY - FIRST_DAY).date()), (first, last, last));
+        let days: [fn(Date, Date) -> Date; 6] = [|f, _| f.plus_days(-1), |_, l| l.plus_days(1), |f, _| f.plus_months(-1), |_, l| l.plus_months(1), |_, l| l.plus_days(i64::MAX), |f, _| f.plus_months(i64::MIN)];
+        let times: [fn(Time, Time) -> Time; 5] = [|f, _| f.plus_seconds(-1), |_, l| l.plus_seconds(86_400), |_, l| l.plus_days(1), |f, _| f.plus_days(i64::MIN), |f, _| f.plus_seconds(i64::MAX)];
+        for (n, f) in days.iter().enumerate() {
+            assert!(std::panic::catch_unwind(|| f(first, last)).is_err(), "day {n}");
+        }
+        for (n, f) in times.iter().enumerate() {
+            assert!(std::panic::catch_unwind(|| f(first.start(), last.start())).is_err(), "time {n}");
+        }
+    }
 
     #[test]
     fn every_zone_is_known() {

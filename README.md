@@ -42,6 +42,8 @@ While trying an app out, `./oplang run` and `./demo` read its settings from a fi
 
 `./oplang` runs in Docker, and only sees the files in the folder where you start it. So the app has to be in there, and its `.env` cannot be a link to a file somewhere else.
 
+It builds a program outside that folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back. The next build then takes a few minutes.
+
 To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplang check --json`. In a chat app, attach that one file to the project. Coding agents find it through [AGENTS.md](AGENTS.md). What comes next is in [TODO.md](TODO.md).
 
 ## Put it on a server
@@ -52,7 +54,7 @@ To have an AI write OPlang, give it [GUIDE.md](GUIDE.md) and let it run `./oplan
 
 You need a server with Debian 12 or Ubuntu 22.04, or newer, that you can reach with `ssh`, and a domain whose A record has the address of that server. This tests the app, builds it, and sets up the rest: [Caddy](https://caddyserver.com) for HTTPS, Postgres, and a service that starts again after a crash or a restart. The first time takes a few minutes. If `ssh` needs another port or key for that server, put those in your `~/.ssh/config`.
 
-Run it again to put a new version online. Nobody on the site notices, because the old version goes on until the front page of the new one works. If that never happens, visitors keep the old one. Only the front page is tried, so write `test` blocks for the rest: when one of them fails, nothing is sent to the server.
+Run it again to put a new version online. Nobody on the site notices, because the old version goes on until the front page of the new one works. If that never happens, visitors keep the old one, and the database stays as that one needs it, or `deploy` says what is in the way. Only the front page is tried, so write `test` blocks for the rest: when one of them fails, nothing is sent to the server.
 
 - **Settings** go in a file `.env.example.com` in the folder of the app. Keep it out of git. The server remembers them, so later the file only needs what changes. `HOST`, `PORT`, `OP_URL` and `OP_PROXIES` do not belong in it, because `deploy` knows them. With a `DATABASE_URL`, the app uses that database, and no Postgres is installed.
 - **Several sites** can share a server. Each has a user and a database of its own, and cannot get at those of another. Each counts on 60% of the memory, unless you give it less with `OP_MEMORY_MB`.
@@ -68,14 +70,14 @@ To look after it, as root on the server:
 | Look into the database | `cd / && runuser -u op_example_com -- psql` |
 | Make someone the first admin, if the app has them | `cd / && runuser -u op_example_com -- psql -c "update \"user\" set admin = true where email = 'ann@example.com'"` |
 | Make a backup | `cd / && runuser -u op_example_com -- pg_dump --clean --if-exists >/root/backup.sql` |
-| Put it back, also on a new server after `deploy`. What was saved since then is gone | `cd / && runuser -u op_example_com -- psql -q1 -o /dev/null -v ON_ERROR_STOP=1 -f - </root/backup.sql`, then `systemctl restart 'oplang-example.com@*.service'` |
+| Put it back, also on a new server after `deploy`. What was saved since then is gone | `cd / && runuser -u op_example_com -- psql -q1 -o /dev/null -v ON_ERROR_STOP=1 -f - </root/backup.sql`, then `systemctl restart 'oplang-example.com@*.service'`. After a backup from before an update, the program does not start: run `deploy` again, which updates the database |
 | Take the site off, but keep its data. Another `deploy` brings it back | `systemctl disable --now oplang-example.com@{a,b}.{socket,service}`, then `rm /etc/caddy/oplang/example.com` and `systemctl reload caddy` |
 
 Nothing makes backups by itself yet. Make them often, and keep them somewhere else than on that server. Everything about the people who use the site is in there, so nobody else may read them.
 
 ## Settings of a server
 
-Without `deploy`, the program that `build` makes is all a server needs, next to Postgres. Run it with `migrate`, which makes and updates its tables, and then with `serve`. With `check` it only says whether its settings are right. It takes them from the environment:
+Without `deploy`, the program that `build` makes is all a server needs, next to Postgres. Run it with `migrate`, which makes and updates its tables, and then with `serve`. For an update without a break, run the new program with `migrate add` first, which leaves what the old one needs in the database, and with `migrate` once the old one has stopped. With `check` it only says whether its settings are right. It takes them from the environment:
 
 | Setting | |
 | --- | --- |
@@ -86,11 +88,11 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 | `OP_MAIL`, `OP_MAIL_FROM` | Only for an app that sends mail: the mail server, such as `smtps://name:password@smtp.example.com` (or `smtp://` for port 587), and whom mail is from, such as `Shop <hello@example.com>`. `OP_MAIL=log` writes mail to the log instead, to try things out. In a password, write `%40` for `@`, `%2F` for `/` and `%25` for `%` |
 | `OP_CA` | A file with certificates to trust as well, for services and mail servers inside a company |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
-| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows |
+| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024 |
 | `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait in the middle of saving, for a service or for their turn to hash a password. The second one is about how many people can pay at the same moment |
-| `OP_MEMORY_MB` | How much memory to count on. Normally all there is, or the limit of the container |
+| `OP_MEMORY_MB` | How much memory to count on, at least 128. Normally all there is, or the limit of the container |
 
-Told to stop, it finishes what it is doing within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.
+Told to stop, it answers the requests that have arrived and finishes what it is doing, within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.
 
 ## What does not compile
 

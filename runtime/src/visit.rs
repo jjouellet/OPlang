@@ -123,7 +123,8 @@ impl<'a> Ctx<'a> {
     fn fits(&self, by: Signer, key: &str) -> Option<(Option<i64>, bool)> {
         let body = &self.req.body[..];
         let time = |s: &str| s.parse::<i64>().ok().filter(|t| (0..1 << 40).contains(t));
-        let hex = |s: &str| crate::settings::unhex(s);
+        // Other services write their signatures as they like, some in capitals.
+        let hex = |s: &str| crate::settings::unhex(&s.to_ascii_lowercase());
         Some(match by {
             Signer::Stripe => {
                 let parts = || self.sent("stripe-signature").unwrap_or("").split(',').filter_map(|p| p.trim().split_once('='));
@@ -241,7 +242,7 @@ mod tests {
             assert!(with(&[(names[0], "m2"), (names[1], &at), (names[2], &sig)], "{\"a\":1}", |cx| cx.signed_by(Signer::Standard, secret).is_err()));
         }
         let raw = mac_of(KEY.as_bytes(), &[body.as_bytes()]);
-        for (given, want) in [(format!("sha256={}", hex(&[body])), ""), (hex(&[body]), ""), (text(&raw), ""), (hex(&["{}"]), "does"), ("x".into(), "does"), (format!("sha1={}", hex(&[body])), "does")] {
+        for (given, want) in [(format!("sha256={}", hex(&[body])), ""), (hex(&[body]), ""), (hex(&[body]).to_uppercase(), ""), (format!("sha256={}", hex(&[body]).to_uppercase()), ""), (text(&raw), ""), (hex(&["{}"]), "does"), ("x".into(), "does"), (format!("sha1={}", hex(&[body])), "does")] {
             assert_eq!(why(Signer::Header("x-sig"), &[("x-sig", &given)]), want, "{given}");
         }
     }

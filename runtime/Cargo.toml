@@ -2,8 +2,15 @@
 name = "oplang-rt"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
+# Only the library is built, whatever else is in the folder.
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 
 [features]
 # Only for programs that use them, because these libraries are large ones.

@@ -85,7 +85,9 @@ fn fill<'a>(cx: &Ctx<'a>, pattern: &str, value: impl Fn(&mut Buf, &str)) -> &'a 
     crate::done(o)
 }
 fn two(o: &mut Buf, n: i64) {
-    o.push((b'0' + (n / 10 % 10) as u8) as char);
+    // Also for a year before 0, which a database can hold.
+    let n = n.rem_euclid(100);
+    o.push((b'0' + (n / 10) as u8) as char);
     o.push((b'0' + (n % 10) as u8) as char);
 }
 
@@ -202,6 +204,18 @@ mod tests {
     /// Values with their right answers, which languages.mjs has from Node.js.
     /// A larger set is in the file that OP_SAMPLES names.
     const SAMPLES: &str = include_str!("samples.txt");
+
+    /// A database can hold a day before the year 0, also if no program makes one.
+    #[test]
+    fn years_before_0() {
+        crate::testing(|cx| {
+            for l in parse::languages().map(|tag| parse_language(tag).unwrap()) {
+                for (day, style) in [(-719_162 - 400, 2), (-719_162 - 40_000, 2), (-719_162 - 400, 0), (3_000_000, 2)] {
+                    assert!(!Date(day).written(cx, l, style).is_empty());
+                }
+            }
+        });
+    }
 
     #[test]
     fn writes_like_others_do() {

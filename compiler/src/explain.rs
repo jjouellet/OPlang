@@ -1,5 +1,5 @@
 //! `oplang explain`: what a program can do, in plain English.
-use crate::check::{env_name, picked, show, Public};
+use crate::check::{env_name, show, Picks, Public};
 use crate::syntax::*;
 use std::fmt::Write;
 
@@ -94,6 +94,7 @@ const SHOWN: usize = 50;
 
 pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> String {
     let code = |e: &Expr| one_line(src, &p.comments, e.s);
+    let mut picks = None;
     let mut out = String::from("DATA\n");
     for t in p.tables.iter().filter(|t| t.stored) {
         let who = t.owner.as_ref().map_or(String::new(), |(o, _)| format!(" (each belongs to its `{o}`)"));
@@ -130,11 +131,12 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         _ = writeln!(out, "  {} {}", r.method, r.path);
         _ = writeln!(out, "    who:   {who}");
         let trusted = match &r.access {
-            Some(Access::SignedIn(who, _, Some(e))) => picked(p, who, e),
+            Some(Access::SignedIn(who, _, Some(e))) => picks.get_or_insert_with(|| Picks::new(p)).picked(who, e),
             by => matches!(by, Some(Access::SignedBy { .. })),
         };
         let does: Vec<_> = r.uses.names.iter().map(|e| match &*e.0 {
             "mail" if trusted => "sends any number of mails",
+            "mail" if matches!(&r.access, Some(Access::Public(_)) | None) => "sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address)",
             "mail" => "sends mail (at most 100 for each person in 5 minutes)",
             e => effect(e),
         }).collect();

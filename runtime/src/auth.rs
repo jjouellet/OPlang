@@ -42,6 +42,40 @@ static SLOTS: LazyLock<usize> = LazyLock::new(|| {
 static HASHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(*SLOTS)));
 /// Working memory (19 MB each), reused. Never more than there are slots.
 static MEMORY: Mutex<Vec<Vec<Block>>> = Mutex::new(Vec::new());
+/// What checking one stored password may take at most, in KiB. Ours take 19 MB
+/// and 2 rounds. Other programs write hashes that ask for more: many for 64 MB
+/// and 3 or 4 rounds, some for 100 MB. Whoever can write a hash into the table
+/// could also ask for all the memory there is, or for hours of work.
+const MOST_MEMORY: u32 = 128 * 1024;
+/// Memory times rounds, which is what the time goes by: 13 times ours.
+const MOST_WORK: u64 = MOST_MEMORY as u64 * 4;
+/// The most memory for one password on this server, in KiB: a quarter of what
+/// it may use, and at least what our own hashes take.
+fn most_memory() -> u32 {
+    u32::try_from(share(4) / 1024).unwrap_or(u32::MAX).clamp(Params::DEFAULT_M_COST, MOST_MEMORY)
+}
+fn fits(p: &Params) -> bool {
+    p.m_cost() <= most_memory() && u64::from(p.m_cost()) * u64::from(p.t_cost()) <= MOST_WORK
+}
+fn slots_of(memory: u32) -> u32 {
+    memory.div_ceil(Params::DEFAULT_M_COST).clamp(1, *SLOTS as u32)
+}
+/// How many slots checking this hash takes: one for each 19 MB, and all of them
+/// if there are fewer. `None` if it asks for more than is allowed. Then it
+/// never matches, and the log says why, at most once in 5 minutes.
+fn slots_for(stored: &str) -> Option<u32> {
+    let Some(p) = PasswordHash::new(stored).ok().and_then(|h| Params::try_from(&h).ok()) else { return Some(1) };
+    if fits(&p) {
+        return Some(slots_of(p.m_cost()));
+    }
+    if first_time("a password that asks for too much") {
+        log!(
+            "[login] the password of an account was stored by another program, and checking it would take more than is allowed here (memory: {} of at most {} MB, rounds: {}, memory times rounds: at most {} MB). So it never matches, until the account gets a new password.",
+            p.m_cost() / 1024, most_memory() / 1024, p.t_cost(), MOST_WORK / 1024,
+        );
+    }
+    None
+}
 
 /// How many may wait for each slot: a few seconds of hashing. Beyond that it is
 /// better to say so at once than to let everyone wait.
@@ -68,10 +102,14 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 }
 
 fn argon2(a: Algorithm, v: Version, params: Params, password: &str, salt: &[u8], out: &mut [u8]) -> Option<()> {
-    let mut memory = lock(&MEMORY).pop().unwrap_or_default();
-    memory.resize(params.block_count(), Block::default());
+    // Only memory of our own size is kept for the next one.
+    let (blocks, ours) = (params.block_count(), Params::DEFAULT_M_COST as usize);
+    let mut memory = if blocks <= ours { lock(&MEMORY).pop().unwrap_or_default() } else { Vec::new() };
+    memory.resize(blocks, Block::default());
     let done = Argon2::new(a, v, params).hash_password_into_with_memory(password.as_bytes(), salt, out, &mut memory[..]);
-    lock(&MEMORY).push(memory);
+    if blocks <= ours {
+        lock(&MEMORY).push(memory);
+    }
     done.ok()
 }
 
@@ -97,7 +135,8 @@ fn matches(password: &str, stored: &str) -> Option<bool> {
     let salt = h.salt?.decode_b64(&mut salt).ok()?;
     let want = h.hash?;
     let mut out = vec![0; want.len()];
-    argon2(Algorithm::try_from(h.algorithm).ok()?, version, Params::try_from(&h).ok()?, password, salt, &mut out)?;
+    let params = Params::try_from(&h).ok().filter(fits)?;
+    argon2(Algorithm::try_from(h.algorithm).ok()?, version, params, password, salt, &mut out)?;
     // `Output` compares in constant time.
     Some(Output::new(&out).ok()? == want)
 }
@@ -114,13 +153,17 @@ const MAX_TRIES: u32 = 10;
 #[cfg(feature = "outside")]
 const MAX_MAILS: u32 = 100;
 const TRY_WINDOW: Duration = Duration::from_secs(300);
+/// How many are remembered at most, which takes about 12 MB.
+const MOST_SEEN: usize = 200_000;
 /// Tries per address and email. The key is a hash, so entries stay small.
 struct Tries {
     seen: HashMap<u64, (u32, Instant)>,
     cleaned: Instant,
+    /// When the log last said that it is full.
+    full: Option<Instant>,
 }
 static TRIES: LazyLock<Mutex<Tries>> =
-    LazyLock::new(|| Mutex::new(Tries { seen: HashMap::new(), cleaned: Instant::now() }));
+    LazyLock::new(|| Mutex::new(Tries { seen: HashMap::new(), cleaned: Instant::now(), full: None }));
 static TRY_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// Counts a try just before it runs, so parallel tries cannot slip past the
@@ -130,19 +173,37 @@ fn may_try(who: u64) -> bool {
 }
 /// Which try this is within the time. Counts up to one more than `most`.
 fn nth_try(who: u64, most: u32) -> u32 {
-    let now = Instant::now();
-    let mut t = lock(&TRIES);
-    if t.seen.len() > 10_000 && now - t.cleaned > Duration::from_secs(10) {
-        t.cleaned = now;
-        t.seen.retain(|_, (_, since)| now - *since < TRY_WINDOW);
-        t.seen.shrink_to_fit();
+    lock(&TRIES).nth(who, most, Instant::now())
+}
+impl Tries {
+    fn nth(&mut self, who: u64, most: u32, now: Instant) -> u32 {
+        if self.seen.len() > 10_000 && now - self.cleaned > Duration::from_secs(10) {
+            self.cleaned = now;
+            self.seen.retain(|_, (_, since)| now - *since < TRY_WINDOW);
+            self.seen.shrink_to_fit();
+        }
+        // Full of tries that still count. Nothing is taken out to make room, or
+        // whoever is shut out could come back in by filling it. So someone new
+        // has to wait, like everyone who is in it.
+        if self.seen.len() >= MOST_SEEN && !self.seen.contains_key(&who) {
+            if self.full.is_none_or(|said| now - said >= TRY_WINDOW) {
+                self.full = Some(now);
+                log!("[busy] more than {MOST_SEEN} different visitors and addresses tried to sign in or to send mail in 5 minutes. Until some of that is over, new ones are refused.");
+            }
+            return most + 1;
+        }
+        let e = self.seen.entry(who).or_insert((0, now));
+        if now - e.1 >= TRY_WINDOW {
+            *e = (0, now);
+        }
+        e.0 += u32::from(e.0 <= most);
+        e.0
     }
-    let e = t.seen.entry(who).or_insert((0, now));
-    if now - e.1 >= TRY_WINDOW {
-        *e = (0, now);
-    }
-    e.0 += u32::from(e.0 <= most);
-    e.0
+}
+/// Whether this is the first time in 5 minutes that the log says something, so
+/// that nobody can fill it with the same line.
+fn first_time(what: impl Hash) -> bool {
+    nth_try(hashed(("said", what)), 1) == 1
 }
 /// Whether the next try would be refused, without counting it.
 fn used_up(who: u64) -> bool {
@@ -152,7 +213,7 @@ fn hashed(what: impl Hash) -> u64 {
     TRY_KEY.hash_one(what)
 }
 fn too_many() -> Stop {
-    Stop::Invalid("Too many attempts. Try again in a few minutes.".into())
+    Stop::Refused(429, "Too many attempts. Try again in a few minutes.")
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {
@@ -181,9 +242,10 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Waits until it is this request's turn to hash.
-    async fn turn(&self) -> Result<OwnedSemaphorePermit, Stop> {
-        if let Ok(slot) = HASHING.clone().try_acquire_owned() {
+    /// Waits until it is this request's turn to hash. `slots` is how many of
+    /// them the work takes.
+    async fn turn(&self, slots: u32) -> Result<OwnedSemaphorePermit, Stop> {
+        if let Ok(slot) = HASHING.clone().try_acquire_many_owned(slots) {
             return Ok(slot);
         }
         let place = Place::take(&WAITING, self.req.visitor(), 1, LINE * *SLOTS);
@@ -191,11 +253,11 @@ impl<'a> Ctx<'a> {
             self.busy()?;
         }
         self.step_aside().or_else(|_| self.busy())?;
-        HASHING.clone().acquire_owned().await.map_err(|_| Stop::Busy)
+        HASHING.clone().acquire_many_owned(slots).await.map_err(|_| Stop::Busy)
     }
 
     pub async fn hash_password(&self, s: Secret<'_>) -> Result<Password<'a>, Stop> {
-        let (slot, given) = (self.turn().await?, s.0.to_owned());
+        let (slot, given) = (self.turn(1).await?, s.0.to_owned());
         let h = blocking(slot, move || hash(&given)).await?.ok_or_else(|| Stop::Internal("hashing failed".into()))?;
         let password = Password(self.arena.alloc_str(&h));
         *self.made.borrow_mut() = Some((s.0.to_owned(), h));
@@ -220,7 +282,11 @@ impl<'a> Ctx<'a> {
         let good = if made.is_some_and(|(_, hash)| stored.as_ref() == Some(&hash)) {
             true
         } else {
-            let (slot, given) = (self.turn().await?, s.0.to_owned());
+            // A hash that asks for too much is treated like no account: the
+            // same work, and the same answer.
+            let slots = stored.as_deref().map_or(Some(1), slots_for);
+            let stored = stored.filter(|_| slots.is_some());
+            let (slot, given) = (self.turn(slots.unwrap_or(1)).await?, s.0.to_owned());
             if !may_try(who) {
                 return Err(too_many());
             }
@@ -306,8 +372,10 @@ impl<'a> Ctx<'a> {
         if n <= MAX_MAILS {
             return Ok(Some(n - 1));
         }
-        log!("[mail] refused, because one visitor asked for more than {MAX_MAILS} in 5 minutes");
-        if self.sure() { Ok(None) } else { Err(Stop::Invalid("This is a lot of mail. Try again in a few minutes.".into())) }
+        if first_time(("mails of", self.sender())) {
+            log!("[mail] refused, because one visitor asked for more than {MAX_MAILS} in 5 minutes");
+        }
+        if self.sure() { Ok(None) } else { Err(Stop::Refused(429, "This is a lot of mail. Try again in a few minutes.")) }
     }
 }
 
@@ -326,5 +394,60 @@ impl<'a> Ctx<'a> {
     /// 32 hex characters that cannot be guessed.
     pub fn random_token(&self) -> &'a str {
         self.arena.alloc_str(&hex(&random::<16>()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What another program stores for a password.
+    fn stored(memory: u32, rounds: u32, lanes: u32, password: &str) -> String {
+        let (params, raw, mut out) = (Params::new(memory, rounds, lanes, None).unwrap(), *b"0123456789abcdef", [0; 32]);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone()).hash_password_into(password.as_bytes(), &raw, &mut out).unwrap();
+        let salt = SaltString::encode_b64(&raw).unwrap();
+        let hash = PasswordHash {
+            algorithm: Algorithm::Argon2id.ident(),
+            version: Some(Version::V0x13.into()),
+            params: ParamsString::try_from(&params).unwrap(),
+            salt: Some(salt.as_salt()),
+            hash: Some(Output::new(&out).unwrap()),
+        };
+        hash.to_string()
+    }
+    fn asks_for(memory: u32, rounds: u32) -> String {
+        format!("$argon2id$v=19$m={memory},t={rounds},p=1$c29tZXNhbHRzb21lc2FsdA${}", "A".repeat(43))
+    }
+
+    #[test]
+    fn hashes_from_other_programs() {
+        // Other numbers than ours: less memory, more rounds, several lanes.
+        let other = stored(8 * 1024, 3, 4, "correct horse");
+        assert_eq!((matches("correct horse", &other), matches("wrong", &other), slots_for(&other)), (Some(true), Some(false), Some(1)));
+        // What PHP writes takes the place of four of ours, or all there are.
+        assert_eq!((slots_of(64 * 1024), slots_of(8), slots_of(Params::DEFAULT_M_COST + 1)), (4.min(*SLOTS as u32), 1, 2.min(*SLOTS as u32)));
+        // Nobody gets all the memory, or hours of work. Nothing is worked out for these.
+        for (memory, rounds) in [(MOST_MEMORY + 1, 1), (4 << 20, 1), (Params::DEFAULT_M_COST, 4_000_000), (MOST_MEMORY, 5), (8, u32::MAX)] {
+            assert_eq!((matches("x", &asks_for(memory, rounds)), slots_for(&asks_for(memory, rounds))), (None, None), "{memory} {rounds}");
+        }
+        // Not a hash at all.
+        assert_eq!((matches("x", "x"), slots_for("x")), (None, Some(1)));
+    }
+
+    #[test]
+    fn what_is_remembered_about_tries_has_an_end() {
+        let start = Instant::now();
+        let mut t = Tries { seen: HashMap::new(), cleaned: start, full: None };
+        let shut_out = (0..=MAX_TRIES).map(|_| t.nth(0, MAX_TRIES, start)).last();
+        assert_eq!(shut_out, Some(MAX_TRIES + 1));
+        (1..MOST_SEEN as u64).for_each(|who| _ = t.nth(who, MAX_TRIES, start));
+        assert_eq!(t.seen.len(), MOST_SEEN);
+        // Someone new is refused and adds nothing. Whoever is shut out stays so.
+        let soon = start + Duration::from_secs(60);
+        assert_eq!((t.nth(u64::MAX, MAX_TRIES, soon), t.seen.len()), (MAX_TRIES + 1, MOST_SEEN));
+        assert_eq!((t.nth(0, MAX_TRIES, soon), t.nth(5, MAX_TRIES, soon)), (MAX_TRIES + 1, 2));
+        // After the 5 minutes there is room again.
+        let later = start + TRY_WINDOW + Duration::from_secs(1);
+        assert_eq!((t.nth(u64::MAX, MAX_TRIES, later), t.seen.len()), (1, 1));
     }
 }

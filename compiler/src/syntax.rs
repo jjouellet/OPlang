@@ -85,6 +85,13 @@ pub enum Cond {
     If(Expr),
     Let(String, Span, Expr),
 }
+impl Cond {
+    pub fn value(&self) -> &Expr {
+        match self {
+            Cond::If(e) | Cond::Let(_, _, e) => e,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
     Or, And, Eq, Ne, Lt, Le, Gt, Ge, In, Contains, Else, Add, Sub, Mul, Div, Rem,
@@ -111,7 +118,9 @@ pub enum E {
     /// `{key: value, ...}`
     Map(Vec<(Expr, Expr)>),
     Comp(Box<Comp>),
-    If(Box<Cond>, Box<Expr>, Box<Expr>),
+    /// `if a { x } else if b { y } else { z }`: each condition with its value, and
+    /// the last one.
+    If(Vec<(Cond, Expr)>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
     Html(Vec<Node>),
     /// The same marks, where XML is expected.
@@ -156,6 +165,9 @@ pub struct Query {
     pub order: Vec<(String, Span, bool)>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    /// `offset n max 10_000`: how many rows it can pass over, and where that goes.
+    pub reach: Option<(String, Span)>,
+    pub reach_at: usize,
     /// `lock` keeps others from changing these rows until this request is done.
     pub lock: Option<Span>,
     pub end: usize,
@@ -179,13 +191,15 @@ pub enum Node {
     Elem { name: String, s: Span, attrs: Vec<(String, Span, Attr)>, kids: Vec<Node> },
     Ex(Expr),
     For(Loop, Vec<Node>),
-    If { cond: Cond, yes: Vec<Node>, no: Vec<Node> },
+    /// Every `if` and `else if`, and what comes after the last `else`.
+    If(Vec<(Cond, Vec<Node>)>, Vec<Node>),
 }
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Let { name: String, s: Span, ty: Option<Ty>, e: Expr, var: bool },
     Set(String, Span, Expr),
-    If(Cond, Vec<Stmt>, Vec<Stmt>),
+    /// Every `if` and `else if`, and what comes after the last `else`.
+    If(Vec<(Cond, Vec<Stmt>)>, Vec<Stmt>),
     For(Loop, Vec<Stmt>),
     Return(Span, Option<Expr>),
     Ex(Expr),
@@ -239,12 +253,21 @@ pub struct Func {
 #[derive(Debug, Clone)]
 pub enum Seg {
     Lit(String),
+    Param(Param),
+}
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub s: Span,
     /// A list of Text takes all that is left of the path.
-    Param(String, Span, Ty),
+    pub ty: Ty,
+    /// Where its type ends.
+    pub end: usize,
+    pub limits: Limits,
 }
 impl Seg {
     pub fn is_rest(&self) -> bool {
-        matches!(self, Seg::Param(_, _, Ty::List(_)))
+        matches!(self, Seg::Param(Param { ty: Ty::List(_), .. }))
     }
 }
 #[derive(Debug, Clone)]
@@ -300,6 +323,8 @@ pub struct Table {
     pub uniques: Vec<Index>,
     /// False for a plain `type`.
     pub stored: bool,
+    /// Where its `}` is.
+    pub end: usize,
 }
 impl Table {
     /// Whether an insert can find its place taken.
@@ -385,6 +410,9 @@ pub struct Parser<'s> {
     pub diags: Vec<Diag>,
 }
 type P<T> = Result<T, ()>;
+/// The conditions of an `if`, each with what belongs to it, and what comes after
+/// a last `else`.
+type Branches<X> = (Vec<(Cond, X)>, Option<X>);
 
 impl<'s> Parser<'s> {
     pub fn new(src: &'s str) -> Self {
@@ -653,7 +681,7 @@ impl<'s> Parser<'s> {
                 }
                 let (mut indexes, mut uniques) = (vec![], vec![]);
                 let cols = self.columns(stored.then_some((&mut indexes, &mut uniques)), false)?;
-                p.tables.push(Table { name, s, owner, cols, indexes, uniques, stored });
+                p.tables.push(Table { name, s, owner, cols, indexes, uniques, stored, end: self.prev - 1 });
             }
             "enum" => {
                 let (name, s) = self.cased(true, "a type name")?;
@@ -999,14 +1027,16 @@ impl<'s> Parser<'s> {
                         self.diag("OP001", "A path parameter must be a whole segment, like \"/notes/{id: Int}\".", ps, None, None);
                     }
                     self.expect(":")?;
-                    let t = self.ty()?;
+                    let (ty, mut limits) = (self.ty()?, Limits::default());
+                    let end = self.prev;
+                    while self.limit(&mut limits)? {}
                     self.expect_raw("}")?;
                     // "/feed/{id: Int}.xml" would answer at /feed/5/.xml, which nobody asks for.
                     if let Some(c) = self.rest().chars().next().filter(|c| !"/\"\n{".contains(*c)) {
                         let help = "After the `}` comes a `/` or the end of the path. Give the ending a segment of its own, like \"/notes/{id: Int}/feed.xml\".";
                         self.diag("OP001", "A path parameter must be a whole segment, like \"/notes/{id: Int}\".", (self.pos, self.pos + c.len_utf8()), Some(help), None);
                     }
-                    segs.push(Seg::Param(n, ps, t));
+                    segs.push(Seg::Param(Param { name: n, s: ps, ty, end, limits }));
                 }
                 c if c.is_ascii_alphanumeric() || "-_.~".contains(c) => cur.push(c),
                 _ => return self.fail(format!("`{c}` is not allowed in a path.")),
@@ -1116,8 +1146,9 @@ impl<'s> Parser<'s> {
             let e = self.with_xml(ty.as_ref().is_some_and(is_xml), |p| p.expr())?;
             return Ok(Stmt::Let { name, s, ty, e, var });
         }
-        if self.eat("if") {
-            return self.if_stmt();
+        if self.is("if") {
+            let (all, no) = self.branches(|p| Ok(p.body()?.0))?;
+            return Ok(Stmt::If(all, no.unwrap_or_default()));
         }
         if self.eat("for") {
             return Ok(Stmt::For(self.turns()?, self.body()?.0));
@@ -1148,17 +1179,26 @@ impl<'s> Parser<'s> {
         self.expect("in")?;
         Ok(Loop { names, over: self.expr()? })
     }
-    fn if_stmt(&mut self) -> P<Stmt> {
-        self.deeper(|p| {
-            let c = p.cond()?;
-            let yes = p.body()?.0;
-            let no = match p.eat("else") {
-                false => vec![],
-                true if p.eat("if") => vec![p.if_stmt()?],
-                true => p.body()?.0,
-            };
-            Ok(Stmt::If(c, yes, no))
-        })
+    /// `if a { ... } else if b { ... } else { ... }`. They stand next to each
+    /// other, not inside each other, so there can be more of them than blocks
+    /// inside blocks.
+    fn branches<X>(&mut self, part: impl Fn(&mut Self) -> P<X>) -> P<Branches<X>> {
+        let mut all = vec![];
+        loop {
+            if all.len() > MAX_CHAIN {
+                let (at, help) = (self.at, "To pick by one value, use `match`, or a lookup table with a value for each key: `{\"nl\": \"Dutch\", \"fr\": \"French\"}.get(code)`.");
+                self.diag("OP001", format!("After {MAX_CHAIN} times `else if`, this is too long."), at, Some(help), None);
+                return Err(());
+            }
+            self.expect("if")?;
+            all.push((self.cond()?, part(self)?));
+            if !self.eat("else") {
+                return Ok((all, None));
+            }
+            if !self.is("if") {
+                return Ok((all, Some(part(self)?)));
+            }
+        }
     }
 
     // ---- expressions --------------------------------------------------------
@@ -1193,6 +1233,9 @@ impl<'s> Parser<'s> {
             length += 1;
             if length > MAX_CHAIN {
                 return self.fail("This expression is too long. Split it up.");
+            }
+            if op == Op::Lt && matches!(a.k, E::Html(_)) {
+                return self.fail("An element comes after another one here. Put them in `<>` and `</>`, so that together they are one value.");
             }
             self.next();
             // `a ?? b ?? c` is `a ?? (b ?? c)`, because only the last is never `none`.
@@ -1351,17 +1394,11 @@ impl<'s> Parser<'s> {
                     E::None
                 }
                 "if" => {
-                    self.next();
-                    let c = self.cond()?;
-                    let yes = self.braced()?;
-                    if !self.is("else") {
-                        return self.fail("An `if` used as a value needs an `else`.");
-                    }
-                    self.next();
                     // Only the `if` itself. What comes after it is about the
                     // whole value, not just about the last `else`.
-                    let no = if self.is("if") { self.deeper(|p| p.primary())? } else { self.braced()? };
-                    E::If(Box::new(c), Box::new(yes), Box::new(no))
+                    let (all, no) = self.branches(Self::braced)?;
+                    let Some(no) = no else { return self.fail("An `if` used as a value needs an `else`.") };
+                    E::If(all, Box::new(no))
                 }
                 "match" => {
                     self.next();
@@ -1446,7 +1483,7 @@ impl<'s> Parser<'s> {
     fn query(&mut self, name: String) -> P<E> {
         self.expect("(")?;
         let (table, ts) = self.cased(true, "a table name")?;
-        let mut q = Query { table, ts, any_owner: None, of: None, into: None, filter: None, fields: vec![], paths: vec![], set: None, order: vec![], limit: None, offset: None, lock: None, end: 0 };
+        let mut q = Query { table, ts, any_owner: None, of: None, into: None, filter: None, fields: vec![], paths: vec![], set: None, order: vec![], limit: None, offset: None, reach: None, reach_at: 0, lock: None, end: 0 };
         let at = self.at;
         if self.eat("any_owner") {
             q.any_owner = Some(at);
@@ -1494,6 +1531,11 @@ impl<'s> Parser<'s> {
         }
         if self.eat("offset") {
             q.offset = Some(self.expr()?);
+            q.reach_at = self.prev;
+            if self.eat("max") {
+                let at = self.at;
+                q.reach = Some((self.number()?, at));
+            }
         }
         let at = self.at;
         if self.eat("lock") {
@@ -1674,15 +1716,9 @@ impl<'s> Parser<'s> {
         if self.eat("for") {
             return Ok(Node::For(self.turns()?, self.nodes()?));
         }
-        if self.eat("if") {
-            let cond = self.cond()?;
-            let yes = self.nodes()?;
-            let no = match self.eat("else") {
-                false => vec![],
-                true if self.is("if") => vec![self.deeper(Self::node)?],
-                true => self.nodes()?,
-            };
-            return Ok(Node::If { cond, yes, no });
+        if self.is("if") {
+            let (all, no) = self.branches(Self::nodes)?;
+            return Ok(Node::If(all, no.unwrap_or_default()));
         }
         Ok(Node::Ex(self.expr()?))
     }

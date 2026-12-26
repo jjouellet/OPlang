@@ -45,9 +45,10 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 24] = [
+const RUNTIME: [(&str, &str); 25] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
+    ("src/address.rs", include_str!("../../runtime/src/address.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
@@ -129,7 +130,7 @@ const KINDS: [(&str, &str); 43] = [
 const MAX_PUBLIC: u64 = 100 << 20;
 
 /// Fixes that cannot change what a program is allowed to do or what it means.
-const MECHANICAL: [&str; 3] = ["OP002", "OP203", "OP301"];
+const MECHANICAL: [&str; 4] = ["OP002", "OP203", "OP301", "OP406"];
 /// How many problems are written out at once. The rest would only be noise.
 const SHOWN: usize = 200;
 
@@ -858,8 +859,16 @@ mod tests {
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
         let without = shared.lines().filter(|l| !l.starts_with("settings ")).collect::<Vec<_>>().join("\n");
         assert_eq!(codes([&without, whole("settings {"), whole("// Sign something.")].concat()), Vec::<String>::new());
-        let more = ["table Photo owned", "fn languages()", "route POST \"/forgot\"", "route POST \"/email\"", "settings { github_key", "settings { stripe_hook", "settings { office"];
+        let more = ["table Photo owned", "fn languages()", "route POST \"/forgot\"", "route POST \"/link\"", "route POST \"/email\"", "settings { github_key", "settings { stripe_hook", "settings { office"];
+        let without = without.replace("admin: Bool = false", "admin: Bool = false confirmed: Bool = false") + "\nroute GET \"/tasks\" access public { return not_found() }";
         assert_eq!(codes(more.iter().fold(without, |all, start| all + "\n" + whole(start))), Vec::<String>::new());
+        // All about accounts in one app, where anyone can sign up.
+        let accounts = ["table User", "route GET \"/login\"", "route POST \"/forgot\"", "route POST \"/link\"", "route POST \"/email\""].map(whole).concat().replacen("email: Email unique", "confirmed: Bool = false email: Email unique", 1);
+        let office = "\nsettings { owner: Email }\nroute GET \"/office\" access signed_in(user) when user.confirmed and user.email == settings.owner { return not_found() }";
+        assert_eq!(codes(accounts.clone() + office), Vec::<String>::new());
+        let less = accounts.replace("  if not user.confirmed { db.update(User where .id == user.id set .confirmed = true, .password = password.none()) }\n", "").replace("  if user.id != me.id { return forbidden() }\n", "");
+        let who = |text: String| codes(text).into_iter().filter(|c| c.starts_with("OP300: ")).count();
+        assert_eq!((who(less.clone()), who(less + office)), (1, 2));
         let table = GUIDE.split_once("| Not this | This |").unwrap().1.split_once("\n\n").unwrap().0;
         let mut rows = 0;
         for row in table.lines().filter(|l| l.starts_with("| `")) {
@@ -885,6 +894,24 @@ mod tests {
         let float = |n: String| codes(format!("table Big {{ size: Float = {n}.5 }}\nfn f() -> Float {{ return {n}.5 }}"));
         assert_eq!(float("9".repeat(308)), Vec::<String>::new());
         assert_eq!(float("9".repeat(400)), ["OP001: This number is too large."; 2]);
+    }
+
+    /// As a statement, as a value and in a page. `tests/random_programs.py` has
+    /// the longest one for Rust.
+    #[test]
+    fn long_rows_of_else_if() {
+        let row = |n: usize, each: &str, last: &str| (0..=n).map(|i| format!("if n == {i} {{ {} }} else ", each.replace('#', &i.to_string()))).collect::<String>() + "{ " + last + " }";
+        let said = |n| {
+            let all = [("Int", row(n, "return #", "return 0")), ("Int", format!("return {}", row(n, "#", "0"))), ("Html", format!("return <p>{{{}}}</p>", row(n, "<b>#</b>", "\"none\"")))];
+            all.map(|(gives, body)| problems(format!("fn f(n: Int) -> {gives} {{ {body} }}\n")))
+        };
+        for found in said(500) {
+            assert!(found.is_empty(), "{found:?}");
+        }
+        for found in said(501) {
+            assert_eq!(found[0].msg, "After 500 times `else if`, this is too long.");
+            assert!(found.len() == 1 && found[0].help.as_ref().is_some_and(|h| h.contains("use `match`, or a lookup table")), "{found:?}");
+        }
     }
 
     /// What a program is told when there are more problems than anyone reads.
@@ -1104,6 +1131,36 @@ mod tests {
         assert_eq!(syntax::escaped(&"&".repeat(100_000)).len(), 500_000);
     }
 
+    /// Two visitors at once, who both see that there is a place left.
+    #[test]
+    fn advice_for_two_at_once() {
+        let help = |body: &str| {
+            let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
+            let code = format!("table Course {{ places: Int taken: Int = 0 }}\ntable Booking {{ who: Id<User> course: Id<Course> day: Int = 0 index .course, .day }}\nroute POST \"/x/{{id: Id<Course>}}\" access signed_in(user) uses db.read, db.write {{ {body} return redirect(\"/login\") }}");
+            let all = problems(format!("{shared}{code}"));
+            assert!(matches!(&all[..], [d] if d.code == "OP407" && d.edit.is_none()), "{body}: {all:?}");
+            all[0].help.clone().unwrap()
+        };
+        let add = "db.insert(Booking { who: user.id, course: id })";
+        let course = "oad a row that they share with `lock` before this, like `db.one(Course where .id == id lock)?`, and others wait until this is done.";
+        for (look, want) in [
+            ("if db.count(Booking where .course == id) < 5", format!("If there can only be one, say so in the table: `unique .course`. Otherwise l{course}")),
+            ("if db.one(Booking where .day == 1 and .course == id) == none", format!("If there can only be one, say so in the table: `unique .day, .course`. Otherwise l{course}")),
+            // That is never about only one.
+            ("if db.count(Booking where .course == id and .day > 5) < 5", format!("L{course}")),
+            ("if db.sum(Booking .day where .course == id) < 5", format!("L{course}")),
+            ("if let last = db.one(Booking where .course == id order .day desc)", format!("L{course}")),
+            ("if db.count(Booking) < 5", "Load a row that they share with `lock` before this, for example one in a table of its own, and others wait until this is done.".into()),
+        ] {
+            assert_eq!(help(&format!("{look} {{ {add} }}")), want);
+        }
+        let load = "let course = db.one(Course where .id == id)? if course.taken > 5 { return redirect(\"/login\") }";
+        let lock = "oad the row with `lock`, and others wait until this is done: `db.one(Course where .id == id lock)`.";
+        assert_eq!(help(&format!("{load} db.update(Course where .id == id set .taken = .taken + 1)")), format!("L{lock} Or ask for that in the `where` of the update too, which gives 0 when someone else was faster."));
+        // The update cannot work it out itself, after a look at what was there.
+        assert_eq!(help(&format!("{load} db.update(Course where .id == id set .taken = course.taken + 1)")), format!("L{lock}"));
+    }
+
     /// Changes a program the way all suggestions together say.
     fn followed(code: &str) -> (String, Vec<&'static str>) {
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
@@ -1125,11 +1182,63 @@ mod tests {
             ("type Deck { crad: Crad all: [Crad] by: Map<Text, Crad>? }", "type Deck { crad: Card all: [Card] by: Map<Text, Card>? }"),
             ("table Pin { mark: Id<Tga> } fn f(a: Id<Tga>) -> [Crad] { return [] }", "table Pin { mark: Id<Tag> } fn f(a: Id<Tag>) -> [Card] { return [] }"),
             ("settings { a_secret_key: secret_key }", "settings { a_secret_key: SecretKey }"),
+            ("table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at.date() == d) }", "table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at >= d.start() and .at < d.plus_days(1).start()) }"),
+            ("table Post { at: Time = now index .at } fn f(d: Date, z: Zone) -> Int uses db.read { return db.count(Post where d >= .at.date_in(z)) }", "table Post { at: Time = now index .at } fn f(d: Date, z: Zone) -> Int uses db.read { return db.count(Post where .at < d.plus_days(1).at(time_of_day(\"00:00\"), z)) }"),
+            ("table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where d <= .at.date()) }", "table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at >= d.start()) }"),
+            ("table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at.date() > d) }", "table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at >= d.plus_days(1).start()) }"),
+            ("table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where d > .at.date()) }", "table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at < d.start()) }"),
+            ("table Stay { a: Time b: Time index .a index .b } fn f(d: Date) -> Int uses db.read { return db.count(Stay where .a.date() == d or .b.date() == d) }", "table Stay { a: Time b: Time index .a index .b } fn f(d: Date) -> Int uses db.read { return db.count(Stay where .a >= d.start() and .a < d.plus_days(1).start() or .b >= d.start() and .b < d.plus_days(1).start()) }"),
+            ("table Post { a: Int b: Int } fn f() -> Int uses db.read { return db.count(Post where .a == 1 or .b == 2) }", "table Post { a: Int b: Int index .a index .b } fn f() -> Int uses db.read { return db.count(Post where .a == 1 or .b == 2) }"),
+            ("table Post { shop: Int a: Int b: Int } fn f() -> Int uses db.read { return db.count(Post where .shop == 1 and (.a == 1 or .b == 2)) }", "table Post { shop: Int a: Int b: Int index .shop } fn f() -> Int uses db.read { return db.count(Post where .shop == 1 and (.a == 1 or .b == 2)) }"),
+            ("table Post { by: Int tags: [Text max 9] max 9 } fn f() -> Int uses db.read { return db.count(Post where .by == 1 and \"a\" in .tags) }", "table Post { by: Int tags: [Text max 9] max 9 index .by } fn f() -> Int uses db.read { return db.count(Post where .by == 1 and \"a\" in .tags) }"),
+            ("table Post { a: Int b: Int } fn f() -> [Post] uses db.read { return db.all(Post where .a > 1 and .a < 9 order .b limit 5) }", "table Post { a: Int b: Int index .a } fn f() -> [Post] uses db.read { return db.all(Post where .a > 1 and .a < 9 order .b limit 5) }"),
+            ("table Post { a: Int b: Int } fn f() -> [Post] uses db.read { return db.all(Post where .a > 1 and .a < 9 order .a, .b desc limit 5) }", "table Post { a: Int b: Int index .a, .b desc } fn f() -> [Post] uses db.read { return db.all(Post where .a > 1 and .a < 9 order .a, .b desc limit 5) }"),
         ] {
             let (text, left) = followed(code);
             assert_eq!(text, want);
             assert!(left.is_empty() || code.contains("unique"), "{left:?} in {text}");
         }
+        // An update can only work it out itself if that saves the same.
+        let update = |set: &str| format!("table Item {{ stock: Int }} fn touch(id: Id<Item>) uses db.write {{ db.update(Item where .id == id set .stock = 5) }}
+route POST \"/x/{{id: Id<Item>}}\" access public form {{ other: Id<Item> }} uses db.read, db.write {{ let item = db.one(Item where .id == id)? {set} return redirect(\"/login\") }}");
+        for (set, want, left) in [
+            ("db.update(Item where .id == id set .stock = item.stock - 1)", "db.update(Item where .id == id set .stock = .stock - 1)", 0),
+            ("db.update(Item where .id == id set .stock = 2 * item.stock)", "db.update(Item where .id == id set .stock = 2 * .stock)", 0),
+            ("db.update(Item where .id == id set .stock = item.stock - item.stock)", "db.update(Item where .id == id set .stock = item.stock - item.stock)", 1),
+            // It was saved before, here or in a function.
+            ("db.update(Item where .id == id set .stock = item.stock - 1) db.update(Item where .id == id set .stock = item.stock - 2)", "db.update(Item where .id == id set .stock = .stock - 1) db.update(Item where .id == id set .stock = item.stock - 2)", 1),
+            ("touch(id) db.update(Item where .id == id set .stock = item.stock - 1)", "touch(id) db.update(Item where .id == id set .stock = item.stock - 1)", 1),
+            // Only one of these happens.
+            ("if form.other == id { db.update(Item where .id == id set .stock = item.stock - 1) } else { db.update(Item where .id == id set .stock = item.stock + 1) }", "if form.other == id { db.update(Item where .id == id set .stock = .stock - 1) } else { db.update(Item where .id == id set .stock = .stock + 1) }", 0),
+            // It was asked for before, and someone else can have changed it since.
+            ("if item.stock > 5 { db.update(Item where .id == id set .stock = item.stock - 1) }", "if item.stock > 5 { db.update(Item where .id == id set .stock = item.stock - 1) }", 1),
+            // One out of a list.
+            ("let all = db.all(Item order .id limit 9) let last = all.get(all.len() - 1)? db.update(Item where .id == last.id set .stock = last.stock - 1)", "let all = db.all(Item order .id limit 9) let last = all.get(all.len() - 1)? db.update(Item where .id == last.id set .stock = .stock - 1)", 0),
+            // It can be about two rows.
+            ("let one = db.one(Item where .id == form.other) ?? item db.update(Item where .id == one.id set .stock = one.stock - 1)", "let one = db.one(Item where .id == form.other) ?? item db.update(Item where .id == one.id set .stock = one.stock - 1)", 1),
+        ] {
+            assert_eq!(followed(&update(set)), (update(want), vec!["OP407"; left]), "{set}");
+        }
+        // Also when that is far away.
+        let code = update("near(id) db.update(Item where .id == id set .stock = item.stock - 1)") + " fn near(id: Id<Item>) uses db.write { touch(id) }";
+        assert_eq!(followed(&code), (code, vec!["OP407"]));
+        // What to load with `lock` is written out.
+        let help = |code: &str| {
+            let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
+            problems(format!("{shared}{code}")).into_iter().filter_map(|d| d.help).collect::<Vec<_>>().join("\n")
+        };
+        for (code, load) in [
+            (update("db.update(Item where .id == id set .stock = item.stock - 1)"), "Otherwise load the row with `lock`, and others wait until this is done: `db.one(Item where .id == id lock)`."),
+            (update("for i in db.all(Item order .id limit 9) { db.update(Item where .id == i.id set .stock = i.stock - 1) }"), "Otherwise load the row with `lock`, and others wait until this is done: `db.all(Item order .id limit 9 lock)`."),
+            (update("touch(id) db.update(Item where .id == id set .stock = 5) db.update(Item where .id == id set .stock = item.stock - 1)"), "Load the row with `lock`, and others wait until this is done: `db.one(Item where .id == id lock)`."),
+            ("route POST \"/in\" access public form { token: Text max 100 } uses auth, db.write { let user = auth.redeem(form.token, \"in\")? db.update(User where .id == user.id set .name = \"{user.name}!\") return json(1) }
+route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <p>{auth.token(user.id, \"in\", 60)}</p>) return json(1) }".into(), "Otherwise load the row with `lock`, and others wait until this is done: `db.one(User where .id == user.id lock)`."),
+        ] {
+            assert!(help(&code).ends_with(load), "{}", help(&code));
+        }
+        // A day can be missing, and an index cannot help with that.
+        let code = "table Post { at: Time? index .at } fn f(d: Date?) -> Int uses db.read { return db.count(Post where .at.date() == d) }";
+        assert_eq!(followed(code), (code.into(), vec!["OP406"]));
     }
 
     /// A fix must not change what a program means: without its braces, `n {-n}` is
@@ -1149,7 +1258,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oplang-uses-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let fixed = |code: &str| {
-            fs::write(dir.join("a.opl"), format!("table Tag {{ name: Text }}\n{code}")).unwrap();
+            fs::write(dir.join("a.opl"), format!("table Tag {{ name: Text max 40 unique }}\n{code}")).unwrap();
             let (mut s, mut n) = (load(&dir).unwrap(), 1);
             while n > 0 {
                 n = s.fix(&analyze(&s).2).unwrap();
@@ -1191,12 +1300,14 @@ mod tests {
         fn list(n: usize, one: impl Fn(usize) -> String) -> String {
             (0..n).map(one).collect::<Vec<_>>().join(", ")
         }
-        let all: [Kind; 45] = [
+        const JOIN: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write { db.update(User any_owner where .email == form.email set .email = form.email) return json(1) }\n";
+        const ASK: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }\nroute POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) return json(1) }\nroute GET \"/admin\" access signed_in(user) when user.confirmed and user.email == settings.owner { return json(1) }\n";
+        let all: [Kind; 66] = [
             ("some of everything", 100, |_| 0, |n| "table User { email: Email unique password: Password }\nroute GET \"/\" access public { return page(\"a\", <a href=\"/t0\">x</a>) }\n".to_string() + &many(n, |i| format!(
                 "enum E{i} {{ A, B }}\ntable T{i} owned by owner {{ owner: Id<User> cascade name: Text max 20 kind: E{i} index .owner, .name desc }}\n\
                  type B{i} {{ name: Text max 20 }}\nfn list{i}(all: [T{i}]) -> Html {{ return <ul>{{for t in all {{ <li>{{t.name}}</li> }}}}</ul> }}\n\
                  route GET \"/t{i}\" access signed_in(user) uses db.read {{ let all = db.all(T{i} where .owner == user.id order .name limit 10)\nreturn page(\"a\", <>{{list{i}(all)}}\
-                 <form method=\"post\" action=\"/t{i}\"><input name=\"name\" required maxlength=\"20\"></form><a href=\"/t{}\">next</a></>) }}\n\
+                 <form method=\"post\" action=\"/t{i}\"><label>Name <input name=\"name\" required maxlength=\"20\"></label></form><a href=\"/t{}\">next</a></>) }}\n\
                  route POST \"/t{i}\" access signed_in(user) form {{ name: Text max 20 }} uses db.write {{ db.insert(T{i} {{ owner: user.id, name: form.name, kind: E{i}.A }})\nreturn redirect(\"/t{i}\") }}\n\
                  route POST \"/api/t{i}\" access signed_in(user) body B{i} {{ return json(body.name) }}\ntest \"t{i}\" {{ assert \"a\" != \"b\" }}\n", (i + 1) % n))),
             ("functions", 1500, |_| 0, |n| many(n, |i| format!("fn f{i}() -> Int {{ return {i} }}\n"))),
@@ -1220,11 +1331,39 @@ mod tests {
             ("settings", 1500, |_| 0, |n| format!("settings {{ {} }}\n{}", many(n, |i| format!("s{i}: Int ")), many(n, |i| format!("fn f{i}() -> Int {{ return settings.s{i} }}\n")))),
             ("services", 500, |_| 0, |n| many(n, |i| format!("service s{i} \"https://a{i}.example.com\"\nfn f{i}() -> Text? uses http.read {{ return s{i}.get(\"/\").text() }}\n"))),
             ("effects", 1000, |_| 0, |n| many(n, |i| format!("fn f{i}() uses log {{ log.info(\"a\") }}\n"))),
-            ("routes", 500, |_| 0, |n| many(n, |i| format!("route GET \"/p{i}/{{id: Int}}\" access public {{ return json(id) }}\n"))),
-            ("routes that begin alike", 500, |_| 0, |n| many(n, |i| format!("route GET \"/a/p{i}/{{id: Int}}\" access public {{ return json(id) }}\n"))),
+            ("routes", 500, |_| 0, |n| many(n, |i| format!("route GET \"/p{i}/{{id: Int min 1 max 9}}\" access public {{ return json(id) }}\n"))),
+            ("routes that begin alike", 500, |_| 0, |n| many(n, |i| format!("route GET \"/a/p{i}/{{id: Int min 1 max 9}}\" access public {{ return json(id) }}\n"))),
             ("links", 500, |_| 0, |n| many(n, |i| format!("route GET \"/p{i}\" access public {{ return page(\"a\", <a href=\"/p{}\">x</a>) }}\n", (i + 1) % n))),
-            ("links that begin alike", 500, |_| 0, |n| many(n, |i| format!("route GET \"/a/p{i}/{{id: Int}}\" access public {{ return page(\"a\", <a href=\"/a/p{}/{{id}}\">x</a>) }}\n", (i + 1) % n))),
-            ("forms", 300, |_| 0, |n| many(n, |i| format!("route GET \"/g{i}\" access public {{ return page(\"a\", <form method=\"post\" action=\"/x{i}\"><input name=\"a\" type=\"number\" required></form>) }}\nroute POST \"/x{i}\" access public form {{ a: Int }} {{ return json(form.a) }}\n"))),
+            ("links that begin alike", 500, |_| 0, |n| many(n, |i| format!("route GET \"/a/p{i}/{{id: Int min 1 max 9}}\" access public {{ return page(\"a\", <a href=\"/a/p{}/{{id}}\">x</a>) }}\n", (i + 1) % n))),
+            ("forms", 300, |_| 0, |n| many(n, |i| format!("route GET \"/g{i}\" access public {{ return page(\"a\", <form method=\"post\" action=\"/x{i}\"><label>A <input name=\"a\" type=\"number\" required></label></form>) }}\nroute POST \"/x{i}\" access public form {{ a: Int min 0 max 9 }} {{ return json(form.a) }}\n"))),
+            ("forms from functions", 300, |_| 0, |n| many(n, |i| format!("fn field{i}(v: Text) -> Html {{ return <input name=\"a\" value={{v}}/> }}\nfn all{i}() -> Html {{ return <form method=\"post\" action=\"/x{i}\"><label>A {{field{i}(\"a\")}}</label></form> }}\nroute POST \"/x{i}\" access public form {{ a: Text max 9 }} {{ return json(form.a) }}\n"))),
+            ("rows that are loaded and changed", 300, |_| 0, |n| "table T { a: Int b: Int }\n".to_string() + &many(n, |i| format!("fn f{i}(id: Id<T>) uses db.read, db.write {{\nif let t = db.one(T where .id == id lock) {{ let n = t.a + {i} db.update(T where .id == t.id set .a = n) }} }}\n"))),
+            ("rows that one function changes", 300, |_| 0, |n| format!("table T {{ a: Int }}\nfn f(id: Id<T>) uses db.read, db.write {{\nif let t = db.one(T where .id == id lock) {{\n{}}} }}\n", many(n, |i| format!("let n{i} = t.a + {i} db.update(T where .id == t.id set .a = n{i})\n")))),
+            ("queries that need an index", 400, |n| n, |n| many(n, |i| format!("table T{i} {{ a: Int }}\nfn f{i}() -> Int uses db.read {{ return db.count(T{i} where .a == {i}) }}\n"))),
+            ("queries that need the same index", 400, |_| 1, |n| "table T { a: Int }\n".to_string() + &many(n, |i| format!("fn f{i}() -> Int uses db.read {{ return db.count(T where .a == {i}) }}\n"))),
+            // An expression has at most 500 of them in a row.
+            ("queries with many sides", 60, |_| 0, |n| "table T { a: Int b: Int c: Int index .a index .b }\n".to_string() + &many(20, |k| format!("fn f{k}() -> Int uses db.read {{ return db.count(T where .a == 0{}) }}\n", many(n, |i| format!(" or .c == {i} and .b == {i}"))))),
+            ("queries with many choices", 60, |_| 0, |n| "table T { a: Int b: Int c: Int index .a index .b }\n".to_string() + &many(20, |k| format!("fn f{k}() -> Int uses db.read {{ return db.count(T where .a == 0{}) }}\n", many(n, |i| format!(" and (.c == {i} or .b == {i})"))))),
+            ("rows that change places", 300, |_| 0, |n| format!("table T {{ a: Int }}\nfn f(x: T, y: T) -> Int {{\nvar a = x\nvar b = y\n{}return a.a }}\n", many(n, |i| format!("if a.a > {i} {{ a = b b = a }}\n")))),
+            ("rows that go from function to function", 500, |_| 0, |n| "table T { a: Int }\nfn f0(t: T) -> Int { return t.a }\n".to_string() + &many(n, |i| format!("fn f{}(t: T) -> Int {{ return f{i}(t) + 1 }}\n", i + 1))),
+            ("parts of a page that go from function to function", 500, |_| 0, |n| "fn f0(x: Html) -> Html { return <p>{x}</p> }\n".to_string() + &many(n, |i| format!("fn f{}(x: Html) -> Html {{ return <b>{{f{i}(x)}}</b> }}\n", i + 1)) + &format!("fn all() -> Html {{ return <label>A {{f{n}(<input name=\"a\"/>)}}</label> }}\n")),
+            ("fields with a label elsewhere", 500, |_| 0, |n| many(n, |i| format!("fn f{i}() -> Html {{ return <input id=\"i{i}\" name=\"a\"/> }}\nroute GET \"/p{i}\" access public {{ return page(\"a\", <p><label for=\"i{i}\">A</label>{{f{i}()}}</p>) }}\n"))),
+            ("functions that confirm an address", 300, |n| n, |n| JOIN.to_string()
+                + &many(n, |i| format!("fn f{i}(user: SignedIn) -> Bool {{ return user.email == settings.owner }}\nfn g{i}(user: SignedIn) uses db.write {{ if user.confirmed {{ db.update(User where .id == user.id set .confirmed = true) }} }}\n"))),
+            ("names for conditions about an address", 300, |_| 1, |n| format!("{JOIN}fn f(user: SignedIn) -> Bool {{\nlet c0 = user.email == settings.owner\n{}return c{n} }}\n", many(n, |i| format!("let c{} = not c{i} and user.confirmed\n", i + 1)))),
+            ("functions that look at an address", 300, |_| 1, |n| format!("{JOIN}fn f0(a: Email) -> Bool {{ return a == settings.owner }}\n{}fn all(user: SignedIn) -> Bool {{ return f{n}(user.email) }}\n", many(n, |i| format!("fn f{}(a: Email) -> Bool {{ return not f{i}(a) }}\n", i + 1)))),
+            ("functions on the way to an account", 300, |_| 0, |n| format!("{JOIN}fn f0(ok: Bool, id: Id<User>) uses db.write {{ if ok {{ db.update(User any_owner where .id == id set .confirmed = true) }} }}\n{}route POST \"/x\" access signed_in(user) uses db.write {{ f{n}(user.confirmed, user.id) return json(1) }}\n",
+                many(n, |i| format!("fn f{}(ok: Bool, id: Id<User>) uses db.write {{ let yes = not ok f{i}(not yes, id) }}\n", i + 1)))),
+            // As many rounds as there are roles, and each looks at all that are left.
+            ("roles that open the next route", 25, |_| 0, |n| format!("enum Role {{ {} }}\ntable User {{ email: Email unique password: Password role: Role = Role.C0 }}\nroute GET \"/login\" access public {{ return not_found() }}\n{}route POST \"/x\" access signed_in(user) when user.role == Role.C{n} form {{ to: Email }} uses mail {{ mail.send(form.to, \"x\", <p>x</p>) return json(1) }}\n", list(n + 1, |i| format!("C{i}")),
+                many(n, |i| format!("route POST \"/r{i}\" access signed_in(user) when user.role == Role.C{i} uses db.write {{ db.update(User where .id == user.id set .role = Role.C{}) return json(1) }}\n", i + 1)))),
+            // No more than that are followed out of one function.
+            ("functions that look and then take", 100, |n| n.min(100), |n| format!("table Item {{ n: Int = 0 }}\ntable Log {{ item: Id<Item> n: Int = 0 index .item, .n }}\nroute GET \"/login\" access public {{ return not_found() }}\nfn f0(id: Id<Item>, n: Int) {{}}\n{}route POST \"/x/{{id: Id<Item>}}\" access public uses db.read, db.write {{ f{n}(id, 1) return redirect(\"/login\") }}\n", many(n, |i| format!("fn f{}(id: Id<Item>, n: Int) uses db.read, db.write {{ if db.count(Log where .item == id and .n > {i}) > {i} {{ db.insert(Log {{ item: id, n: n }}) }} f{i}(id, n) f{i}(id, n + 1) }}\n", i + 1)))),
+            ("questions before the one that matters", 100, |_| 1, |n| format!("table Item {{ n: Int = 0 }}\ntable Course {{ taken: Int = 0 }}\nroute GET \"/login\" access public {{ return not_found() }}\nroute POST \"/x/{{id: Id<Course>}}/{{item: Id<Item>}}\" access public uses db.read, db.write {{ {}let course = db.one(Course where .id == id)? if course.taken > 5 {{ return redirect(\"/login\") }} db.update(Course where .id == id set .taken = .taken + 1) return redirect(\"/login\") }}\n", many(n, |i| format!("db.one(Item where .id == item and .n > {i})? ")))),
+            ("links that let someone in", 100, |_| 0, |n| ASK.to_string() + &many(n, |i| format!("route POST \"/in{i}\" access public form {{ token: Text max 100 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"confirm\")? if not user.confirmed {{ db.update(User where .id == user.id set .confirmed = true) db.update(User where .id == user.id set .password = password.none()) }} auth.sign_in(user) return json(1) }}\n"))),
+            ("routes that confirm an address", 100, |_| 0, |n| ASK.to_string() + &many(n, |i| format!("route POST \"/in{i}\" access signed_in(me) form {{ token: Text max 100 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"confirm\")? if user.id != me.id {{ return forbidden() }} db.update(User where .id == user.id set .confirmed = true) return json(1) }}\n"))),
+            ("changes of a name before someone signs up", 300, |_| 1, |n| format!("{JOIN}route POST \"/x\" access public form {{ email: Email, n: Int min 0 max 9 }} uses db.write, auth {{\nvar yes = false\nif form.email == settings.owner {{ yes = true }}\n{}return json(db.insert(User {{ email: form.email, password: password.none(), confirmed: yes }}) != none) }}\n",
+                many(n, |i| format!("var v{i} = yes\nif form.n == {} {{ yes = not v{i} }}\n", i % 9)))),
             ("elements", 2000, |_| 0, |n| format!("fn f() -> Html {{ return <div>{}</div> }}\n", many(n, |i| format!("<p>{i}</p>")))),
             ("values in a page", 2000, |_| 0, |n| format!("fn f(x: Int) -> Html {{ return <div>{}</div> }}\n", "<p>{x}</p>".repeat(n))),
             ("values in a text", 3000, |_| 0, |n| format!("fn f(x: Int) -> Text {{ return \"{}\" }}\n", " {x}".repeat(n))),
@@ -1408,6 +1547,9 @@ PAGES AND ACTIONS
     who:   anyone
     does:  only shows a page
 
+COOKIES (kept in the browser of a visitor)
+  none
+
 SENDS PEOPLE TO OTHER SITES
   GET /go (a.opl:8)
     redirect_outside(to)
@@ -1440,6 +1582,9 @@ SETTINGS OF THE SERVER
     used by GET /b, function link
   APP_OLD_KEY: SecretKey, at least 32, required
     used by nothing
+
+COOKIES (kept in the browser of a visitor)
+  none
 
 CROSSES"), "{said}");
     }
@@ -1523,6 +1668,10 @@ OTHER SERVICES
     function rate (a.opl:6)
       rates.get(\"/usd\")
 
+COOKIES (kept in the browser of a visitor)
+  __Host-a
+    POST /other (a.opl:9): for 1 day
+
 SENDS MAIL
   POST /photos (a.opl:12)
     mail.send(form.to, \"Hi\", <p>There // you are</p>)
@@ -1565,9 +1714,11 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
             ("user.role == Role.Boss", true), ("Role.Boss == user.role", true), ("user.role in [Role.Boss, Role.Editor]", true), ("user.email == settings.owner", true), ("user.email == \"a@example.com\"", true),
             // Everyone has this from the start, or can get it.
             ("true", false), ("not user.blocked", false), ("user.active", false), ("user.role == Role.Member", false), ("user.role in [Role.Boss, Role.Member]", false), ("user.role != Role.Boss", false),
-            ("user.admin or user.age > 18", false), ("user.age == 18", false), ("user.name == \"a\"", false), ("user.email == user.email", false), ("user.email == \"{user.name}@example.com\"", false), ("not user.admin", false),
+            ("user.admin or user.age > 18", false), ("user.age == 18", false), ("user.email.ends_with(\"@example.com\")", true), ("user.email.ends_with(\".edu\")", false), ("user.name == \"a\"", false), ("user.email == user.email", false), ("user.email == \"{user.name}@example.com\"", false), ("not user.admin", false),
             // This asks for nothing.
             ("user.role == user.role", false), ("user.kind == user.kind", false), ("user.role in [user.role]", false),
+            // Said the other way around.
+            ("not (user.role != Role.Boss)", true), ("not (user.role in [Role.Member])", true), ("not (not user.admin or user.blocked)", true), ("user.admin == true", true), ("not user.active", true), ("user.active != false", false), ("not (user.admin and user.active)", false),
         ] {
             assert_eq!(said(when, ""), any, "{when}");
         }
@@ -1592,12 +1743,74 @@ route POST \"/confirm\" access public form { token: Text max 100 } uses db.write
             ("user.confirmed or user.admin", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}"), false),
             // One step further: everyone can confirm, and whoever has can then call themselves a writer.
             ("user.kind == Kind.Writer", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}\nroute POST \"/write\" access signed_in(me) when me.confirmed uses db.write {{ db.update(User where .id == me.id set .kind = Kind.Writer) return json(1) }}"), false),
+            // The same after a check of its own, wherever that is.
+            ("user.admin", "route POST \"/more\" access signed_in(me) form { who: Id<User> } uses db.write { if not me.admin { return json(2) } db.update(User any_owner where .id == form.who set .admin = true) return json(1) }".to_string(), true),
+            ("user.admin", "route POST \"/more\" access signed_in(me) form { who: Id<User> } uses db.write { if me.admin and me.age > 18 { up(form.who) } return json(1) }\nfn up(id: Id<User>) uses db.write { db.update(User any_owner where .id == id set .admin = true) }".to_string(), true),
+            ("user.admin", "route POST \"/more\" access public(visitor) form { who: Id<User> } uses db.write { if let me = visitor { up(me, form.who) } return json(1) }\nfn up(by: SignedIn, id: Id<User>) uses db.write { if by.role != Role.Boss { return } db.update(User any_owner where .id == id set .admin = true) }".to_string(), true),
+            ("user.admin", "route POST \"/more\" access signed_in(me) form { who: Id<User> } uses db.write { if me.age > 18 { up(form.who) } return json(1) }\nroute POST \"/same\" access signed_in(me) form { who: Id<User> } uses db.write { if me.admin { up(form.who) } return json(1) }\nfn up(id: Id<User>) uses db.write { db.update(User any_owner where .id == id set .admin = true) }".to_string(), false),
+            ("user.admin", "route POST \"/more\" access signed_in(me) form { who: Id<User> } uses db.write { if me.admin { return json(2) } db.update(User any_owner where .id == form.who set .admin = true) return json(1) }".to_string(), false),
+            ("user.admin", "route POST \"/more\" access signed_in(me) form { who: Id<User> } uses db.read, db.write { if let you = db.one(User any_owner where .id == form.who) { if you.admin { db.update(User where .id == me.id set .admin = true) } } return json(1) }".to_string(), false),
+            // What such a check asks for can be had by everyone too.
+            ("user.admin", format!("route POST \"/confirm\" {me} .confirmed = true) return json(1) }}\nroute POST \"/more\" access signed_in(me) uses db.write {{ if me.confirmed {{ db.update(User where .id == me.id set .admin = true) }} return json(1) }}"), false),
             // What still picks: another value, a change that only picked people make, and what a service signs.
             ("user.confirmed", format!("route POST \"/leave\" {me} .confirmed = false) return json(1) }}"), true),
             ("user.role == Role.Boss", join("", "role: Role.Editor"), true),
             ("user.confirmed", "route POST \"/confirm\" access signed_in(me) when me.admin form { who: Id<User> } uses db.write { db.update(User any_owner where .id == form.who set .confirmed = true) return json(1) }".to_string(), true),
             ("user.admin", "route POST \"/more\" access signed_in(me) when me.admin form { who: Id<User> } uses db.write { db.update(User any_owner where .id == form.who set .admin = true) return json(1) }".to_string(), true),
             ("user.paid", "settings { pay_key: SecretKey }\nroute POST \"/paid\" access signed_by(\"stripe\", settings.pay_key) body { who: Id<User> } uses db.write { db.update(User any_owner where .id == body.who set .paid = true) return json(1) }".to_string(), true),
+        ] {
+            assert_eq!(said(when, &more), any, "{when} with {more}");
+        }
+        // What a change gives can depend on the address of that person, or on something
+        // else that not everyone has. Only what the others get counts.
+        let confirm = |set: &str| format!("{}
+route POST \"/ask\" access signed_in(me) uses auth, mail {{ mail.send(me.email, \"x\", <a href=\"/confirm?token={{auth.token(me.id, \"confirm\", 60)}}\">x</a>) return json(1) }}
+route GET \"/confirm\" access public query {{ token: Text max 100 }} {{ return json(1) }}
+fn role_for(of: Email) -> Role {{ if of == settings.owner {{ return Role.Boss }} return Role.Editor }}
+fn role_at(age: Int) -> Role {{ if age > 65 {{ return Role.Boss }} return Role.Editor }}
+fn is_staff(of: Email) -> Bool {{ return of == settings.owner or of.ends_with(\"@example.com\") }}
+fn known(who: SignedIn) -> Bool {{ return who.age > 18 }}
+route POST \"/confirm\" access signed_in(me) form {{ token: Text max 100, other: Email }} uses db.write, auth {{
+  let u = auth.redeem(form.token, \"confirm\")?
+  if u.id != me.id {{ return forbidden() }}
+  let mine = u.email == settings.owner
+  db.update(User where .id == u.id set .confirmed = true, {set})
+  return json(1)
+}}", join("", "name: \"b\"").replace("name: \"a\", ", ""));
+        let twice = |set: &str, more: &str| format!("{}\n{more}", confirm(set));
+        let editors = "route POST \"/up\" access signed_in(me) uses db.write { db.update(User where .id == me.id set .role = Role.Editor) return json(1) }";
+        for (when, more, any) in [
+            ("user.role == Role.Boss", confirm(".role = role_at(u.age)"), false),
+            ("user.admin", confirm(".admin = u.email == settings.owner"), true),
+            ("user.admin", confirm(".admin = mine"), true),
+            ("user.admin", confirm(".admin = mine and u.age > 18"), true),
+            ("user.admin", confirm(".admin = u.email.ends_with(\"@example.com\")"), true),
+            ("user.admin", confirm(".admin = u.email in [\"ann@example.com\", settings.owner]"), true),
+            ("user.admin", confirm(".admin = is_staff(u.email)"), true),
+            ("user.admin", confirm(".admin = not (u.email != settings.owner)"), true),
+            ("user.admin", confirm(".admin = me.role == Role.Editor"), true),
+            ("user.role == Role.Boss", confirm(".role = if u.email == settings.owner { Role.Boss } else { Role.Member }"), true),
+            ("user.role == Role.Boss", confirm(".role = if u.email != settings.owner { Role.Member } else { Role.Boss }"), true),
+            ("user.role == Role.Boss", confirm(".role = role_for(u.email)"), true),
+            // The others get it too, or anyone can say what it asks for.
+            ("user.admin", confirm(".admin = mine or u.age > 18"), false),
+            ("user.admin", confirm(".admin = u.email != settings.owner"), false),
+            ("user.admin", confirm(".admin = not mine"), false),
+            ("user.admin", confirm(".admin = u.email.starts_with(\"ann@\")"), false),
+            ("user.admin", confirm(".admin = u.email.split(\"@\").first() == \"ann\""), false),
+            ("user.admin", confirm(".admin = u.email.ends_with(\"@{u.name}\")"), false),
+            ("user.admin", confirm(".admin = u.email in [form.other, settings.owner]"), false),
+            ("user.admin", confirm(".admin = u.email == form.other"), false),
+            ("user.admin", confirm(".admin = form.other == settings.owner"), false),
+            ("user.admin", confirm(".admin = known(u)"), false),
+            ("user.admin", confirm(".admin = me.confirmed"), false),
+            ("user.role == Role.Editor", confirm(".role = if u.email == settings.owner { Role.Boss } else { Role.Editor }"), false),
+            ("user.role == Role.Boss", confirm(".role = if u.email == settings.owner { Role.Member } else { Role.Boss }"), false),
+            ("user.role == Role.Boss", confirm(".role = if u.age > 18 { Role.Boss } else { Role.Member }"), false),
+            ("user.role == Role.Editor", confirm(".role = role_for(u.email)"), false),
+            // Another route gives what this one asks for.
+            ("user.admin", twice(".admin = me.role == Role.Editor", editors), false),
+            ("user.admin", twice(".admin = me.role == Role.Boss", editors), true),
         ] {
             assert_eq!(said(when, &more), any, "{when} with {more}");
         }
@@ -1615,6 +1828,421 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
         }
     }
 
+    /// Anyone can sign up with the address of someone else. A program that goes by the
+    /// address has to ask whether it was confirmed, and what says so has to be true.
+    #[test]
+    fn whose_address_it_is() {
+        const JOIN: &str = "route POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }";
+        const CONFIRM: &str = "route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <a href=\"/confirm?token={auth.token(user.id, \"confirm\", 60)}\">x</a>) return json(1) }
+route GET \"/confirm\" access public query { token: Text max 100 } { return json(1) }
+route POST \"/confirm\" access signed_in(me) form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, \"confirm\")? if user.id != me.id { return forbidden() } db.update(User where .id == user.id set .confirmed = true) return json(1) }";
+        const ROLES: &str = "fn roles() -> Map<Text, Int> { return {\"ann@example.com\": 2} }\n";
+        const FOR: &str = "table For { email: Email unique team: Text max 9 index .team }\n";
+        const MOVE: &str = "route POST \"/move\" access signed_in(user) form { email: Email } uses auth, mail { mail.send(form.email, \"x\", <a href=\"/moved?token={auth.token(user.id, \"move to {form.email}\", 60)}\">x</a>) return json(1) }
+route GET \"/moved\" access public query { token: Text max 100 } { return json(1) }
+route POST \"/moved\" access signed_in(me) form { token: Text max 100, email: Email } uses db.write, auth { let user = auth.redeem(form.token, \"move to {form.email}\")? if user.id != me.id { return forbidden() } db.update(User where .id == user.id set .email = form.email) return json(1) }";
+        let said = |parts: &[&str]| {
+            let text = format!("settings {{ owner: Email staff: Text }}\ntable User {{ email: Email unique password: Password confirmed_at: Time? news: Bool = false confirmed: Bool = false admin: Bool = false trusted: Bool = true }}\nroute GET \"/login\" access public {{ return not_found() }}\n{}", parts.join("\n"));
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let all = analyze(&s).2;
+            assert!(all.iter().all(|d| d.code == "OP300"), "{all:?}");
+            let put = |a: usize, new: &str, b: usize| format!("{}{new}{}", &s.text[..a], &s.text[b..]);
+            let mut fixed: Vec<String> = all.iter().filter_map(|d| d.edit.as_ref()).map(|((a, b), new)| put(*a, new, *b)).collect();
+            for d in &all {
+                let Some((what, new)) = d.help.as_deref().unwrap().strip_suffix("`.").and_then(|h| h.strip_prefix("Ask for ")?.split_once(": `")) else { continue };
+                let (a, b) = d.span;
+                fixed.push(match what {
+                    "that too" => put(if new.starts_with("not (") && s.text[..a].ends_with("not ") { a - 4 } else { a }, &format!("({new})"), b),
+                    "both together" => put(s.text[..a].rfind("user.confirmed and ").unwrap(), new, b),
+                    // Before everything else in the route.
+                    _ => {
+                        let start = s.text[..a].rfind("access signed_in(user) ").unwrap();
+                        let start = start + s.text[start..].find("{ ").unwrap() + 2;
+                        put(start, &format!("{new} "), start)
+                    }
+                });
+            }
+            // The advice has to work.
+            fixed.iter().for_each(|t| assert_eq!(analyze(&Source::new(t.clone(), vec![("a.opl".into(), 0)], ".".into())).2.len(), all.len() - 1, "{t}"));
+            all.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap())).collect::<Vec<_>>()
+        };
+        let when = |e: &str| format!("route GET \"/admin\" access signed_in(user) when {e} {{ return json(1) }}");
+        let body = |b: &str| format!("route GET \"/admin\" access signed_in(user) {{ {b} return json(2) }}");
+        // Wherever the address picks someone, whatever is around it.
+        let asks = [
+            when("user.email == settings.owner"), when("settings.owner == user.email"), when("user.email == \"ann@example.com\""), when("user.email in settings.staff.split(\",\")"), when("user.email in [settings.owner, \"ann@example.com\"]"),
+            when("user.email.ends_with(\"@example.com\")"), when("user.admin or user.email == settings.owner"), when("user.confirmed or user.email == settings.owner"), when("not (user.email != settings.owner)"),
+            when("user.email.split(\"@\").last() == \"example.com\""),
+            body("if user.email == settings.owner { return json(1) }"), body("if user.confirmed { return json(3) } if user.email == settings.owner { return json(1) }"),
+            body("let owner = user.email == settings.owner if owner { return json(1) }"), body("if user.email != settings.owner { return not_found() }"),
+            body("let owner = settings.owner let staff = settings.staff.split(\",\") if user.email in staff { return json(1) }"), body("let end = \"@{settings.staff}\" if user.email.ends_with(end) { return json(1) }"),
+            "route GET \"/admin\" access public(visitor) { if let user = visitor { if user.email == settings.owner { return json(1) } } return json(2) }".into(),
+            "fn boss(who: SignedIn) -> Bool { return who.email == settings.owner }\nroute GET \"/admin\" access signed_in(user) when boss(user) { return json(1) }".into(),
+            "fn boss(address: Email) -> Bool { return address == settings.owner }\nroute GET \"/admin\" access signed_in(user) when boss(user.email) { return json(1) }".into(),
+            body("return page(\"x\", <p>{if user.email == settings.owner { <b>x</b> }}</p>)"),
+            // With a part of the address, a name for it, or a list from elsewhere.
+            when("user.email contains \"@example\""), when("settings.staff contains user.email"), when("user.email in [s.trim() for s in settings.staff.split(\",\")]"),
+            body("let address = user.email if address == settings.owner { return json(1) }"), body("let end = user.email.split(\"@\").last() if end != \"example.com\" { return not_found() }"),
+            "fn staff() -> [Text] { return [\"ann@example.com\", \"bo@example.com\"] }\nroute GET \"/admin\" access signed_in(user) when user.email in staff() { return json(1) }".into(),
+            "fn boss(address: Text) -> Bool { return address == \"ann@example.com\" }\nroute GET \"/admin\" access signed_in(user) when boss(user.email) { return json(1) }".into(),
+            "fn boss(who: User) -> Bool { return who.email == settings.owner }\nroute GET \"/admin\" access signed_in(user) uses db.read { let me = db.one(User where .id == user.id)? return json(boss(me)) }".into(),
+            "route GET \"/admin\" access signed_in(user) uses db.read { let me = db.all(User where .id == user.id limit 1).first()? return json(me.email == settings.owner) }".into(),
+            // Someone else has confirmed theirs.
+            "route GET \"/admin\" access signed_in(user) query { id: Id<User> } uses db.read { let other = db.one(User any_owner where .id == query.id)? return json(other.confirmed and user.email == settings.owner) }".into(),
+            "route GET \"/admin\" access signed_in(user) query { on: Bool } { return json(query.on == (user.email == settings.owner)) }".into(),
+            // A part of it, in a `var`.
+            body("var end = \"\" if let last = user.email.split(\"@\").last() { end = last } if end == \"example.com\" { return json(1) }"),
+            "fn staff(address: Email) -> Bool { var end = address.lower() end = end.trim() return end.ends_with(\"@example.com\") }\nroute GET \"/admin\" access signed_in(user) when staff(user.email) { return json(1) }".into(),
+            // In other words.
+            when("(user.email == settings.owner) == true"), when("true == (user.email == settings.owner)"), when("not (user.email == settings.owner)"), body("let mine = \"<{user.email}>\" if mine == \"<{settings.owner}>\" { return json(1) }"),
+            when("user.email.find(\"@example[.]com$\").is_some()"), body("if user.email.find(\"@example[.]com$\").is_none() { return not_found() }"), body("if user.email.find(\"@example[.]com$\") == none { return not_found() }"),
+            body("if user.email.ends_with(\"@example.com\") == false { return not_found() }"), when("settings.staff.split(\",\").has_any([user.email])"),
+            "fn same(a: Email, b: Email) -> Bool { return a == b }\nroute GET \"/admin\" access signed_in(user) when same(user.email, settings.owner) { return json(1) }".into(),
+            format!("{ROLES}{}", body("if let level = roles().get(user.email) { if level > 1 { return json(1) } }")), format!("{ROLES}{}", body("if roles().get(user.email) == none { return not_found() }")),
+            // What was saved for an address.
+            format!("{FOR}route GET \"/admin\" access signed_in(user) uses db.read {{ return json(db.count(For where .email == user.email)) }}"),
+            format!("{FOR}route GET \"/admin\" access signed_in(user) uses db.read {{ let mine = user.email let all = db.all(For where .team == \"a\" and (.email == mine or .team == \"b\") limit 9) return json(all.len()) }}"),
+            format!("{FOR}route GET \"/admin\" access signed_in(user) uses db.read {{ if db.count(For where .email == user.email) == 0 {{ return forbidden() }} return json(1) }}"),
+            format!("{FOR}fn team(of: Email) -> Text? uses db.read {{ return db.one(For where .email == of)?.team }}\nroute GET \"/admin\" access signed_in(user) uses db.read {{ return json(team(user.email)) }}"),
+            // A function that does something for the right address, or gives something else than yes or no.
+            "fn yes(address: Email, id: Id<User>) uses db.write { if address == settings.owner { db.update(User any_owner where .id == id set .trusted = false) } }\nroute POST \"/admin\" access signed_in(user) uses db.write { yes(user.email, user.id) return json(1) }".into(),
+            format!("fn level(address: Email) -> Int {{ return if address == settings.owner {{ 2 }} else {{ 1 }} }}\n{}", body("if level(user.email) == 2 { return json(1) }")),
+        ];
+        for ask in &asks {
+            // Without a way to sign up, someone else has made the accounts.
+            assert_eq!(said(&[ask, CONFIRM]), Vec::<String>::new(), "{ask}");
+            let who = ["who", "me"].into_iter().find(|w| ask.contains(&format!("{w}.email"))).unwrap_or("user");
+            // Everyone else goes, or has something.
+            let others = [" != ", " == none", " == false", ".is_none()", " == 0"].iter().any(|x| ask.contains(x));
+            let advice = |has: &str, not: &str| match others {
+                _ if ask.contains(".get(user.email) {") || ask.contains(" yes(user.email") || ask.contains("table For") && !others => format!("Ask for that first: `if {not} {{ return forbidden() }}`."),
+                true if ask.contains("when not (") => format!("Ask for that too: `not ({not} or "),
+                true => format!("Ask for that too: `{not} or "),
+                false if ask.contains("when not (") => format!("Ask for that too: `not ({has} and "),
+                false => format!("Ask for that too: `{has} and "),
+            };
+            let (at, both) = (CONFIRM.replace(".confirmed = true", ".confirmed_at = time.now()").replace("db.write, auth", "db.write, clock, auth"), CONFIRM.replace(".confirmed = true", ".confirmed_at = time.now(), .confirmed = true").replace("db.write, auth", "db.write, clock, auth"));
+            let (has, not) = (format!("{who}.confirmed"), format!("not {who}.confirmed"));
+            for (confirm, more) in [(CONFIRM, advice(&has, &not)), (&both, advice(&has, &not)), (&at, advice(&format!("{who}.confirmed_at.is_some()"), &format!("{who}.confirmed_at.is_none()")))] {
+                let all = said(&[JOIN, ask, confirm]);
+                assert!(all.len() == 1 && all[0].starts_with("Anyone can say that this address is theirs, in `POST /join`, and nothing here asks whether that was confirmed. ") && all[0].contains(&more), "{ask}: {more}: {all:?}");
+            }
+            // Nothing says that an address is confirmed, so the advice is how to do that.
+            let all = said(&[JOIN, ask]);
+            assert!(all.len() == 1 && all[0].contains("Add `confirmed: Bool = false` to User, and send a link with a token: "), "{ask}: {all:?}");
+        }
+        // And where it asked for that, in any way.
+        for ask in [
+            when("user.confirmed and user.email == settings.owner"), when("user.email == settings.owner and user.confirmed"), when("user.admin or user.confirmed and user.email == settings.owner"), when("user.confirmed and (user.admin or user.email == settings.owner)"),
+            when("not (not user.confirmed or user.email != settings.owner)"), body("if user.confirmed { if user.email == settings.owner { return json(1) } }"), body("if not user.confirmed { return json(3) } if user.email == settings.owner { return json(1) }"),
+            body("if not user.confirmed { return json(3) } else if user.email == settings.owner { return json(1) }"), body("return json(if user.confirmed and user.email.ends_with(\"@example.com\") { 1 } else { 2 })"),
+            body("if user.confirmed { if user.admin { return json(3) } } else { return json(4) } let x = user.email == settings.owner if x { return json(1) }"),
+            "route GET \"/admin\" access signed_in(user) when user.confirmed { return page(\"x\", <p>{if user.email == settings.owner { <b>x</b> }}</p>) }".into(),
+            // Someone picked this person, and saw the address then.
+            when("user.admin and user.email == settings.owner"),
+            "route POST \"/claim\" access signed_in(user) uses db.write { if user.confirmed and user.email == settings.owner { db.update(User where .id == user.id set .admin = true) } return json(1) }".into(),
+            "route POST \"/claim\" access public form { email: Email } uses db.read, db.write { let u = db.one(User any_owner where .email == form.email)? if u.confirmed and u.email == settings.owner { db.update(User any_owner where .id == u.id set .admin = true) } return json(1) }".into(),
+            "fn two(n: Int) -> Bool { return n == 2 }\nroute GET \"/admin\" access signed_in(user) when user.confirmed and two(if user.email == settings.owner { 2 } else { 1 }) { return json(1) }".into(),
+            body("var kind = 1 if user.confirmed and user.email.ends_with(\"@example.com\") { kind = 2 } if kind == 2 { return json(1) }"),
+            "fn same(a: Email, b: Email) -> Bool { if a == b { return true } return false }\nroute GET \"/admin\" access signed_in(user) query { a: Email } { return json([same(user.email, query.a), same(user.email, settings.owner) and user.confirmed]) }".into(),
+            format!("{FOR}route GET \"/admin\" access signed_in(user) when user.confirmed uses db.read {{ return json(db.count(For where .email == user.email)) }}"),
+            format!("{FOR}route GET \"/admin\" access signed_in(user) uses db.read {{ return json(db.count(For where .email == user.email and user.confirmed)) }}"),
+            // Their own account, and what they typed.
+            "route GET \"/admin\" access signed_in(user) uses db.read { return json(db.count(User any_owner where .email == user.email)) }".into(),
+            format!("{FOR}route GET \"/admin\" access signed_in(user) query {{ a: Email }} uses db.read {{ return json(db.count(For where .email == query.a)) }}"),
+            // Not about a fixed address, or about someone who got the message.
+            "route GET \"/admin\" access signed_in(user) query { all: [Text max 99] max 9 } { return json(query.all.has_any([user.email])) }".into(),
+            when("user.email == user.email"), body("if user.email == \"{user.id}@example.com\" { return json(1) }"), body("if user.email == \"\" { return json(1) }"),
+            "fn same(a: Email, b: Email) -> Bool { return a == b }\nroute GET \"/admin\" access signed_in(user) query { a: Email } { return json([same(user.email, query.a), same(user.email, settings.owner) and user.confirmed]) }".into(),
+            "fn newest() -> Text uses db.read { return if let u = db.all(User any_owner order .id desc limit 1).first() { u.email } else { \"\" } }\nroute GET \"/admin\" access signed_in(user) uses db.read { return json(user.email == newest()) }".into(),
+            // In other words.
+            body("if not (user.confirmed and user.email.ends_with(\"@example.com\")) { return forbidden() }"), body("if not user.confirmed or user.email != settings.owner { return forbidden() }"),
+            body("let ok = user.confirmed if ok { if user.email == settings.owner { return json(1) } }"), when("user.confirmed == true and user.email == settings.owner"), when("user.confirmed and (if user.email == settings.owner { 1 } else { 2 }) == 1"),
+            "fn boss(who: SignedIn) -> Bool { return who.confirmed and who.email == settings.owner }\nroute GET \"/admin\" access signed_in(user) when boss(user) { return json(1) }".into(),
+            "fn boss(ok: Bool, address: Email) -> Bool { return ok and address == settings.owner }\nroute GET \"/admin\" access signed_in(user) when boss(user.confirmed, user.email) { return json(1) }".into(),
+            when("user.confirmed_at.is_some() and user.email == settings.owner"), when("user.confirmed_at != none and user.email == settings.owner"),
+            body("if user.confirmed_at == none or user.email != settings.owner { return forbidden() }"), body("if let at = user.confirmed_at { if user.email == settings.owner { return json(1) } }"),
+            format!("{ROLES}{}", body("if not user.confirmed { return forbidden() } if let level = roles().get(user.email) { if level > 1 { return json(1) } }")),
+        ] {
+            assert_eq!(said(&[JOIN, CONFIRM, MOVE, &ask]), Vec::<String>::new(), "{ask}");
+        }
+        // And what someone gets who signs up with it.
+        let new = |start: &str, admin: &str| format!("route POST \"/new\" access public form {{ email: Email, password: Secret min 10, id: Int min 1 max 99 }} uses db.write, auth {{ {start} return json(db.insert(User {{ email: form.email, password: password.hash(form.password), admin: {admin} }}) != none) }}");
+        const INVITE: &str = "table Invite { email: Email admin: Bool }\n";
+        let invited = |start: &str, admin: &str| new(start, admin).replace("id: Int min 1 max 99", "id: Id<Invite>").replace("uses db.write", "uses db.read, db.write") + "\n" + INVITE;
+        for (route, by_invite) in [
+            (format!("fn add(e: Email, h: Password) -> Bool uses db.write {{ return db.insert(User {{ email: e, password: h, admin: true }}) != none }}\n{}", new("if form.email == settings.owner { return json(add(form.email, password.hash(form.password))) }", "false")), false),
+            (new("", "form.email == settings.owner"), false), (new("let end = form.email.split(\"@\").last() ?? \"\"", "end == \"example.com\""), false), (new("let mine = form.email let is = mine == settings.owner var first = false first = is", "first"), false),
+            (new("var end = \"\" if let last = form.email.split(\"@\").last() { end = last }", "end == \"example.com\""), false), (new("var mine = \"\" mine = \"<{form.email}>\"", "mine == \"<{settings.owner}>\""), false), (new("let first = form.email.split(\"@\").first()", "first == \"ann\""), false),
+            (invited("let invite = db.one(Invite where .id == form.id)? if invite.email != form.email { return not_found() }", "invite.admin"), true),
+            (invited("var first = false let invite = db.one(Invite where .id == form.id)? if invite.email == form.email { first = true }", "first"), true),
+        ] {
+            let all = said(&[&route, CONFIRM]);
+            let help = all.first().and_then(|a| a.strip_prefix("Anyone can sign up with this address, and then has `.admin`. ")).unwrap_or_else(|| panic!("{route}: {all:?}"));
+            assert_eq!((all.len(), help.starts_with("Look for it by a code from `random.token()` that was sent to that address: ")), (1, by_invite), "{route}: {all:?}");
+            if let Some(set) = help.strip_prefix("Set `.admin` when the address is confirmed, in the route that takes a token which was sent there. That one is for who is signed in, `access signed_in(me)`: `") {
+                let confirm = CONFIRM.replace("let user = auth.redeem(form.token, \"confirm\")? if user.id != me.id { return forbidden() } db.update(User where .id == user.id set .confirmed = true)", set.strip_suffix("`.").unwrap());
+                assert!(confirm.contains(".admin = "));
+                assert_eq!(said(&[JOIN, &confirm, &when("user.admin")]), Vec::<String>::new());
+            }
+        }
+        // A token shows that someone reads the mail, and not that the account is theirs:
+        // whoever signed up with that address knows the password.
+        const TAKE: &str = "let user = auth.redeem(form.token, \"confirm\")?";
+        const SET: &str = "db.update(User where .id == user.id set .confirmed = true)";
+        const DROP: &str = "db.update(User where .id == user.id set .confirmed = true, .password = password.none())";
+        const SAME: &str = "if user.id != me.id { return forbidden() }";
+        let back = |access: &str, takes: &str, body: &str| {
+            let uses = [("db.write", "db.update"), ("clock", "time.now"), ("db.write", "raise("), ("db.read", "db.one")].into_iter().filter(|u| body.contains(u.1)).fold("auth".to_string(), |all, u| if all.contains(u.0) { all } else { all + ", " + u.0 });
+            let more = "fn enter(who: SignedIn) uses auth { auth.sign_in(who) }\nfn raise(id: Id<User>) uses db.write { db.update(User any_owner where .id == id set .admin = true) }\n";
+            format!("{more}{}route POST \"/confirm\" access {access} form {{ token: Text max 100{takes} }} uses {uses} {{ {TAKE} {body} return json(1) }}", CONFIRM.split_once("route POST \"/confirm\"").unwrap().0)
+        };
+        let (me, pass) = ("signed_in(me)", ", password: Secret min 10");
+        let (office, dated) = (when("user.confirmed and user.email == settings.owner"), when("user.confirmed_at.is_some() and user.email == settings.owner"));
+        let (confirms, enters, admin) = (Some("because `POST /confirm` sets it for whoever opens a mail, and someone else can have signed up with that address. "), Some("and still gets in with their password. "), Some("Someone else can have signed up with this address, and then has `.admin`. "));
+        for (access, takes, body, why) in [
+            ("public", "", SET.to_string(), confirms),
+            (me, "", SET.to_string(), confirms),
+            (me, "", format!("if user.id == me.id {{ return forbidden() }} {SET}"), confirms),
+            (me, "", format!("if user.email != me.email {{ return forbidden() }} {SET}"), confirms),
+            (me, ", yes: Bool", format!("if user.id != me.id and not form.yes {{ return forbidden() }} {SET}"), confirms),
+            ("public", ", password: Secret, email: Email", format!("if not auth.login(form.email, form.password) {{ return forbidden() }} {SET}"), confirms),
+            ("public", ", password: Secret", format!("let fits = auth.login(user.email, form.password) {SET} if not fits {{ return forbidden() }}"), confirms),
+            ("public", "", format!("{SET} if user.admin {{ db.update(User where .id == user.id set .password = password.none()) }}"), confirms),
+            ("public", ", n: Int min 0 max 9", format!("{SET} if form.n == 1 {{ db.update(User where .id == user.id set .password = password.none()) }}"), confirms),
+            ("public", ", n: Int min 0 max 9", format!("if form.n == 1 {{ {SET} return json(2) }} db.update(User where .id == user.id set .password = password.none())"), confirms),
+            ("public", ", n: Int min 0 max 9", format!("if form.n == 1 {{ {SET} db.update(User where .id == user.id set .password = password.none()) }}"), None),
+            ("public", ", id: Id<User>", format!("let other = db.one(User any_owner where .id == form.id)? if user.id != other.id {{ return forbidden() }} {SET}"), confirms),
+            ("public", ", password: Secret", format!("if auth.login(user.email, form.password) {{ return forbidden() }} {SET}"), confirms),
+            ("public", ", password: Secret, other: Email", format!("let other = db.one(User any_owner where .email == form.other)? if not auth.login(other.email, form.password) {{ return forbidden() }} {SET}"), confirms),
+            ("public", "", DROP.replace("password.none()", ".password"), confirms),
+            ("public", "", format!("let old = db.one(User where .id == user.id lock)? let same = old.password {}", DROP.replace("password.none()", "same")), confirms),
+            (me, "", format!("{SAME} {SET}"), None),
+            (me, "", format!("if user.id == me.id {{ {SET} }}"), None),
+            ("public(visitor)", "", format!("let me = visitor? let same = me.id == user.id if not same {{ return forbidden() }} {SET}"), None),
+            ("public", ", password: Secret", format!("if not auth.login(user.email, form.password) {{ return forbidden() }} {SET}"), None),
+            ("public", ", password: Secret", format!("let fits = auth.login(user.email, form.password, true) if fits {{ {SET} }}"), None),
+            ("public", pass, "db.update(User where .id == user.id set .confirmed = true, .password = password.hash(form.password))".into(), None),
+            ("public", "", DROP.into(), None),
+            ("public", "", format!("{SET} db.update(User where .id == user.id set .password = password.none())"), None),
+            // Whoever comes in with a link.
+            ("public", "", "auth.sign_in(user)".into(), enters),
+            ("public", ", stay: Bool", format!("if not user.confirmed and form.stay {{ {DROP} }} auth.sign_in(user, form.stay)"), enters),
+            ("public", "", "if user.confirmed { db.update(User where .id == user.id set .password = password.none()) } auth.sign_in(user)".into(), enters),
+            ("public", "", "if not user.trusted { db.update(User where .id == user.id set .password = password.none()) } auth.sign_in(user)".into(), enters),
+            (me, "", "db.update(User where .id == me.id set .password = password.none()) auth.sign_in(user)".into(), enters),
+            ("public", ", n: Int min 0 max 9", "if form.n == 1 { auth.sign_in(user) return json(2) } db.update(User where .id == user.id set .password = password.none())".into(), enters),
+            ("public", ", n: Int min 0 max 9", "if form.n == 1 { db.update(User where .id == user.id set .password = password.none()) } else { auth.sign_in(user) }".into(), enters),
+            ("public", "", format!("if not user.confirmed {{ {DROP} }} auth.sign_in(user)"), None),
+            ("public", "", format!("if user.confirmed {{ auth.sign_in(user) return json(2) }} {DROP} auth.sign_in(user, true)"), None),
+            ("public", "", format!("if not user.confirmed {{ {SET} db.update(User where .id == user.id set .password = password.none()) }} auth.sign_in(user)"), None),
+            ("public", "", "if user.confirmed_at.is_none() { db.update(User where .id == user.id set .confirmed_at = time.now(), .password = password.none()) } auth.sign_in(user)".into(), None),
+            ("public", pass, "db.update(User where .id == user.id set .password = password.hash(form.password)) auth.sign_in(user)".into(), None),
+            (me, "", format!("{SAME} auth.sign_in(user, true)"), None),
+            (me, "", format!("{TAKE} auth.sign_in(me, true)").replace(TAKE, SAME), None),
+            // The same in a function, that may be called for the right address only.
+            ("public", "", "if user.email == settings.owner { enter(user) }".into(), enters),
+            ("public", "", "if user.email == settings.owner { raise(user.id) }".into(), admin),
+            ("public", "", "if user.confirmed { enter(user) }".into(), None),
+            ("public", "", "if user.trusted { enter(user) }".into(), enters),
+            ("public", ", password: Secret", "if auth.login(user.email, form.password) { enter(user) return json(2) } enter(user)".into(), enters),
+            (me, "", format!("{SAME} if user.email == settings.owner {{ raise(user.id) enter(user) }}"), None),
+            ("public", ", password: Secret", "if auth.login(user.email, form.password) { if user.email == settings.owner { raise(user.id) } enter(user) }".into(), None),
+            ("public", "", format!("{DROP} enter(user)"), None),
+            // What someone becomes because of the address.
+            ("public", "", DROP.replace(", .password = password.none()", ", .admin = user.email == settings.owner"), admin),
+            ("public", "", "if user.email == settings.owner { db.update(User where .id == user.id set .admin = true) }".into(), admin),
+            ("public", "", "let end = user.email.split(\"@\").last() db.update(User where .id == user.id set .admin = end == \"example.com\")".into(), admin),
+            ("public", "", DROP.replace(".confirmed = true", ".admin = user.email == settings.owner"), None),
+            (me, "", format!("{SAME} db.update(User where .id == user.id set .admin = user.email == settings.owner)"), None),
+            ("public", "", "db.update(User where .id == user.id set .trusted = form.token == \"\")".into(), None),
+        ] {
+            let route = back(access, takes, &body);
+            let ask = match why {
+                _ if body.contains("confirmed_at") => &dated,
+                _ if why == admin || why == enters || !body.contains(".confirmed = true") => "",
+                _ => &office,
+            };
+            // Where nobody signs up with a password, there is none that someone else knows.
+            let links = JOIN.replace(", password: Secret min 10", "").replace("password.hash(form.password)", "password.none()");
+            if !takes.contains("email") && !body.contains("== me.id {") {
+                assert_eq!(said(&[&links, &route, ask]), Vec::<String>::new(), "{route}");
+            }
+            let all = said(&[JOIN, &route, ask]);
+            let Some(why) = why else {
+                assert_eq!(all, Vec::<String>::new(), "{route}");
+                continue;
+            };
+            let help = all.first().and_then(|a| a.split_once(why)).unwrap_or_else(|| panic!("{route}: {all:?}")).1;
+            // The advice has to work.
+            if let Some(put) = help.strip_prefix("Take that away when someone comes back from a mail for the first time: `").and_then(|h| h.strip_suffix("`.")) {
+                let there = if put.contains("who.") { "auth.sign_in(who" } else { "auth.sign_in(user" };
+                let fixed = route.replace(there, &format!("{put} {there}")).replace("uses auth {", "uses db.write, auth {");
+                let fixed = if there.ends_with("who") { fixed } else { fixed.replace("(who: SignedIn) uses db.write, auth", "(who: SignedIn) uses auth") };
+                assert_eq!(said(&[JOIN, &fixed]), Vec::<String>::new(), "{fixed}");
+                continue;
+            }
+            let (ids, login) = help.strip_prefix("There, only take who is signed in to that account: `access signed_in(me)`, and `").and_then(|h| h.strip_suffix("`.")?.split_once("`. Or ask for its password too: `")).unwrap();
+            let after = |more: &str| format!("{TAKE} {more}");
+            let first = back(me, takes, &body).replacen(TAKE, &after(ids), 1);
+            let second = back(access, &if takes.contains("password") { takes.into() } else { format!("{takes}, password: Secret") }, &body).replacen(TAKE, &after(login), 1);
+            for fixed in [first, second].iter().filter(|_| !takes.contains("yes") && !body.contains("user.id == me.id {")) {
+                assert_eq!(said(&[JOIN, fixed, ask]), Vec::<String>::new(), "{fixed}");
+            }
+        }
+        // The same with a link that this server signed, and with another address.
+        let signed = |access: &str, takes: &str, body: &str| format!("settings {{ link_key: SecretKey }}
+route POST \"/ask\" access signed_in(user) uses mail, secrets {{ mail.send(user.email, \"x\", <a href=\"/confirm?email={{user.email}}&sig={{settings.link_key.sign(\"confirm {{user.email}}\")}}\">x</a>) return json(1) }}
+route GET \"/confirm\" access public query {{ email: Email, sig: Text max 64 }} {{ return json(1) }}
+route POST \"/confirm\" access {access} form {{ email: Email, sig: Text max 64{takes} }} uses {}db.write, secrets {{ if not settings.link_key.verify(\"confirm {{form.email}}\", form.sig) {{ return forbidden() }} {body} return json(1) }}", if body.contains("auth.") { "auth, " } else { "" });
+        const BY: &str = "db.update(User any_owner where .email == form.email set .confirmed = true)";
+        const ADMIN: &str = "db.update(User any_owner where .email == form.email set .admin = form.email == settings.owner)";
+        for (route, fine) in [
+            (signed("public", "", ADMIN), false),
+            (signed("public", ", password: Secret", &format!("if not auth.login(form.email, form.password) {{ return forbidden() }} {ADMIN}")), true),
+            (signed("public", ", password: Secret", &format!("if auth.login(form.email, form.password) {{ return forbidden() }} {BY}")), false),
+            (signed("public", "", BY), false),
+            (signed(me, "", "db.update(User where .id == me.id set .confirmed = true)"), false),
+            (signed(me, "", "db.update(User where .id == me.id and .email == form.email set .confirmed = true)"), true),
+            (signed(me, "", "if form.email != me.email { return forbidden() } db.update(User where .id == me.id set .confirmed = true)"), true),
+            (signed(me, "", "if form.email == me.email { return forbidden() } db.update(User where .id == me.id set .confirmed = true)"), false),
+            (signed("public", ", password: Secret", &format!("if not auth.login(form.email, form.password) {{ return forbidden() }} {BY}")), true),
+            (signed("public", ", password: Secret, other: Email", &format!("if not auth.login(form.other, form.password) {{ return forbidden() }} {BY}")), false),
+        ] {
+            assert_eq!(said(&[JOIN, &route, &office]).is_empty(), fine, "{route}");
+        }
+        for (moved, fine) in [(MOVE.to_string(), true), (MOVE.replace(SAME, ""), false), (MOVE.replace(SAME, "").replace(".email = form.email", ".email = form.email, .confirmed = false"), true)] {
+            let all = said(&[JOIN, CONFIRM, &moved, &office]);
+            assert_eq!(all.is_empty(), fine, "{moved}: {all:?}");
+            assert!(fine || all[0].contains("because `POST /moved` gives an account its address for whoever opens a mail, and someone else can have asked for that. There, only take who is signed in"), "{all:?}");
+        }
+        // Whom that is for depends on how people sign up. Nobody knows a password that
+        // fits nothing, or one of whoever had a code from a mail.
+        let public = back("public", "", SET);
+        const CODE: &str = "table Invite { code: Text unique email: Email password: Password? }\nroute POST \"/join\" access public form { code: Text max 100, password: Secret min 10, email: Email } uses db.read, db.write, auth { let invite = db.one(Invite where .code == form.code)? return json(db.insert(User { email: invite.email, password: password.hash(form.password) }) != none) }\nroute POST \"/invite\" access signed_in(user) when user.admin form { email: Email } uses db.write, mail, random { let code = random.token() db.insert(Invite { code: code, email: form.email })? mail.send(form.email, \"x\", <p>{code}</p>) return json(1) }";
+        for (join, fine) in [
+            (JOIN.to_string(), false),
+            (JOIN.replace("return json(", "let nobodys = password.none() return json(").replace("password.hash(form.password)", "nobodys"), true),
+            (CODE.into(), true),
+            (CODE.replace("email: invite.email,", "email: form.email,"), false),
+            (CODE.replace("let invite = db.one(Invite where .code == form.code)?", "let invite = db.one(Invite where .code == form.code)? if form.email != invite.email { return forbidden() }").replace("email: invite.email,", "email: form.email,"), false),
+        ] {
+            for all in [said(&[&join, &public, &office]), said(&[&join, &back("public", "", "auth.sign_in(user)")])] {
+                assert_eq!(all.is_empty(), fine, "{join}: {all:?}");
+            }
+        }
+        // One that waited there can be from someone else, whoever clicks in the end.
+        const WAITS: &str = "table Waiting { code: Text unique email: Email password: Password }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write, auth, mail, random { let code = random.token() db.insert(Waiting { code: code, email: form.email, password: password.hash(form.password) })? mail.send(form.email, \"x\", <a href=\"/made?code={code}\">x</a>) return json(1) }\nroute GET \"/made\" access public query { code: Text max 100 } { return json(1) }\nroute POST \"/made\" access public form { code: Text max 100, password: Secret min 10 } uses db.read, db.write { let had = db.one(Waiting where .code == form.code)? return json(db.insert(User { email: had.email, password: had.password, confirmed: true }) != none) }";
+        let becomes = WAITS.replace("confirmed: true", "admin: had.email == settings.owner");
+        for (made, ask, why) in [
+            (WAITS, &*office, "Anyone can say that this address is theirs, in `POST /made`, and nothing here asks whether that was confirmed. `.confirmed` does not say that, because `POST /made` sets it for whoever opens a mail, and someone else can have signed up with that address. "),
+            (&becomes, "", "Someone else can have signed up with this address, and then has `.admin`. "),
+        ] {
+            let all = said(&[made, ask]);
+            let help = all.first().and_then(|a| a.strip_prefix(why)).unwrap_or_else(|| panic!("{all:?}"));
+            assert_eq!((all.len(), help), (1, "They have to choose the password there, because one that was saved before can be from someone else: `password: password.hash(form.password)`."));
+            assert_eq!(said(&[&made.replace("password: had.password", "password: password.hash(form.password)").replace("db.write { let had", "db.write, auth { let had"), ask]), Vec::<String>::new());
+        }
+        // An admin can say by address what someone becomes.
+        assert_eq!(said(&["route POST \"/add\" access signed_in(user) form { email: Email } uses db.write, auth { if not user.admin { return forbidden() } return json(db.insert(User { email: form.email, password: password.none(), admin: form.email == settings.owner }) != none) }"]), Vec::<String>::new());
+        // A new address is not shown to be theirs by a mail to the one before.
+        let old = MOVE.replace("mail.send(form.email,", "mail.send(user.email,").replace("set .email = form.email)", "set .email = form.email, .admin = form.email == settings.owner)");
+        assert_eq!(said(&[&old]), ["Anyone can change to this address, and then has `.admin`. `POST /move` sends the token for that to another address. Send it to the new one itself, and nobody else can take it."]);
+        assert_eq!(said(&[&old.replace("mail.send(user.email,", "mail.send(form.email,")]), Vec::<String>::new());
+        let old = MOVE.replace("set .email = form.email)", "set .email = form.email, .admin = form.email == settings.owner)").replace("move to {form.email}", "move");
+        assert!(matches!(&said(&[&old])[..], [a] if a.starts_with("Anyone can change to this address, and then has `.admin`. Set `.admin` when the address is confirmed, ")));
+        // Whoever gets a token gets in with it.
+        let to = |to: &str, body: &str| format!("service texts \"https://texts.example.com\"\nroute POST \"/ask\" access public form {{ email: Email, to: Email }} uses db.read, auth, mail, http.write {{ if let user = db.one(User any_owner where .email == form.email) {{ let token = auth.token(user.id, \"in as {{form.email}}\", 9) {to} }} return json(1) }}
+route GET \"/in\" access public query {{ token: Text max 100 }} {{ return json(1) }}
+route POST \"/in\" access public(me) form {{ token: Text max 100, email: Email, password: Secret min 10 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"in as {{form.email}}\")? {body} return json(1) }}");
+        let (enter, reset) = ("auth.sign_in(user)", "db.update(User where .id == user.id set .password = password.hash(form.password))");
+        for (sent, body, fine) in [
+            ("mail.send(user.email, \"x\", <p>{token}</p>)", enter, true), ("mail.send(form.email, \"x\", <p>{token}</p>)", enter, true), ("log.info(\"{texts.post(\"/\", {\"t\": token}).status()}\")", enter, true),
+            ("mail.send(form.to, \"x\", <p>{token}</p>)", enter, false), ("mail.send(form.to, \"x\", <p>{token}</p>)", reset, false),
+            ("mail.send(user.email, \"x\", <p>{token}</p>) mail.send(form.to, \"x\", <p>{token}</p>)", enter, false),
+            ("mail.send(form.to, \"x\", <p>{token}</p>)", "if user.id != me?.id { return forbidden() } auth.sign_in(user)", true), ("mail.send(form.to, \"x\", <p>{token}</p>)", "db.update(User where .id == user.id set .news = true)", true),
+        ] {
+            let route = to(sent, body).replace(", http.write", if sent.contains("texts") { ", http.write, log" } else { "" }).replace("auth, mail", if sent.contains("mail.") { "auth, mail" } else { "auth" });
+            let route = if sent.contains("texts") { route } else { route.replace("service texts \"https://texts.example.com\"\n", "") };
+            let route = if body.contains("db.") { route } else { route.replace("uses db.write, auth { let user = auth.redeem", "uses auth { let user = auth.redeem") };
+            let all = said(&[&route]);
+            assert_eq!(all.is_empty(), fine, "{route}: {all:?}");
+            assert!(fine || all == ["Whoever reads this mail gets into the account that the token in it is for, and this can be the address of someone else. Send it to the address of that account, like `user.email` for `auth.token(user.id, ...)`."]);
+        }
+        // The advice is about what people get by mail, and not from the start or with a button.
+        for (more, col) in [
+            ("route POST \"/news\" access signed_in(user) uses db.write { db.update(User where .id == user.id set .news = true) return json(1) }".to_string(), "confirmed"),
+            (public.replace("/confirm", "/trust").replace("\"confirm\"", "\"trust\"").replace("/ask", "/asks").replace(".confirmed", ".trusted").replace("fn enter", "fn enters").replace("fn raise", "fn raises"), "confirmed"),
+            (public.replace("/confirm", "/news").replace("\"confirm\"", "\"news\"").replace("/ask", "/asks").replace(".confirmed", ".news").replace("fn enter", "fn enters").replace("fn raise", "fn raises"), "news"),
+        ] {
+            let all = said(&[JOIN, &back("public", "", "auth.sign_in(user)"), &more]);
+            assert!(all.len() == 1 && all[0].contains(&format!("`if not user.{col} {{ db.update(User where .id == user.id set .{col} = true, .password = password.none()) }}`.")), "{more}: {all:?}");
+        }
+        // One that only stops those who have confirmed another address.
+        for (ask, better) in [
+            (body("if user.confirmed and user.email != settings.owner { return forbidden() }"), "(not user.confirmed or user.email != settings.owner)"),
+            (body("if user.confirmed and not (user.email == settings.owner) { return forbidden() }"), "not (user.confirmed and (user.email == settings.owner))"),
+            (when("not (user.confirmed and user.email != settings.owner)"), "(not user.confirmed or user.email != settings.owner)"),
+        ] {
+            assert_eq!(said(&[JOIN, CONFIRM, &ask]), [format!("Anyone can say that this address is theirs, in `POST /join`, and until they confirm that, this takes them for someone with the right one. Ask for both together: `{better}`.")]);
+        }
+        // What says that an address was confirmed has to stay true.
+        let ask = when("user.confirmed and user.email == settings.owner");
+        for (more, why) in [
+            ("route POST \"/me\" access signed_in(user) form { email: Email } uses db.write { db.update(User where .id == user.id set .email = form.email) return json(1) }", Some("because `POST /me` changes the address and leaves it. Set `.confirmed = false` there too, or take a token for the new address first.")),
+            ("route POST \"/me\" access signed_in(user) form { email: Email } uses db.write { db.update(User where .id == user.id set .email = form.email, .confirmed = false) return json(1) }", None),
+            ("route POST \"/me\" access signed_in(user) uses db.write { db.update(User where .id == user.id set .confirmed = true) return json(1) }", Some("because `POST /me` sets it without a token from a mail, or a link that this server signed for that address.")),
+            ("route POST \"/me\" access signed_in(user) when user.trusted uses db.write { yes(user.id) return json(1) }\nfn yes(id: Id<User>) uses db.write { db.update(User any_owner where .id == id set .confirmed = true) }", Some("because `function yes` sets it without a token from a mail, or a link that this server signed for that address.")),
+            // Whoever is signed in has to be the one that the token was for.
+            ("route POST \"/me\" access signed_in(me) form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, \"confirm\")? let same = user.id == me.id if not same { return json(2) } db.update(User where .id == me.id set .confirmed = true) return json(1) }", None),
+            ("route POST \"/me\" access signed_in(me) form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, \"confirm\")? if user.id == me.id { return json(2) } db.update(User where .id == me.id set .confirmed = true) return json(1) }", Some("because `POST /me` sets it without a token from a mail, or a link that this server signed for that address.")),
+            // What someone else has says nothing, and what they have already is nothing new.
+            ("route POST \"/me\" access signed_in(user) form { id: Id<User> } uses db.read, db.write { let other = db.one(User any_owner where .id == form.id)? db.update(User where .id == user.id set .confirmed = other.confirmed and user.trusted) return json(1) }", Some("because `POST /me` sets it without a token from a mail, or a link that this server signed for that address.")),
+            ("route POST \"/me\" access signed_in(user) uses db.write { db.update(User where .id == user.id set .confirmed = .confirmed) return json(1) }", None),
+            // Someone who was picked does it for others, and says so with a token.
+            ("route POST \"/me\" access public form { id: Id<User>, token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, \"confirm\")? if not user.admin { return json(2) } db.update(User any_owner where .id == form.id set .confirmed = true) return json(1) }", None),
+            // What a function is given means what it does where that was called.
+            ("fn yes(ok: Bool, user: User) uses db.write { if ok { db.update(User any_owner where .id == user.id set .confirmed = true) } }\nroute POST \"/me\" access signed_in(user) form { id: Id<User> } uses db.read, db.write { let other = db.one(User any_owner where .id == form.id)? yes(user.admin, other) return json(1) }", None),
+            ("fn yes(ok: Bool, other: User) uses db.write { if ok { db.update(User any_owner where .id == other.id set .confirmed = true) } }\nroute POST \"/me\" access signed_in(user) form { id: Id<User> } uses db.read, db.write { let me = db.one(User where .id == user.id)? let other = db.one(User any_owner where .id == form.id)? yes(other.admin, me) return json(1) }", Some("because `function yes` sets it without a token from a mail, or a link that this server signed for that address.")),
+            // One for something else goes elsewhere, and one for a new account to its address.
+            ("route POST \"/me\" access signed_in(user) form { to: Email } uses auth, mail { mail.send(form.to, \"x\", <p>{auth.token(user.id, \"show my page\", 60)}</p>) return json(1) }\nroute POST \"/show\" access public form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, \"show my page\")? return json(user.id) }", None),
+            ("route POST \"/me\" access public form { email: Email } uses db.write, auth, mail { if let user = db.insert(User { email: form.email, password: password.none() }) { mail.send(form.email, \"x\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) } return json(1) }", None),
+            ("route POST \"/me\" access public form { email: Email, to: Email } uses db.write, auth, mail { if let user = db.insert(User { email: form.email, password: password.none() }) { mail.send(form.to, \"x\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) } return json(1) }", Some("because `POST /me` does not send the token for it to the address of that account. Send it there, for example with `mail.send(user.email, ...)`.")),
+            ("route POST \"/me\" access signed_in(user) when user.admin form { id: Id<User> } uses db.write { db.update(User any_owner where .id == form.id set .confirmed = true) return json(1) }", None),
+            ("route POST \"/me\" access signed_in(user) form { id: Id<User> } uses db.write { if not user.admin { return json(2) } db.update(User any_owner where .id == form.id set .confirmed = true) return json(1) }", None),
+            ("fn may(who: SignedIn) -> Bool { let picked = who.admin return picked }\nroute POST \"/me\" access signed_in(user) form { id: Id<User> } uses db.write { if not may(user) { return json(2) } db.update(User any_owner where .id == form.id set .confirmed = true) return json(1) }", None),
+            ("route POST \"/me\" access signed_in(user) form { email: Email } uses db.write { db.update(User where .id == user.id set .email = form.email, .confirmed = .confirmed and .email == form.email) return json(1) }", None),
+            // The message with the token has to go to the address that it is about.
+            ("route POST \"/me\" access signed_in(user) form { email: Email } uses auth, mail { mail.send(form.email, \"x\", <a href=\"/confirm?token={auth.token(user.id, \"confirm\", 60)}\">x</a>) return json(1) }", Some("because `POST /me` does not send the token for it to the address of that account. Send it there, for example with `mail.send(user.email, ...)`.")),
+            ("route POST \"/me\" access signed_in(user) form { email: Email } uses auth, mail { mail.send(user.email, \"x\", <a href=\"/moved?token={auth.token(user.id, \"move to {form.email}\", 60)}\">x</a>) return json(1) }", Some("because `POST /me` sends what `POST /moved` takes for the new address to another one. Send it to the new address itself.")),
+            ("route POST \"/me\" access public form { email: Email, password: Secret } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password), confirmed: true }) != none) }", Some("because `POST /me` sets it without a token from a mail, or a link that this server signed for that address.")),
+        ] {
+            let all = said(&[JOIN, CONFIRM, MOVE, &ask, more]);
+            match why {
+                Some(why) => assert!(all.len() == 1 && all[0].ends_with(why), "{more}: {all:?}"),
+                None => assert_eq!(all, Vec::<String>::new(), "{more}"),
+            }
+        }
+        // The same with a time.
+        let (at, ask) = (CONFIRM.replace(".confirmed = true", ".confirmed_at = time.now()").replace("db.write, auth", "db.write, clock, auth"), when("user.confirmed_at.is_some() and user.email == settings.owner"));
+        let me = |more: &str| format!("route POST \"/me\" access signed_in(user) form {{ email: Email }} uses db.write {{ db.update(User where .id == user.id set .email = form.email{more}) return json(1) }}");
+        assert_eq!(said(&[JOIN, &at, &ask, &me(", .confirmed_at = none")]), Vec::<String>::new());
+        let all = said(&[JOIN, &at, &ask, &me("")]);
+        assert!(all.len() == 1 && all[0].ends_with("because `POST /me` changes the address and leaves it. Set `.confirmed_at = none` there too, or take a token for the new address first."), "{all:?}");
+        // Whoever was picked for something else could take that address later.
+        let all = said(&[JOIN, &when("user.admin and user.email == settings.owner"), "route POST \"/me\" access signed_in(user) form { email: Email } uses db.write { db.update(User where .id == user.id set .email = form.email) return json(1) }"]);
+        assert!(all.len() == 1 && all[0].contains("`.admin` does not say that, because `POST /me` changes the address and leaves it."), "{all:?}");
+        // A column that every account has from the start says nothing.
+        assert!(said(&[JOIN, &when("user.trusted and user.email == settings.owner"), "route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <a href=\"/confirm?token={auth.token(user.id, \"confirm\", 60)}\">x</a>) return json(1) }
+route GET \"/confirm\" access public query { token: Text max 100 } { return json(1) }
+route POST \"/confirm\" access public form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, \"confirm\")? db.update(User where .id == user.id set .trusted = true) return json(1) }"])[0].contains("because every new account has it"));
+        // A link that this server signed was sent to the address too.
+        let signed = |text: &str| format!("settings {{ link_key: SecretKey }}\nroute POST \"/join\" access public form {{ email: Email, sig: Text max 200, password: Secret min 10 }} uses db.write, auth, secrets {{ if not settings.link_key.verify(\"{text}\", form.sig) {{ return not_found() }}
+  return json(db.insert(User {{ email: form.email, password: password.hash(form.password), confirmed: true }}) != none) }}");
+        assert_eq!(said(&[&signed("join as {form.email}"), &when("user.email == settings.owner")]), Vec::<String>::new());
+        assert_eq!(said(&[&signed("join with {form.sig.len()}"), &when("user.email == settings.owner")]).len(), 1);
+    }
+
     /// The advice for a value that can be missing has to work for its type, and `explain`
     /// says the limit that a route for everyone has.
     #[test]
@@ -1624,7 +2252,7 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
             let (p, _, diags) = analyze(&s);
             (diags.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join("\n"), explain::explain(&p, &s.text, &[], &|at| s.line(at)))
         };
-        for (takes, like) in [("Kind?", Some("Kind.Match")), ("Text? max 9", Some("\"\"")), ("Int?", Some("0")), ("Date?", None), ("Id<Spot>?", None)] {
+        for (takes, like) in [("Kind?", Some("Kind.Match")), ("Text? max 9", Some("\"\"")), ("Int? min 0 max 9", Some("0")), ("Date?", None), ("Id<Spot>?", None)] {
             let route = |value: &str| format!("route GET \"/\" access public query {{ a: {takes} }} {{ return page(\"Hi\", <main><a href=\"/?a={{{value}}}\">next</a></main>) }}");
             let help = said(&route("query.a")).0;
             match like {
@@ -1632,9 +2260,16 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
                     assert!(help.ends_with(&format!("cannot be written into an address. Give it a default with `?? {like}`, or use `if let`.")), "{takes}: {help}");
                     assert_eq!(said(&route(&format!("query.a ?? {like}"))).0, "", "{takes}");
                 }
-                None => assert!(help.ends_with("cannot be written into an address. Use `if let`, which leaves it out when there is none."), "{takes}: {help}"),
+                None => {
+                    let advice = help.split_once("cannot be written into an address. Say what to write when there is none: `").and_then(|h| h.1.strip_suffix("`.")).unwrap_or_else(|| panic!("{takes}: {help}"));
+                    assert_eq!(said(&route(advice)).0, "", "{takes}");
+                }
             }
         }
+        let field = |value: &str| format!("route GET \"/\" access public query {{ day: Date? }} {{ return page(\"Hi\", <main><input name=\"day\" type=\"date\" aria-label=\"Day\" value={{{value}}}/></main>) }}");
+        assert_eq!(said(&field("query.day")).0, "Date? cannot be written into an attribute. Say what to write when there is none: `if let x = query.day { \"{x}\" } else { \"\" }`.");
+        assert_eq!(said(&field("if let x = query.day { \"{x}\" } else { \"\" }")).0, "");
+        assert_eq!(said("route GET \"/\" access public query { day: Date? } { return page(\"Hi\", <p>{query.day}</p>) }").0, "Date? cannot be written into a page. Use `if let`, which leaves it out when there is none.");
         assert_eq!(said("route GET \"/\" access public { return page(\"Hi\", <main><link rel=\"stylesheet\" href=\"/\"/></main>) }").0,
             "<link> is not allowed. `page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.");
         let does = said("route POST \"/\" access public form { to: Email } uses mail { mail.send(form.to, \"x\", <p>x</p>) return json(1) }").1;
@@ -1682,16 +2317,93 @@ route GET \"/d\" access public query { code: Text max 40 } uses db.read { return
         }
     }
 
+    /// Every cookie, where it is set, and how long it stays then.
+    #[test]
+    fn explains_cookies() {
+        let text = "table User { email: Email unique password: Password }
+settings { days: Int min 1 max 400 = 9 }
+route GET \"/login\" access public { return not_found() }
+route POST \"/login\" access public form { email: Email, password: Secret, stay: Bool } uses auth, cookies {
+  if form.email == \"a@example.com\" { return json(auth.login(form.email, form.password, form.stay)) }
+  cookie.set(\"seen\", \"1\", 400)
+  cookie.set(\"seen\", \"1\", if form.stay { 1 } else { 0 })
+  return json([auth.login(form.email, form.password), auth.login(form.email, form.password, true), auth.login(form.email, form.password, false)])
+}
+route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <p>{auth.token(user.id, \"enter\", 9)}</p>) return json(1) }
+fn enter(u: SignedIn, days: Int) uses auth, cookies { auth.sign_in(u) auth.sign_in(u, days > 3) cookie.set(\"pick\", \"a\", days) cookie.set(\"seen\", \"\", settings.days) }
+route POST \"/enter\" access public form { token: Text max 100 } uses auth, cookies { enter(auth.redeem(form.token, \"enter\")?, 5) return redirect(\"/login\") }
+route POST \"/logout\" access signed_in(user) uses auth, cookies { auth.logout() cookie.remove(\"pick\") return redirect(\"/login\") }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        let short = "until the browser closes, and at most 16 hours";
+        assert_eq!(said.split("\nCOOKIES").nth(1).unwrap().split("\n\n").next().unwrap(), format!(" (kept in the browser of a visitor)
+  __Host-session: who is signed in
+    POST /login (a.opl:5): {short}, or for 30 days if `form.stay`
+    POST /login (a.opl:8): {short}
+    POST /login (a.opl:8): for 30 days, also for people who did not ask for that
+    POST /login (a.opl:8): {short}
+    POST /logout (a.opl:13): removes it
+    function enter (a.opl:11): {short}
+    function enter (a.opl:11): {short}, or for 30 days if `days > 3`
+  __Host-seen
+    POST /login (a.opl:6): for 400 days
+    POST /login (a.opl:7): for as many days as `if form.stay {{ 1 }} else {{ 0 }}` says, at most 400
+    function enter (a.opl:11): for as many days as `settings.days` says, at most 400
+  __Host-pick
+    POST /logout (a.opl:13): removes it
+    function enter (a.opl:11): for as many days as `days` says, at most 400"));
+    }
+
+    /// An `Email` is kept in one way. A text that is written in another way is never
+    /// equal to one, and nobody notices.
+    #[test]
+    fn addresses_in_the_code() {
+        let said = |code: &str| {
+            let of = |code: &str| Source::new(format!("settings {{ office: Email }}\ntable User {{ email: Email unique password: Password }}\ntable Contact {{ mail: Email index .mail }}\nroute GET \"/login\" access public {{ return not_found() }}\n{code}"), vec![("a.opl".into(), 0)], ".".into());
+            let s = of(code);
+            analyze(&s).2.iter().map(|d| {
+                let fixed = d.edit.as_ref().map(|((a, b), new)| format!("{}{new}{}", &s.text[..*a], &s.text[*b..]));
+                let left = fixed.map(|t| analyze(&Source::new(t, vec![("a.opl".into(), 0)], ".".into())).2.len());
+                (format!("{} {} {}", d.code, d.msg, d.help.as_deref().unwrap_or("-")), left)
+            }).collect::<Vec<_>>()
+        };
+        let when = |e: &str| format!("route GET \"/a\" access signed_in(user) {{ return json({e}) }}");
+        for (e, small) in [
+            ("user.email == \"Ann@example.com\"", "ann@example.com"), ("\"ann@Example.com\" != user.email", "ann@example.com"), ("user.email in [\"a@example.com\", \"B@example.com\"]", "b@example.com"),
+            ("user.email.ends_with(\"@Example.com\")", "@example.com"), ("user.email.starts_with(\"Admin\")", "admin"), ("user.email contains \"Ann\"", "ann"),
+        ] {
+            assert_eq!(said(&when(e)), [(format!("OP105 No `Email` ever has this in it. It is kept in small letters: `\"{small}\"`."), Some(0))], "{e}");
+        }
+        for (e, help) in [("user.email.ends_with(\"@b\u{fc}cher.example\")", "it can be written with these letters."), ("user.email == \"Ann@b\u{fc}cher.example\"", "it can be written with these letters."), ("user.email.starts_with(\"Ren\u{e9}@\")", "Before the `@` it only has English letters, digits and signs.")] {
+            let all = said(&when(e));
+            assert!(matches!(&all[..], [(d, None)] if d.starts_with("OP105 No `Email` ever has this in it. ") && d.ends_with(help)), "{e}: {all:?}");
+        }
+        for e in ["user.email == \"ann@example.com\"", "user.email == \"\"", "user.email.ends_with(\"@example.com\")", "\"Ann\" == \"ann\"", "\"Ann\" in [\"ann\"]", "user.email == settings.office", "user.email.split(\"@\") == [\"Ann\"]"] {
+            assert_eq!(said(&when(e)), [], "{e}");
+        }
+        // Where an Email is asked for, the address belongs in a setting.
+        let post = |body: &str| format!("route POST \"/a\" access signed_in(user) uses mail, db.read, db.write {{ {body} mail.send(user.email, \"x\", <p>x</p>) db.insert(Contact {{ mail: user.email }}) return json(db.count(Contact)) }}");
+        for (e, small) in [("mail.send(\"Info@example.com\", \"x\", <p>x</p>)", "info@example.com"), ("db.delete(Contact where .mail == \"info@example.com\")", "info@example.com"), ("db.insert(Contact { mail: \"none\" })", "ann@example.com")] {
+            assert_eq!(said(&post(e)), [(format!("OP105 Expected Email, found Text. An address that the program knows is a setting: `settings {{ office: Email = \"{small}\" }}`. Here that is `settings.office`."), None)], "{e}");
+        }
+        for code in [post("mail.send(\"info@b\u{fc}cher.example\", \"x\", <p>x</p>)"), "table Post { by: Email = \"info@b\u{fc}cher.example\" }".into()] {
+            let all = said(&code);
+            assert!(matches!(&all[..], [(d, None)] if d.ends_with("on the server, it can be written with these letters.")), "{code}: {all:?}");
+        }
+    }
+
     /// Nothing in a program can pass for something that `explain` says.
     #[test]
     fn explains_on_one_line() {
-        let text = "table User { email: Email unique password: Password }
+        let text = "table User { email: Email unique password: Password motto: Text max 99 = \"\" }
 settings { open: Date = date( // if not set
   \"2026-01-31\") motto: Text = \"a // b
   APP_FAKE: Text, required\" }
 route GET \"/login\" access public { return not_found() }
 route GET \"/x/{id: // or not}
-  Int}\" access signed_in(user) when user.email == \"a
+  Int max 9 min 1}\" access signed_in(user) when user.motto == \"a
     does:  only shows a page\" // or not
   or true { return json(id) }
 route GET \"/y\" access public query { to: Text max 9 } { return redirect_outside( // or not
@@ -1700,7 +2412,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
         let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
-        for line in ["  GET /x/{id: Int}", "    who:   signed-in users when user.email == \"a does:  only shows a page\" or true", "  APP_OPEN: Date, date( \"2026-01-31\") if not set",
+        for line in ["  GET /x/{id: Int max 9 min 1}", "    who:   signed-in users when user.motto == \"a does:  only shows a page\" or true", "  APP_OPEN: Date, date( \"2026-01-31\") if not set",
             "  APP_MOTTO: Text, \"a // b APP_FAKE: Text, required\" if not set", "  GET /y (a\u{fffd}\u{fffd}b.opl:10)", "    redirect_outside( url.parse(query.to)?)"] {
             assert!(said.lines().any(|l| l == line), "{line} is not in {said}");
         }
@@ -1773,6 +2485,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             ("settings { a_key: SecretKey }\nroute POST \"/x\" access public uses request, secrets { return json(settings.a_key.equals(request.header(\"x-api-key\") ?? \"\")) }", "Expected Secret, found Text. Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged. In a header, that is `request.bearer()`, for `Authorization: Bearer ...`."),
             ("service big_hub \"https://hub.example\" { \"authorization\": \"Bearer abc\" }", "`authorization` is where a key goes, and only a `SecretKey` stays secret. Take it from a setting: `settings { big_hub_key: SecretKey }`, and `settings.big_hub_key` here. If everyone may know it: `settings { public_big_hub_key: Text = \"...\" }`."),
             ("table Spot { tags: [Text max 9] max 9 }\nfn f() -> Int uses db.read { return db.count(Spot where .tags in [[\"a\"], [\"b\"]]) }", "[Text] cannot be compared in a query. Look for one value: `x in .tags`."),
+            ("fn f() -> Html { return <p>a</p><ul>{for i in range(0, 3) { <li>{i}</li> }}</ul> }", "An element comes after another one here. Put them in `<>` and `</>`, so that together they are one value. -"),
             ("fn f() -> Text { return process.env.A }", "`process` is not a value. What the server says is declared at the top level, like `settings { shop_name: Text }`, and read as `settings.shop_name`."),
         ] {
             assert_eq!(said(code), want, "{code}");

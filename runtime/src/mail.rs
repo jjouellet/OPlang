@@ -18,7 +18,7 @@ use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, Config};
 
-const TEXT: Column = Column { name: "recipient", sql: "text", null: false, unique: false, default: None, check: None, refs: None };
+const TEXT: Column = Column { name: "recipient", sql: "text", email: false, null: false, unique: false, default: None, check: None, refs: None };
 const TIME: Column = Column { sql: "timestamp with time zone", default: Some("now()"), ..TEXT };
 /// Mail that still has to go out.
 pub const MAIL_TABLE: Table = Table {
@@ -129,19 +129,23 @@ pub(crate) fn start() -> Result<(), String> {
 }
 
 impl<'a> Ctx<'a> {
-    /// `ours` says that the address is one that the server has given.
-    pub async fn mail(&self, add: &Query, ours: bool, to: &str, subject: &str, html: Html<'_>) -> Result<(), Stop> {
+    /// `ours` says that the address is one that the server has given. False if it
+    /// was left out, because that address or this person already had so many.
+    pub async fn mail(&self, add: &Query, ours: bool, to: &str, subject: &str, html: Html<'_>) -> Result<bool, Stop> {
         let mut before = self.mails.get();
+        // In a route for everyone, that would tell a stranger who has an account:
+        // only for someone who has one, there is mail that can be left out.
+        let hidden = self.steady.get().is_some();
         // Or a stranger could fill someone's mailbox. This says nothing about it
         // to the visitor, who may not own the address. Services that sign what
         // they send are no strangers.
         if !ours && !self.signed.get() {
             // First what the sender may still send. Whoever is over that adds
             // nothing more, also not to what is remembered about addresses.
-            let Some(n) = self.mails_before()? else { return Ok(()) };
+            let Some(n) = self.mails_before()? else { return Ok(hidden) };
             if !self.may_mail(to) {
                 log!("[mail] not sent, because the same address already got 10 in 5 minutes");
-                return Ok(());
+                return Ok(hidden);
             }
             before = before.max(n);
         }
@@ -154,7 +158,7 @@ impl<'a> Ctx<'a> {
         // For each mail that someone sends, one of everyone else may go first.
         self.exec(add, &[&to, &&*one_line, &html, &f64::from(before)]).await?;
         self.mails.set(self.mails.get() + 1);
-        Ok(())
+        Ok(true)
     }
 }
 

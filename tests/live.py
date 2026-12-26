@@ -101,7 +101,7 @@ for name, form in {
 # An address is one that mail can go to: letters that every mail server takes, and an apostrophe is one of them.
 signs_up = lambda email: notes("POST", "/register", {"name": "x", "email": email, "password": "correct horse"})[0]
 check("an address with an apostrophe", signs_up("O'Brien@example.com") == 303)
-check("not one with letters that cannot be seen, or that look like others", [signs_up(e) for e in ("j\u00f6rg@example.com", "admin\u200d@example.com", "\u0430dmin@example.com", "a@b\u00fccher.example")] == [400] * 4)
+check("not one with letters that cannot be seen, or that look like others", [signs_up(e) for e in ("j\u00f6rg@example.com", "admin\u200d@example.com", "\u0430dmin@example.com", "a@exam\u200dple.com")] == [400] * 4)
 hdr = {"Content-Type": "application/x-www-form-urlencoded"}
 check("invalid UTF-8 refused", notes("POST", "/notes", raw="title=%ff%fe&body=x&color=Plain", cookie=ann, headers=hdr)[0] == 400)
 check("huge body refused", notes("POST", "/notes", raw="title=" + "x" * (2 << 20), cookie=ann, headers=hdr)[0] == 413)
@@ -168,8 +168,14 @@ join("Cleo", "cleo@example.com")
 check("expired sessions are removed", sql("select count(*) from op_session where expires < now()") == "0")
 sql("insert into op_session select sha256(('s' || i)::bytea), id, now() + i * interval '1 minute' from \"user\", generate_series(1, 150) i where email = 'cleo@example.com'")
 notes("POST", "/login", {"email": "cleo@example.com", "password": "correct horse"})
-kept = sql("select count(*) || ' ' || count(*) filter (where s.expires > now() + interval '29 days') || ' ' || round(extract(epoch from min(s.expires) - now()) / 60) from op_session s join \"user\" u on u.id = s.user_id where email = 'cleo@example.com'")
+kept = sql("select count(*) || ' ' || count(*) filter (where s.expires > now() + interval '15 hours') || ' ' || round(extract(epoch from min(s.expires) - now()) / 60) from op_session s join \"user\" u on u.id = s.user_id where email = 'cleo@example.com'")
 check("the oldest sessions of an account make room", kept == "100 2 53", kept)
+# Those that are remembered for a month do not push out the short ones, or the other way around.
+dana, _ = join("Dana", "dana@example.com")
+sql("insert into op_session select sha256(('d' || i)::bytea), id, now() + interval '29 days' + i * interval '1 minute' from \"user\", generate_series(1, 120) i where email = 'dana@example.com'")
+for more in ({}, {"remember": "on"}, {}): notes("POST", "/login", {"email": "dana@example.com", "password": "correct horse", **more})
+kept = sql("select count(*) filter (where s.expires < now() + interval '17 hours') || ' ' || count(*) filter (where s.expires > now() + interval '17 hours') from op_session s join \"user\" u on u.id = s.user_id where email = 'dana@example.com'")
+check("sessions for a day are counted apart from those for a month", notes("GET", "/", cookie=dana)[0] == 200 and kept == "3 100", kept)
 check("signing out ends the session", notes("POST", "/logout", {}, bob)[0] == 303 and notes("GET", "/", cookie=bob)[0] == 303)
 
 # ---- runtime ----
@@ -223,10 +229,10 @@ while connections() > idle and time.time() - lazy_since < 12: time.sleep(0.2)
 check("lazy clients are dropped", connections() <= idle, connections())
 check("fixed path beats parameter", "one" in feat("GET", "/items/all")[1])
 check("error answer rolls back", feat("POST", "/undo", {})[0] == 400)
-check("crash answers 500", feat("POST", "/crash", {"by": 0})[0] == 500)
+check("crash answers 500", feat("POST", "/crash", {"by": 2})[0] == 500)
 until(lambda: sql(f"select count(*) from pg_stat_activity where datname = 't{FEATURES}' and xact_start is not null and pid <> pg_backend_pid()") == "0")  # its change has ended, one way or the other
 check("nothing left behind", "undone" not in feat("GET", "/items/all")[1] and "crashed" not in feat("GET", "/items/all")[1])
-check("same route works after", feat("POST", "/crash", {"by": 5})[1] == "2")
+check("same route works after", feat("POST", "/crash", {"by": 0})[1] == "0")
 check("overflow is an error", feat("GET", "/overflow?n=9999999999")[0] == 500)
 check("also where the compiler could have known", [feat("GET", f"/never?n={n}")[0] for n in (0, 1)] == [500, 500])
 # These databases sort text like people do, as most do outside of Docker.
@@ -438,7 +444,9 @@ check("settings from the server, and defaults for the rest", json.loads(feat("GE
     "fee": "1.50", "open": True, "since": "2026-01-31", "noon": "12:00", "home": "Europe/Paris", "speaks": "nl", "mood": "Loud"}, feat("GET", "/settings")[1])
 check("a setting is escaped like all text", '<main title="As it &lt;comes&gt;">As it &lt;comes&gt;!</main>' in feat("GET", "/motto")[1])
 check("a setting in a query", feat("GET", "/first")[1] == sql("select least(count(*), 3) from item where size < 3", FEATURES), feat("GET", "/first"))
-check("a setting in an access rule", [feat("GET", "/owner", cookie=c)[0] for c in (rich, tom)] == [200, 403])
+# Anyone can sign up with this address, so that alone is not enough.
+stranger = feat("GET", "/owner", cookie=rich)[0]; sql("update \"user\" set confirmed = true where email in ('rich@example.com', 'tom@example.com')", FEATURES)
+check("a setting in an access rule", [stranger] + [feat("GET", "/owner", cookie=c)[0] for c in (rich, tom)] == [403, 200, 403])
 check("an address that is a default is in small letters, like all others", sql("insert into contact default values returning mail", FEATURES) == "help@example.com", sql("select mail from contact", FEATURES))
 LINKS, JOBS = os.environ["APP_LINK_KEY"], os.environ["APP_JOB_KEY"]
 def mac(key, text): return hmac.new(key, text, hashlib.sha256).digest()
@@ -587,8 +595,13 @@ bill = json.loads(feat("POST", "/bills")[1])
 with concurrent.futures.ThreadPoolExecutor(24) as ex:
     done = list(ex.map(lambda n: feat("POST", f"/bills/{bill}", {"cents": n})[:2], range(1, 97)))
 check("locking a row after adding one that refers to it", done == [(200, "1")] * 96 and json.loads(feat("GET", f"/bills/{bill}")[1]) == [96 * 97 // 2] * 2, ([d for d in done if d[0] != 200][:3], feat("GET", f"/bills/{bill}")[1]))
-ways = {p: json.loads(feat("GET", p)[1]) for p in ("/either/12", "/either/-3", "/either/abc", "/either/99999999999999999999", "/either/1.5", "/either/12/13", "/pick/12/next", "/pick/abc/next")}
-check("a number goes to the route for numbers, the rest to the next one", list(ways.values()) == ["number 12", "number -3", "path 1", "path 1", "path 1", "path 2", "after 12", "pick abc"], ways)
+show = json.loads(feat("POST", "/shows", {"places": 7})[1])
+with concurrent.futures.ThreadPoolExecutor(24) as ex:
+    got, took = [list(ex.map(lambda _: feat("POST", f"/shows/{show}{way}")[1], range(60))) for way in ("", "/take")]
+check("nobody gets a place that is gone", (sorted(got), sorted(took), json.loads(feat("GET", f"/shows/{show}")[1])) == (["false"] * 53 + ["true"] * 7, ["0"] * 53 + ["1"] * 7, [1, 2, 3, 4, 5, 6, 7]), (got, took, feat("GET", f"/shows/{show}")[1]))
+ways = {p: json.loads(feat("GET", p)[1]) for p in ("/either/12", "/either/-3", "/either/abc", "/either/99999999999999999999", "/either/1.5", "/either/12/13", "/pick/12/next", "/pick/abc/next", "/either/9000", "/either/9001", "/pick/-1/next")}
+check("a number goes to the route for numbers, the rest to the next one", list(ways.values()) == ["number 12", "number -3", "path 1", "path 1", "path 1", "path 2", "after 12", "pick abc", "number 9000", "path 1", "pick -1"], ways)
+check("without a next one, there is nothing", [feat("POST", f"/parts/{n}", part | {"note": ""})[0] for n in (99, 100, -1)] == [200, 404, 404])
 yes = [feat("POST", "/yes", {"ok": v})[:2] for v in ("on", "yes", "TRUE", "1", "off", "no", "false", "0", "", "maybe")] + [feat("POST", "/yes", {"other": "1"})[:2]]
 check("yes and no in a form", yes[:4] == [(200, "true")] * 4 and yes[4:9] == [(200, "false")] * 5 and yes[9][0] == 400 and "ok must be true or false" in yes[9][1] and yes[10] == (200, "false"), yes)
 ways = [re.search("<main>.*</main>", feat("GET", "/yes?ok=" + v)[1], re.S).group() for v in ("true", "false")]
@@ -597,18 +610,26 @@ s, t, _ = feat("POST", "/odd")
 check("comparing empty values, in the database and in the program", (s, json.loads(t)) == (200, {"wrong": [], "set": ["9", "9"]}), t)
 odd = [feat("POST", "/long", {"text": x})[:2] for x in ("".join(chr(97 + (i * i * 7 + i // 3) % 26) for i in range(2600)), "".join(chr(0x4e00 + (i * i * 31 + i * 7) % 20000) for i in range(2600)), "short")]
 check("a text that does not fit in an index", odd[0] == (200, "2600") and odd[1][0] == 400 and "A value is too long." in odd[1][1] and odd[2] == (200, "5"), odd)
-check("dividing by zero", [feat("GET", f"/share?a={a}&b={b}")[:2] for a, b in ((7, 2), (1, 0), (0, 0), (1, "-0"))][0] == (200, "[3.5,1]") and [feat("GET", f"/share?a={a}&b={b}")[0] for a, b in ((1, 0), (0, 0), (1, "-0"))] == [500] * 3)
+shares = [feat("GET", f"/share?a={a}&b={b}")[:2] for a, b in ((7, 2), (1, 0), (0, 0), (1, "-0"))]
+check("dividing by zero gives nothing", shares == [(200, "[3.5,1]")] + [(200, "[null,null]")] * 3, shares)
+s, t, _ = feat("POST", "/divided")
+check("and the same in the database as in the program", (s, t) == (200, "[]"), (s, t))
+limits = [feat("GET", p) for p in ("/share?a=101&b=1", "/share?a=1&b=-100.5", "/later?day=2026-01-01&days=9223372036854775808&months=0", "/prefs?page=0", "/prefs?page=10")]
+check("numbers outside of their limits do not come in", [s for s, _, _ in limits] == [400] * 5 and all(w in t for w, (_, t, _) in zip(["a must be at most 100", "b must be at least -100", "days must be a whole number", "page must be at least 1", "page must be at most 9"], limits)), [x[:2] for x in limits])
 floats = ["1.005", "0.285", "2.675", "-1.005", "0.30000000000000004", "0.28499999999999992", "1.0049999999999999", "123456789.125", "1e-20", "0.005", "0.045", "99.995", "1234567.895", "-0.5", "1e15", "8.345", "-0"]
 mine, theirs = [feat("GET", f"/cents?a={x}")[1].strip('"') for x in floats], [sql(f"select ('{x}'::float8)::numeric(38,2)", FEATURES) for x in floats]
 check("a Float becomes a Decimal like in the database", mine == theirs and mine[:2] == ["1.01", "0.29"], list(zip(floats, mine, theirs)))
 later = lambda days, months: feat("GET", f"/later?day=2026-01-01&days={days}&months={months}")[:2]
 far, near = 2932896 - 20454, -719162 - 20454
 check("dates up to the year 9999 and back to the year 1", [later(1, 1), later(far, 95687), later(near, -24300)] == [(200, '["2026-01-02","2026-02-01"]'), (200, '["9999-12-31","9999-12-01"]'), (200, '["0001-01-01","0001-01-01"]')], [later(1, 1), later(far, 95687), later(near, -24300)])
-check("and no further", [later(d, m)[0] for d, m in ((far + 1, 0), (0, 95688), (near - 1, 0), (0, -24301), (9223372036854775807, 0), (0, -9223372036854775808))] == [500] * 6)
-large = lambda how, a, b=1: feat("GET", f"/large?how={how}&a={a}&b={b}")[:2]
-check("a Float that fits", [large("times", "1e308", 1.5), large("sum", 1.5, 2), large("round", 2.5), large("round", "-9.2e18"), large("over", 1, 4)] == [(200, "15" + "0" * 307), (200, "3.5"), (200, "3"), (200, "-9200000000000000000"), (200, "0.25")])
-check("a Float that got too large ends the request", [large(*x)[0] for x in (("times", "1e308", 10), ("plus", "1e308", "1e308"), ("minus", "-1e308", "1e308"), ("over", "1e308", "1e-10"), ("sum", "1e308", "1e308"), ("round", "9.3e18"), ("round", "-9.3e18"))] == [500] * 7)
-check("and none comes in", [large("times", x)[0] for x in ("nan", "NaN", "inf", "-Infinity", "1e999")] == [400] * 5)
+check("and no further", [later(d, m)[0] for d, m in ((far + 1, 0), (0, 95688), (near - 1, 0), (0, -24301), (9223372036854775807, 0), (0, -9223372036854775807))] == [500] * 6)
+def large(*all):
+    ids = sql("with n as (insert into large (how, a, b) values " + ", ".join(f"('{how}', {a}, {(b or [1])[0]})" for how, a, *b in all) + " returning id) select string_agg(id::text, ' ' order by id) from n", FEATURES).split()
+    return [feat("GET", f"/large/{n}")[:2] for n in ids]
+fits = large(("times", "1e308", 1.5), ("sum", 1.5, 2), ("round", 2.5), ("round", "-9.2e18"), ("over", 1, 4), ("over", 1, 0), ("rest", "1e308", 0), ("over", "1e-320", "1e300"))
+check("a Float that fits", fits == [(200, "15" + "0" * 307), (200, "3.5"), (200, "3"), (200, "-9200000000000000000"), (200, "0.25"), (200, "null"), (200, "null"), (200, "0")], fits)
+check("a Float that got too large ends the request", [s for s, _ in large(("times", "1e308", 10), ("plus", "1e308", "1e308"), ("minus", "-1e308", "1e308"), ("over", "1e308", "1e-10"), ("sum", "1e308", "1e308"), ("round", "9.3e18"), ("round", "-9.3e18"))] == [500] * 7)
+check("and none comes in", [feat("GET", f"/cents?a={x}")[0] for x in ("nan", "NaN", "inf", "-Infinity", "1e999", "1.1e15")] == [400] * 6)
 for n, what in enumerate(("NaN", "Infinity", "-Infinity")): sql(f"insert into item (name, price) values ('no number {n}', '{what}')", FEATURES)
 check("the database keeps out what is no number", sql("insert into item (name, price) values ('no number 3', 1e308) returning price", FEATURES) == "1e+308" and sql("select count(*) from item where name like 'no number %'", FEATURES) == "1")
 sql("delete from item where name like 'no number %'", FEATURES)
@@ -686,11 +707,17 @@ more = re.findall(r'href="([^"]*)">Next', t)
 check("first page of a search", links(t) == 10 and len(more) == 1, t)
 check("next page of a search", more and links(blog("GET", more[0].replace("&amp;", "&"))[1]) == 2, more)
 check("blog api", len(json.loads(blog("GET", "/api/posts")[1])) == 12)
-check("pages that are far away", [blog("GET", f"/?page={n}")[0] for n in (1, 2, 90_000, 0, 10**18)] == [200, 200, 200, 400, 400])
+check("pages that are far away", [blog("GET", f"/?page={n}")[0] for n in (1, 2, 1_000, 1_001, 0, 10**18)] == [200] * 3 + [400] * 3)
 feed, site_map = (ElementTree.fromstring(blog("GET", p)[1]) for p in ("/feed.xml", "/sitemap.xml"))
 check("blog feed", [i.findtext("link") for i in feed.iter("item")] == [f"https://shop.example/posts/p{i}" for i in reversed(range(12))] and feed.find(".//item/description").text == f'<div class="body">{html.escape(xss).replace("&#x27;", "&#39;")}</div>', blog("GET", "/feed.xml")[1])
 check("blog site map", len(site_map) == 13 and "Sitemap: https://shop.example/sitemap.xml" in blog("GET", "/robots.txt")[1])
 check("blog post for search engines", '<link rel="canonical" href="https://shop.example/posts/p0">' in t0 and '<meta name="description" content="' in t0 and "/feed.xml" in t0, t0)
 check("blog errors", [(s, "Back to the posts" in t) for s, t, _ in (blog("GET", "/posts/nothing"), blog("POST", "/my/posts", {"title": "x", "slug": "No Way", "body": ""}, wendy))] == [(404, True), (400, True)])
+
+# ---- how long someone stays signed in ----
+for app, who in (notes, "cleo"), (track, "olga"), (blog, "wendy"):
+    page = app("GET", "/login")[1]
+    given = [app("POST", "/login", {"email": f"{who}@example.com", "password": "correct horse", **box})[2].getheader("set-cookie") or "" for box in ({}, {"remember": "on"})]
+    check(f"{who} is only remembered if they want that", '<input name="remember" type="checkbox"> Keep me signed in' in page and "Max-Age" not in given[0] and "; Max-Age=2592000;" in given[1] and all("__Host-session=" in g for g in given), (given, page))
 
 finish("live checks")

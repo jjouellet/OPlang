@@ -39,6 +39,14 @@ def someone(db, does, seconds, then="commit"):
     p = subprocess.Popen(["psql", "-d", db, "-qc", f"begin; {does}; select pg_sleep({seconds}); {then}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     until(lambda: waiting(db, "PgSleep")); return p
 
+class Holding:
+    """Someone else, who does this in the database, and is in the middle of it until the test says so. For what has to happen meanwhile, however slow this computer is."""
+    def __init__(self, db, does):
+        self.p = subprocess.Popen(["psql", "-d", db, "-q"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        self.p.stdin.write(f"begin \\; {does};\n"); self.p.stdin.flush()
+        until(lambda: psql(db, "select count(*) from pg_stat_activity where datname = current_database() and state = 'idle in transaction'") == "1")
+    def done(self): self.p.communicate("commit;\n")
+
 PG = f"127.0.0.1:{os.environ.get('PGPORT')}"
 class Server:
     """A server of its own for one check, with a database of its own."""

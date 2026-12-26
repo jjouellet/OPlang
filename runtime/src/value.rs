@@ -283,13 +283,35 @@ impl Order for f64 {
         (self + 0.0).total_cmp(&(o + 0.0))
     }
 }
-/// What a Float is divided by. Whole numbers and the database refuse a zero
-/// there too.
-pub fn not_zero(n: f64) -> f64 {
-    if n == 0.0 {
-        panic!("attempt to divide by zero");
+/// `a / b` and `a % b`, for a `b` that can be zero. Then there is no answer. An
+/// answer that is too large ends the request, like with all arithmetic.
+pub trait Divide: Copy {
+    fn over(self, by: Self) -> Option<Self>;
+    fn rest(self, by: Self) -> Option<Self>;
+}
+impl Divide for i64 {
+    fn over(self, by: i64) -> Option<i64> {
+        (by != 0).then(|| self / by)
     }
-    n
+    fn rest(self, by: i64) -> Option<i64> {
+        // Nothing is left of the smallest number after dividing it by -1, though
+        // the answer itself is too large.
+        (by != 0).then(|| self.wrapping_rem(by))
+    }
+}
+impl Divide for f64 {
+    fn over(self, by: f64) -> Option<f64> {
+        (by != 0.0).then(|| finite(self / by))
+    }
+    fn rest(self, by: f64) -> Option<f64> {
+        (by != 0.0).then(|| self % by)
+    }
+}
+pub fn over<T: Divide>(a: T, b: T) -> Option<T> {
+    a.over(b)
+}
+pub fn rest<T: Divide>(a: T, b: T) -> Option<T> {
+    a.rest(b)
 }
 /// What arithmetic on Floats gave. A result that is too large to be a number
 /// ends the request, like a whole number that is too large does.
@@ -350,6 +372,15 @@ mod tests {
         assert_eq!((round(9_223_372_036_854_774_784.0), round(-9_223_372_036_854_775_808.0)), (9_223_372_036_854_774_784, i64::MIN));
         assert!(stops(|| round(9_223_372_036_854_775_808.0) as f64) && stops(|| round(-9_223_372_036_854_777_856.0) as f64));
         assert!(stops(|| round(9.3e18) as f64) && stops(|| round(f64::NAN) as f64) && stops(|| round(f64::INFINITY) as f64) && stops(|| round(f64::NEG_INFINITY) as f64));
+    }
+
+    /// Only a zero gives nothing. Everything else is the same as `/` and `%`.
+    #[test]
+    fn dividing() {
+        assert_eq!((over(7, 2), over(-7, 2), over(0, 5), over(7, 0), over(0, 0)), (Some(3), Some(-3), Some(0), None, None));
+        assert_eq!((rest(7, 2), rest(-7, 2), rest(7, -2), rest(7, 0), rest(i64::MIN, -1)), (Some(1), Some(-1), Some(1), None, Some(0)));
+        assert_eq!((over(7.0, 2.0), over(-1.0, 0.0), over(0.0, -0.0), rest(7.5, 2.0), rest(7.5, 0.0)), (Some(3.5), None, None, Some(1.5), None));
+        assert!(std::panic::catch_unwind(|| over(i64::MIN, -1)).is_err() && std::panic::catch_unwind(|| over(1e300, 1e-300)).is_err());
     }
 
     #[test]

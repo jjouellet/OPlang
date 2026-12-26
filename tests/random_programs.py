@@ -6,8 +6,8 @@ mistakes prove that all of this would be noticed. No program is run, tests/live.
   ./test                           10 seconds of this, always with the same programs
   ./test random [seconds] [seed]   only this, with new programs each time
 
-What is new in the language belongs in `Writer` too. Not in there yet: owned tables,
-accounts, and forms on a page."""
+What is new in the language belongs in `Writer` too. Not in there yet: owned tables and
+accounts."""
 import glob, json, os, random, re, shlex, shutil, subprocess, sys, time
 from multiprocessing import Pool
 
@@ -19,15 +19,15 @@ HEAD = r"""enum Color { Red, Green, Blue }
 type Line { name: Text price: Decimal<2> as "the price" tags: [Text] note: Text? as "note\"s" color: Color day: Date? lang: Language? }
 type Saved { sku: Text max 20 price: Decimal<2> count: Int? }
 type Deep { kind: Color some: Saved more: Saved? langs: [Language] min 1 max 9 day: Date? min_: Int min 0 }
-type Find { q: Text? max 9, n: Int?, day: Date?, tags: [Text max 9] max 9, kinds: [Color] max 3 }
+type Find { q: Text? max 9, n: Int? min -9 max 1_000_000, day: Date?, tags: [Text max 9] max 9, kinds: [Color] max 3 }
 table Item {
-  name: Text note: Text? n: Int m: Int? f: Float g: Float? price: Decimal<2> rate: Decimal<4>? day: Date due: Date? at: Time seen: Time?
+  name: Text max 90 note: Text? max 900 n: Int m: Int? f: Float g: Float? price: Decimal<2> rate: Decimal<4>? day: Date due: Date? at: Time seen: Time?
   open: TimeOfDay shut: TimeOfDay? zone: Zone kind: Color other: Color? flag: Bool mail: Email link: Id<Item>?
-  tags: [Text] more: [Text] colors: [Color] nums: [Int] prices: [Decimal<2>] days: [Date] lines: [Saved] one: Saved?
-  lang: Language spoken: Language? langs: [Language] deep: Deep deeper: Deep?
+  tags: [Text] max 99 more: [Text] max 99 colors: [Color] max 9 nums: [Int] max 99 prices: [Decimal<2>] max 99 days: [Date] max 99 lines: [Saved] max 99 one: Saved?
+  lang: Language spoken: Language? langs: [Language] max 99 deep: Deep deeper: Deep?
 }
 table Part { name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
-table Kept { title: Text file: File more: File? }
+table Kept { title: Text max 900 file: File more: File? index .title }
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
 service near "http://localhost:8080/api/"
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
@@ -38,15 +38,15 @@ settings {
 }
 route GET "/find" access public query Find { return json(query.q) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
-route GET "/docs/{n: Int}" access public { return json(n) }
+route GET "/docs/{n: Int min -5 max 9_999}" access public { return json(n) }
 fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{if message.matches("[A-Z].*") { message } else { "x" }}</p>) }"""
 COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float", "g": "Float?", "price": "Decimal<2>", "rate": "Decimal<4>?", "day": "Date", "due": "Date?",
            "at": "Time", "seen": "Time?", "open": "TimeOfDay", "shut": "TimeOfDay?", "zone": "Zone", "kind": "Color", "other": "Color?", "flag": "Bool",
            "tags": "[Text]", "more": "[Text]", "colors": "[Color]", "nums": "[Int]", "prices": "[Decimal<2>]", "days": "[Date]",
            "lang": "Language", "spoken": "Language?", "langs": "[Language]"}
 LINE = {"name": "Text", "price": "Decimal<2>", "tags": "[Text]", "note": "Text?", "color": "Color", "day": "Date?", "lang": "Language?"}
-INPUTS = {"a": "Int", "b": "Text max 90", "c": "Decimal<2>", "d": "Date", "e": "Zone", "f": "[Color] max 3", "g": "[Text max 9] max 9", "h": "Text? max 9",
-          "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4>", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool", "q": "[Email] max 9", "r": "Email?",
+INPUTS = {"a": "Int min 0 max 9_999", "b": "Text max 90", "c": "Decimal<2> min -1.5 max 99", "d": "Date", "e": "Zone", "f": "[Color] max 3", "g": "[Text max 9] max 9", "h": "Text? max 9",
+          "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4> min 0 max 1", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool", "q": "[Email] max 9", "r": "Email?",
           "s": "Language", "t": "[Language] max 9"}
 SETTINGS = {"size": "Int", "share": "Float", "shop": "Text", "fee": "Decimal<2>", "since": "Date", "noon": "TimeOfDay", "home": "Zone", "speaks": "Language", "main": "Color", "open": "Bool", "mail": "Email", "last": "Date?", "motto": "Text?"}
 BASE = ["Int", "Float", "Bool", "Text", "Decimal<2>", "Decimal<4>", "Date", "Time", "TimeOfDay", "Zone", "Language", "Color"]
@@ -124,23 +124,27 @@ class Writer:
         return r.choice(ways)()
     def condition(s, d): return s.pick(lambda: s.short("Bool", False), lambda: f"({s.bool(d)})", lambda: f"not ({s.bool(d)})")
     def line(s, d): return "Line { " + ", ".join(f"{n}: {s.e(t, d, True)}" for n, t in LINE.items() if not is_optional(t) or s.r.random() < .5) + " }"
-    def two(s, t, d, signs):
-        a, sign, b = s.e(t, d), s.r.choice(signs), s.e(t, d)
-        # Dividing by a zero that is written out, also as `(-0)`, is refused.
-        return f"({a} {'*' if sign in '/%' and b.strip('(-)') == '0' else sign} {b})"
+    def two(s, t, d, signs): return f"({s.e(t, d)} {s.r.choice(signs)} {s.e(t, d)})"
+    # What the compiler cannot know from reading, so that it could be zero.
+    def unknown(s, t, d): return f"{s.e(t, d)}.{s.r.choice(['min', 'max'])}({s.e(t, d)})"
+    def divided(s, t, d): return f"{s.e(t, d)} {s.r.choice('/%')} {s.unknown(t, d)}"
+    # There is always a result with a number that is written out, and is not zero.
+    def shared(s, t, d):
+        by = s.r.choice({"Int": ["7", "(-2)", "-3", "(4 - 2 * 3)", "60 * 60"], "Float": ["0.5", "-2.0", "(1.5 - 0.25)"]}[t])
+        return s.pick(lambda: f"({s.e(t, d)} {s.r.choice('/%')} {by})", lambda: f"({s.divided(t, d)} ?? {s.e(t, d)})")
     def int(s, d):
-        return s.pick(lambda: s.two("Int", d, "+-*/%"), lambda: s.two("Int", d, "+-*"), lambda: f"(if {s.condition(d)} {{ {s.e('Int', d)} }} else if {s.condition(d)} {{ {s.e('Int', d)} }} else {{ {s.e('Int', d)} }} + {s.e('Int', d)})", lambda: f"(-{s.e('Int', d)})", lambda: f"{s.e('Text', d)}.len()", lambda: f"{s.e('[' + s.r.choice(BASE) + ']', d)}.len()",
+        return s.pick(lambda: s.shared("Int", d), lambda: s.two("Int", d, "+-*"), lambda: f"(if {s.condition(d)} {{ {s.e('Int', d)} }} else if {s.condition(d)} {{ {s.e('Int', d)} }} else {{ {s.e('Int', d)} }} + {s.e('Int', d)})", lambda: f"(-{s.e('Int', d)})", lambda: f"{s.e('Text', d)}.len()", lambda: f"{s.e('[' + s.r.choice(BASE) + ']', d)}.len()",
             lambda: f"{s.e('Float', d)}.round()", lambda: f"{s.e('Date', d)}.{s.r.choice(['year', 'month', 'day', 'weekday'])}()", lambda: f"{s.e('Date', d)}.days_until({s.e('Date', d)})",
             lambda: f"{s.e('Time', d)}.seconds_until({s.e('Time', d)})", lambda: f"{s.e('Time', d)}.{s.r.choice(['hour', 'minute'])}()", lambda: f"{s.e('TimeOfDay', d)}.{s.r.choice(['hour', 'minute'])}()",
             lambda: f"{s.e('TimeOfDay', d)}.minutes_until({s.e('TimeOfDay', d)})", lambda: f"{s.e('Int', d)}.{s.r.choice(['min', 'max'])}({s.e('Int', d)})", lambda: f"{s.e('[Int]', d)}.sum()",
             lambda: f"{s.e('Decimal<2>', d)}.round(0).to_int()", lambda: f"{s.e('Map<Text, Int>', d)}.len()")
     def float(s, d):
-        return s.pick(lambda: s.two("Float", d, "+-*/%"), lambda: f"{s.e('Int', d)}.to_float()", lambda: f"{s.e('Decimal<2>', d)}.to_float()", lambda: f"{s.e('Float', d)}.max({s.e('Float', d)})", lambda: f"{s.e('[Float]', d)}.sum()")
+        return s.pick(lambda: s.two("Float", d, "+-*"), lambda: s.shared("Float", d), lambda: f"{s.e('Int', d)}.to_float()", lambda: f"{s.e('Decimal<2>', d)}.to_float()", lambda: f"{s.e('Float', d)}.max({s.e('Float', d)})", lambda: f"{s.e('[Float]', d)}.sum()")
     def decimal(s, t, d):
         n = t[8]
         return s.pick(lambda: s.two(t, d, "+-"), lambda: f"({s.e('Decimal<2>', d)} * {s.e('Decimal<4>', d)}).round({n})", lambda: f"({s.e(t, d)} * {s.e('Int', d)})", lambda: f"({s.e('Int', d)} * {s.e(t, d)})",
-            lambda: f"({s.e(t, d)} * 1.055).round({n})", lambda: f"({s.e(t, d)} + 1.5)", lambda: f"(2 - {s.e(t, d)})", lambda: f"{s.e('Decimal<4>', d)}.round({n})", lambda: f"{s.e(t, d)}.divide({s.e('Decimal<4>', d)}, {n})",
-            lambda: f"{s.e(t, d)}.divide(3, {n})", lambda: f"{s.e('Int', d)}.to_decimal({n})", lambda: f"{s.e('Float', d)}.to_decimal({n})", lambda: f"({s.e('Text', d)}.to_decimal({n}) ?? {s.e(t, d)})",
+            lambda: f"({s.e(t, d)} * 1.055).round({n})", lambda: f"({s.e(t, d)} + 1.5)", lambda: f"(2 - {s.e(t, d)})", lambda: f"{s.e('Decimal<4>', d)}.round({n})", lambda: f"({s.e(t, d)}.divide({s.e('Decimal<4>', d)}, {n}) ?? {s.e(t, d)})",
+            lambda: f"{s.e(t, d)}.divide({s.r.choice(['3', '-1.5', '0.25'])}, {n})", lambda: f"{s.e('Int', d)}.to_decimal({n})", lambda: f"{s.e('Float', d)}.to_decimal({n})", lambda: f"({s.e('Text', d)}.to_decimal({n}) ?? {s.e(t, d)})",
             lambda: f"{s.e(t, d)}.min({s.e(t, d)})", lambda: f"{s.e(f'[{t}]', d)}.sum()", lambda: f"(-{s.e(t, d)})")
     def bool(s, d):
         r = s.r
@@ -173,6 +177,8 @@ class Writer:
         if known: ways.append(lambda: s.e(t, d))
         if t in BASE: ways.append(lambda: f"{s.e(f'Map<Text, {t}>', d)}.get({s.e('Text', d)})")
         if t in ORDERED: ways.append(lambda: f"{s.e(f'[{t}]', d)}.{s.r.choice(['min', 'max'])}()")
+        if t in ("Int", "Float"): ways.append(lambda: f"({s.divided(t, d)})")
+        if t.startswith("Decimal"): ways.append(lambda: f"{s.e(t, d)}.divide({s.unknown('Int', d)}, {t[8]})")
         read = {"Int": "to_int()", "Date": "to_date()", "TimeOfDay": "to_time_of_day()", "Zone": "to_zone()", "Language": "to_language()", "Decimal<2>": "to_decimal(2)"}.get(t)
         if t == "Text": ways.append(lambda: f"{s.e('Text', d)}.find({s.r.choice(PATTERNS)})")
         if t == "[Text]": ways += [lambda: f"{s.e('Text', d)}.groups({s.r.choice(PATTERNS[3:])})"] * 2
@@ -236,6 +242,9 @@ class Writer:
         if d <= 0 or k < .4: return c
         if k < .5: return f"(-{s.number(t, d - 1)})"
         if t == "Decimal<2>": return s.r.choice([f"({c} * {s.e('Int', 0)})", f"({c} * 1.055).round(2)", f"({c} + {s.e(t, 1)})", f"({c} - 0.5)"])
+        if k < .6:
+            by = s.r.choice("/%") if t == "Int" else "/"
+            return s.r.choice([f"({c} {by} {c} ?? {s.short(t, False)})", f"({c} {by} {s.unknown(t, 0)} ?? {c})", f"({c} {by} {'7' if t == 'Int' else '0.5'})"])
         return f"({c} {s.r.choice('+-*')} {s.r.choice([c, s.e(t, 1)])})"
     def test(s):
         r, d = s.r, 1
@@ -250,7 +259,8 @@ class Writer:
                 lambda: f"({s.number(num, 2)} {r.choice(['<', '==', '>='])} {s.e(num, d)})", lambda: f"(.price {r.choice(['<', '=='])} {r.choice(['0', '1.555', '-1.5', '.rate', s.e('Decimal<4>', d)])})",
                 lambda: f"(.link {same} {r.choice(['.id', 'none'])})"]
         if is_optional(t): ways += [lambda: f"(.{n} {same} none)", lambda: f"(.{n} {same} {s.e(t, d)})"]
-        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} {same} {x})" for x in s.having("Id<Item>")]
+        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} {r.choice([same, '<', '>='])} {x})" for x in s.having("Id<Item>")]
+        ways.append(lambda: f"(.link == {s.e('Text', d)}.to_id(Item))")
         ways += [lambda x=x: f"({r.choice(['.id', '.link'])} in {x})" for x in s.having("[Id<Item>]")]
         ways += [lambda x=x: f"({r.choice(['.mail', '.name', '.note'])} {same} {x})" for x in s.having("Email")]
         ways += [lambda x=x: r.choice([f"({r.choice(['.mail', '.name', '.note'])} in {x})", f".tags.has_any({x})"]) for x in s.having("[Email]")]
@@ -261,7 +271,7 @@ class Writer:
         where = lambda: f" where {s.where(3)}" if r.random() < .8 else ""
         order = lambda: r.choice(["", " order " + ", ".join(r.sample([".n desc", ".name", ".day", ".at desc", ".price", ".kind", ".open", ".id desc"], 2))])
         day = lambda: r.choice([".day", ".at.date()", f".at.date_in({s.e('Zone', 1)})", ".at.date_in(.zone)"])
-        return s.pick(lambda: f"db.count(Item{where()})", lambda: f"db.all(Item{where()}{order()} limit {s.e('Int', 1)}{r.choice(['', ' offset ' + s.e('Int', 1)])}).len()", lambda: f"db.one(Item where {s.where(3)}).is_some()",
+        return s.pick(lambda: f"db.count(Item{where()})", lambda: f"db.all(Item{where()}{order()} limit {s.e('Int', 1)}{r.choice(['', ' offset 7', ' offset ' + s.unknown('Int', 1) + ' max 5_000'])}).len()", lambda: f"db.one(Item where {s.where(3)}).is_some()",
             lambda: f"db.sum(Item {s.number(num, 2)}{where()})", lambda: f"db.avg(Item {s.column('Int', 'Float', 'Decimal<2>', 'Int?', 'Decimal<4>?')}{where()})",
             lambda: f"db.{r.choice(['min', 'max'])}(Item {r.choice(['.mail', s.column('Int', 'Date', 'Time', 'Text', 'Decimal<2>', 'TimeOfDay', 'Date?', 'Decimal<4>?')])}{where()})",
             lambda: f"db.group(Item into Group {{ kind: .kind, other: .other, day: {day()}, n: count(), total: sum({s.number('Int', 2)}), cost: sum({s.number('Decimal<2>', 2)}), most: max(.rate), mean: avg(.f), first: min(.day) }}{where()}{r.choice(['', ' order .cost desc, .day'])} limit {s.e('Int', 1)})",
@@ -292,8 +302,11 @@ class Writer:
             lambda: f"if let made = db.insert(Part {{ name: {s.e('Text', 2)}, price: {s.e('Decimal<2>', 2, True)}" + "".join(f", {k}: {v}" for k, v in some(fields, r.randrange(4))) + " }) { return json(made) }\n  return json(false)")
 
     def locked(s):
-        order = s.r.choice(["", " order .n desc, .id", " order .lang"])
-        return s.pick(lambda: f"return json(db.one(Item where {s.where(2)} lock)?.n)", lambda: f"return json(db.all(Item where {s.where(2)}{order} limit {s.e('Int', 1)}{s.r.choice(['', ' offset 2'])} lock).len())")
+        order, a, b = s.r.choice(["", " order .n desc, .id", " order .lang"]), s.e("Int", 1), s.e("Int", 1)
+        # Looks what is left, and takes one. The others wait.
+        take = lambda: (f"let item = db.one(Item where {s.where(2)} lock)?\n  if item.n < {a} or db.count(Part) > {b} {{ return json(false) }}\n"
+            f"  if let made = db.insert(Part {{ name: {s.e('Text', 1)}, price: {s.e('Decimal<2>', 1, True)} }}) {{ return json(made) }}\n  return json(db.update(Item where .id == item.id set .n = .n - {a}))")
+        return s.pick(take, lambda: f"return json(db.one(Item where {s.where(2)} lock)?.n)", lambda: f"return json(db.all(Item where {s.where(2)}{order} limit {s.e('Int', 1)}{s.r.choice(['', ' offset 2'])} lock).len())")
     # What a route can answer besides JSON.
     def reply(s):
         t, status = lambda: s.e("Text", 1), s.r.choice([200, 201, 202, 404, 410, 422, 503])
@@ -341,7 +354,7 @@ class Writer:
         return text
     def route(s, n, kind, uses, write):
         inputs = s.r.sample(sorted(INPUTS), s.r.randrange(1, 5))
-        types = [(f"{kind}.{i}", re.sub(r" (min|max) \d+", "", INPUTS[i])) for i in inputs]
+        types = [(f"{kind}.{i}", re.sub(r" (min|max) [-\d._]+", "", INPUTS[i])) for i in inputs]
         method = "GET" if kind == "query" else "POST"
         def other(i): return f' as "{s.r.choice(["type", "a b", "é[]"])}-{i}"' if s.r.random() < .2 else ""
         return f'route {method} "/{kind}/{n}" access public {kind} {{ {", ".join(f"{i}: {INPUTS[i]}{other(i)}" for i in inputs)} }}{" uses " + uses if uses else ""} {{\n  {s.within(types, write)}\n}}'
@@ -351,8 +364,10 @@ class Writer:
             loop, new = s.loops(1)
             cells = s.within(new, lambda: "".join(f"<td>{{{n}}}</td>" for n, t in new if t in PLAIN and t not in ("Bool", "Time")) or "<td/>")
             link = f'<a href="/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}&day={{{s.e("Date", 1)}}}&tags={{{s.e("[Text]", 1)}}}&kinds={{{s.e("[Color]", 1)}}}">x</a>'
-            return f"""<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
-    {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul>"""
+            form = f"""<form action="/find"><label>q {{{s.e("Text", 1)}}} <input name="q" value={{{s.e("Text", 1)}}}/></label> <label for="n{{{s.e("Int", 0)}}}">n</label> <input name="n" type="number" aria-label="n {{{s.e("Text", 1)}}}"/>
+    {{for c in Color.all() {{ <label><input type="checkbox" name="kinds" value={{c}} checked={{{s.condition(1)}}}/> {{c}}</label> }}}} <button>{{{s.e("Int", 1)}}}</button></form>"""
+            return f"""<>{form}<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
+    {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul></>"""
         return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
     def signed(s):
         """Signs something, and checks it. The key can come from a function or a list."""
@@ -374,7 +389,7 @@ class Writer:
             def called(): v = s.name(); out.append(f"let {v} = {ask()}"); answers.append(v)
             ways = [called, lambda: new("Text?", f'request.header("{r.choice(["user-agent", "x-a1"])}")'), lambda: new("Text?", 'cookie.get("a_b-1")'), lambda: new("Language", f"request.language({s.e('[Language]', 1)})"),
                     lambda: out.append(f'if let k = request.bearer() {{ if settings.link_key.equals(k) {{ return json(1) }} }}'), lambda: out.append(f'cookie.set("a_b-1", {t()}, {s.e("Int", 1)})'), lambda: out.append('cookie.remove("c")'),
-                    lambda: out.append(f'mail.send({mail()}, {t()}, <><p title={{{t()}}}>{{{t()}}}</p><a href="/find?q={{{t()}}}">x</a></>)')]
+                    lambda: out.append(f'mail.send({mail()}, {t()}, <><p title={{{t()}}}>{{{t()}}}</p><a href="/find?q={{{t()}}}">x</a></>)'), lambda: new("Bool", f'mail.send({mail()}, {t()}, <p>x</p>)')]
             if answers or r.random() < .7: called()
             for _ in range(r.randrange(5)): r.choice(ways)()
             for a in answers:
@@ -401,14 +416,18 @@ class Writer:
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
 
-def judge(dir, text, public=None):
-    """What is wrong with a program that should be right, or None."""
+def judge(dir, text, public=None, indexes=False):
+    """What is wrong with a program that should be right, or None. With `indexes`, it gets
+    those that the compiler proposes. That advice has to be right too."""
     os.makedirs(dir, exist_ok=True)
     shutil.rmtree(dir + "/public", ignore_errors=True)
     if public: shutil.copytree(public, dir + "/public")
     with open(dir + "/main.opl", "w", encoding="utf-8") as f: f.write(text)
-    try: r = run(["oplang", "check", "--json", dir], timeout=30)
+    try:
+        if indexes: run(["oplang", "check", "--fix", dir], timeout=30)
+        r = run(["oplang", "check", "--json", dir], timeout=30)
     except subprocess.TimeoutExpired: return "The compiler does not come to an end."
+    with open(dir + "/main.opl", encoding="utf-8") as f: text = f.read()
     if r.returncode not in (0, 1): return "The compiler crashed: " + r.stderr[:900]
     for p in json.loads(r.stdout)["problems"]:
         # The end of the file can be a line of its own.
@@ -438,7 +457,7 @@ def sql(dir):
         if t := re.match(f"Table {{ name: {TEXT}", line):
             table = t[1]
             out.append(f'CREATE TABLE "{table}" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);')
-        elif c := re.match(fr"Column {{ name: {TEXT}, sql: {TEXT}, null: (\w+), unique: (\w+), default: (?:None|Some\({TEXT}\)), check: (?:None|Some\({TEXT}\)), refs: (?:None|Some\(\({TEXT}, \w+\)\)) }},$", line):
+        elif c := re.match(fr"Column {{ name: {TEXT}, sql: {TEXT}, email: \w+, null: (\w+), unique: (\w+), default: (?:None|Some\({TEXT}\)), check: (?:None|Some\({TEXT}\)), refs: (?:None|Some\(\({TEXT}, \w+\)\)) }},$", line):
             name, kind, null, unique, default, rule, to = [x and read(x) for x in c.groups()]
             if kind == "text": kind = 'text COLLATE "C"'
             out.append(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {kind}{"" if null == "true" else " NOT NULL"}{f" DEFAULT {default}" if default else ""};')
@@ -475,6 +494,15 @@ def good():
     for case in cases:
         name, text = case.split("\n", 1)
         if name.startswith("ok"): yield name, shared + text, None
+    yield "long rows of `else if`", long_rows(500), None
+
+def long_rows(n):
+    """As a statement, a value and in a page. People also write those by hand."""
+    row = lambda each, last: " else ".join(f'if t == "a{i}" {{ {each(i)} }}' for i in range(n + 1)) + f" else {{ {last} }}"
+    return f"""fn a(t: Text) -> Int {{ {row(lambda i: f"return {i}", "return 0")} }}
+fn b(t: Text) -> Int {{ return {row(lambda i: f"{i}", "0")} }}
+fn c(t: Text) -> Html {{ return <p>{{{row(lambda i: f"<b>{i}</b>", "<i>none</i>")}}}</p> }}
+fn d(t: Text) -> Int {{ {row(lambda i: f"let x = {i} if t.len() > x {{ return x }}", "return 0")} return 1 }}"""
 
 def prepare():
     """Makes the runtime ready, and learns from cargo how to check a program with it."""
@@ -516,7 +544,7 @@ def shorter(dir, parts, wrong):
     for step in range(2):
         for x in lines[1:]:
             less = [y for y in lines if y is not x]
-            now = judge(dir, "\n".join(less))
+            now = judge(dir, "\n".join(less), indexes=True)
             if now and about(now) == about(wrong): lines, wrong = less, now
         lines = [HEAD] + "\n".join(lines[1:]).split("\n")
     return wrong + "\n  " + "\n  ".join(lines[1:])
@@ -530,7 +558,7 @@ def check_random(job):
         if time.time() > end: return count, found
         parts = Writer(random.Random(f"{seed}-{n}")).program()
         count += 1
-        wrong = judge(dir, "\n".join(parts))
+        wrong = judge(dir, "\n".join(parts), indexes=True)
         if wrong and about(wrong) not in found: found[about(wrong)] = shorter(dir, parts, wrong)
 
 if __name__ == "__main__":

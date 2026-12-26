@@ -48,6 +48,7 @@ header { display: flex; justify-content: space-between; padding: 1rem 2rem; bord
 main { max-width: 44rem; margin: 2rem auto; padding: 0 1rem }
 .narrow { max-width: 22rem }
 label, input, textarea, select { display: block; width: 100%; box-sizing: border-box; margin-bottom: .5rem }
+input[type=checkbox] { display: inline; width: auto }
 .notes { list-style: none; padding: 0 }
 .note { padding: 1rem; margin-bottom: 1rem; border: 1px solid #ddd; border-radius: 8px }
 .yellow { background: #fff8d6 }

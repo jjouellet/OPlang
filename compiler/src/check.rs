@@ -6,6 +6,14 @@ use crate::sql;
 use crate::syntax::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+use std::rc::Rc;
+
+mod address;
+mod flow;
+mod picked;
+mod slow;
+mod spoken;
+pub(crate) use picked::Picks;
 
 pub(crate) const EFFECTS: [&str; 12] =
     ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail"];
@@ -45,12 +53,24 @@ pub struct Made {
 
 #[derive(Clone)]
 struct Var {
-    name: String,
     ty: Ty,
     code: String,
     var: bool,
     /// Whether a token went into what it stands for.
     token: bool,
+    /// The number that it always is.
+    number: Option<Number>,
+}
+/// A number that the program itself has, so that no visitor can change it.
+#[derive(Clone, Copy, PartialEq)]
+enum Number {
+    Whole(i64),
+    Part(f64),
+}
+impl Number {
+    fn is_zero(self) -> bool {
+        matches!(self, Number::Whole(0)) || matches!(self, Number::Part(n) if n == 0.0)
+    }
 }
 /// Routes, by the parts of their paths.
 #[derive(Default)]
@@ -89,30 +109,42 @@ impl<'p> Paths<'p> {
     }
 }
 
-/// The names in sight, and where the last one of each is. A long function has
-/// thousands, and each use of one would look at all of them.
-#[derive(Default)]
-struct Names {
-    all: Vec<Var>,
+/// The names in sight with what is known about each, and where the last one of
+/// each is. A long function has thousands, and each use of one would look at all
+/// of them.
+struct Names<'p, T> {
+    all: Vec<(&'p str, T)>,
     /// Where each block inside the function begins.
     blocks: Vec<usize>,
-    by_name: HashMap<String, Vec<usize>>,
+    by_name: HashMap<&'p str, Vec<usize>>,
 }
-impl Names {
-    fn find(&self, name: &str) -> Option<&Var> {
-        self.by_name.get(name)?.last().map(|at| &self.all[*at])
+impl<T> Default for Names<'_, T> {
+    fn default() -> Self {
+        Names { all: vec![], blocks: vec![], by_name: HashMap::new() }
     }
-    fn add(&mut self, v: Var) {
-        self.by_name.entry(v.name.clone()).or_default().push(self.all.len());
-        self.all.push(v);
+}
+impl<'p, T> Names<'p, T> {
+    fn find(&self, name: &str) -> Option<&T> {
+        self.by_name.get(name)?.last().map(|at| &self.all[*at].1)
     }
-    /// Those of the innermost block.
-    fn inner(&mut self) -> &mut [Var] {
-        &mut self.all[self.blocks.last().copied().unwrap_or(0)..]
+    fn find_mut(&mut self, name: &str) -> Option<&mut T> {
+        let at = *self.by_name.get(name)?.last()?;
+        Some(&mut self.all[at].1)
+    }
+    fn add(&mut self, name: &'p str, v: T) {
+        self.by_name.entry(name).or_default().push(self.all.len());
+        self.all.push((name, v));
+    }
+    /// The one that was added last.
+    fn newest(&mut self) -> &mut T {
+        &mut self.all.last_mut().unwrap().1
+    }
+    fn enter(&mut self) {
+        self.blocks.push(self.all.len());
     }
     fn leave(&mut self) {
-        for v in self.all.drain(self.blocks.pop().unwrap_or(0)..) {
-            self.by_name.get_mut(&v.name).and_then(Vec::pop);
+        for (name, _) in self.all.drain(self.blocks.pop().unwrap_or(0)..) {
+            self.by_name.get_mut(name).and_then(Vec::pop);
         }
     }
 }
@@ -131,6 +163,8 @@ pub(crate) struct Gen<'p> {
     by_table: HashMap<&'p str, &'p Table>,
     by_column: HashMap<(&'p str, &'p str), &'p Column>,
     by_func: HashMap<&'p str, &'p Func>,
+    /// All functions, each after those that it calls.
+    ordered: Vec<&'p Func>,
     by_setting: HashMap<&'p str, usize>,
     by_service: HashMap<&'p str, usize>,
     by_path: HashMap<&'p str, Paths<'p>>,
@@ -145,7 +179,7 @@ pub(crate) struct Gen<'p> {
     /// Types that are read from JSON, and whether that is for a column.
     readable: BTreeSet<(String, From)>,
     /// Types that a route takes, and as what.
-    taken: BTreeSet<(String, String)>,
+    taken: BTreeSet<(String, String, bool)>,
     /// Other sites that a form can end up at.
     leaves: BTreeSet<String>,
     /// Whether an address is written in full.
@@ -168,12 +202,29 @@ pub(crate) struct Gen<'p> {
     pub unused: bool,
     /// While checking what goes into a mail or to another service.
     sending: Option<Sending>,
-    names: Names,
-    /// Effects used by the function being checked, and where first.
+    names: Names<'p, Var>,
+    /// What the queries look for.
+    needs: Vec<slow::Need<'p>>,
+    /// Effects used by the function being checked, and where first. Also the
+    /// functions that it calls.
     used: BTreeMap<&'static str, Span>,
+    called: BTreeSet<&'p str>,
+    /// The same for functions that need more than they say, and for those that say
+    /// more than they seem to need.
+    lacks: HashMap<&'p str, Vec<&'static str>>,
+    calls: HashMap<&'p str, BTreeSet<&'p str>>,
+    spare: Vec<Spare<'p>>,
     loops: usize,
     count: usize,
     ret: Ret,
+}
+
+/// A function or a route that declares more than it seems to need.
+struct Spare<'p> {
+    what: String,
+    uses: &'p Uses,
+    used: BTreeSet<&'static str>,
+    called: BTreeSet<&'p str>,
 }
 
 type Typed = (Ty, String);
@@ -279,14 +330,19 @@ pub(crate) fn written(e: &Expr) -> Option<u32> {
         _ => None,
     }
 }
-/// Whether `e` is a zero written in code. A Float with so many zeros after the
-/// point that its other digits get lost is one too.
-fn zero(e: &Expr) -> bool {
+/// Whether `e` divides, so that it is `none` when there is nothing to divide by.
+fn divides(e: &Expr) -> bool {
     match &e.k {
-        E::Int(n) => *n == 0,
-        E::Float(n) => n.parse::<f64>().is_ok_and(|n| n == 0.0),
-        E::Neg(e) => zero(e),
+        E::Bin(Op::Div | Op::Rem, ..) => true,
+        E::Call(f, _) => matches!(&f.k, E::Field(_, m, _) if m == "divide"),
         _ => false,
+    }
+}
+/// What to do first with a value that may be `none`.
+pub(crate) fn maybe(e: &Expr) -> String {
+    match divides(e) {
+        true => "Dividing by 0 gives `none`. Say what to use then, like `a / b ?? 0`, or use `if let` or `?`.".into(),
+        false => "It may be `none`. Use `if let`, `?` or `?? default` first.".into(),
     }
 }
 /// Whether `e` only calculates with numbers written in code.
@@ -311,7 +367,7 @@ pub(crate) fn also(a: &Ty, b: &Ty) -> bool {
 /// The type for two values that stand in the same place. They may differ in how
 /// many decimals they have, in being optional, and in what is not clear yet.
 /// `fit` refuses any other difference, and a token where nothing goes out.
-fn common(a: &Ty, b: &Ty) -> Ty {
+pub(crate) fn common(a: &Ty, b: &Ty) -> Ty {
     let t = match (bare(a), bare(b)) {
         (Ty::Err, _) | (_, Ty::Err) => return Ty::Err,
         (Ty::Decimal(n), Ty::Decimal(m)) => Ty::Decimal(*n.max(m)),
@@ -327,6 +383,13 @@ const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be w
 /// that someone has now, and for a token also the address.
 const PASSWORD: &str = "sha256(convert_to(u.\"password\", 'UTF8'))";
 const ACCOUNT: &str = "sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8'))";
+/// Removes expired sessions, and the oldest of this account beyond 100. Those
+/// that end soon are counted apart from those that are kept for a month, because
+/// next to these they would always be the first to go. A new one of the first
+/// kind has 16 hours, see `SESSION_HOURS`.
+const OLD_SESSIONS: &str = "old AS (DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE expires < now() LIMIT 100 FOR UPDATE SKIP LOCKED)), \
+     many AS (DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE user_id = $2 \
+     AND (expires > now() + interval '17 hours') = ($3::timestamptz > now() + interval '17 hours') ORDER BY expires DESC OFFSET 99 FOR UPDATE SKIP LOCKED))";
 /// Most letters in one row of an index. Postgres stops at 2,704 bytes.
 const MOST_INDEXED: u64 = 2600;
 /// Fewest characters in a key.
@@ -372,10 +435,9 @@ pub(crate) fn fixed<'e>(what: &str, args: &'e [Expr]) -> Result<Fixed, Option<(&
     Ok(Fixed { ty, rust, sql: format!("'{}'", text.trim()) })
 }
 
-/// The functions that end up calling themselves, given which ones each of them
-/// calls. Takes no longer than reading all the calls twice.
-fn circles(calls: &[Vec<usize>]) -> Vec<usize> {
-    // First the order in which a walk through all calls is done with them.
+/// The functions in the order in which a walk through all calls is done with
+/// them: each one after those that it calls.
+fn callees_first(calls: &[Vec<usize>]) -> Vec<usize> {
     let (mut seen, mut done) = (vec![false; calls.len()], vec![]);
     for start in 0..calls.len() {
         if std::mem::replace(&mut seen[start], true) {
@@ -394,19 +456,24 @@ fn circles(calls: &[Vec<usize>]) -> Vec<usize> {
             }
         }
     }
+    done
+}
+/// The functions that end up calling themselves, given which ones each of them
+/// calls, and their order. Takes no longer than reading all the calls twice.
+fn circles(calls: &[Vec<usize>], order: &[usize]) -> Vec<usize> {
     // Going back from the last of them, from a function to who calls it, only
     // leads to those that it also reaches itself.
     let mut callers = vec![vec![]; calls.len()];
     calls.iter().enumerate().for_each(|(f, all)| all.iter().for_each(|g| callers[*g].push(f)));
-    let mut out = vec![];
-    for start in done.into_iter().rev() {
-        if !std::mem::replace(&mut seen[start], false) {
+    let (mut seen, mut out) = (vec![false; calls.len()], vec![]);
+    for start in order.iter().rev().copied() {
+        if std::mem::replace(&mut seen[start], true) {
             continue;
         }
         let (mut group, mut n) = (vec![start], 0);
         while n < group.len() {
             for f in &callers[group[n]] {
-                if std::mem::replace(&mut seen[*f], false) {
+                if !std::mem::replace(&mut seen[*f], true) {
                     group.push(*f);
                 }
             }
@@ -486,8 +553,8 @@ impl<'p> Gen<'p> {
     /// The names that a wrong one could be meant to be. After so many mistakes
     /// there are none: each would be compared with all names, and whoever
     /// corrects the first ones, or has them corrected, gets to the rest later.
-    pub fn others<'x>(&self, all: impl Iterator<Item = &'x String>) -> Vec<String> {
-        if self.diags.len() < 500 { all.cloned().collect() } else { vec![] }
+    pub fn others(&self, all: impl Iterator<Item = impl AsRef<str>>) -> Vec<String> {
+        if self.diags.len() < 500 { all.map(|n| n.as_ref().into()).collect() } else { vec![] }
     }
     pub fn unknown(&mut self, code: &'static str, what: &str, name: &str, span: Span, known: &[String]) {
         let best = closest(name, known);
@@ -595,7 +662,7 @@ impl<'p> Gen<'p> {
         self.err(code, format!("{} cannot be the key of a lookup table.", show(t)), s).help = Some(help.into());
     }
 
-    fn columns(&mut self, cols: &'p [Column], kind: &str) {
+    fn columns(&mut self, cols: &'p [Column], kind: &str, signed: bool) {
         let (table, setting) = (kind == "table", kind == "setting");
         let (mut seen, mut sent) = (HashSet::new(), HashSet::new());
         for c in cols {
@@ -694,11 +761,15 @@ impl<'p> Gen<'p> {
                 self.err("OP103", "`cascade` only works on an Id.", c.s);
             }
             match item {
-                Ty::Row(n) if ok && kind != "type" => self.reads(n, if table { From::Column } else { From::Request }),
+                Ty::Row(n) if ok && kind != "type" => self.reads(n, match (table, signed) {
+                    (true, _) => From::Column,
+                    (_, true) => From::Signed,
+                    _ => From::Request,
+                }),
                 _ => {}
             }
             if !["table", "type", "setting"].contains(&kind) {
-                self.sized(c);
+                self.sized(c, signed);
             }
             if table && ok && sql::check(self.p, c).is_none() {
                 self.err("OP103", format!("{} is too large for a column.", show(&c.ty)), c.s).help = Some("Put part of it in a table of its own.".into());
@@ -717,9 +788,9 @@ impl<'p> Gen<'p> {
                 } else if setting && c.ty != *base {
                     self.err("OP103", "With a default, this is never `none`.", c.s).help = Some("Leave out the `?`.".into());
                 } else if setting && matches!(e.k, E::Name(_)) || sql::default(self.p, base, e).is_none() {
-                    let like = self.example(base, setting);
-                    self.err("OP103", format!("This default does not fit {}.", show(base)), e.s).help =
-                        Some(like.map_or("Leave it out.".into(), |l| format!("A default is a fixed value. Here that is {l}.")));
+                    let like = self.example(base, setting).map_or("Leave it out.".into(), |l| format!("A default is a fixed value. Here that is {l}."));
+                    let known = literal(e).filter(|_| *base == Ty::Email).and_then(address::other_letters);
+                    self.err("OP103", format!("This default does not fit {}.", show(base)), e.s).help = Some(known.map_or(like, String::from));
                 } else if size.is_some_and(|n| limit(&c.limits.min).is_some_and(|min| n < min) || limit(&c.limits.max).is_some_and(|max| n > max)) {
                     self.err("OP103", "This default is outside its own limits.", e.s);
                 }
@@ -820,13 +891,35 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// What comes from outside needs a limit on its size.
-    fn sized(&mut self, c: &Column) {
+    /// A number from a visitor needs both a smallest and a largest value. Without
+    /// them someone orders -5 pieces, or so many that nothing can add them up.
+    fn any_number(&mut self, name: &str, t: &Ty, l: &Limits, s: Span, end: usize) {
+        if !matches!(bare(t), Ty::Int | Ty::Float | Ty::Decimal(_)) || l.min.is_some() && l.max.is_some() {
+            return;
+        }
+        let (msg, more) = match (&l.min, &l.max) {
+            (None, None) => ("accepts any number, also one below zero, and one that is too large to add up", " min 0 max 1000000"),
+            (None, _) => ("has a `max` but no `min`, so it accepts any number below zero", " min 0"),
+            _ => ("has a `min` but no `max`, so it accepts numbers that are too large to add up", " max 1000000"),
+        };
+        // What is proposed has to go with what is there.
+        let fits = l.max.as_ref().is_none_or(|n| !n.starts_with('-')) && l.min.as_ref().and_then(|n| n.parse::<f64>().ok()).is_none_or(|n| n <= 1e6);
+        let d = self.err("OP306", format!("`{name}` {msg}."), s);
+        d.help = Some(format!("Say what makes sense here, for example `{}`.", if fits { more.trim() } else { "min -1000 max 1000" }));
+        d.edit = fits.then(|| ((end, end), more.into()));
+    }
+
+    /// What comes from outside needs a limit on its size. The numbers that a
+    /// service signs are right as they are.
+    fn sized(&mut self, c: &Column, signed: bool) {
         let end = c.end;
         let (list, item, size) = match bare(&c.ty) {
             Ty::List(t) => (true, &**t, &c.items),
             t => (false, t, &c.limits),
         };
+        if !signed {
+            self.any_number(&c.name, item, size, c.s, if list { self.src[..end].rfind(']').unwrap_or(end) } else { end });
+        }
         if list && c.limits.max.is_none() {
             let d = self.err("OP306", format!("`{}` accepts a list of any length.", c.name), c.s);
             d.help = Some("Add a limit, for example `max 100`.".into());
@@ -878,7 +971,7 @@ impl<'p> Gen<'p> {
             if !ok {
                 let place = match from {
                     From::Column => "kept in a column",
-                    From::Request => "read from a request",
+                    From::Request | From::Signed => "read from a request",
                     From::Service => "read from an answer",
                 };
                 self.err("OP103", format!("{name} is {place} as JSON, so its field `{}` cannot be {}.", c.name, show(&c.ty)), c.s).help = Some(match item {
@@ -887,8 +980,8 @@ impl<'p> Gen<'p> {
                     _ => "Use a type that a table column can have.".into(),
                 });
             }
-            if from == From::Request {
-                self.sized(c);
+            if let From::Request | From::Signed = from {
+                self.sized(c, from == From::Signed);
             }
             match item {
                 Ty::Row(n) if ok => self.reads(n, from),
@@ -910,7 +1003,7 @@ impl<'p> Gen<'p> {
 
     fn declarations(&mut self) {
         let p = self.p;
-        self.columns(&p.settings, "setting");
+        self.columns(&p.settings, "setting", false);
         let (mut names, mut tables) = (HashSet::new(), HashSet::new());
         let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.0, e.1)));
         for (n, s) in types {
@@ -931,7 +1024,7 @@ impl<'p> Gen<'p> {
             }
         }
         for t in &p.tables {
-            self.columns(&t.cols, if t.stored { "table" } else { "type" });
+            self.columns(&t.cols, if t.stored { "table" } else { "type" }, false);
             if let Some((o, s)) = &t.owner {
                 if !t.cols.iter().any(|c| c.name == *o && c.ty == Ty::Id("User".into())) {
                     self.err("OP301", format!("`owned by {o}` needs a column `{o}: Id<User>`."), *s);
@@ -1026,7 +1119,9 @@ impl<'p> Gen<'p> {
             f.body.iter().for_each(|s| crate::walk::stmt(s, &mut find));
             calls
         }).collect();
-        for i in circles(&calls) {
+        let order = callees_first(&calls);
+        self.ordered = order.iter().map(|i| &self.p.funcs[*i]).collect();
+        for i in circles(&calls, &order) {
             let f = &self.p.funcs[i];
             self.err("OP104", format!("`{}` ends up calling itself. Recursion is not supported.", f.name), f.s).help = Some("Use a loop over a list.".into());
         }
@@ -1037,7 +1132,7 @@ impl<'p> Gen<'p> {
     fn find(&self, n: &str) -> Option<&Var> {
         self.names.find(n)
     }
-    fn declare(&mut self, name: &str, s: Span, ty: Ty, var: bool) -> String {
+    fn declare(&mut self, name: &'p str, s: Span, ty: Ty, var: bool) -> String {
         if self.find(name).is_some() {
             self.err("OP102", format!("`{name}` already exists here. Pick a different name."), s);
         }
@@ -1048,18 +1143,59 @@ impl<'p> Gen<'p> {
             self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
-        self.names.add(Var { name: name.into(), ty, code: code.clone(), var, token: false });
+        self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None });
         code
     }
+    /// The whole number that `e` always is.
+    pub fn always(&self, e: &Expr) -> Option<i64> {
+        match self.number_of(e)? {
+            Number::Whole(n) => Some(n),
+            Number::Part(_) => None,
+        }
+    }
+    /// The number that `e` is, if the program itself has it: `60 * 60`, or a name
+    /// that always stands for that.
+    fn number_of(&self, e: &Expr) -> Option<Number> {
+        use Number::*;
+        Some(match &e.k {
+            E::Int(n) => Whole(*n),
+            E::Float(n) => Part(n.parse().ok()?),
+            E::Name(n) => return self.find(n)?.number,
+            E::Neg(x) => match self.number_of(x)? {
+                Whole(n) => Whole(n.checked_neg()?),
+                Part(n) => Part(-n),
+            },
+            E::Bin(op @ (Op::Add | Op::Sub | Op::Mul), a, b) => match (self.number_of(a)?, self.number_of(b)?) {
+                (Whole(a), Whole(b)) => Whole(match op {
+                    Op::Add => a.checked_add(b)?,
+                    Op::Sub => a.checked_sub(b)?,
+                    _ => a.checked_mul(b)?,
+                }),
+                (a, b) => {
+                    let [a, b] = [a, b].map(|n| match n { Whole(n) => n as f64, Part(n) => n });
+                    Part(match op {
+                        Op::Add => a + b,
+                        Op::Sub => a - b,
+                        _ => a * b,
+                    })
+                }
+            },
+            _ => return None,
+        })
+    }
     fn scoped<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
-        self.names.blocks.push(self.names.all.len());
+        self.names.enter();
         let r = f(self);
         self.names.leave();
         r
     }
 
-    fn check_effects(&mut self, uses: &Uses, what: &str) {
-        let used = std::mem::take(&mut self.used);
+    /// `f` is the name of the function that declares them.
+    fn check_effects(&mut self, uses: &'p Uses, what: &str, f: Option<&'p str>) {
+        let (used, called) = (std::mem::take(&mut self.used), std::mem::take(&mut self.called));
+        if let Some(f) = f {
+            self.calls.insert(f, called.clone());
+        }
         for (n, s) in &uses.names {
             if !EFFECTS.contains(&n.as_str()) {
                 let known: Vec<_> = EFFECTS.iter().map(|e| e.to_string()).collect();
@@ -1068,23 +1204,38 @@ impl<'p> Gen<'p> {
             }
         }
         let has = |e: &str| uses.names.iter().any(|(n, _)| n == e);
-        let missing: Vec<_> = used.iter().filter(|(e, _)| !has(e)).collect();
-        let extra: Vec<_> = uses.names.iter().filter(|(n, _)| !used.contains_key(n.as_str())).collect();
-        if missing.is_empty() && extra.is_empty() {
-            return;
-        }
         let want = used.keys().copied().collect::<Vec<_>>().join(", ");
-        for (e, s) in &missing {
-            let d = self.err("OP202", format!("This uses `{e}`, which {what} does not declare."), **s);
+        for (e, s) in used.iter().filter(|(e, _)| !has(e)) {
+            let d = self.err("OP202", format!("This uses `{e}`, which {what} does not declare."), *s);
             d.help = Some(format!("Declare `uses {want}`."));
+            if let Some(f) = f {
+                self.lacks.entry(f).or_default().push(e);
+            }
         }
-        // Only takes away. What a part of the program can touch does not grow
-        // without someone deciding that.
-        let kept = uses.names.iter().filter(|(n, _)| used.contains_key(n.as_str())).map(|n| n.0.as_str()).collect::<Vec<_>>().join(", ");
-        for (e, s) in &extra {
-            let d = self.err("OP203", format!("{what} declares `{e}` but never uses it."), *s);
-            d.help = Some("Declare only what is needed.".into());
-            d.edit = Some((uses.s, if kept.is_empty() { String::new() } else { format!("uses {kept}") }));
+        if uses.names.iter().any(|(n, _)| !used.contains_key(n.as_str())) {
+            self.spare.push(Spare { what: what.into(), uses, used: used.into_keys().collect(), called });
+        }
+    }
+    /// What nothing needs. When a function needs something and does not say so,
+    /// whoever calls it needs that too.
+    fn unneeded(&mut self) {
+        for Spare { what, uses, mut used, called } in std::mem::take(&mut self.spare) {
+            let (mut next, mut seen) = (called.into_iter().collect::<Vec<_>>(), HashSet::new());
+            while let Some(f) = next.pop().filter(|_| !self.lacks.is_empty()) {
+                if seen.insert(f) {
+                    used.extend(self.lacks.get(f).into_iter().flatten());
+                    next.extend(self.calls.get(f).into_iter().flatten());
+                }
+            }
+            // Only takes away. What a part of the program can touch does not grow
+            // without someone deciding that.
+            let (kept, extra): (Vec<_>, Vec<_>) = uses.names.iter().partition(|(n, _)| used.contains(n.as_str()));
+            let kept = kept.iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(", ");
+            for (e, s) in extra {
+                let d = self.err("OP203", format!("{what} declares `{e}` but never uses it."), *s);
+                d.help = Some("Declare only what is needed.".into());
+                d.edit = Some((uses.s, if kept.is_empty() { String::new() } else { format!("uses {kept}") }));
+            }
         }
     }
 
@@ -1096,7 +1247,7 @@ impl<'p> Gen<'p> {
     fn returns(b: &[Stmt]) -> bool {
         b.iter().any(|s| match s {
             Stmt::Return(..) => true,
-            Stmt::If(_, y, n) => Self::returns(y) && Self::returns(n),
+            Stmt::If(all, no) => all.iter().all(|(_, yes)| Self::returns(yes)) && Self::returns(no),
             _ => false,
         })
     }
@@ -1132,7 +1283,7 @@ impl<'p> Gen<'p> {
                 };
                 self.scoped(|g| {
                     let v = g.declare(n, *s, inner, false);
-                    g.names.inner()[0].token = token;
+                    g.names.newest().token = token;
                     let y = yes(g);
                     (format!("if let Some({v}) = {c}"), y)
                 })
@@ -1185,8 +1336,11 @@ impl<'p> Gen<'p> {
     fn looped<X>(&mut self, l: &'p Loop, (each, token): (Vec<Ty>, bool), f: impl FnOnce(&mut Self) -> X) -> (String, X) {
         self.loops += 1;
         let r = self.scoped(|g| {
-            let names: Vec<_> = l.names.iter().zip(each).map(|((n, s), t)| g.declare(n, *s, t, false)).collect();
-            g.names.inner().iter_mut().for_each(|v| v.token = token);
+            let names: Vec<_> = l.names.iter().zip(each).map(|((n, s), t)| {
+                let v = g.declare(n, *s, t, false);
+                g.names.newest().token = token;
+                v
+            }).collect();
             let names = if let [n] = &names[..] { n.clone() } else { format!("({})", names.join(", ")) };
             (names, f(g))
         });
@@ -1231,7 +1385,9 @@ impl<'p> Gen<'p> {
                     self.err("OP105", "The type is not clear from this value.", e.s).help = Some(format!("Add one, for example `let {name}: {like}`."));
                     t = Ty::Err;
                 }
+                let number = if *var { None } else { self.number_of(e) };
                 let (r, v) = (rust(&t), self.declare(name, *s, t, *var));
+                self.names.newest().number = number;
                 format!("let {}{v}: {r} = {c};\n", if *var { "mut " } else { "" })
             }
             Stmt::Set(n, s, e) => match self.find(n).cloned() {
@@ -1247,10 +1403,13 @@ impl<'p> Gen<'p> {
                     format!("{} = {c};\n", v.code)
                 }
             },
-            Stmt::If(c, yes, no) => {
-                let (c, y) = self.cond(c, |g| g.block(yes));
-                let n = self.block(no);
-                format!("{c} {{\n{y}}} else {{\n{n}}}\n")
+            Stmt::If(all, no) => {
+                let mut out = String::new();
+                for (c, yes) in all {
+                    let (open, y) = self.cond(c, |g| g.block(yes));
+                    _ = write!(out, "{open} {{\n{y}}} else ");
+                }
+                out + &format!("{{\n{}}}\n", self.block(no))
             }
             Stmt::For(l, body) => {
                 let (each, it) = self.iter(l);
@@ -1288,6 +1447,8 @@ impl<'p> Gen<'p> {
                         Some("This can fail because a unique value may already be taken. Handle it with `if let`.")
                     }
                     (E::Db(op, _), _) if ["insert", "update", "delete"].contains(&op.as_str()) => None,
+                    // Whether a mail was left out only matters to some.
+                    (E::Call(f, _), Ty::Bool) if matches!(&f.k, E::Field(b, m, _) if m == "send" && matches!(&b.k, E::Name(n) if n == "mail")) => None,
                     _ => Some("This value is not used."),
                 };
                 if let Some(m) = ignored {
@@ -1311,7 +1472,7 @@ impl<'p> Gen<'p> {
             d.edit = Some((s, "none".into()));
             return;
         }
-        let known = self.others(self.names.all.iter().map(|v| &v.name));
+        let known = self.others(self.names.all.iter().map(|v| v.0));
         let func = self.by_func.contains_key(n);
         if n == "settings" || ["env", "process", "config", "secrets"].contains(&n) && !func && closest(n, &known).is_none() {
             let help = match self.p.settings.first() {
@@ -1340,7 +1501,24 @@ impl<'p> Gen<'p> {
 
     pub fn want(&mut self, e: &'p Expr, t: &Ty) -> String {
         let (got, c) = self.expr(e, Some(t));
-        self.fit(got, c, t, e.s)
+        self.suit(e, got, c, t)
+    }
+    /// Makes the value of `e` fit, and says why it may be `none` if it divides.
+    pub(crate) fn suit(&mut self, e: &Expr, got: Ty, c: String, t: &Ty) -> String {
+        let (n, divided) = (self.diags.len(), matches!(got, Ty::Opt(_)) && divides(e));
+        let known = literal(e).filter(|_| got == Ty::Text && *bare(t) == Ty::Email);
+        let c = self.fit(got, c, t, e.s);
+        if let Some(d) = self.diags.get_mut(n) {
+            if divided {
+                d.help = Some(maybe(e));
+            } else if let Some(address) = known {
+                let small: String = parse::small(address).collect();
+                let like = if parse::email(&small) { &small } else { "ann@example.com" };
+                let how = format!("An address that the program knows is a setting: `settings {{ office: Email = {like:?} }}`. Here that is `settings.office`.");
+                d.help = Some(address::other_letters(address).map_or(how, String::from));
+            }
+        }
+        c
     }
     /// Whether a value of the type `got` can stand where `t` is expected.
     fn fits(&mut self, got: &Ty, t: &Ty) -> bool {
@@ -1389,7 +1567,7 @@ impl<'p> Gen<'p> {
                     (Ty::Text, Ty::Email) => Some("Declare it as `Email` where it comes in, like `form { email: Email }`. Then it is checked, and in lower case.".into()),
                     (Ty::Text, Ty::Url) => Some("Use `url.to(\"/notes/{id}\")` for a page of this site, or `url.parse(text)`, which returns `Url?`.".into()),
                     (Ty::Html, Ty::Reply) => Some("Use `page(title, html)`.".into()),
-                    (Ty::Row(u), Ty::SignedIn) if u == "User" => Some("Only the user from the route's `access` line is SignedIn.".into()),
+                    (Ty::Row(u), Ty::SignedIn) if u == "User" => Some("Only the user from the route's `access` line is SignedIn, and whoever `auth.redeem` gives.".into()),
                     (Ty::Int | Ty::Decimal(_), Ty::Float) => Some("Use `.to_float()`.".into()),
                     (Ty::Decimal(_), Ty::Decimal(n)) => Some(format!("Say that it may be rounded: `.round({n})`.")),
                     (Ty::Int | Ty::Float, Ty::Decimal(n)) => Some(format!("Use `.to_decimal({n})`.")),
@@ -1454,11 +1632,21 @@ impl<'p> Gen<'p> {
                 // What stands in for nothing has to be of the same type.
                 let other = match &**of {
                     Ty::Text => Some("\"\"".to_string()),
-                    Ty::Int => Some("0".into()),
+                    Ty::Int | Ty::Decimal(_) => Some("0".into()),
+                    Ty::Float => Some("0.0".into()),
                     Ty::Enum(n) => self.p.choices(n).and_then(|all| Some(format!("{n}.{}", all.first()?.0))),
                     _ => None,
                 };
-                let help = other.map_or("Use `if let`, which leaves it out when there is none.".into(), |o| format!("Give it a default with `?? {o}`, or use `if let`."));
+                let help = match (other, &**of) {
+                    (Some(o), _) => format!("Give it a default with `?? {o}`, or use `if let`."),
+                    // With `if let` alone, there would be a next problem.
+                    (_, Ty::Bool) => "Use `if` to choose what to show, like `if x ?? false { \"yes\" } else { \"no\" }`.".into(),
+                    _ if place == "a page" || place == "XML" => "Use `if let`, which leaves it out when there is none.".into(),
+                    _ => {
+                        let it = self.src.get(s.0..s.1).filter(|t| t.len() < 40 && !t.contains(['"', '\n'])).unwrap_or("...");
+                        format!("Say what to write when there is none: `if let x = {it} {{ \"{{x}}\" }} else {{ \"\" }}`.")
+                    }
+                };
                 self.err("OP105", format!("{} cannot be written into {place}.", show(t)), s).help = Some(help);
                 return false;
             }
@@ -1546,7 +1734,7 @@ impl<'p> Gen<'p> {
                 // Where it may be `none`, a number is still just a number.
                 let (t, c) = self.expr(x, want.map(bare));
                 if !matches!(t, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Err) {
-                    self.err("OP105", format!("Cannot negate {}.", show(&t)), e.s);
+                    self.err("OP105", format!("Cannot negate {}.", show(&t)), e.s).help = matches!(t, Ty::Opt(_)).then(|| maybe(x));
                 }
                 (t, format!("(-{c})"))
             }
@@ -1555,16 +1743,23 @@ impl<'p> Gen<'p> {
             E::Rec(n, fields) => self.record(n, fields, e.s),
             E::List(all) => {
                 let item = if let Some(Ty::List(t)) = want.map(bare) { Some(&**t) } else { None };
-                let (t, codes) = self.alike(&all.iter().collect::<Vec<_>>(), item);
+                let (t, codes) = self.alike(&all.iter().collect::<Vec<_>>(), item, |g, e, _, t| g.expr(e, t));
                 let code = if all.is_empty() { "&[]".into() } else { format!("(&*cx.arena.alloc_slice_copy(&[{}]))", codes.join(", ")) };
                 (list(if all.is_empty() { Ty::Never } else { t }), code)
             }
             E::Map(all) => self.map(all, want),
             E::Comp(c) => self.comp(c, want),
-            E::If(c, y, n) => {
-                let (c, first) = self.cond(c, |g| g.expr(y, want));
-                let ((t, y), n) = self.same(y, first, n, want);
-                (t, format!("({c} {{ {y} }} else {{ {n} }})"))
+            E::If(all, no) => {
+                let mut opens = vec![String::new(); all.len()];
+                let values: Vec<_> = all.iter().map(|a| &a.1).chain([&**no]).collect();
+                let (t, codes) = self.alike(&values, want, |g, e, n, t| {
+                    let Some((c, _)) = all.get(n) else { return g.expr(e, t) };
+                    let (open, found) = g.cond(c, |g| g.expr(e, t));
+                    opens[n] = open;
+                    found
+                });
+                let turns: String = opens.iter().zip(&codes).map(|(open, code)| format!("{open} {{ {code} }} else ")).collect();
+                (t, format!("({turns}{{ {} }})", codes[all.len()]))
             }
             E::Match(on, arms) => self.matches(on, arms, want, e.s),
             E::Html(nodes) | E::Xml(nodes) => {
@@ -1604,14 +1799,15 @@ impl<'p> Gen<'p> {
     }
 
     /// Checks expressions that must all have the same type. If nothing outside
-    /// decides which, they do so together: `[0, price]` is about prices.
-    fn alike(&mut self, all: &[&'p Expr], want: Option<&Ty>) -> (Ty, Vec<String>) {
+    /// decides which, they do so together: `[0, price]` is about prices. `one`
+    /// checks one of them, which it gets with its place in the row.
+    fn alike(&mut self, all: &[&'p Expr], want: Option<&Ty>, mut one: impl FnMut(&mut Self, &'p Expr, usize, Option<&Ty>) -> Typed) -> (Ty, Vec<String>) {
         let mut t = want.cloned().unwrap_or(Ty::Never);
         let mut found = vec![(Ty::Err, String::new()); all.len()];
         // Numbers last, because what stands beside them says which kind they are.
         let (numbers, others): (Vec<_>, Vec<_>) = (0..all.len()).partition(|n| written(all[*n]).is_some());
         for n in others.into_iter().chain(numbers) {
-            found[n] = self.expr(all[n], Some(&t));
+            found[n] = one(self, all[n], n, Some(&t));
             if want.is_none() {
                 t = common(&t, &found[n].0);
             }
@@ -1619,7 +1815,7 @@ impl<'p> Gen<'p> {
         if want.is_some() && !all.is_empty() {
             t = self.whole(&found.iter().map(|f| &f.0).collect::<Vec<_>>(), want);
         }
-        let codes = all.iter().zip(found).map(|(e, (u, c))| self.fit(u, c, &t, e.s)).collect();
+        let codes = all.iter().zip(found).map(|(e, (u, c))| self.suit(e, u, c, &t)).collect();
         (t, codes)
     }
 
@@ -1651,7 +1847,7 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        let (kt, keys) = self.alike(&all.iter().map(|x| &x.0).collect::<Vec<_>>(), k);
+        let (kt, keys) = self.alike(&all.iter().map(|x| &x.0).collect::<Vec<_>>(), k, |g, e, _, t| g.expr(e, t));
         self.key(&kt, all[0].0.s);
         let mut seen = HashSet::new();
         for ((k, _), code) in all.iter().zip(&keys) {
@@ -1660,7 +1856,7 @@ impl<'p> Gen<'p> {
             }
         }
         let n = self.diags.len();
-        let (vt, values) = self.alike(&all.iter().map(|x| &x.1).collect::<Vec<_>>(), v);
+        let (vt, values) = self.alike(&all.iter().map(|x| &x.1).collect::<Vec<_>>(), v, |g, e, _, t| g.expr(e, t));
         for d in self.diags[n..].iter_mut().filter(|d| d.code == "OP105" && d.help.is_none()) {
             d.help = Some("All values in a lookup table have the same type. For fields of different types, declare a `type`.".into());
         }
@@ -1729,16 +1925,6 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// Checks the second branch, and makes both agree.
-    fn same(&mut self, first: &'p Expr, (t, a): Typed, b: &'p Expr, want: Option<&Ty>) -> (Typed, String) {
-        let number = want.is_none() && written(first).is_some();
-        let (u, bc) = self.expr(b, want.or((!number).then_some(&t)));
-        // The second branch can show that a number in the first is a Decimal.
-        let (t, a) = if number { self.expr(first, Some(&u)) } else { (t, a) };
-        let whole = self.whole(&[&t, &u], want);
-        let (a, bc) = (self.fit(t, a, &whole, first.s), self.fit(u, bc, &whole, b.s));
-        ((whole, a), bc)
-    }
     /// Runs a check again without repeating its messages.
     pub fn quiet<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
         let n = self.diags.len();
@@ -1757,7 +1943,7 @@ impl<'p> Gen<'p> {
         };
         let all = self.p.choices(name).unwrap_or_default();
         let mut left: HashSet<&str> = all.iter().map(|v| v.0.as_str()).collect();
-        let (out, codes) = self.alike(&arms.iter().map(|a| &a.2).collect::<Vec<_>>(), want);
+        let (out, codes) = self.alike(&arms.iter().map(|a| &a.2).collect::<Vec<_>>(), want, |g, e, _, t| g.expr(e, t));
         let mut code = format!("(match {c} {{ ");
         let mut rest = false;
         for ((pat, ps, _), c) in arms.iter().zip(codes) {
@@ -1921,7 +2107,10 @@ impl<'p> Gen<'p> {
             return (Ty::Bool, format!("({x} {} {y})", if op == Op::And { "&&" } else { "||" }));
         }
         if op == Op::Contains {
-            let (x, y) = (self.want(a, &Ty::Text), self.want(b, &Ty::Text));
+            let (t, x) = self.expr(a, Some(&Ty::Text));
+            self.never_an_address(&t, b);
+            self.fits_others(&t, a, b, false, (a.s.0, b.s.1));
+            let (x, y) = (self.suit(a, t, x, &Ty::Text), self.want(b, &Ty::Text));
             return (Ty::Bool, format!("({x}).contains({y})"));
         }
         if op == Op::Else {
@@ -1977,6 +2166,10 @@ impl<'p> Gen<'p> {
             (left, right)
         };
         let order = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
+        if let Op::Eq | Op::Ne = op {
+            self.never_an_address(&t, b);
+            self.never_an_address(&u, a);
+        }
         let o = match op {
             Op::Eq => "==",
             Op::Ne => "!=",
@@ -2017,23 +2210,19 @@ impl<'p> Gen<'p> {
             } else if t == Ty::TimeOfDay {
                 d.help = Some("Use `.plus_minutes(n)` or `a.minutes_until(b)`.".into());
             } else if let Ty::Opt(_) = t {
-                d.help = Some("It may be `none`. Use `if let`, `?` or `?? default` first.".into());
+                d.help = Some(maybe(a));
             }
             return (Ty::Err, x);
         }
-        let y = self.fit(u, y, &t, b.s);
+        let y = self.suit(b, u, y, &t);
         if t == Ty::Err {
             return (if math { Ty::Err } else { Ty::Bool }, x);
         }
-        if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text) {
-            self.err("OP105", format!("{} has no order to compare.", show(&t)), s);
+        if order && !matches!(t, Ty::Int | Ty::Float | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Id(_)) {
+            self.err("OP105", format!("{} has no order to compare.", show(&t)), s).help = matches!(t, Ty::Opt(_)).then(|| maybe(a));
         }
-        let mut y = y;
-        if matches!(op, Op::Div | Op::Rem) {
-            self.no_zero(b);
-            if t == Ty::Float && written(b).is_none() {
-                y = format!("rt::not_zero({y})");
-            }
+        if matches!(op, Op::Div | Op::Rem) && self.may_be_zero(b) {
+            return (opt(t), format!("rt::{}({x}, {y})", if op == Op::Div { "over" } else { "rest" }));
         }
         // Two Floats can give one that is too large to be a number. What is left
         // after dividing cannot.
@@ -2061,10 +2250,14 @@ impl<'p> Gen<'p> {
             }
         }
     }
-    pub fn no_zero(&mut self, by: &Expr) {
-        if zero(by) {
+    /// Whether something that is divided by this can have no answer. Never if it
+    /// is a number that the program has, and that one cannot be a zero.
+    pub fn may_be_zero(&mut self, by: &Expr) -> bool {
+        let number = self.number_of(by);
+        if number.is_some_and(Number::is_zero) {
             self.err("OP105", "Nothing can be divided by 0.", by.s);
         }
+        number.is_none()
     }
     /// Says why `a op b` does not work when one of them is a Decimal.
     pub fn no_math(&mut self, op: Op, a: &Ty, b: &Ty, s: Span) {
@@ -2121,6 +2314,9 @@ impl<'p> Gen<'p> {
         let left = written(a).is_none().then(|| self.expr(a, None));
         let hint = left.as_ref().map(|l| list(if l.0 == Ty::Email { Ty::Text } else { l.0.clone() }));
         let (u, y) = self.expr(b, hint.as_ref());
+        if let (Some((t, _)), E::List(all)) = (&left, &b.k) {
+            all.iter().for_each(|e| self.never_an_address(t, e));
+        }
         let (of, table) = match &u {
             _ if !self.clear(&u, b.s) => return (Ty::Bool, y),
             Ty::Map(k, _) => (&**k, true),
@@ -2179,6 +2375,7 @@ impl<'p> Gen<'p> {
             }
             let sig: Vec<Ty> = f.params.iter().map(|p| p.2.clone()).collect();
             let a = self.args(n, &sig, a, s).unwrap_or_default();
+            self.called.insert(&f.name);
             for e in EFFECTS {
                 if f.uses.names.iter().any(|u| u.0 == e) {
                     self.use_effect(e, s);
@@ -2422,18 +2619,21 @@ impl<'p> Gen<'p> {
         let (sig, effect, ret, code): (&[Ty], _, _, _) = match (ns, m) {
             ("request", "language") => (&languages, Some("request"), Ty::Language, "cx.preferred({0})"),
             ("request", "bearer") => (&[], Some("request"), opt(Ty::Secret), "cx.bearer()"),
-            ("mail", "send") => (&[Ty::Email, Ty::Text, Ty::Html], Some("mail"), Ty::Unit, "mail"),
+            ("mail", "send") => (&[Ty::Email, Ty::Text, Ty::Html], Some("mail"), Ty::Bool, "mail"),
             ("url", "parse") => (&[Ty::Text], None, opt(Ty::Url), "rt::parse_url({0})"),
             ("time", "now") => (&[], Some("clock"), Ty::Time, "rt::now()"),
             ("time", "zones") => (&[], None, list(Ty::Zone), "rt::zones(cx)"),
             ("random", "token") => (&[], Some("random"), Ty::Text, "cx.random_token()"),
             ("log", "info") => (&[Ty::Text], Some("log"), Ty::Unit, "cx.log({0})"),
             ("password", "hash") => (&[Ty::Secret], Some("auth"), Ty::Password, "cx.hash_password({0}).await?"),
-            ("auth", "login") => (&[Ty::Email, Ty::Secret], Some("auth"), Ty::Bool, "login"),
+            ("password", "none") => (&[], Some("auth"), Ty::Password, "cx.no_password()"),
+            // The last one is whether to stay signed in, and can be left out.
+            ("auth", "login") => (if a.len() == 3 { &[Ty::Email, Ty::Secret, Ty::Bool] } else { &[Ty::Email, Ty::Secret] }, Some("auth"), Ty::Bool, "login"),
+            ("auth", "sign_in") => (if a.len() == 2 { &[Ty::SignedIn, Ty::Bool] } else { &[Ty::SignedIn] }, Some("auth"), Ty::Unit, "sign_in"),
             ("auth", "logout") => (&[], Some("auth"), Ty::Unit, "logout"),
             _ => {
                 let known = [
-                    "url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "auth.login", "auth.logout", "auth.token", "auth.redeem",
+                    "url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "password.none", "auth.login", "auth.sign_in", "auth.logout", "auth.token", "auth.redeem",
                     "request.header", "request.language", "request.bearer", "cookie.get", "cookie.set", "cookie.remove", "mail.send",
                 ];
                 self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
@@ -2461,13 +2661,20 @@ impl<'p> Gen<'p> {
             "login" => {
                 self.needs_user(s);
                 let find = self.query("SELECT id, \"password\" FROM \"user\" WHERE \"email\" = $1::text".into());
-                // Also removes expired sessions, and this account's oldest beyond 100.
-                let gone = |which: &str| format!("DELETE FROM op_session WHERE token IN (SELECT token FROM op_session WHERE {which} FOR UPDATE SKIP LOCKED)");
-                let (old, many) = (gone("expires < now() LIMIT 100"), gone("user_id = $2 ORDER BY expires DESC OFFSET 99"));
                 // It ends with the password that it was started with, also if that
                 // changes at this moment.
-                let start = self.query(format!("WITH old AS ({old}), many AS ({many}) INSERT INTO op_session (token, user_id, expires, password) VALUES ($1, $2, $3, $4)"));
-                format!("cx.login(&Q{find}, &Q{start}, {}, {}).await?", a[0], a[1])
+                let start = self.query(format!("WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) VALUES ($1, $2, $3, $4)"));
+                format!("cx.login(&Q{find}, &Q{start}, {}, {}, {}).await?", a[0], a[1], a.get(2).map_or("false", |a| a))
+            }
+            "sign_in" => {
+                self.needs_user(s);
+                // Only with the password that they had when the token was taken, or
+                // with one that this request has made.
+                let start = self.query(format!(
+                    "WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) SELECT $1::bytea, u.id, $3::timestamptz, {PASSWORD} FROM \"user\" u \
+                     WHERE u.id = $2::bigint AND (u.\"password\" = $4::text OR u.\"password\" = $5::text)"
+                ));
+                format!("{{ let u = {}; cx.sign_in(&Q{start}, u.c_id, u.c_password, {}).await? }}", a[0], a.get(1).map_or("false", |a| a))
             }
             "logout" => {
                 self.needs_user(s);
@@ -2565,6 +2772,11 @@ impl<'p> Gen<'p> {
                 format!("cx.redeem::<T_User>(&Q{take}, {}, {}).await?", code[0], code[1])
             }
         }))
+    }
+    /// Says that what a route takes in its path is a secret.
+    fn secret_in_path(&mut self, n: &str, s: Span) {
+        self.err("OP302", format!("`{n}` is a secret, and the path of a request is written to the log when it fails."), s).help =
+            Some(format!("What comes after `?` is not. Take it there: `query {{ {n}: Text max 100 }}`, with links like `/reset?{n}={{{n}}}`. A POST route takes it in its `form`."));
     }
     /// Whoever has a token gets into that account. So the id has to come from the
     /// person, whom only `any_owner` finds, and not from a form or another row.
@@ -2795,8 +3007,14 @@ impl<'p> Gen<'p> {
             self.visit(a);
             return (Ty::Err, String::new());
         }
+        if let ("starts_with" | "ends_with", Some(part)) = (m, a.first()) {
+            self.never_an_address(&t, part);
+            if m == "ends_with" {
+                self.fits_others(&t, b, part, true, (b.s.0, s.1));
+            }
+        }
         let t = if t == Ty::Email { Ty::Text } else { t };
-        if let Some(r) = self.places(&t, &c, m, a, s) {
+        if let Some(r) = self.places(&t, &c, m, a, s).or_else(|| self.id_from_text(&t, &c, m, a, s)) {
             return r;
         }
         let special = match t {
@@ -2967,7 +3185,8 @@ impl<'p> Gen<'p> {
         let Some((_, sig, ret, code)) = found else {
             if t != Err {
                 let more: &[&str] = match t {
-                    Int | Float | Text => &["to_decimal"],
+                    Text => &["to_decimal", "to_id"],
+                    Int | Float => &["to_decimal"],
                     Decimal(_) => &["round", "divide"],
                     SecretKey => &["sign", "verify"],
                     _ => &[],
@@ -3011,6 +3230,29 @@ impl<'p> Gen<'p> {
         (ret.clone(), out + rest)
     }
 
+    /// `text.to_id(Note)`, for the number of a row that comes in as text. It gives
+    /// no rights: what someone may do with a row depends on whose it is.
+    fn id_from_text(&mut self, t: &Ty, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
+        if m != "to_id" || !matches!(t, Ty::Text | Ty::Int) {
+            return None;
+        }
+        let bad = Some((Ty::Err, String::new()));
+        let [Expr { k: E::Name(n), s: at }] = a else {
+            self.err("OP105", "`to_id` takes the name of a table, like `text.to_id(Note)`.", s);
+            return bad;
+        };
+        if !self.is_table(n) {
+            let known = self.others(self.p.tables.iter().filter(|t| t.stored).map(|t| &t.name));
+            self.unknown("OP101", "table", n, *at, &known);
+            return bad;
+        }
+        if *t == Ty::Int {
+            self.err("OP105", "`to_id` works on Text.", s).help = Some(format!("Write the number into one: `\"{{n}}\".to_id({n})`."));
+            return bad;
+        }
+        Some((opt(Ty::Id(n.clone())), format!("rt::in_id({c}).ok()")))
+    }
+
     /// The methods that need to know how many decimals to give, because that is
     /// part of the type they return.
     fn places(&mut self, t: &Ty, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
@@ -3034,23 +3276,27 @@ impl<'p> Gen<'p> {
             _ => None,
         };
         let by = by.map(|b| {
-            self.no_zero(b);
-            (self.expr(b, constant(b).then(|| Ty::Decimal(written(b).unwrap_or(0))).as_ref()), b.s)
+            let maybe = self.may_be_zero(b);
+            (self.expr(b, constant(b).then(|| Ty::Decimal(written(b).unwrap_or(0))).as_ref()), b, maybe)
         });
         let Some(n) = places else {
             self.err("OP105", format!("The number of decimals is written in place, from 0 to {MAX_PLACES}."), n.s);
             return bad;
         };
         let code = match (t, by) {
-            (Ty::Decimal(_), Some(((by, code), s))) => match by {
-                Ty::Decimal(m) => format!("({c}).divide::<{m}, {n}>({code})"),
-                Ty::Int => format!("({c}).divide::<0, {n}>(rt::int_to_decimal({code}))"),
-                Ty::Err => String::new(),
-                by => {
-                    self.err("OP105", format!("Expected a Decimal or an Int, found {}.", show(&by)), s);
-                    return bad;
-                }
-            },
+            (Ty::Decimal(_), Some(((by, code), b, maybe_zero))) => {
+                let (how, ty) = if maybe_zero { ("over", opt(Ty::Decimal(n))) } else { ("divide", Ty::Decimal(n)) };
+                let code = match by {
+                    Ty::Decimal(m) => format!("({c}).{how}::<{m}, {n}>({code})"),
+                    Ty::Int => format!("({c}).{how}::<0, {n}>(rt::int_to_decimal({code}))"),
+                    Ty::Err => String::new(),
+                    by => {
+                        self.err("OP105", format!("Expected a Decimal or an Int, found {}.", show(&by)), b.s).help = matches!(by, Ty::Opt(_)).then(|| maybe(b));
+                        return bad;
+                    }
+                };
+                return Some((ty, code));
+            }
             (Ty::Decimal(_), None) => format!("({c}).round::<{n}>()"),
             (Ty::Text, _) => return Some((opt(Ty::Decimal(n)), format!("rt::parse_decimal::<{n}>({c})"))),
             (Ty::Int, _) => format!("rt::int_to_decimal::<{n}>({c})"),
@@ -3168,11 +3414,14 @@ impl<'p> Gen<'p> {
                     let (v, body) = self.looped(l, each, |g| g.inner(kids, o));
                     _ = write!(c, "for {v} in {it} {{ cx.tick();\n{body}}}\n");
                 }
-                Node::If { cond, yes, no } => {
+                Node::If(all, no) => {
                     flush(o, c, lit);
-                    let (h, y) = self.cond(cond, |g| g.inner(yes, o));
+                    for (cond, yes) in all {
+                        let (open, y) = self.cond(cond, |g| g.inner(yes, o));
+                        _ = write!(c, "{open} {{\n{y}}} else ");
+                    }
                     let n = self.scoped(|g| g.inner(no, o));
-                    _ = write!(c, "{h} {{\n{y}}} else {{\n{n}}}\n");
+                    _ = write!(c, "{{\n{n}}}\n");
                 }
                 Node::Elem { name, s, attrs, kids } if self.xml => self.xml_element(name, *s, attrs, kids, o, c, lit),
                 Node::Elem { name, s, attrs, kids } => self.element(name, *s, attrs, kids, o, c, lit),
@@ -3471,6 +3720,10 @@ impl<'p> Gen<'p> {
                     // The name of the parameter that this is the value of, like `&tag=`.
                     let name = before.rfind(['?', '&']).map(|n| &before[n + 1..]).filter(|n| !in_path && n.len() > 1 && n.find('=') == Some(n.len() - 1));
                     before = "";
+                    if in_path && t == Ty::Token {
+                        self.err("OP302", "A token does not go in the path of an address, because that is written to the log when a request fails.", e.s).help =
+                            Some("What comes after `?` is not: `/reset?token={token}`, for a route with `query { token: Text max 100 }`.".into());
+                    }
                     if in_path {
                         segs.last_mut().unwrap().0.push('\0');
                         segs.last_mut().unwrap().1.push(t.clone());
@@ -3756,9 +4009,12 @@ fn goes_to(r: &Route, segs: &[(String, Vec<Ty>)]) -> bool {
         (Seg::Lit(l), []) => l == text,
         (s, _) if s.is_rest() => !list(values) || text == "\0",
         (_, v) if list(v) => false,
-        (Seg::Param(_, _, Ty::Text), _) => true,
-        (Seg::Param(_, _, Ty::Int), []) => text.parse::<i64>().is_ok(),
-        (Seg::Param(_, _, t), [v]) => text == "\0" && (t == v || *v == Ty::Err),
+        (Seg::Param(Param { ty: Ty::Text, .. }), _) => true,
+        (Seg::Param(Param { ty: Ty::Int, limits, .. }), []) => {
+            let end = |l: &Option<String>| l.as_ref().and_then(|n| n.parse::<i64>().ok());
+            text.parse::<i64>().is_ok_and(|n| end(&limits.min).is_none_or(|min| min <= n) && end(&limits.max).is_none_or(|max| n <= max))
+        }
+        (Seg::Param(Param { ty, .. }), [v]) => text == "\0" && (ty == v || *v == Ty::Err),
         _ => false,
     })
 }
@@ -3782,6 +4038,8 @@ fn could_be(path: &str, segs: &[(String, Vec<Ty>)]) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum From {
     Request,
+    /// A request that a service signed.
+    Signed,
     Column,
     Service,
 }
@@ -3812,102 +4070,6 @@ fn literal(e: &Expr) -> Option<&str> {
 /// Whether `e` is a setting.
 fn server_says(e: &Expr) -> bool {
     matches!(&e.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if n == "settings"))
-}
-
-/// What the routes that everyone can get to write into the accounts: the
-/// column, and the value if it is written in place. Whoever has such a value was
-/// not picked by anyone.
-pub(crate) struct Picks<'p> {
-    p: &'p Program,
-    given: Vec<(&'p str, Option<String>)>,
-}
-/// What one route or function writes into the accounts, and what it calls.
-#[derive(Default)]
-struct Gives<'p> {
-    given: Vec<(&'p str, Option<String>)>,
-    calls: Vec<&'p str>,
-}
-impl<'p> Gives<'p> {
-    fn of(p: &'p Program, body: &'p [Stmt]) -> Self {
-        let mut all = Gives::default();
-        let mut look = |e: &'p Expr| match &e.k {
-            E::Db(op, q) if q.table == "User" && ["insert", "update"].contains(&op.as_str()) => {
-                all.given.extend(q.fields.iter().map(|f| (f.0.as_str(), match &f.2.k {
-                    E::Bool(b) => Some(b.to_string()),
-                    E::Field(of, n, _) if matches!(&of.k, E::Name(t) if p.choices(t).is_some()) => Some(n.clone()),
-                    _ => None,
-                })));
-                // A change inside a column can be anything.
-                all.given.extend(q.paths.iter().filter_map(|p| Some((p.names.first()?.0.as_str(), None))));
-            }
-            E::Call(c, _) => if let E::Name(n) = &c.k {
-                all.calls.push(n);
-            },
-            _ => {}
-        };
-        body.iter().for_each(|s| crate::walk::stmt(s, &mut look));
-        all
-    }
-}
-impl<'p> Picks<'p> {
-    pub(crate) fn new(p: &'p Program) -> Self {
-        let mut all = Picks { p, given: vec![] };
-        let funcs: HashMap<&str, &'p Func> = p.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
-        // A route that asks for nothing is open to everyone. One that asks for
-        // something is too, once everyone can get what it asks for.
-        let mut open: Vec<bool> = p.routes.iter().map(|r| !matches!(&r.access, Some(Access::SignedIn(_, _, Some(_)) | Access::SignedBy { .. }))).collect();
-        let mut next: Vec<&'p [Stmt]> = p.routes.iter().zip(&open).filter(|r| *r.1).map(|r| &r.0.body[..]).collect();
-        let mut seen = HashSet::new();
-        loop {
-            while let Some(body) = next.pop() {
-                let found = Gives::of(p, body);
-                all.given.extend(found.given);
-                next.extend(found.calls.iter().filter_map(|n| funcs.get(n).filter(|f| seen.insert(&f.name)).map(|f| &f.body[..])));
-            }
-            for (r, open) in p.routes.iter().zip(&mut open) {
-                if let (false, Some(Access::SignedIn(who, _, Some(e)))) = (*open, &r.access) {
-                    if !all.picked(who, e) {
-                        *open = true;
-                        next.push(&r.body);
-                    }
-                }
-            }
-            if next.is_empty() {
-                return all;
-            }
-        }
-    }
-
-    /// Whether only people who were picked meet this condition of a route: it asks
-    /// for a `Bool` of theirs, for one of several choices, or for who they are. What
-    /// a new account has from the start picks nobody, and neither does what a route
-    /// that is open to everyone gives.
-    pub(crate) fn picked(&self, who: &str, e: &Expr) -> bool {
-        let of = |e: &Expr| match &e.k {
-            E::Field(b, n, _) if matches!(&b.k, E::Name(u) if u == who) => self.p.tables.iter().find(|t| t.name == "User")?.cols.iter().find(|c| c.name == *n),
-            _ => None,
-        };
-        let kept = |c: &Column, v: &str| !self.given.iter().any(|g| g.0 == c.name && g.1.as_ref().is_none_or(|g| g == v));
-        let only = |a: &Expr, b: &Expr| {
-            of(a).is_some_and(|c| match (&c.ty, &b.k) {
-                (Ty::Enum(t), E::Field(of, n, _)) => {
-                    let choice = matches!(&of.k, E::Name(o) if o == t) && self.p.has_choice(t, n);
-                    choice && !matches!(&c.default, Some(Expr { k: E::Field(_, d, _), .. }) if d == n) && kept(c, n)
-                }
-                (Ty::Email, E::Str(parts)) => matches!(&parts[..], [Part::Lit(_)]),
-                (Ty::Email, _) => server_says(b),
-                _ => false,
-            })
-        };
-        match &e.k {
-            E::Field(..) => of(e).is_some_and(|c| c.ty == Ty::Bool && !matches!(&c.default, Some(Expr { k: E::Bool(true), .. })) && kept(c, "true")),
-            E::Bin(Op::Eq, a, b) => only(a, b) || only(b, a),
-            E::Bin(Op::In, a, b) => matches!(&b.k, E::List(all) if !all.is_empty() && all.iter().all(|b| only(a, b))),
-            E::Bin(Op::And, a, b) => self.picked(who, a) || self.picked(who, b),
-            E::Bin(Op::Or, a, b) => self.picked(who, a) && self.picked(who, b),
-            _ => false,
-        }
-    }
 }
 
 /// Whether a form or an address is refused without this field.
@@ -3966,9 +4128,9 @@ impl<'p> Sent<'_, 'p> {
                     all.iter_mut().for_each(|i| i.several |= !i.choice);
                     add(&mut out, all);
                 }
-                Node::If { yes, no, .. } => {
-                    // Only one of the two is there.
-                    let mut all = self.inputs(yes, off);
+                Node::If(turns, no) => {
+                    // Only one of them is there.
+                    let mut all: Vec<_> = turns.iter().flat_map(|t| self.inputs(&t.1, off)).collect();
                     all.extend(self.inputs(no, off));
                     let old = out.len();
                     for new in all {
@@ -4044,16 +4206,16 @@ fn settle_all(p: &mut Program, src: &str) {
             name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None,
         };
         let cols = PAGE_INFO.map(col).into();
-        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, cols, indexes: vec![], uniques: vec![], stored: false });
+        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, cols, indexes: vec![], uniques: vec![], stored: false, end: 0 });
     }
     let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
     fn stmts(b: &mut [Stmt], e: &HashSet<String>) {
         for s in b {
             match s {
                 Stmt::Let { ty: Some(t), .. } => settle(t, e),
-                Stmt::If(_, y, n) => {
-                    stmts(y, e);
-                    stmts(n, e);
+                Stmt::If(all, no) => {
+                    all.iter_mut().for_each(|a| stmts(&mut a.1, e));
+                    stmts(no, e);
                 }
                 Stmt::For(_, body) => stmts(body, e),
                 _ => {}
@@ -4199,6 +4361,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         by_table: p.tables.iter().rev().map(|t| (t.name.as_str(), t)).collect(),
         by_column: p.tables.iter().rev().flat_map(|t| t.cols.iter().rev().map(|c| ((t.name.as_str(), c.name.as_str()), c))).collect(),
         by_func: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
+        ordered: vec![],
         by_setting: p.settings.iter().enumerate().rev().map(|(i, c)| (c.name.as_str(), i)).collect(),
         by_service: p.services.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
         by_path,
@@ -4222,7 +4385,12 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         unused: false,
         sending: None,
         names: Names::default(),
+        needs: vec![],
         used: BTreeMap::new(),
+        called: BTreeSet::new(),
+        lacks: HashMap::new(),
+        calls: HashMap::new(),
+        spare: vec![],
         loops: 0,
         count: 0,
         ret: Ret::Pure,
@@ -4271,7 +4439,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         if f.ret != Ty::Unit && !Gen::returns(&f.body) {
             g.err("OP110", format!("`{}` can end without returning {}.", f.name, show(&f.ret)), f.end);
         }
-        g.check_effects(&f.uses, &format!("`{}`", f.name));
+        g.check_effects(&f.uses, &format!("`{}`", f.name), Some(&f.name));
         let (kw, ret, tail) = match awaits(&f.uses) {
             true => ("async fn", format!("Result<{}, Stop>", rust(&f.ret)), "Ok(())"),
             false => ("fn", rust(&f.ret), ""),
@@ -4284,6 +4452,10 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         g.route(i, r, &mut out);
     }
     g.both_ends();
+    g.flow();
+    g.confirmed();
+    g.indexes();
+    g.spoken();
     g.dispatch(&mut out);
 
     out.push_str("fn tests() -> Vec<(&'static str, fn(&Ctx) -> Result<(), String>)> { vec![");
@@ -4334,6 +4506,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         }
     }
     out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
+    g.unneeded();
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
     (Made { rust: out, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: g.mails || p.tables.iter().any(|t| t.stored) }, g.diags)
@@ -4426,15 +4599,23 @@ impl<'p> Gen<'p> {
         self.names = Names::default();
         let mut params = String::new();
         for (i, seg) in r.segs.iter().enumerate() {
-            if let Seg::Param(n, s, t) = seg {
+            if let Seg::Param(Param { name, s, ty: t, end, limits }) = seg {
                 self.check_type(t, *s);
                 let rest = matches!(t, Ty::List(t) if **t == Ty::Text);
                 if rest && i + 1 < r.segs.len() {
                     self.err("OP103", "A list takes all the rest of a path, so nothing can follow it.", *s);
                 } else if !rest && !matches!(t, Ty::Id(_) | Ty::Int | Ty::Text | Ty::Err) {
                     self.err("OP103", "A path parameter is an Id, Int or Text, or `[Text]` for all the rest of the path.", *s);
+                } else {
+                    self.limits(limits, t, *s);
+                    self.any_number(name, t, limits, *s, *end);
                 }
-                let v = self.declare(n, *s, t.clone(), false);
+                let v = self.declare(name, *s, t.clone(), false);
+                let last = name.rsplit('_').next().unwrap_or(name);
+                // A `key` alone is mostly the name of something.
+                if *t == Ty::Text && like_a_key(last) && !["key", "keys", "pass"].contains(&name.as_str()) && !is_open(name) {
+                    self.secret_in_path(name, *s);
+                }
                 _ = write!(params, ", {v}: {}", rust(t));
             }
         }
@@ -4513,8 +4694,9 @@ impl<'p> Gen<'p> {
                 }
             };
             // Once for each type, and not for each route that takes it.
-            if of.as_ref().is_none_or(|o| self.taken.insert((o.0.clone(), kind.clone()))) {
-                self.columns(cols, kind);
+            let signed = matches!(r.access, Some(Access::SignedBy { .. }));
+            if of.as_ref().is_none_or(|o| self.taken.insert((o.0.clone(), kind.clone(), signed))) {
+                self.columns(cols, kind, signed);
                 for c in cols.iter().filter(|c| kind == "query" && *bare(&c.ty) == Ty::Secret) {
                     self.err("OP302", "A Secret in the address would end up in logs and history.", c.s).help = Some("Use a POST form.".into());
                 }
@@ -4548,13 +4730,13 @@ impl<'p> Gen<'p> {
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
-            self.names.add(Var { name: kind.clone(), ty, code: v.clone(), var: false, token: false });
+            self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         if r.uses.names.iter().any(|n| n.0 == "mail") {
             match &r.access {
                 Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
-                Some(Access::SignedIn(who, _, Some(e))) if self.picks.get_or_insert_with(|| Picks::new(self.p)).picked(who, e) => body.push_str("cx.some_mail();\n"),
+                Some(Access::SignedIn(who, s, Some(e))) if self.picks.get_or_insert_with(|| Picks::new(self.p)).picked(who, *s, e) => body.push_str("cx.some_mail();\n"),
                 _ => {}
             }
         }
@@ -4569,7 +4751,7 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        self.check_effects(&r.uses, &what);
+        self.check_effects(&r.uses, &what, None);
         _ = write!(out, "async fn r_{i}<'a>(cx: &'a Ctx<'a>{params}) -> Result<Reply<'a>, Stop> {{\n{body}}}\n");
     }
 
@@ -4634,16 +4816,22 @@ impl<'p> Gen<'p> {
             for (n, s) in r.segs.iter().enumerate() {
                 match s {
                     Seg::Lit(l) => pat.push(format!("{l:?}")),
-                    s if s.is_rest() => {
+                    Seg::Param(Param { ty: ty @ Ty::List(_), limits, .. }) => {
                         pat.push(format!("p{n} @ .."));
                         when.push(format!("!p{n}.is_empty() && p{n}.iter().all(|p| !p.is_empty())"));
+                        when.extend(limit(ty, limits, &Limits::default(), &format!("p{n}")).map(|fits| format!("{fits}.is_ok()")));
                         _ = write!(args, ", p{n}");
                     }
-                    Seg::Param(_, _, t) => {
+                    Seg::Param(Param { ty, limits, .. }) => {
                         // What does not fit can still belong to another route.
-                        when.push(if *t == Ty::Text { format!("!p{n}.is_empty()") } else { format!("p{n}.parse::<i64>().is_ok()") });
+                        let (is, fits) = (if *ty == Ty::Text { format!("!p{n}.is_empty()") } else { format!("p{n}.parse::<i64>().is_ok()") }, limit(ty, limits, &Limits::default(), "v"));
+                        when.push(match fits {
+                            None => is,
+                            Some(fits) if *ty == Ty::Text => format!("{is} && {{ let v: &str = p{n}; {fits}.is_ok() }}"),
+                            Some(fits) => format!("p{n}.parse::<i64>().is_ok_and(|v| {fits}.is_ok())"),
+                        });
                         pat.push(format!("p{n}"));
-                        if *t != Ty::Text {
+                        if *ty != Ty::Text {
                             _ = write!(parse, "let p{n}: i64 = p{n}.parse().map_err(|_| Stop::NotFound)?; ");
                         }
                         _ = write!(args, ", p{n}");

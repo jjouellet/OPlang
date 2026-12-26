@@ -745,8 +745,11 @@ impl Door {
 async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration, mut stop: watch::Receiver<bool>) {
     let slots = Arc::new(Semaphore::new(places));
     if !A::TABLES.is_empty() {
-        let pool = w.pool.clone();
-        tokio::task::spawn_local(async move { pool.rest().await });
+        let (pool, needed) = (w.pool.clone(), Needed(stop.clone()));
+        tokio::task::spawn_local(async move {
+            let _needed = needed;
+            pool.rest().await
+        });
     }
     // Set when the server stops. Then only those get in who have connected
     // already: `late` of them so far, until a look at the door finds it `empty`.
@@ -1075,6 +1078,7 @@ fn run<A: App>() -> Result<(), String> {
         let door = door.map_err(wrong)?;
         drop(inside);
         std::thread::spawn(move || {
+            let _needed = Needed(stop.clone());
             let w = Rc::new(Worker {
                 pool: Pool::new(config, readers, extra, writers, patient),
                 arenas: Default::default(),
@@ -1094,17 +1098,31 @@ fn run<A: App>() -> Result<(), String> {
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
         let mut told = async || tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} };
         let mut chores = Box::pin(chores::<A>(&config, stopping));
-        tokio::select! { _ = told() => {}, _ = &mut chores => {} }
+        let broken = tokio::select! { _ = told() => false, _ = &mut chores => false, _ = BROKEN.notified() => true };
         stop.send_replace(true);
         // Until every thread is done, or someone insists. `chores` moves in here,
         // because `stop` waits for it too, until its time is up and it is dropped.
         let done = async { tokio::join!(stop.closed(), timeout(STOP_TIME, chores)) };
         tokio::select! { _ = done => {}, _ = told() => {} }
-        Ok(())
+        if broken { Err("a part of the server crashed that all visitors need, so it has stopped. Whatever started it should do that again".into()) } else { Ok(()) }
     });
     // Dropping it would wait for the name of a server that is still looked up.
     main.shutdown_background();
     done
+}
+
+/// Set when something has ended that has to go on until the server stops.
+static BROKEN: Notify = Notify::const_new();
+/// Whoever answers visitors holds one of these. A crash lets go of it too. Without
+/// this, the server would go on with one thread less each time, and in the end with
+/// none, and from the outside it would look as if it runs.
+struct Needed(watch::Receiver<bool>);
+impl Drop for Needed {
+    fn drop(&mut self) {
+        if !*self.0.borrow() {
+            BROKEN.notify_one();
+        }
+    }
 }
 
 /// Set when there is new mail to send.
@@ -1166,6 +1184,29 @@ fn a_crash_ends_only_that_work() {
         assert_eq!(caught(async { 5 }).await, Some(5));
         assert_eq!(caught(async { [5][std::env::args().count() + 1] }).await, None);
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_thread_that_crashes_is_noticed() {
+    let (stop, stopping) = watch::channel(false);
+    let run = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let noticed = || run.block_on(async { timeout(Duration::from_millis(50), BROKEN.notified()).await.is_ok() });
+    let ends = |crash: bool| {
+        let needed = Needed(stopping.clone());
+        _ = std::thread::spawn(move || {
+            let _needed = needed;
+            assert!(!crash, "on purpose");
+        }).join();
+    };
+    ends(true);
+    assert!(noticed());
+    // Without a crash it should not end either, as long as nobody stops the server.
+    ends(false);
+    assert!(noticed());
+    stop.send_replace(true);
+    ends(false);
+    assert!(!noticed());
 }
 
 #[cfg(test)]

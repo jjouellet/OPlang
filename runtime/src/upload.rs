@@ -33,7 +33,7 @@ static COMING: Places = LazyLock::new(Default::default);
 /// counted, and could be refused halfway.
 const PIECE: usize = 60 << 10;
 
-const TEXT: Column = Column { name: "name", sql: "text", null: false, unique: false, default: None, check: None, refs: None };
+const TEXT: Column = Column { name: "name", sql: "text", email: false, null: false, unique: false, default: None, check: None, refs: None };
 /// Where the files are.
 pub const FILES_TABLE: Table = Table {
     name: "op_file",

@@ -1,0 +1,1629 @@
+//! Who gets to do something, because of what: people whom someone picked, and
+//! conditions that anyone can meet.
+
+use super::flow::spelled;
+use super::*;
+use crate::walk::row;
+
+/// What a token or a signature is for, `change address to {form.email}`, and how
+/// the values in it are spelled.
+#[derive(Clone)]
+struct Purpose<'p> {
+    parts: &'p [Part],
+    values: Rc<[Option<String>]>,
+}
+/// Two with the same words are for the same.
+fn alike(a: &[Part], b: &[Part]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|x| match x {
+        (Part::Lit(a), Part::Lit(b)) => a == b,
+        (Part::Ex(_), Part::Ex(_)) => true,
+        _ => false,
+    })
+}
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    /// All that the database has about them.
+    Row,
+    Id,
+    /// Their address, or a part of it.
+    Address,
+}
+/// Whom a value is about.
+#[derive(Clone)]
+struct Whom<'p> {
+    what: What,
+    /// Where the program gets them from. In two places, it is not the same person.
+    at: usize,
+    /// What they are called there.
+    name: &'p str,
+    /// `User`, or another table, that has addresses in it.
+    table: &'p str,
+    /// Whether they make the request.
+    me: bool,
+    /// What the token was for that came with the request. They got the message
+    /// that it was in.
+    sent: Option<Purpose<'p>>,
+    /// Which parameter of the function that is.
+    given: Option<usize>,
+    /// The address that they were looked up by, or signed up with.
+    known_as: Option<String>,
+    /// Whether they were looked up by a code that nobody can guess.
+    by_code: bool,
+}
+/// What a name stands for, as far as it matters here.
+#[derive(Clone, Default)]
+struct Is<'p> {
+    whom: Option<Whom<'p>>,
+    /// Whether that is the same for everyone.
+    fixed: bool,
+    /// `form.email`, if it is just that.
+    path: Option<String>,
+    /// The condition that it stands for, or what has a token in it.
+    e: Option<&'p Expr>,
+    /// Whether that stands where the function was called, so its names mean what
+    /// they do there.
+    outside: bool,
+    /// What one that can change was given, and the conditions for that. Those are
+    /// the ones in `known` from `since` on.
+    was: Vec<Told<'p>>,
+    why: Vec<Told<'p>>,
+    since: usize,
+}
+/// A value, with what the names in it stood for there.
+type Told<'p> = (&'p Expr, Rc<Place<'p>>);
+/// The functions and tables of a program, by name.
+struct Parts<'p> {
+    p: &'p Program,
+    funcs: HashMap<&'p str, &'p Func>,
+    tables: HashMap<&'p str, &'p Table>,
+    /// Columns that only ever get a `random.token()`.
+    codes: HashSet<(&'p str, &'p str)>,
+}
+impl<'p> Parts<'p> {
+    fn new(p: &'p Program) -> Rc<Self> {
+        let with = |codes| {
+            Rc::new(Parts {
+                p,
+                funcs: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
+                tables: p.tables.iter().rev().filter(|t| t.stored).map(|t| (t.name.as_str(), t)).collect(),
+                codes,
+            })
+        };
+        let random = |uses: &Uses| uses.names.iter().any(|u| u.0 == "random");
+        let parts = with(HashSet::new());
+        if p.routes.iter().any(|r| random(&r.uses)) || p.funcs.iter().any(|f| random(&f.uses)) { with(codes(&parts)) } else { parts }
+    }
+}
+/// What is known where a value is worked out.
+#[derive(Clone)]
+struct Place<'p> {
+    all: Rc<Parts<'p>>,
+    /// Conditions that hold there, each with whether it is met or not.
+    known: Vec<(&'p Expr, bool)>,
+    names: Vec<(&'p str, Is<'p>)>,
+    /// How many functions this is in.
+    inside: u8,
+    /// Where this function was called, with the names that are in what it is given.
+    outer: Option<Rc<Place<'p>>>,
+    /// The same with all that is known there, if this is about what routes do.
+    from: Option<Rc<Place<'p>>>,
+}
+/// Is told about every value. Whatever is inside of it only follows if it says so.
+type Look<'a, 'p> = &'a mut dyn FnMut(&'p Expr, &Place<'p>) -> bool;
+/// How many names and functions a condition is followed through.
+const DEEP: u8 = 4;
+/// Of what a name was given, no more than this is kept.
+const MOST: usize = 50;
+
+/// The arguments of `auth.redeem(...)`, for example.
+fn called<'p>(e: &'p Expr, ns: &str, name: &str) -> Option<&'p [Expr]> {
+    match &e.k {
+        E::Call(f, args) if matches!(&f.k, E::Field(b, m, _) if m == name && matches!(&b.k, E::Name(n) if n == ns)) => Some(args),
+        _ => None,
+    }
+}
+/// The text that this server signs or checks with a key of its own.
+fn signs<'p>(e: &'p Expr, name: &str) -> Option<&'p [Part]> {
+    match &e.k {
+        E::Call(f, args) if matches!(&f.k, E::Field(key, m, _) if m == name && server_says(key)) => match args.first().map(|a| &a.k) {
+            Some(E::Str(parts)) => Some(parts),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// Whether a name for this is worth looking through.
+fn telling(e: &Expr) -> bool {
+    let mut found = matches!(e.k, E::Name(_) | E::Not(_) | E::Try(_) | E::Call(..) | E::Field(..) | E::If(..) | E::Bin(Op::And | Op::Or | Op::Else | Op::Eq | Op::Ne | Op::In | Op::Contains, ..));
+    if !found {
+        crate::walk::expr(e, &mut |e| found |= called(e, "auth", "token").is_some() || signs(e, "sign").is_some());
+    }
+    found
+}
+/// The columns that have to be equal to something, and to what.
+fn equal(q: &Query) -> Vec<(&str, &Expr)> {
+    q.filter.iter().flat_map(|e| row(Op::And, e)).filter_map(|e| match &e.k {
+        E::Bin(Op::Eq, a, b) => match (&a.k, &b.k) {
+            (E::Col(c), _) => Some((c.as_str(), &**b)),
+            (_, E::Col(c)) => Some((c.as_str(), &**a)),
+            _ => None,
+        },
+        _ => None,
+    }).collect()
+}
+
+/// Whether it says something that this is there: `user.confirmed_at`, or
+/// `roles().get(form.email)`.
+fn tells(e: &Expr) -> bool {
+    matches!(&e.k, E::Field(..)) || matches!(&e.k, E::Call(f, _) if matches!(f.k, E::Field(..)))
+}
+/// What a condition asks of somebody: who, which column, and whether that has to
+/// be there. `user.confirmed`, or `user.confirmed_at.is_some()`.
+fn asks_for(e: &Expr) -> Option<(&Expr, &str, bool)> {
+    let (at, there) = match &e.k {
+        E::Call(f, _) => match &f.k {
+            E::Field(on, m, _) if m == "is_some" || m == "is_none" => (&**on, m == "is_some"),
+            _ => return None,
+        },
+        E::Bin(op @ (Op::Eq | Op::Ne), a, b) => match (&b.k, *op == Op::Ne) {
+            (E::None, there) => (&**a, there),
+            (E::Bool(b), not) => (&**a, *b != not),
+            _ => return None,
+        },
+        _ => (e, true),
+    };
+    if let E::Field(on, n, _) = &at.k { Some((on, n, there)) } else { None }
+}
+
+impl<'p> Place<'p> {
+    fn new(all: &Rc<Parts<'p>>) -> Self {
+        Place { all: all.clone(), known: vec![], names: vec![], inside: 0, outer: None, from: None }
+    }
+    /// This place, and all from where the function was called that it is in.
+    fn places(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |p| p.from.as_deref())
+    }
+    /// What is known here, or was where this function was called: the place that it
+    /// was asked in, the condition, and whether it was met.
+    fn facts(&self) -> impl Iterator<Item = (&Self, &'p Expr, bool)> {
+        self.places().flat_map(|p| p.known.iter().map(move |(e, met)| (p, *e, *met)))
+    }
+    /// What is known at the start of a route.
+    fn start(all: &Rc<Parts<'p>>, r: &'p Route) -> Self {
+        let mut at = Place::new(all);
+        if let Some(Access::Public(Some((n, s))) | Access::SignedIn(n, s, _)) = &r.access {
+            at.person(n, *s, What::Row, "User", true, None);
+        }
+        if let Some(Access::SignedIn(_, _, Some(e))) = &r.access {
+            at.learn(e, true, 0);
+        }
+        at
+    }
+    /// And of a function, when nobody has called it yet. `me` are the parameters
+    /// that are given whoever makes the request.
+    fn among(all: &Rc<Parts<'p>>, f: &'p Func, me: &HashSet<(&'p str, usize)>, same: &Same<'p>) -> Self {
+        let mut at = Place::new(all);
+        for (i, (n, s, t)) in f.params.iter().enumerate() {
+            let mut ty = t;
+            while let Ty::Opt(t) | Ty::List(t) = ty {
+                ty = t;
+            }
+            match ty {
+                Ty::SignedIn => at.person(n, *s, What::Row, "User", true, Some(i)),
+                Ty::Row(t) if all.tables.contains_key(t.as_str()) => at.person(n, *s, What::Row, t, me.contains(&(&f.name, i)), Some(i)),
+                _ if same.get(&(&f.name, i)) == Some(&true) => at.names.push((n, Is { fixed: true, ..Is::default() })),
+                Ty::Email | Ty::Text => at.person(n, *s, What::Address, "User", false, Some(i)),
+                _ => {}
+            }
+        }
+        at
+    }
+    fn person(&mut self, name: &'p str, s: Span, what: What, table: &'p str, me: bool, given: Option<usize>) {
+        let whom = Whom { what, at: s.0, name, table, me, sent: None, given, known_as: None, by_code: false };
+        self.names.push((name, Is { whom: Some(whom), ..Is::default() }));
+    }
+    /// What a function knows that is called from here.
+    fn enter(&self, f: &'p Func, args: &'p [Expr]) -> Self {
+        let mut at = Place { inside: self.inside + 1, ..Place::new(&self.all) };
+        let mut told = vec![];
+        for ((n, ..), a) in f.params.iter().zip(args) {
+            let mut is = self.is(a);
+            if let Some(w) = is.whom.as_mut().filter(|w| w.what == What::Row) {
+                w.name = n;
+            }
+            is.outside = is.e.is_some();
+            told.extend(is.e);
+            at.names.push((n, is));
+        }
+        at.outer = Some(Rc::new(self.only(&told)));
+        at
+    }
+    /// The same place with just the names that these have in them, and what those
+    /// stand for.
+    fn only(&self, all: &[&'p Expr]) -> Self {
+        let mut to = Place { inside: self.inside, outer: self.outer.clone(), ..Place::new(&self.all) };
+        let mut left = all.to_vec();
+        for _ in 0..DEEP {
+            for e in std::mem::take(&mut left) {
+                crate::walk::expr(e, &mut |e| if let E::Name(n) = &e.k {
+                    if let (Some(is), None) = (self.name(n), to.name(n)) {
+                        left.extend(is.e.filter(|_| !is.outside));
+                        to.names.push((n, is.clone()));
+                    }
+                });
+            }
+        }
+        to
+    }
+    /// The same with all that was asked before, unless it was called like that
+    /// already, or too often. `seen` is how each function was called so far.
+    fn go(self, f: &'p Func, args: &'p [Expr], seen: &mut HashMap<&'p str, HashSet<String>>) -> Option<Self> {
+        let mut at = Place { inside: 0, ..self.enter(f, args) };
+        at.from = Some(Rc::new(self));
+        let ways = seen.entry(&f.name).or_default();
+        (ways.len() < 30 && ways.insert(at.signature())).then_some(at)
+    }
+    /// All that makes a difference to a function that is called like that.
+    fn signature(&self) -> String {
+        let mut out = String::new();
+        for (_, is) in &self.names {
+            _ = write!(out, "{}{:?}{:?};", is.fixed, is.path, is.e.filter(|e| !matches!(e.k, E::Name(_) | E::Field(..))).map(|e| e.s.0));
+            if let Some(w) = &is.whom {
+                let same = self.names.iter().position(|x| x.1.whom.as_ref().is_some_and(|x| x.at == w.at));
+                let sent = w.sent.as_ref().map(|s| (s.parts.as_ptr() as usize, &s.values));
+                _ = write!(out, "{}{}{}{same:?}{sent:?}{:?};", w.what as u8, w.table, w.me, w.known_as);
+            }
+        }
+        self.facts().for_each(|(_, e, met)| _ = write!(out, "{:?}{met}", std::ptr::from_ref(e)));
+        out
+    }
+
+    fn name(&self, n: &str) -> Option<&Is<'p>> {
+        self.names.iter().rev().find(|x| x.0 == n).map(|x| &x.1)
+    }
+    /// All that `e` was given so far, if that is a name for something that can change.
+    fn was(&self, e: &Expr) -> &[Told<'p>] {
+        if let E::Name(n) = &e.k { self.name(n).map_or(&[], |i| &i.was) } else { &[] }
+    }
+    fn is(&self, e: &'p Expr) -> Is<'p> {
+        Is { whom: self.about(e), fixed: self.is_fixed(e), path: self.spell(e), e: telling(e).then_some(e), ..Is::default() }
+    }
+    /// A new name for what `e` gives.
+    fn bind(&mut self, name: &'p str, e: &'p Expr) {
+        let mut is = self.is(e);
+        if let Some(w) = is.whom.as_mut().filter(|w| w.what == What::Row) {
+            w.name = name;
+        }
+        // One that is there twice is a mistake, and must not lead to itself.
+        if self.name(name).is_some() {
+            is.e = None;
+        }
+        self.names.push((name, is));
+    }
+    /// How `e` is spelled, without the names that only stand for something else.
+    fn spell(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            E::Name(n) => Some(self.name(n).and_then(|i| i.path.clone()).unwrap_or_else(|| n.clone())),
+            E::Field(b, n, _) => Some(format!("{}.{n}", self.spell(b)?)),
+            E::Try(e) => self.spell(e),
+            _ => spelled(e),
+        }
+    }
+    fn purpose(&self, parts: &'p [Part]) -> Purpose<'p> {
+        Purpose { parts, values: parts.iter().map(|p| if let Part::Ex(e) = p { self.spell(e) } else { None }).collect() }
+    }
+
+    /// Whom `e` is about, if that is somebody.
+    fn about(&self, e: &'p Expr) -> Option<Whom<'p>> {
+        let new = |table: &'p str| Whom { what: What::Row, at: e.s.0, name: "", table, me: false, sent: None, given: None, known_as: None, by_code: false };
+        if let Some([_, Expr { k: E::Str(why), .. }]) = called(e, "auth", "redeem") {
+            return Some(Whom { sent: Some(self.purpose(why)), ..new("User") });
+        }
+        match &e.k {
+            E::Try(e) | E::Bin(Op::Else, e, _) => self.about(e),
+            E::Name(n) => self.name(n)?.whom.clone(),
+            E::Field(on, n, _) => {
+                let whom = self.about(on).filter(|w| w.what == What::Row)?;
+                let holds = |c: &&Column| c.name == *n && (*bare(&c.ty) == Ty::Email || c.ty == list(Ty::Email));
+                let what = if n == "id" { What::Id } else { self.all.tables.get(whom.table)?.cols.iter().find(holds).map(|_| What::Address)? };
+                Some(Whom { what, ..whom })
+            }
+            // A part of an address still says whose it is.
+            E::Str(parts) => parts.iter().find_map(|p| if let Part::Ex(e) = p { self.about(e) } else { None }).filter(|w| w.what == What::Address),
+            E::Call(f, args) => match &f.k {
+                E::Field(on, m, _) => self.about(on).filter(|w| w.what == What::Address || w.what == What::Row && ["first", "last", "get"].contains(&m.as_str())),
+                E::Name(n) => {
+                    let f = self.all.funcs.get(n.as_str())?;
+                    match bare(&f.ret) {
+                        _ if self.inside > DEEP => None,
+                        Ty::SignedIn | Ty::Row(_) | Ty::Id(_) => self.enter(f, args).returned(f, |at, e| at.about(e))?.map(|w| Whom { name: "", ..w }),
+                        Ty::Bool => None,
+                        // Made from an address, like the domain of it.
+                        _ => args.iter().find_map(|a| self.about(a).filter(|w| w.what == What::Address)),
+                    }
+                }
+                _ => None,
+            },
+            E::Db(op, q) if ["one", "all", "insert"].contains(&op.as_str()) => {
+                let whom = new(self.all.tables.get(q.table.as_str())?.name.as_str());
+                if whom.table != "User" {
+                    let by_code = equal(q).iter().any(|b| self.all.codes.contains(&(whom.table, b.0)));
+                    return Some(Whom { by_code, ..whom });
+                }
+                if op == "insert" {
+                    // Whoever signs up makes the request.
+                    let known_as = q.fields.iter().find(|f| f.0 == "email").and_then(|f| self.spell(&f.2));
+                    return Some(Whom { me: true, known_as, ..whom });
+                }
+                let by = equal(q);
+                // The same person again.
+                if let Some(same) = by.iter().filter(|b| b.0 == "id").find_map(|b| self.about(b.1)).filter(|w| w.what == What::Id && w.table == "User") {
+                    return Some(Whom { what: What::Row, ..same });
+                }
+                Some(Whom { known_as: by.iter().find(|b| b.0 == "email").and_then(|b| self.spell(b.1)), ..whom })
+            }
+            _ => None,
+        }
+    }
+    /// How the address of someone with a name is spelled here.
+    fn address_of(&self, w: &Whom<'p>) -> Option<String> {
+        let name = Some(w.name).filter(|n| !n.is_empty())?;
+        Some(format!("{}.email", self.name(name).and_then(|i| i.path.as_deref()).unwrap_or(name)))
+    }
+    /// Whose address `e` is, or a part of it, or was before it changed.
+    fn address(&self, e: &'p Expr, of: impl Fn(&Whom) -> bool) -> Option<Whom<'p>> {
+        let is = |w: &Whom| w.what == What::Address && of(w);
+        self.about(e).filter(is).or_else(|| self.was(e).iter().find_map(|(e, at)| at.about(e).filter(is)))
+    }
+    /// Whether `e` is made from the address that is spelled like that, also under
+    /// another name: `let domain = form.email.split("@").last()`.
+    fn holds(&self, new: &str, e: &'p Expr, deep: u8) -> bool {
+        if self.spell(e).as_deref() == Some(new) || self.address(e, |w| w.known_as.as_deref() == Some(new)).is_some() {
+            return true;
+        }
+        match &e.k {
+            E::Try(e) | E::Bin(Op::Else, e, _) => self.holds(new, e, deep),
+            E::Str(parts) => parts.iter().any(|p| matches!(p, Part::Ex(e) if self.holds(new, e, deep))),
+            E::Call(f, args) => match &f.k {
+                E::Field(on, ..) => self.holds(new, on, deep),
+                _ => args.iter().any(|a| self.holds(new, a, deep)),
+            },
+            E::Name(_) if deep < DEEP => self.was(e).iter().any(|(e, at)| at.holds(new, e, deep + 2)) || self.through(e, |at, e| at.holds(new, e, deep + 1)) == Some(true),
+            _ => false,
+        }
+    }
+    /// Asks `look` about what a function returns, if it always returns the same
+    /// expression, after no more than a few names. This is inside of it.
+    fn returned<X>(mut self, f: &'p Func, look: impl FnOnce(&Self, &'p Expr) -> X) -> Option<X> {
+        let (last, first) = f.body.split_last()?;
+        for s in first {
+            let Stmt::Let { name, e, var: false, .. } = s else { return None };
+            self.bind(name, e);
+        }
+        if let Stmt::Return(_, Some(e)) = last { Some(look(&self, e)) } else { None }
+    }
+    /// Asks it about what a condition comes down to: the one that a name stands
+    /// for, or that a function returns.
+    fn through<X>(&self, e: &'p Expr, look: impl FnOnce(&Self, &'p Expr) -> X) -> Option<X> {
+        match &e.k {
+            E::Name(n) => {
+                let is = self.name(n)?;
+                Some(look(if is.outside { self.outer.as_deref()? } else { self }, is.e?))
+            }
+            E::Call(f, args) if self.inside <= DEEP => {
+                let E::Name(n) = &f.k else { return None };
+                let f = self.all.funcs.get(n.as_str())?;
+                self.enter(f, args).returned(f, look)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a value is written in the program, or made from its settings, like
+    /// `settings.staff.split(",")`. Then it is the same for everyone.
+    fn is_fixed(&self, e: &Expr) -> bool {
+        self.fixed_in(e, &mut vec![])
+    }
+    fn fixed_in<'x>(&self, e: &'x Expr, inner: &mut Vec<&'x str>) -> bool {
+        match &e.k {
+            E::Int(_) | E::Float(_) | E::Bool(_) | E::None => true,
+            E::Str(parts) => parts.iter().all(|p| if let Part::Ex(e) = p { self.fixed_in(e, inner) } else { true }),
+            E::Name(n) => inner.contains(&n.as_str()) || self.name(n).is_some_and(|i| i.fixed),
+            E::Field(on, ..) => match &on.k {
+                E::Name(n) if n == "settings" || self.all.p.choices(n).is_some() => true,
+                _ => self.fixed_in(on, inner),
+            },
+            E::List(all) => all.iter().all(|e| self.fixed_in(e, inner)),
+            E::Map(all) => all.iter().all(|(k, v)| self.fixed_in(k, inner) && self.fixed_in(v, inner)),
+            E::Try(x) | E::Neg(x) | E::Not(x) => self.fixed_in(x, inner),
+            E::Bin(_, a, b) => self.fixed_in(a, inner) && self.fixed_in(b, inner),
+            E::Comp(c) => {
+                let outside = inner.len();
+                let mut fixed = true;
+                for l in &c.turns {
+                    fixed &= self.fixed_in(&l.over, inner);
+                    inner.extend(l.names.iter().map(|n| n.0.as_str()));
+                }
+                fixed &= c.key.iter().chain([&c.value]).chain(&c.cond).chain(&c.group).all(|e| self.fixed_in(e, inner));
+                inner.truncate(outside);
+                fixed
+            }
+            E::Call(f, args) => args.iter().all(|e| self.fixed_in(e, inner)) && match &f.k {
+                // Without effects, it gives the same each time.
+                E::Name(n) => self.all.funcs.get(n.as_str()).is_none_or(|f| f.uses.names.iter().all(|u| u.0 == "secrets" || u.0 == "log")),
+                E::Field(on, ..) => match &on.k {
+                    E::Name(n) if self.all.p.choices(n).is_some() => true,
+                    _ => self.fixed_in(on, inner),
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Takes a condition apart into all that has to be true, or false, for that.
+    fn learn(&mut self, e: &'p Expr, met: bool, deep: u8) {
+        match (&e.k, met) {
+            (E::Not(x), _) => self.learn(x, !met, deep),
+            (E::Bin(Op::And, a, b), true) | (E::Bin(Op::Or, a, b), false) => {
+                self.learn(a, met, deep);
+                self.learn(b, met, deep);
+            }
+            (E::Name(n), _) if deep < DEEP && self.name(n).is_some_and(|i| i.e.is_some() && !i.outside) => {
+                if let Some(e) = self.name(n).and_then(|i| i.e) {
+                    self.learn(e, met, deep + 1);
+                }
+            }
+            _ => self.known.push((e, met)),
+        }
+    }
+    /// What only happens if `c` is met.
+    fn after(&mut self, c: &'p Cond) {
+        match c {
+            Cond::If(e) => self.learn(e, true, 0),
+            Cond::Let(n, _, e) => {
+                self.known.extend(tells(e).then_some((e, true)));
+                self.bind(n, e);
+            }
+        }
+    }
+    /// And if it is not.
+    fn without(&mut self, c: &'p Cond) {
+        match c {
+            Cond::If(e) => self.learn(e, false, 0),
+            Cond::Let(_, _, e) => self.known.extend(tells(e).then_some((e, false))),
+        }
+    }
+    fn mark(&self) -> [usize; 2] {
+        [self.known.len(), self.names.len()]
+    }
+    fn back(&mut self, to: [usize; 2]) {
+        self.known.truncate(to[0]);
+        self.names.truncate(to[1]);
+    }
+    /// Runs `f` with the names of a loop.
+    fn turn(&mut self, all: &'p [Loop], look: Look<'_, 'p>, f: &mut dyn FnMut(&mut Self, Look<'_, 'p>)) {
+        let outside = self.mark();
+        for l in all {
+            self.value(&l.over, look);
+            if let Some((n, _)) = l.names.last() {
+                self.bind(n, &l.over);
+                // One of them is not all of them.
+                self.names.last_mut().unwrap().1.path = None;
+            }
+        }
+        f(self, look);
+        self.back(outside);
+    }
+
+    fn block(&mut self, body: &'p [Stmt], look: Look<'_, 'p>) {
+        let outside = self.mark();
+        for s in body {
+            match s {
+                Stmt::If(turns, no) => {
+                    self.turns(turns.iter().map(|t| (&t.0, &t.1)), no, look, |me, body, look| me.block(body, look));
+                    // Whoever met the first conditions is not here any more, if those end the request.
+                    let gone = turns.iter().take_while(|t| Gen::returns(&t.1));
+                    gone.for_each(|t| self.without(&t.0));
+                    if let [(c @ Cond::If(_), yes)] = &turns[..] {
+                        if Gen::returns(no) && !Gen::returns(yes) {
+                            self.after(c);
+                        }
+                    }
+                }
+                Stmt::For(l, body) => self.turn(std::slice::from_ref(l), look, &mut |me, look| me.block(body, look)),
+                Stmt::Let { name, e, var: false, .. } => {
+                    self.value(e, look);
+                    self.bind(name, e);
+                }
+                // What can change later says nothing by itself.
+                Stmt::Let { name, e, .. } => {
+                    self.value(e, look);
+                    self.names.push((name, Is { was: vec![(e, Rc::new(self.only(&[e])))], since: self.known.len(), ..Is::default() }));
+                }
+                Stmt::Set(name, _, e) => {
+                    self.value(e, look);
+                    let Some(i) = self.names.iter().rposition(|x| x.0 == name) else { continue };
+                    let is = &self.names[i].1;
+                    if is.was.len() < MOST {
+                        let more: Vec<_> = [e].into_iter().chain(self.known.iter().skip(is.since).map(|k| k.0)).take(MOST).collect();
+                        let here = Rc::new(self.only(&more));
+                        let is = &mut self.names[i].1;
+                        is.was.push((e, here.clone()));
+                        is.why.extend(more.into_iter().skip(1).take(MOST.saturating_sub(is.why.len())).map(|e| (e, here.clone())));
+                    }
+                }
+                s => crate::walk::stmt_if(s, &mut |e| {
+                    self.value(e, look);
+                    false
+                }),
+            }
+        }
+        self.back(outside);
+    }
+    /// Goes through every `if` and `else if`, and what comes after the last `else`.
+    fn turns<X: ?Sized + 'p>(&mut self, all: impl Iterator<Item = (&'p Cond, &'p X)>, no: &'p X, look: Look<'_, 'p>, each: fn(&mut Self, &'p X, Look<'_, 'p>)) {
+        let outside = self.mark();
+        for (c, yes) in all {
+            self.value(c.value(), look);
+            let before = self.mark();
+            self.after(c);
+            each(self, yes, look);
+            self.back(before);
+            self.without(c);
+        }
+        each(self, no, look);
+        self.back(outside);
+    }
+    fn value(&mut self, e: &'p Expr, look: Look<'_, 'p>) {
+        if !look(e, self) {
+            return;
+        }
+        match &e.k {
+            E::Bin(op @ (Op::And | Op::Or), ..) => {
+                let before = self.mark();
+                for e in row(*op, e) {
+                    self.value(e, look);
+                    self.learn(e, *op == Op::And, 0);
+                }
+                self.back(before);
+            }
+            E::If(all, no) => self.turns(all.iter().map(|t| (&t.0, &t.1)), &**no, look, |me, e, look| me.value(e, look)),
+            E::Comp(c) => self.turn(&c.turns, look, &mut |me, look| {
+                let before = me.mark();
+                if let Some(e) = &c.cond {
+                    me.value(e, look);
+                    me.learn(e, true, 0);
+                }
+                c.key.iter().chain([&c.value]).chain(&c.group).chain(c.order.iter().map(|o| &o.0)).for_each(|e| me.value(e, look));
+                me.back(before);
+            }),
+            E::Html(n) | E::Xml(n) => self.nodes(n, look),
+            _ => crate::walk::expr_if(e, &mut |x| {
+                let whole = std::ptr::eq(x, e);
+                if !whole {
+                    self.value(x, look);
+                }
+                whole
+            }),
+        }
+    }
+    fn nodes(&mut self, all: &'p [Node], look: Look<'_, 'p>) {
+        for n in all {
+            match n {
+                Node::If(all, no) => self.turns(all.iter().map(|t| (&t.0, &t.1)), no, look, |me, nodes, look| me.nodes(nodes, look)),
+                Node::For(l, kids) => self.turn(std::slice::from_ref(l), look, &mut |me, look| me.nodes(kids, look)),
+                Node::Elem { attrs, kids, .. } => {
+                    for e in attrs.iter().flat_map(|a| match &a.2 {
+                        Attr::Flag => vec![],
+                        Attr::Str(parts) => parts.iter().filter_map(|p| if let Part::Ex(e) = p { Some(e) } else { None }).collect(),
+                        Attr::Ex(e) => vec![e],
+                    }) {
+                        self.value(e, look);
+                    }
+                    self.nodes(kids, look);
+                }
+                Node::Ex(e) => self.value(e, look),
+                Node::Text(_) => {}
+            }
+        }
+    }
+
+    /// The text that this server signed, if `e` asks for that:
+    /// `settings.link_key.verify("join as {form.email}", form.sig)`.
+    fn verified(&self, e: &'p Expr, deep: u8) -> Option<Purpose<'p>> {
+        match signs(e, "verify") {
+            Some(parts) => Some(self.purpose(parts)),
+            None if deep < DEEP => self.through(e, |at, e| at.verified(e, deep + 1))?,
+            None => None,
+        }
+    }
+    /// The person whose account a query changes.
+    fn whose(&self, q: &'p Query) -> Option<Whom<'p>> {
+        equal(q).into_iter().filter(|(c, _)| *c == "id").find_map(|(_, e)| self.about(e)).filter(|w| w.what == What::Id && w.table == "User")
+    }
+    /// All who are known to be this person here, after for example
+    /// `if user.id != me.id { return forbidden() }`.
+    fn same(&self, w: &Whom<'p>) -> Vec<Whom<'p>> {
+        let mut all = vec![w.clone()];
+        for (at, e, met) in self.facts() {
+            if let E::Bin(op @ (Op::Eq | Op::Ne), a, b) = &e.k {
+                let (Some(a), Some(b)) = (at.about(a), at.about(b)) else { continue };
+                if met == (*op == Op::Eq) && a.what == b.what && a.what != What::Address && (a.at == w.at || b.at == w.at) {
+                    all.extend([a, b]);
+                }
+            }
+        }
+        all
+    }
+    /// Whether someone who came back from a mail surely has this account too. The
+    /// message shows that the address is theirs, but anyone can have signed up with
+    /// it, and then knows the password. So they have to be signed in to it, or to
+    /// know that too.
+    fn has_it(&self, w: &Whom<'p>) -> bool {
+        self.same(w).iter().any(|w| w.me) || self.facts().any(|(at, e, met)| {
+            let by = called(e, "auth", "login").filter(|_| met).and_then(|a| at.about(a.first()?));
+            by.is_some_and(|x| x.at == w.at && x.what == What::Address)
+        })
+    }
+    /// All that a name or a call can stand for, each with what is known there: of
+    /// a function, everything that it returns.
+    fn ends(&self, e: &'p Expr) -> Option<Vec<(&'p Expr, Place<'p>)>> {
+        fn returned(body: &[Stmt], all: &mut HashSet<*const Expr>) {
+            for s in body {
+                match s {
+                    Stmt::Return(_, Some(e)) => _ = all.insert(e),
+                    Stmt::If(turns, no) => turns.iter().map(|t| &t.1).chain([no]).for_each(|b| returned(b, all)),
+                    Stmt::For(_, body) => returned(body, all),
+                    _ => {}
+                }
+            }
+        }
+        let E::Call(f, args) = &e.k else { return self.through(e, |at, e| vec![(e, at.clone())]) };
+        let E::Name(n) = &f.k else { return None };
+        let f = self.all.funcs.get(n.as_str()).filter(|_| self.inside <= DEEP)?;
+        let (mut found, mut all) = (vec![], HashSet::new());
+        returned(&f.body, &mut all);
+        self.enter(f, args).block(&f.body, &mut |e, at| {
+            if all.contains(&std::ptr::from_ref(e)) {
+                found.push((e, at.clone()));
+            }
+            false
+        });
+        Some(found)
+    }
+}
+
+/// Something that a route or a function does to the accounts, or what it calls.
+#[derive(Clone, Copy)]
+enum Does<'p> {
+    /// Adds an account, or changes one.
+    Saves { adds: bool, q: &'p Query },
+    Calls(&'p Func, &'p [Expr]),
+}
+impl<'p> Does<'p> {
+    fn of(e: &'p Expr, all: &Parts<'p>) -> Option<Self> {
+        match &e.k {
+            E::Db(op, q) if q.table == "User" && (op == "insert" || op == "update") => Some(Does::Saves { adds: op == "insert", q }),
+            E::Call(f, args) => match &f.k {
+                E::Name(n) => all.funcs.get(n.as_str()).map(|f| Does::Calls(f, args)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+/// A message with a token or a signature in it.
+struct Mail<'p> {
+    what: Purpose<'p>,
+    /// What sends it.
+    by: String,
+    /// How its address is spelled there.
+    to: Option<String>,
+    /// Whether that is the address of whom the token is for.
+    own: bool,
+    signed: bool,
+    /// Where it says to whom it goes.
+    s: Span,
+}
+
+/// What the routes that everyone can get to do to the accounts. Whoever has a
+/// value that such a route gives was not picked by anyone.
+pub(crate) struct Picks<'p> {
+    all: Rc<Parts<'p>>,
+    given: HashSet<(String, Option<String>)>,
+    /// Where they write to accounts: what it is in, and what is known there.
+    open: Vec<(String, Does<'p>, Place<'p>)>,
+    /// The same, where only people get whom someone picked.
+    rest: Vec<(String, Does<'p>, Place<'p>)>,
+    mails: Vec<Mail<'p>>,
+    /// Where `auth.sign_in` lets someone in, and what is known there.
+    enters: Vec<(&'p Expr, Place<'p>)>,
+    /// Where someone gets another password, by the place that says who.
+    renews: HashMap<usize, Vec<Place<'p>>>,
+    /// Whether anyone can sign up with a password, and with an address that they
+    /// have not shown to be theirs.
+    strangers: bool,
+}
+impl<'p> Picks<'p> {
+    pub(crate) fn new(p: &'p Program) -> Self {
+        Self::of(&Parts::new(p))
+    }
+    fn of(parts: &Rc<Parts<'p>>) -> Self {
+        let mut all = Picks { all: parts.clone(), given: HashSet::new(), open: vec![], rest: vec![], mails: vec![], enters: vec![], renews: HashMap::new(), strangers: false };
+        // How each function was called so far.
+        let mut seen = HashMap::new();
+        // Tokens, and the ones that go out in a mail.
+        let (mut tokens, mut mailed) = (vec![], HashSet::new());
+        // Routes that ask for something, and are not open to everyone so far.
+        let mut closed: Vec<&'p Route> = parts.p.routes.iter().filter(|r| !matches!(r.access, Some(Access::SignedBy { .. }))).collect();
+        // What only happens for people who were picked, as far as it is known.
+        let mut waiting: Vec<(String, Does<'p>, Place<'p>)> = vec![];
+        // The changes that give something, until it is known that this is all.
+        let (mut done, mut again) = (0, vec![]);
+        loop {
+            // The more everyone can get, the fewer conditions pick someone. So what
+            // looked as if only some could get it is looked at again.
+            let before = all.given.len();
+            again.extend(done..all.open.len());
+            done = all.open.len();
+            for i in std::mem::take(&mut again) {
+                let (_, Does::Saves { q, .. }, at) = &all.open[i] else { continue };
+                let given = all.gives(q, at);
+                all.given.extend(given);
+                if q.fields.iter().any(|f| all.written(&f.2).is_none() && !all.given.contains(&(f.0.clone(), None))) {
+                    again.push(i);
+                }
+            }
+            let (open, still): (Vec<_>, Vec<_>) = closed.into_iter().partition(|r| match &r.access {
+                Some(Access::SignedIn(who, s, Some(e))) => !all.picked(who, *s, e),
+                _ => true,
+            });
+            closed = still;
+            let mut next: Vec<(String, &'p [Stmt], Place<'p>)> = open.iter().map(|r| (format!("{} {}", r.method, r.path), &r.body[..], Place::start(parts, r))).collect();
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut waiting).into_iter().partition(|w| !all.only_picked(&w.2));
+            waiting = later;
+            let mut found = now;
+            if next.is_empty() && found.is_empty() && all.given.len() == before {
+                break;
+            }
+            while !next.is_empty() || !found.is_empty() {
+                for (name, does, at) in std::mem::take(&mut found) {
+                    match does {
+                        Does::Calls(f, args) => {
+                            if let Some(inside) = at.go(f, args, &mut seen) {
+                                next.push((format!("function {}", f.name), &f.body, inside));
+                            }
+                        }
+                        Does::Saves { .. } => all.open.push((name, does, at)),
+                    }
+                }
+                for (name, body, mut at) in std::mem::take(&mut next) {
+                    at.block(body, &mut |e, at| {
+                        if let Some([_, Expr { k: E::Str(why), .. }, ..]) = called(e, "auth", "token") {
+                            tokens.push((e.s, name.clone(), at.purpose(why)));
+                        }
+                        if let Some([to, _, text]) = called(e, "mail", "send") {
+                            let to = (at.about(to).filter(|w| w.what == What::Address), at.spell(to), to.s);
+                            all.mail(&to, text, at, &name, &mut mailed, 0);
+                        }
+                        if called(e, "auth", "sign_in").is_some() {
+                            all.enters.push((e, at.clone()));
+                        }
+                        if let Some(does) = Does::of(e, parts) {
+                            let to = if all.only_picked(at) { &mut waiting } else { &mut found };
+                            to.push((name.clone(), does, at.clone()));
+                        }
+                        true
+                    });
+                }
+            }
+        }
+        // One that goes to another service says nothing about an address.
+        let elsewhere = tokens.into_iter().filter(|t| !mailed.contains(&t.0));
+        all.mails.extend(elsewhere.map(|(s, by, what)| Mail { what, by, to: None, own: false, signed: false, s }));
+        // Whoever was picked by an address can still be someone else.
+        while let Some((name, does, at)) = waiting.pop() {
+            let Does::Calls(f, args) = does else {
+                all.rest.push((name, does, at));
+                continue;
+            };
+            if let Some(mut inside) = at.go(f, args, &mut seen) {
+                inside.block(&f.body, &mut |e, at| {
+                    if called(e, "auth", "sign_in").is_some() {
+                        all.enters.push((e, at.clone()));
+                    }
+                    waiting.extend(Does::of(e, parts).map(|does| (name.clone(), does, at.clone())));
+                    true
+                });
+            }
+        }
+        for (_, does, at) in all.open.iter().chain(&all.rest) {
+            if let Does::Saves { q, .. } = does {
+                if let Some(w) = at.whose(q).filter(|_| new_password(q, at)) {
+                    all.renews.entry(w.at).or_default().push(at.clone());
+                }
+            }
+        }
+        all.strangers = all.open.iter().any(|(_, does, at)| match does {
+            Does::Saves { adds: true, q } => password(q).is_some_and(|e| !never_fits(e, at)) && !(new_password(q, at) && all.proven(q, at)),
+            _ => false,
+        });
+        all
+    }
+    /// Finds the tokens and signatures in a message, also under another name. `to`
+    /// is whose address it goes to, and how that is spelled.
+    fn mail(&mut self, to: &(Option<Whom<'p>>, Option<String>, Span), text: &'p Expr, at: &Place<'p>, by: &str, mailed: &mut HashSet<Span>, deep: u8) {
+        crate::walk::expr(text, &mut |e| {
+            let (what, own, signed) = if let Some([id, Expr { k: E::Str(why), .. }, ..]) = called(e, "auth", "token") {
+                mailed.insert(e.s);
+                let own = match (at.about(id), &to.0) {
+                    (Some(id), Some(w)) if id.at == w.at => true,
+                    (Some(id), _) => id.known_as.is_some() && id.known_as == to.1,
+                    _ => false,
+                };
+                (&why[..], own, false)
+            } else if let Some(text) = signs(e, "sign") {
+                (text, false, true)
+            } else {
+                if matches!(e.k, E::Name(_)) && deep < DEEP {
+                    at.through(e, |at, e| self.mail(to, e, at, by, mailed, deep + 1));
+                }
+                return;
+            };
+            self.mails.push(Mail { what: at.purpose(what), by: by.into(), to: to.1.clone(), own, signed, s: to.2 });
+        });
+    }
+
+    /// The values that a query writes to an account, other than for people whom
+    /// someone picked: the column, and the value if it is written in place.
+    fn gives(&self, q: &'p Query, at: &Place<'p>) -> Vec<(String, Option<String>)> {
+        // A change inside a column can be anything.
+        let mut all: Vec<_> = q.paths.iter().map(|p| (p.names[0].0.clone(), None)).collect();
+        for (col, _, e) in q.fields.iter().filter(|f| !self.keeps(&f.0, &f.2, q, at)) {
+            let mut found = BTreeSet::new();
+            self.can_be(e, at, 0, &mut found);
+            all.extend(found.into_iter().map(|v| (col.clone(), v)));
+        }
+        all
+    }
+    /// A value that is written in place, and can only be this one.
+    fn written(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            E::Bool(b) => Some(b.to_string()),
+            E::None => Some("none".into()),
+            E::Field(of, n, _) if matches!(&of.k, E::Name(t) if self.all.p.choices(t).is_some()) => Some(n.clone()),
+            _ => None,
+        }
+    }
+    /// All that a value can be for people whom nobody picked. `None` stands for
+    /// anything that is not written in place.
+    fn can_be(&self, e: &'p Expr, at: &Place<'p>, deep: u8, found: &mut BTreeSet<Option<String>>) {
+        // `if user.email == settings.owner { Role.Admin } else { Role.Member }`
+        if found.contains(&None) || self.only_picked(at) {
+            return;
+        }
+        let is = match &e.k {
+            _ if self.written(e).is_some() => self.written(e),
+            E::If(all, no) => {
+                let mut at = at.clone();
+                for (c, yes) in all {
+                    let before = at.mark();
+                    at.after(c);
+                    self.can_be(yes, &at, deep, found);
+                    at.back(before);
+                    at.without(c);
+                }
+                return self.can_be(no, &at, deep, found);
+            }
+            _ if self.picks(at, e, true, 0) => Some("false".into()),
+            E::Name(_) | E::Call(..) if deep < DEEP => match at.ends(e) {
+                Some(all) => return all.iter().for_each(|(e, at)| self.can_be(e, at, deep + 1, found)),
+                None => None,
+            },
+            _ => None,
+        };
+        found.insert(is);
+    }
+    /// Whether nobody gets `true` in a column that had something else there:
+    /// `.confirmed = user.confirmed and user.email == form.email`.
+    fn keeps(&self, col: &str, e: &'p Expr, q: &'p Query, at: &Place<'p>) -> bool {
+        row(Op::And, e).into_iter().any(|e| match &e.k {
+            E::Col(c) => c == col,
+            E::Field(on, c, _) => c == col && at.about(on).zip(at.whose(q)).is_some_and(|(a, b)| a.at == b.at && a.what == What::Row),
+            _ => false,
+        })
+    }
+
+    /// Whether only people who were picked meet this condition of a route.
+    pub(crate) fn picked(&self, who: &'p str, s: Span, e: &'p Expr) -> bool {
+        let mut at = Place::new(&self.all);
+        at.person(who, s, What::Row, "User", true, None);
+        self.picks(&at, e, true, 0)
+    }
+    /// Whether nobody gets to this place but people who were picked.
+    fn only_picked(&self, at: &Place<'p>) -> bool {
+        at.known.iter().any(|(e, met)| self.picks(at, e, *met, 0))
+    }
+    fn column(&self, n: &str) -> Option<&'p Column> {
+        self.all.tables.get("User")?.cols.iter().find(|c| c.name == n)
+    }
+    /// Whether somebody was picked if `e` is met, or if it is not: it asks for a
+    /// `Bool` of theirs, for one of several choices, or for who they are. What a
+    /// new account has from the start picks nobody, and neither does what a route
+    /// that is open to everyone gives.
+    fn picks(&self, at: &Place<'p>, e: &'p Expr, met: bool, deep: u8) -> bool {
+        // Their whole address, and not a part that anyone can have in theirs.
+        let whole = |e: &'p Expr| at.about(e).is_some_and(|w| w.what == What::Address && w.table == "User" && (w.me || w.sent.is_some())) && at.spell(e).is_some_and(|s| s.ends_with(".email"));
+        let of = |e: &'p Expr| match &e.k {
+            E::Field(b, n, _) if at.about(b).is_some_and(|w| w.what == What::Row && w.table == "User" && (w.me || w.sent.is_some())) => self.column(n),
+            _ => None,
+        };
+        let kept = |c: &Column, v: &str| {
+            let first = match c.default.as_ref().map(|d| &d.k) {
+                Some(E::Bool(b)) => b.to_string() == v,
+                Some(E::Field(_, d, _)) => d == v,
+                _ => false,
+            };
+            !first && !self.given.contains(&(c.name.clone(), None)) && !self.given.contains(&(c.name.clone(), Some(v.into())))
+        };
+        // The column has one of these values if it is met, or one of all others.
+        let among = |a: &'p Expr, all: &[&Expr], met: bool| {
+            if met && whole(a) {
+                return !all.is_empty() && all.iter().all(|e| at.is_fixed(e));
+            }
+            let Some(c) = of(a) else { return false };
+            let fixed: Option<Vec<&str>> = all.iter().map(|e| match (&c.ty, &e.k) {
+                (Ty::Enum(t), E::Field(of, n, _)) if matches!(&of.k, E::Name(o) if o == t) && self.all.p.has_choice(t, n) => Some(n.as_str()),
+                (Ty::Bool, E::Bool(b)) => Some(if *b { "true" } else { "false" }),
+                _ => None,
+            }).collect();
+            let (mut some, Some(these)) = (false, fixed) else { return false };
+            let mut kept = |v: &str| {
+                some = true;
+                kept(c, v)
+            };
+            let all = match &c.ty {
+                _ if met => these.iter().all(|v| kept(v)),
+                Ty::Enum(t) => self.all.p.choices(t).unwrap_or_default().iter().filter(|v| !these.contains(&v.0.as_str())).all(|v| kept(&v.0)),
+                _ => ["true", "false"].iter().filter(|v| !these.contains(v)).all(|v| kept(v)),
+            };
+            all && some
+        };
+        match (&e.k, met) {
+            (E::Not(x), _) => self.picks(at, x, !met, deep),
+            (E::Bin(Op::And, a, b), true) | (E::Bin(Op::Or, a, b), false) => self.picks(at, a, met, deep) || self.picks(at, b, met, deep),
+            (E::Bin(Op::Or, a, b), true) | (E::Bin(Op::And, a, b), false) => self.picks(at, a, met, deep) && self.picks(at, b, met, deep),
+            (E::Field(..), _) => of(e).is_some_and(|c| c.ty == Ty::Bool && kept(c, if met { "true" } else { "false" })),
+            (E::Bin(op @ (Op::Eq | Op::Ne), a, b), _) => {
+                let met = met == (*op == Op::Eq);
+                among(a, &[b], met) || among(b, &[a], met)
+            }
+            (E::Bin(Op::In, a, b), _) => match &b.k {
+                E::List(all) => among(a, &all.iter().collect::<Vec<_>>(), met),
+                _ => among(a, &[b], met),
+            },
+            // `user.email.ends_with("@example.com")`: someone gave them that address.
+            (E::Call(f, args), true) if matches!(&f.k, E::Field(on, m, _) if m == "ends_with" && whole(on)) => {
+                matches!(&args[..], [Expr { k: E::Str(parts), .. }] if matches!(parts.first(), Some(Part::Lit(l)) if l.starts_with('@') && (l.len() > 1 || parts.len() > 1))) && at.is_fixed(&args[0])
+            }
+            (E::Name(_) | E::Call(..), _) if deep < DEEP => at.through(e, |at, e| self.picks(at, e, met, deep + 1)).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Whether every message with this in it only goes to one address: the one
+    /// that is named in it at this place, or that of whom the token is for. If
+    /// not, what sends it somewhere else.
+    fn arrives(&self, what: &Purpose, signed: bool, named: Option<usize>) -> Result<(), &str> {
+        let wrong = self.mails.iter().filter(|m| m.signed == signed && alike(m.what.parts, what.parts)).find(|m| match named {
+            None => !m.own,
+            Some(i) => m.to.is_none() || m.what.values[i] != m.to,
+        });
+        wrong.map_or(Ok(()), |m| Err(&m.by))
+    }
+    /// Whether nobody else can get into the account that a query changes. Nor does
+    /// it matter who knew the password if that is a new one from here on.
+    fn sure(&self, q: &'p Query, at: &Place<'p>) -> bool {
+        // `auth.login(form.email, form.password)`, and then `where .email == form.email`.
+        let fits = |by: String| at.facts().any(|(at, e, met)| met && called(e, "auth", "login").and_then(|a| at.spell(a.first()?)).as_ref() == Some(&by));
+        let theirs = |w: Whom<'p>| at.has_it(&w) || self.renewed(&w, at, |_, _, _| false);
+        !self.strangers || new_password(q, at) || at.whose(q).is_some_and(theirs) || self.address(q, at).is_some_and(fits)
+    }
+    /// Whether this person gets another password whenever they get to this place.
+    /// `fine` says which conditions can be around that besides the ones here.
+    fn renewed(&self, w: &Whom<'p>, at: &Place<'p>, fine: impl Fn(&Place<'p>, &'p Expr, bool) -> bool) -> bool {
+        let here = |e: &Expr, met: bool| at.facts().any(|k| std::ptr::eq(k.1, e) && k.2 == met);
+        self.renews.get(&w.at).into_iter().flatten().any(|by| by.facts().all(|(at, e, met)| here(e, met) || fine(at, e, met)))
+    }
+    /// Whether people get a column by opening a mail. Others say that someone was
+    /// picked by hand, or everyone has them from the start.
+    fn by_mail(&self, c: &Column) -> bool {
+        let gives = |q: &'p Query, at: &Place<'p>| self.gives(q, at).iter().any(|g| g.0 == c.name && !matches!(g.1.as_deref(), Some("false" | "none")));
+        !c.default.as_ref().is_some_and(|d| !takes_away(d)) && self.open.iter().any(|(_, does, at)| match does {
+            Does::Saves { q, .. } => {
+                let came = at.whose(q).is_some_and(|w| at.same(&w).iter().any(|w| w.sent.is_some()));
+                (came || self.signed(q, at)) && gives(q, at)
+            }
+            _ => false,
+        })
+    }
+    /// Whether a query is about an address that was sent a link which this server
+    /// signed. Also if it is known to be the same as that one:
+    /// `if form.email != me.email { return forbidden() }`.
+    fn signed(&self, q: &'p Query, at: &Place<'p>) -> bool {
+        let Some(new) = self.address(q, at).or_else(|| at.address_of(&at.whose(q)?)) else { return false };
+        let same = at.facts().filter_map(|(at, e, met)| match &e.k {
+            E::Bin(op @ (Op::Eq | Op::Ne), a, b) if met == (*op == Op::Eq) => match (at.spell(a)?, at.spell(b)?) {
+                (a, b) if a == new => Some(b),
+                (a, b) if b == new => Some(a),
+                _ => None,
+            },
+            _ => None,
+        });
+        same.chain([new.clone()]).any(|new| self.theirs(Some(new), q, at).is_some_and(|x| x.is_ok()))
+    }
+    /// The address that an account gets, or that it is found by.
+    fn address(&self, q: &'p Query, at: &Place<'p>) -> Option<String> {
+        let by = || equal(q).into_iter().find(|b| b.0 == "email").map(|b| b.1);
+        match q.fields.iter().find(|f| f.0 == "email").map(|f| &f.2).or_else(by) {
+            Some(e) => at.spell(e),
+            None => at.whose(q)?.known_as,
+        }
+    }
+    /// Whether this address was sent something, and came back with it: in a token,
+    /// `change to {form.email}`, in a link that this server signed, or a code that
+    /// finds an invitation for it. `None` if nothing came back, and what is wrong if
+    /// that went to another address.
+    fn theirs(&self, new: Option<String>, q: &'p Query, at: &Place<'p>) -> Option<Result<(), &str>> {
+        let new = Some(new?);
+        let names = || at.places().flat_map(|p| &p.names);
+        let mut invited = names().filter(|x| x.1.whom.as_ref().is_some_and(|w| w.by_code)).map(|(n, is)| is.path.as_deref().unwrap_or(n));
+        if invited.any(|name| new.as_deref().and_then(|new| new.strip_prefix(name)).is_some_and(|col| col.starts_with('.'))) {
+            return Some(Ok(()));
+        }
+        let named = |what: &Purpose| what.values.iter().position(|v| *v == new);
+        let tokens = names().filter_map(|x| x.1.whom.as_ref()?.sent.clone()).chain(at.whose(q).and_then(|w| w.sent));
+        let links = at.facts().filter(|k| k.2).filter_map(|(at, e, _)| at.verified(e, 0));
+        let mut all = tokens.map(|t| (t, false)).chain(links.map(|l| (l, true))).filter_map(|(what, signed)| Some(self.arrives(&what, signed, Some(named(&what)?))));
+        let first = all.next()?;
+        Some(first.or_else(|wrong| all.find(|x| x.is_ok()).unwrap_or(Err(wrong))))
+    }
+    /// Whether that is so for the account that a query makes, changes or finds.
+    fn proven(&self, q: &'p Query, at: &Place<'p>) -> bool {
+        self.theirs(self.address(q, at), q, at).is_some_and(|x| x.is_ok())
+    }
+    /// Where someone gives an account an address without a sign that it is theirs,
+    /// and what is wrong there. `keeps` is a column that must not stay as it is then.
+    fn unproven(&self, keeps: Option<&str>) -> Option<(&str, String)> {
+        self.open.iter().find_map(|(name, does, at)| {
+            let Does::Saves { adds, q } = *does else { return None };
+            let new = &q.fields.iter().find(|f| f.0 == "email")?.2;
+            let nothing = if keeps.and_then(|c| self.column(c)).is_some_and(|c| c.ty != Ty::Bool) { "none" } else { "false" };
+            // An account that is new has nothing yet.
+            let resets = |c: &str| adds || q.fields.iter().any(|f| f.0 == c && (takes_away(&f.2) || self.stays(&f.2, new, q, at)));
+            match self.theirs(at.spell(new), q, at) {
+                Some(Ok(())) if self.sure(q, at) => None,
+                _ if keeps.is_some_and(resets) => None,
+                Some(Ok(())) => Some((&**name, format!("`{name}` gives an account its address for whoever opens a mail, and someone else can have asked for that. {}", ask_who(q, at)))),
+                Some(Err(by)) => Some((&**name, format!("`{by}` sends what `{name}` takes for the new address to another one. Send it to the new address itself."))),
+                None => Some((&**name, format!("`{name}` changes the address and leaves it. Set `.{} = {nothing}` there too, or take a token for the new address first.", keeps.unwrap_or("confirmed")))),
+            }
+        })
+    }
+    /// Whether this can only be true if the address stays what it was.
+    fn stays(&self, e: &'p Expr, new: &'p Expr, q: &'p Query, at: &Place<'p>) -> bool {
+        let old = |e: &'p Expr| match &e.k {
+            E::Col(c) => c == "email",
+            E::Field(on, n, _) => n == "email" && at.about(on).zip(at.whose(q)).is_some_and(|(a, b)| a.at == b.at && a.what == What::Row),
+            _ => false,
+        };
+        let same = |e: &Expr| at.spell(new).is_some() && at.spell(e) == at.spell(new);
+        row(Op::And, e).into_iter().any(|e| matches!(&e.k, E::Bin(Op::Eq, a, b) if old(a) && same(b) || old(b) && same(a)))
+    }
+    /// Whether `c` says of an account that its address was confirmed. If not, what
+    /// to do about that.
+    fn confirms(&self, c: &Column) -> Result<(), String> {
+        let n = &c.name;
+        let not = |why: String| Err(format!("`.{n}` does not say that, because {why}"));
+        if c.default.as_ref().is_some_and(|d| !takes_away(d)) {
+            return not(format!("every new account has it. Let it start as `{}`.", if c.ty == Ty::Bool { "false" } else { "none" }));
+        }
+        // Only for whoever a token was for.
+        for (name, does, at) in &self.open {
+            let Does::Saves { q, .. } = does else { continue };
+            if !self.gives(q, at).iter().any(|g| g.0 == *n && !matches!(g.1.as_deref(), Some("false" | "none"))) {
+                continue;
+            }
+            let came = at.whose(q).map_or(vec![], |w| at.same(&w)).into_iter().filter_map(|w| w.sent);
+            let sent: Vec<_> = came.map(|what| self.arrives(&what, false, None).map_err(String::from)).collect();
+            match sent.iter().find_map(|x| x.as_ref().err()) {
+                _ if self.signed(q, at) || sent.iter().any(|x| x.is_ok()) => {
+                    if !self.sure(q, at) {
+                        return not(format!("`{name}` sets it for whoever opens a mail, and someone else can have signed up with that address. {}", ask_who(q, at)));
+                    }
+                }
+                Some(by) => return not(format!("`{by}` does not send the token for it to the address of that account. Send it there, for example with `mail.send(user.email, ...)`.")),
+                None => return not(format!("`{name}` sets it without a token from a mail, or a link that this server signed for that address.")),
+            }
+        }
+        self.unproven(Some(n)).map_or(Ok(()), |(_, why)| not(why))
+    }
+}
+
+/// What to do about an account that someone else can have made, where a query
+/// changes it for whoever came back from a mail.
+fn ask_who<'p>(q: &'p Query, at: &Place<'p>) -> String {
+    if q.filter.is_none() {
+        return "They have to choose the password there, because one that was saved before can be from someone else: `password: password.hash(form.password)`.".into();
+    }
+    let w = at.whose(q).filter(|w| w.sent.is_some());
+    let by = || equal(q).into_iter().find(|b| b.0 == "email").and_then(|b| at.spell(b.1));
+    let (mine, email) = match w.map(|w| w.name).filter(|n| !n.is_empty()) {
+        Some(n) => (format!("`if {n}.id != me.id {{ return forbidden() }}`"), format!("{n}.email")),
+        None => ("`.id == me.id` in the query".into(), by().unwrap_or("user.email".into())),
+    };
+    format!("There, only take who is signed in to that account: `access signed_in(me)`, and {mine}. Or ask for its password too: `if not auth.login({email}, form.password) {{ return forbidden() }}`.")
+}
+/// The password that a query gives an account.
+fn password(q: &Query) -> Option<&Expr> {
+    q.fields.iter().find(|f| f.0 == "password").map(|f| &f.2)
+}
+/// Whether that is a new one, and not one that was saved before.
+fn new_password<'p>(q: &'p Query, at: &Place<'p>) -> bool {
+    let old = |e: &Expr| matches!(&e.k, E::Field(..) | E::Col(_));
+    password(q).is_some_and(|e| !old(e) && at.through(e, |_, e| old(e)) != Some(true))
+}
+/// Whether that is `password.none()`, which nobody can type.
+fn never_fits<'p>(e: &'p Expr, at: &Place<'p>) -> bool {
+    called(e, "password", "none").is_some() || at.through(e, |_, e| called(e, "password", "none").is_some()) == Some(true)
+}
+/// Whether nobody has a column any more that is set to this.
+fn takes_away(e: &Expr) -> bool {
+    matches!(e.k, E::Bool(false) | E::None)
+}
+
+/// Whom a condition is true for, one bit for each. Before they confirm their
+/// address: someone with another one than it asks for, and someone with that one.
+/// Then the same two, once they have confirmed it.
+const ALL: u8 = 0b1111;
+const RIGHT: u8 = 0b1010;
+const CONFIRMED: u8 = 0b1100;
+/// All that it can turn out to be, because of whatever else it asks for.
+type Ways = u16;
+fn each(ways: Ways) -> impl Iterator<Item = u8> {
+    (0..16).filter(move |x| ways & 1 << x != 0)
+}
+fn pairs(a: Ways, b: Ways, f: fn(u8, u8) -> u8) -> Ways {
+    each(a).flat_map(|x| each(b).map(move |y| (x, y))).fold(0, |all, (x, y)| all | 1 << f(x, y))
+}
+/// Whether that asks for an address that nobody has confirmed.
+fn trusts(x: u8) -> bool {
+    x & 1 != x >> 1 & 1
+}
+/// Whether everyone who has not confirmed theirs counts as someone with the right
+/// one: `if user.confirmed and user.email != settings.owner { return forbidden() }`.
+fn forgets(x: u8) -> bool {
+    !trusts(x) && x >> 2 & 1 != x >> 3 && x & 1 == x >> 3
+}
+
+/// Functions that look at an address that they are given, and which one that is.
+type Looks<'p> = HashSet<(&'p str, usize)>;
+/// What functions are given, and whether that is the same each time, like
+/// `settings.owner`.
+type Same<'p> = HashMap<(&'p str, usize), bool>;
+
+impl<'p> Gen<'p> {
+    /// Anyone can sign up with an address that is not theirs. So where a program
+    /// picks people by address, it has to ask whether that was confirmed.
+    pub(super) fn confirmed(&mut self) {
+        let p = self.p;
+        if !self.by_table.contains_key("User") {
+            return;
+        }
+        let parts = Parts::new(p);
+        let same = same_each_time(&parts, &self.ordered);
+        let (looks, me) = addressed(&parts, &same);
+        // Where that is, which conditions are known there, and whether they are
+        // enough depends on what other routes do. Mostly there is none.
+        let mut found: Vec<(&'p Expr, Place<'p>)> = vec![];
+        let mut look = |e: &'p Expr, at: &Place<'p>| {
+            let logic = matches!(e.k, E::Not(_) | E::Bin(Op::And | Op::Or, ..));
+            let asks = if logic || mine(e, at, &looks).is_some() { places_in(e, at, &looks) } else { false };
+            if asks {
+                found.push((e, at.clone()));
+            }
+            !asks
+        };
+        for r in &p.routes {
+            let mut at = Place::start(&parts, r);
+            if let Some(Access::SignedIn(_, _, Some(e))) = &r.access {
+                Place { known: vec![], ..at.clone() }.value(e, &mut look);
+            }
+            at.block(&r.body, &mut look);
+        }
+        for f in &p.funcs {
+            Place::among(&parts, f, &me, &same).block(&f.body, &mut look);
+        }
+        let picks = self.picks.take().unwrap_or_else(|| Picks::of(&parts));
+        let cols = p.tables.iter().find(|t| t.name == "User").map_or(&[][..], |t| &t.cols);
+        // A `Bool`, or something that is not there from the start, like a time.
+        let says = cols.iter().filter(|c| matches!(c.ty, Ty::Bool | Ty::Opt(_))).map(|c| (c.name.as_str(), picks.confirms(c)));
+        let (good, bad): (Vec<_>, Vec<_>) = says.partition(|c| c.1.is_ok());
+        let good: Vec<&str> = good.into_iter().map(|c| c.0).collect();
+        self.signs_up(&picks, &looks, &good);
+        self.comes_back(&picks, &good);
+        self.gets_in(&picks);
+        if let Some((name, _)) = picks.unproven(None).filter(|_| !found.is_empty()) {
+            let name = name.to_string();
+            let time = |c: &str| cols.iter().any(|x| x.name == c && x.ty != Ty::Bool);
+            let ask = good.iter().filter(|c| picks.column(c).is_some_and(|c| picks.by_mail(c))).min_by_key(|c| time(c));
+            for (e, at) in found {
+                // Nobody gets there who has not confirmed theirs. A query can ask for that too.
+                let here = if let E::Db(_, q) = &e.k { q.filter.iter().flat_map(|e| row(Op::And, e)).collect() } else { vec![] };
+                let asked = at.known.iter().copied().chain(here.into_iter().map(|e| (e, true)));
+                let known = { asked }.any(|(k, met)| each(depends(k, &at, &looks, &good, 0)).all(|x| x & 3 == if met { 0 } else { 3 }));
+                let ways = depends(e, &at, &looks, &good, 0);
+                let trusted = each(ways).any(trusts);
+                if known || !trusted && !each(ways).any(forgets) {
+                    continue;
+                }
+                let (mut spot, mut nots) = (None, vec![]);
+                crate::walk::expr(e, &mut |e| {
+                    if let E::Not(x) = &e.k {
+                        nots.push(&**x);
+                    }
+                    spot = spot.or_else(|| mine(e, &at, &looks).map(|who| (e, who)));
+                });
+                let Some((spot, who)) = spot else { continue };
+                let text = one_line(self.src, &p.comments, spot.s);
+                // One that the condition names already, and that does not hold what it promises.
+                let mut named = vec![];
+                at.known.iter().map(|k| k.0).chain([e]).for_each(|e| crate::walk::expr(e, &mut |e| if let E::Field(_, n, _) = &e.k { named.push(n.as_str()) }));
+                let broken = bad.iter().find(|(c, _)| named.contains(c)).and_then(|(_, why)| why.as_ref().err());
+                let has = |c: &str| if time(c) { format!("{who}.{c}.is_some()") } else { format!("{who}.{c}") };
+                let lacks = |c: &str| if time(c) { format!("{who}.{c}.is_none()") } else { format!("not {who}.{c}") };
+                // `roles().get(user.email)` is no condition, and neither is a function
+                // that does something for the right address.
+                let looked_up = match &spot.k {
+                    E::Db(..) => true,
+                    E::Call(f, _) => match &f.k {
+                        E::Field(_, m, _) => m == "get",
+                        E::Name(n) => self.by_func.get(n.as_str()).is_some_and(|f| f.ret != Ty::Bool),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                let (alone, under) = (std::ptr::eq(spot, e), nots.iter().any(|x| std::ptr::eq(*x, spot)));
+                let both = |c: &str| match turned(spot) {
+                    _ if looked_up => format!("if {} {{ return forbidden() }}", lacks(c)),
+                    true if under => format!("not ({} or {text})", lacks(c)),
+                    true if alone => format!("{} or {text}", lacks(c)),
+                    true => format!("({} or {text})", lacks(c)),
+                    false if under => format!("not ({} and {text})", has(c)),
+                    false => format!("{} and {text}", has(c)),
+                };
+                // In front of a `(`, it could belong to something else: `on == (...)`.
+                let plain = trusted && nots.is_empty() && !turned(spot) && !looked_up && !text.starts_with('(');
+                let edit = ask.filter(|_| plain).map(|c| ((spot.s.0, spot.s.0), format!("{} and ", has(c))));
+                let help = match (ask, broken) {
+                    (Some(c), _) if looked_up => format!("Ask for that first: `{}`.", both(c)),
+                    (Some(c), _) if !trusted => format!("Ask for both together: `{}`.", both(c)),
+                    (Some(c), _) => format!("Ask for that too: `{}`.", both(c)),
+                    (_, Some(why)) => why.clone(),
+                    _ => format!(
+                        "Add `confirmed: Bool = false` to User, and send a link with a token: `auth.token(user.id, \"confirm\", 1440)`. The route that takes it is for who is signed in, `access signed_in(me)`, and sets it: `let user = auth.redeem(form.token, \"confirm\")?  if user.id != me.id {{ return forbidden() }}  db.update(User where .id == user.id set .confirmed = true)`. Then ask for that too: `{}`.",
+                        both("confirmed")
+                    ),
+                };
+                let but = if trusted { "nothing here asks whether that was confirmed" } else { "until they confirm that, this takes them for someone with the right one" };
+                let d = self.err("OP300", format!("Anyone can say that this address is theirs, in `{name}`, and {but}."), spot.s);
+                (d.help, d.edit) = (Some(help), edit);
+            }
+        }
+        self.picks = Some(picks);
+    }
+
+    /// Where an account gets something because of the address that it signs up
+    /// with, or changes to: `admin: form.email == settings.owner`.
+    fn signs_up(&mut self, picks: &Picks<'p>, looks: &Looks<'p>, good: &[&str]) {
+        for (i, (_, does, at)) in picks.open.iter().chain(&picks.rest).enumerate() {
+            let Does::Saves { q, adds } = *does else { continue };
+            let (whose, new) = (at.whose(q), picks.address(q, at));
+            let back = whose.as_ref().filter(|w| w.sent.is_some());
+            // Someone who has only opened a mail. If that went to the address that they
+            // had until now, it says nothing about a new one.
+            let moves = q.fields.iter().any(|f| f.0 == "email");
+            let mailed = back.is_some() && !moves || picks.proven(q, at);
+            let came = mailed && !picks.sure(q, at);
+            if !came && (new.is_none() || i >= picks.open.len()) {
+                continue;
+            }
+            // Someone who was sent something there, or who has confirmed it before.
+            let same = |w: Whom| w.what == What::Row && (new.is_some() && w.known_as == new || whose.as_ref().is_some_and(|x| x.at == w.at));
+            let sure = |(at, e, met): (&Place<'p>, &'p Expr, bool)| asks_for(e).is_some_and(|(on, n, there)| there == met && good.contains(&n) && at.about(on).is_some_and(same));
+            if mailed && !came || at.facts().any(sure) {
+                continue;
+            }
+            let is = |e: &'p Expr, at: &Place<'p>| back.is_some_and(|w| at.address(e, |x| x.at == w.at).is_some()) || new.as_ref().is_some_and(|new| at.holds(new, e, 0));
+            let asks = |e: &'p Expr, at: &Place<'p>| asks_about(e, &is, at, looks, 0, &mut HashSet::new());
+            let mut found: Vec<(Asks<'p>, &'p str)> = q.fields.iter().filter(|f| f.0 != "email").filter_map(|(col, _, e)| Some((asks(e, at)?, col.as_str()))).collect();
+            // What not everyone gets, after a condition that asks for the address.
+            let special = q.fields.iter().find(|(col, _, e)| picks.column(col).is_some_and(|c| {
+                let first = c.default.as_ref().is_some_and(|d| match (&d.k, &e.k) {
+                    (E::Bool(a), E::Bool(b)) => a == b,
+                    (E::Field(_, a, _), E::Field(_, b, _)) => a == b,
+                    _ => false,
+                });
+                matches!(bare(&c.ty), Ty::Bool | Ty::Enum(_)) && !first && !matches!(e.k, E::Bool(false))
+            }));
+            if let Some((col, ..)) = special {
+                let met = at.facts().filter(|(_, e, met)| *met != turned(e));
+                found.extend(met.filter_map(|(at, e, _)| Some((asks(e, at)?, col.as_str()))));
+            }
+            for ((e, invited), col) in found {
+                if came {
+                    self.err("OP300", format!("Someone else can have signed up with this address, and then has `.{col}`."), e.s).help = Some(ask_who(q, at));
+                    continue;
+                }
+                let help = if let Some(Err(by)) = picks.theirs(new.clone(), q, at) {
+                    format!("`{by}` sends the token for that to another address. Send it to the new one itself, and nobody else can take it.")
+                } else if invited {
+                    "Look for it by a code from `random.token()` that was sent to that address: `db.one(Invite where .code == form.code)`. Or send a link that this server signs, and check that: `settings.link_key.verify(\"join as {form.email}\", form.sig)`.".into()
+                } else {
+                    let set = if picks.column(col).is_some_and(|c| c.ty == Ty::Bool) {
+                        format!("db.update(User where .id == user.id set .confirmed = true, .{col} = user.email == settings.owner)")
+                    } else {
+                        format!("if user.email == settings.owner {{ db.update(User where .id == user.id set .{col} = ...) }}")
+                    };
+                    format!("Set `.{col}` when the address is confirmed, in the route that takes a token which was sent there. That one is for who is signed in, `access signed_in(me)`: `let user = auth.redeem(form.token, \"confirm\")?  if user.id != me.id {{ return forbidden() }}  {set}`.")
+                };
+                let how = if adds { "sign up with" } else { "change to" };
+                self.err("OP300", format!("Anyone can {how} this address, and then has `.{col}`."), e.s).help = Some(help);
+            }
+        }
+    }
+
+    /// Where a token goes to someone else than the person that it is for, and gets
+    /// whoever has it into that account.
+    fn gets_in(&mut self, picks: &Picks<'p>) {
+        let enters = picks.enters.iter().filter_map(|(e, at)| Some((called(e, "auth", "sign_in").and_then(|a| at.about(a.first()?))?, at)));
+        let resets = picks.open.iter().chain(&picks.rest).filter_map(|(_, does, at)| match does {
+            Does::Saves { q, .. } => password(q).and_then(|_| Some((at.whose(q)?, at))),
+            _ => None,
+        });
+        for what in enters.chain(resets).filter(|(w, at)| !at.has_it(w)).filter_map(|(w, _)| w.sent) {
+            for m in picks.mails.iter().filter(|m| !m.own && m.to.is_some() && alike(m.what.parts, what.parts)) {
+                self.err("OP300", "Whoever reads this mail gets into the account that the token in it is for, and this can be the address of someone else.", m.s).help =
+                    Some("Send it to the address of that account, like `user.email` for `auth.token(user.id, ...)`.".into());
+            }
+        }
+    }
+
+    /// Where someone gets in with a link from a mail, while someone else can have a
+    /// password for the same account.
+    fn comes_back(&mut self, picks: &Picks<'p>, good: &[&str]) {
+        let cols = self.p.tables.iter().find(|t| t.name == "User").map_or(&[][..], |t| &t.cols);
+        let fits = |c: &&Column| c.ty == Ty::Bool || c.ty == super::opt(Ty::Time);
+        let col = cols.iter().filter(fits).filter(|c| picks.by_mail(c)).min_by_key(|c| c.ty != Ty::Bool);
+        for (e, at) in &picks.enters {
+            let Some(w) = called(e, "auth", "sign_in").and_then(|a| at.about(a.first()?)) else { continue };
+            // They had it when they confirmed that, or it gets another password here,
+            // at least if they have not confirmed it yet.
+            let asks = |at: &Place<'p>, e: &'p Expr, met: bool, has: bool| asks_for(e).is_some_and(|(on, n, there)| (there == met) == has && good.contains(&n) && at.about(on).is_some_and(|x| x.at == w.at));
+            let before = at.facts().any(|(at, e, met)| asks(at, e, met, true));
+            if !picks.strangers || before || at.has_it(&w) || picks.renewed(&w, at, |at, e, met| asks(at, e, met, false)) {
+                continue;
+            }
+            let who = Some(w.name).filter(|n| !n.is_empty()).unwrap_or("user");
+            let (lacks, set, add) = match col.or_else(|| cols.iter().filter(fits).find(|c| c.name == "confirmed")) {
+                Some(Column { name: c, ty: Ty::Bool, .. }) => (format!("not {who}.{c}"), format!(".{c} = true"), ""),
+                Some(Column { name: c, .. }) => (format!("{who}.{c}.is_none()"), format!(".{c} = time.now()"), ""),
+                None => (format!("not {who}.confirmed"), ".confirmed = true".into(), " For that, add `confirmed: Bool = false` to User."),
+            };
+            self.err("OP300", "Someone else can have signed up with this address, and still gets in with their password.", e.s).help = Some(format!(
+                "Take that away when someone comes back from a mail for the first time: `if {lacks} {{ db.update(User where .id == {who}.id set {set}, .password = password.none()) }}`.{add}"
+            ));
+        }
+    }
+}
+
+/// A condition on an address, and whether that has to be the one of an invitation.
+type Asks<'p> = (&'p Expr, bool);
+/// Where a value, or what it was made from, asks for the address that `is` knows.
+/// `seen` are the names that this has followed.
+fn asks_about<'p>(e: &'p Expr, is: &dyn Fn(&'p Expr, &Place<'p>) -> bool, at: &Place<'p>, looks: &Looks<'p>, deep: u8, seen: &mut HashSet<*const Expr>) -> Option<Asks<'p>> {
+    let mut found = None;
+    crate::walk::expr(e, &mut |e| {
+        if found.is_none() && by_address(e, &|e| is(e, at), at, looks).is_some() {
+            let mut invited = false;
+            crate::walk::expr(e, &mut |e| invited |= at.about(e).is_some_and(|w| w.what == What::Address && w.table != "User"));
+            found = Some((e, invited));
+        }
+        if let (None, E::Name(n), true) = (found, &e.k, deep < DEEP) {
+            if seen.insert(e) {
+                let mut why = at.name(n).into_iter().flat_map(|i| i.was.iter().chain(&i.why));
+                found = at.through(e, |at, e| asks_about(e, is, at, looks, deep + 1, seen)).flatten().or_else(|| why.find_map(|(e, at)| asks_about(e, is, at, looks, deep + 1, seen)));
+            }
+        }
+    });
+    found
+}
+
+/// Columns that a program only ever fills with `random.token()`, so that whoever
+/// has one was given it.
+fn codes<'p>(parts: &Rc<Parts<'p>>) -> HashSet<(&'p str, &'p str)> {
+    let (mut random, mut other) = (HashSet::new(), HashSet::new());
+    let mut look = |e: &'p Expr, at: &Place<'p>| {
+        if let E::Db(op, q) = &e.k {
+            for (col, _, e) in q.fields.iter().filter(|_| op == "insert" || op == "update") {
+                let is = called(e, "random", "token").or_else(|| at.through(e, |_, e| called(e, "random", "token")).flatten()).is_some();
+                if is { &mut random } else { &mut other }.insert((q.table.as_str(), col.as_str()));
+            }
+        }
+        true
+    };
+    parts.p.routes.iter().for_each(|r| Place::start(parts, r).block(&r.body, &mut look));
+    parts.p.funcs.iter().for_each(|f| Place::among(parts, f, &HashSet::new(), &HashMap::new()).block(&f.body, &mut look));
+    &random - &other
+}
+/// Looks at all that functions are given. Those who call one come before it.
+fn same_each_time<'p>(parts: &Rc<Parts<'p>>, ordered: &[&'p Func]) -> Same<'p> {
+    fn given<'p>(e: &'p Expr, at: &Place<'p>, same: &mut Same<'p>) -> bool {
+        if let E::Call(f, args) = &e.k {
+            if let Some((name, _)) = if let E::Name(n) = &f.k { at.all.funcs.get_key_value(n.as_str()) } else { None } {
+                args.iter().enumerate().for_each(|(i, a)| *same.entry((*name, i)).or_insert(true) &= at.is_fixed(a));
+            }
+        }
+        true
+    }
+    let mut same = Same::new();
+    for r in &parts.p.routes {
+        let mut at = Place::start(parts, r);
+        if let Some(Access::SignedIn(_, _, Some(e))) = &r.access {
+            at.value(e, &mut |e, at| given(e, at, &mut same));
+        }
+        at.block(&r.body, &mut |e, at| given(e, at, &mut same));
+    }
+    for f in ordered.iter().rev() {
+        let mut at = Place::among(parts, f, &HashSet::new(), &same);
+        at.block(&f.body, &mut |e, at| given(e, at, &mut same));
+    }
+    same
+}
+
+/// Which functions compare an address that they are given with a fixed one, and
+/// which get whoever makes the request as a row of `User`.
+fn addressed<'p>(parts: &Rc<Parts<'p>>, same: &Same<'p>) -> (Looks<'p>, HashSet<(&'p str, usize)>) {
+    let (mut looks, mut me): (Looks, HashSet<(&'p str, usize)>) = Default::default();
+    let user = |f: &'p Func, i: usize| matches!(f.params.get(i).map(|p| bare(&p.2)), Some(Ty::Row(t)) if t == "User");
+    // One can hand it on to another. That is no longer than a few times.
+    for _ in 0..20 {
+        let before = looks.len() + me.len();
+        let bodies = parts.p.routes.iter().map(|r| (None, Place::start(parts, r), &r.body[..], r.access.as_ref()));
+        let funcs = parts.p.funcs.iter().map(|f| (Some(f), Place::among(parts, f, &me, same), &f.body[..], None)).collect::<Vec<_>>();
+        for (f, mut at, body, access) in bodies.chain(funcs) {
+            let mut look = |e: &'p Expr, at: &Place<'p>| {
+                if let E::Call(c, args) = &e.k {
+                    let called = if let E::Name(n) = &c.k { parts.funcs.get(n.as_str()) } else { None };
+                    if let Some(c) = called {
+                        me.extend(args.iter().enumerate().filter(|(i, a)| user(c, *i) && at.about(a).is_some_and(|w| w.me && w.what == What::Row)).map(|(i, _)| (c.name.as_str(), i)));
+                    }
+                }
+                if let Some(f) = f {
+                    let given = |e: &'p Expr| at.address(e, |w| w.given.is_some() && !w.me && w.table == "User");
+                    if let Some(i) = by_address(e, &|e| given(e).is_some(), at, &looks).and_then(|e| given(e)?.given).filter(|i| !user(f, *i)) {
+                        looks.insert((&f.name, i));
+                    }
+                }
+                true
+            };
+            if let Some(Access::SignedIn(_, _, Some(e))) = access {
+                at.value(e, &mut look);
+            }
+            at.block(body, &mut look);
+        }
+        if looks.len() + me.len() == before {
+            break;
+        }
+    }
+    (looks, me)
+}
+
+/// What a comparison with a fixed address is about, if `e` is one: `user.email`
+/// in `user.email == settings.owner`, `user.email.ends_with("@example.com")`, or
+/// `is_staff(user.email)`. An address in a row of another table counts too, like
+/// the one of an invitation, but not if that was found by a code that they had.
+fn by_address<'p>(e: &'p Expr, address: &dyn Fn(&'p Expr) -> bool, at: &Place<'p>, looks: &Looks<'p>) -> Option<&'p Expr> {
+    let within = |e: &'p Expr| {
+        let mut found = None;
+        crate::walk::expr_if(e, &mut |e| {
+            if found.is_none() && address(e) {
+                found = Some(e);
+            }
+            // A person found by their own address is the same person.
+            found.is_none() && !matches!(&e.k, E::Db(_, q) if q.table == "User")
+        });
+        found
+    };
+    let fixed = |e: &'p Expr| at.is_fixed(e) && literal(e) != Some("");
+    let sets = |e: &'p Expr| fixed(e) || at.about(e).is_some_and(|w| w.what == What::Address && w.table != "User" && !w.by_code);
+    match &e.k {
+        E::Bin(Op::Eq | Op::Ne, a, b) => match (&a.k, &b.k) {
+            // `is_staff(user.email) == false`
+            (_, E::Bool(_)) => by_address(a, address, at, looks),
+            (E::Bool(_), _) => by_address(b, address, at, looks),
+            _ => if sets(b) { within(a) } else if sets(a) { within(b) } else { None },
+        },
+        // `db.count(Invite where .email == user.email)`
+        E::Db(_, q) if q.table != "User" => q.filter.as_ref().and_then(within),
+        E::Bin(Op::In, a, b) => if sets(b) { within(a) } else { None },
+        E::Bin(Op::Contains, a, b) => if fixed(b) { within(a) } else if fixed(a) { within(b) } else { None },
+        E::Call(f, args) => match &f.k {
+            E::Field(on, m, _) => match (m.as_str(), &on.k) {
+                ("ends_with" | "starts_with" | "matches", _) if args.first().is_some_and(fixed) => within(on),
+                // `roles().get(user.email)`, `staff().has_any([user.email])`
+                ("get" | "has_any" | "has_all", _) if fixed(on) => args.iter().find_map(within),
+                // `user.email.find("@example[.]com$").is_some()`
+                ("is_some" | "is_none", E::Call(f, args)) => match &f.k {
+                    E::Field(on, m, _) if m == "find" && args.first().is_some_and(fixed) => within(on),
+                    _ => by_address(on, address, at, looks),
+                },
+                _ => None,
+            },
+            E::Name(f) => args.iter().enumerate().filter(|(i, _)| looks.contains(&(f.as_str(), *i))).find_map(|(_, a)| within(a)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// Whether such a condition is true for everyone else: `!=`, or `== none`.
+fn turned(e: &Expr) -> bool {
+    match &e.k {
+        E::Bin(op @ (Op::Eq | Op::Ne), a, b) => {
+            // `db.count(Invite where .email == user.email) == 0`
+            let nothing = |e: &Expr| takes_away(e) || matches!(e.k, E::Int(0));
+            (*op == Op::Ne) != (nothing(a) || nothing(b))
+        }
+        E::Call(f, _) => matches!(&f.k, E::Field(_, m, _) if m == "is_none"),
+        _ => false,
+    }
+}
+/// The name of the person whose address `e` compares with a fixed one.
+fn mine<'p>(e: &'p Expr, at: &Place<'p>, looks: &Looks<'p>) -> Option<&'p str> {
+    let who = |e: &'p Expr| at.address(e, |w| w.me && w.table == "User");
+    by_address(e, &|e| who(e).is_some(), at, looks).and_then(who).map(|w| w.name)
+}
+/// Whether there is one of those between all that `and`, `or` and `not` put together.
+fn places_in<'p>(e: &'p Expr, at: &Place<'p>, looks: &Looks<'p>) -> bool {
+    match &e.k {
+        E::Not(x) => places_in(x, at, looks),
+        E::Bin(Op::And | Op::Or, a, b) => places_in(a, at, looks) || places_in(b, at, looks),
+        _ => mine(e, at, looks).is_some(),
+    }
+}
+/// Whom a condition can be true for. `good` are the columns that say that an
+/// address was confirmed.
+fn depends<'p>(e: &'p Expr, at: &Place<'p>, looks: &Looks<'p>, good: &[&str], deep: u8) -> Ways {
+    let part = |e: &'p Expr| depends(e, at, looks, good, deep);
+    if let Some((on, n, there)) = asks_for(e) {
+        if good.contains(&n) && at.about(on).is_some_and(|w| w.me && w.what == What::Row) {
+            return 1 << if there { CONFIRMED } else { ALL ^ CONFIRMED };
+        }
+    }
+    match &e.k {
+        E::Bool(b) => 1 << if *b { ALL } else { 0 },
+        E::Not(x) => pairs(part(x), 1, |x, _| x ^ ALL),
+        E::Bin(Op::And, a, b) => pairs(part(a), part(b), |x, y| x & y),
+        E::Bin(Op::Or, a, b) => pairs(part(a), part(b), |x, y| x | y),
+        _ => {
+            let nothing = 1 | 1 << ALL;
+            let inside = if deep < DEEP { at.through(e, |at, e| depends(e, at, looks, good, deep + 1)) } else { None };
+            // A function can look at an address and give something that this does not follow.
+            inside.filter(|x| *x != nothing).unwrap_or_else(|| match mine(e, at, looks) {
+                Some(_) => 1 << if turned(e) { ALL ^ RIGHT } else { RIGHT },
+                None => nothing,
+            })
+        }
+    }
+}

@@ -1,5 +1,5 @@
 // Exercises the runtime. Driven by tests/live.py.
-table User { email: Email unique password: Password }
+table User { email: Email unique password: Password confirmed: Bool = false }
 enum Kind { Small, Big }
 table Item {
   name: Text max 20 unique
@@ -9,6 +9,9 @@ table Item {
   price: Float?
   at: Time = now
   index .kind, .at desc
+  index .at
+  index .tag
+  index .price
 }
 // These two once got the same index name, so the second was never unique.
 table Pair { x_y: Text max 9 unique note: Text? max 9 = "new" }
@@ -16,11 +19,11 @@ table PairX { y: Text max 9 unique }
 table Vote { item: Text max 9 voter: Int tag: Text? max 9 unique .item, .voter unique .voter, .tag }
 enum Whose { Self, Other }
 
-route POST "/vote" access public form { item: Text max 9, voter: Int, tag: Text? max 9 } uses db.write {
+route POST "/vote" access public form { item: Text max 9, voter: Int min 0 max 999, tag: Text? max 9 } uses db.write {
   if let v = db.insert(Vote { item: form.item, voter: form.voter, tag: form.tag }) { return json(v.id) }
   return bad_request("taken")
 }
-route POST "/vote/move" access public form { from: Text max 9, to: Text max 9, voter: Int } uses db.write {
+route POST "/vote/move" access public form { from: Text max 9, to: Text max 9, voter: Int min 0 max 999 } uses db.write {
   return json(db.update(Vote where .item == form.from and .voter == form.voter set .item = form.to))
 }
 
@@ -34,7 +37,7 @@ route POST "/register" access public form { email: Email, password: Secret } use
   return json(auth.login(form.email, form.password))
 }
 // Hashes in the middle of saving, like choosing a new password with a link does.
-route POST "/register/vote" access public form { voter: Int, email: Email, password: Secret } uses db.write, auth {
+route POST "/register/vote" access public form { voter: Int min 0 max 999, email: Email, password: Secret } uses db.write, auth {
   db.insert(Vote { item: "join", voter: form.voter })?
   let hash = password.hash(form.password)
   return json(db.insert(User { email: form.email, password: hash })?.email)
@@ -49,7 +52,7 @@ route GET "/lists" access public uses db.read {
   let timed = db.count(Item where .at in [first.at])
   return json([priced, timed, db.all(Item limit 0 - 5).len(), db.all(Item order .id limit 2 offset 1).len()])
 }
-route GET "/big" access public query { n: Int } {
+route GET "/big" access public query { n: Int min 0 max 100_000 } {
   return json(["0123456789012345678901234567890123456789" for i in range(0, query.n)])
 }
 
@@ -59,12 +62,12 @@ route POST "/undo" access public uses db.write {
   return bad_request("changed my mind")
 }
 // Writes, then crashes: nothing may remain.
-route POST "/crash" access public form { by: Int } uses db.write {
+route POST "/crash" access public form { by: Int min 0 max 9 } uses db.write {
   db.insert(Item { name: "crashed" })?
-  return json(10 / form.by)
+  return json(form.by * 4_611_686_018_427_387_904)
 }
 route POST "/items" access public
-  body { name: Text min 1 max 40, tag: Text? max 20, kind: Kind?, price: Float? } uses db.write {
+  body { name: Text min 1 max 40, tag: Text? max 20, kind: Kind?, price: Float? min 0 max 1_000 } uses db.write {
   if let i = db.insert(Item { name: body.name, tag: body.tag, kind: body.kind ?? Kind.Small, price: body.price }) {
     return json(i)
   }
@@ -93,13 +96,13 @@ route GET "/untagged" access public query { t: Text? max 20 } uses db.read {
   let differ = db.count(Item where .tag != query.t)
   return json([not_x, not_has, same, differ])
 }
-route GET "/spin" access public query { n: Int } {
+route GET "/spin" access public query { n: Int min 0 max 1_000_000 } {
   var t = 0
   for a in range(0, query.n) { for b in range(0, query.n) { t = (t + a * b) % 1000 } }
   return json(t)
 }
 // Few turns for a loop, but each is a lot of work.
-route GET "/scan" access public query { n: Int } {
+route GET "/scan" access public query { n: Int min 0 max 99_999_999 } {
   let text = ["0123456789" for i in range(0, 100_000)].join("")
   var t = 0
   for i in range(0, query.n) { if text contains "{i}x" { t = t + 1 } }
@@ -114,23 +117,20 @@ fn misses(text: Text, i: Int) -> Bool {
 fn all_miss(text: Text, i: Int) -> Bool {
   return misses(text, i) and misses(text, i + 1000) and misses(text, i + 2000) and misses(text, i + 3000) and misses(text, i + 4000) and misses(text, i + 5000) and misses(text, i + 6000) and misses(text, i + 7000)
 }
-route GET "/crawl" access public query { n: Int max 250 } uses db.read {
+route GET "/crawl" access public query { n: Int min 0 max 250 } uses db.read {
   let text = ["0123456789" for i in range(0, 500_000)].join("")
   var t = db.count(Item where .tag == "no such tag")
   for i in range(0, query.n) { if all_miss(text, i) and all_miss(text, i + 10_000) and all_miss(text, i + 20_000) and all_miss(text, i + 30_000) { t = t + 1 } }
   return json(t)
 }
-route GET "/memory" access public query { n: Int max 1_000_000_000 } {
+route GET "/memory" access public query { n: Int min 0 max 1_000_000_000 } {
   let big = ["{i} some text to fill memory" for i in range(0, query.n)]
   return json(big.len())
 }
-route GET "/overflow" access public query { n: Int } { return json(query.n * query.n) }
+route GET "/overflow" access public query { n: Int min 0 max 9_999_999_999 } { return json(query.n * query.n) }
 // Rust sees that these cannot work. They still have to build, and fail when they run.
-fn never(n: Int) -> Int {
-  let zero = 0
-  return if n == 0 { n % zero } else { 9_223_372_036_854_775_807 + 1 }
-}
-route GET "/never" access public query { n: Int } { return json(never(query.n)) }
+fn never(n: Int) -> Int { return if n == 0 { -9_223_372_036_854_775_807 - 2 } else { 9_223_372_036_854_775_807 + 1 } }
+route GET "/never" access public query { n: Int min 0 max 1 } { return json(never(query.n)) }
 table Word { text: Text max 9 unique low: Text? max 9 tags: [Text] = [] index .low, .text }
 // The database has to put everything in the same order as the program.
 route GET "/words" access public query { from: Text max 9 } uses db.read {
@@ -163,12 +163,12 @@ table Sale owned by who {
 }
 type PerDay { day: Date n: Int cents: Int best: Int rate: Float? note: Text? }
 type Whole { n: Int cents: Int first: Date? item: Text? }
-route POST "/sales" access signed_in(user) form { item: Text max 20, day: Date, cents: Int, rate: Float?, back: Date? } uses db.write {
+route POST "/sales" access signed_in(user) form { item: Text max 20, day: Date, cents: Int min 0 max 9_000_000_000_000_000_000, rate: Float? min 0 max 9, back: Date? } uses db.write {
   return json(db.insert(Sale { who: user.id, item: form.item, day: form.day, cents: form.cents, rate: form.rate }))
 }
 route GET "/sales" access signed_in(user) query { from: Date, to: Date? } uses db.read {
   let s = db.all(Sale where .who == user.id and .day >= query.from and .day <= query.to ?? query.from.plus_months(1) order .day, .id limit 100)
-  return page("Sales", <main>{for x in s { <a href="/echo/{x.day}">{x.item} {x.day}</a> }}<input type="date" value={query.from}/></main>)
+  return page("Sales", <main>{for x in s { <a href="/echo/{x.day}">{x.item} {x.day}</a> }}<input type="date" value={query.from} aria-label="From"/></main>)
 }
 route GET "/sales/days" access signed_in(user) uses db.read {
   return json(db.group(Sale into PerDay { best: max(.cents), n: count(), day: .day, cents: sum(.cents), rate: avg(.rate) } where .who == user.id and .item != "skip" order .cents desc, .day limit 2 offset 0))

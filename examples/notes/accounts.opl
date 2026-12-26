@@ -3,6 +3,7 @@ route GET "/login" access public {
     <form method="post" action="/login">
       <label>Email <input name="email" type="email" required/></label>
       <label>Password <input name="password" type="password" required/></label>
+      <label><input name="remember" type="checkbox"/> Keep me signed in on this device</label>
       <button>Sign in</button>
     </form>
     <p>New here? <a href="/register">Create an account</a></p>
@@ -11,10 +12,10 @@ route GET "/login" access public {
 
 route POST "/login"
   access public
-  form { email: Email, password: Secret }
+  form { email: Email, password: Secret, remember: Bool }
   uses auth
 {
-  if auth.login(form.email, form.password) {
+  if auth.login(form.email, form.password, form.remember) {
     return redirect("/")
   }
   return bad_request("The email or password is wrong.")

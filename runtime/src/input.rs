@@ -172,7 +172,10 @@ pub fn in_bool(s: &str) -> Result<bool, Bad> {
 pub fn in_email<'a>(arena: &'a Bump, s: &str) -> Result<&'a str, Bad> {
     let mut o = Buf::with_capacity_in(s.len(), arena);
     parse::small(s).for_each(|c| o.push(c));
-    let s = o.into_bump_str();
+    let mut s: &str = o.into_bump_str();
+    if !s.is_ascii() {
+        s = crate::address::known(s).map_or("", |s| arena.alloc_str(&s));
+    }
     if parse::email(s) { Ok(s) } else { Err(bad("must be a valid email address")) }
 }
 pub fn in_date(s: &str) -> Result<Date, Bad> {

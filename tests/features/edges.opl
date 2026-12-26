@@ -7,7 +7,7 @@ table BillLine { bill: Id<Bill> cents: Int }
 route POST "/bills" access public uses db.write { return json(db.insert(Bill {}).id) }
 // A new line keeps others from deleting its bill. Locking the bill after that
 // must not make two visitors wait for each other.
-route POST "/bills/{id: Id<Bill>}" access public form { cents: Int } uses db.read, db.write {
+route POST "/bills/{id: Id<Bill>}" access public form { cents: Int min 0 max 1_000 } uses db.read, db.write {
   db.insert(BillLine { bill: id, cents: form.cents })
   let bill = db.one(Bill where .id == id lock)?
   return json(db.update(Bill where .id == id set .total = bill.total + form.cents))
@@ -17,10 +17,28 @@ route GET "/bills/{id: Id<Bill>}" access public uses db.read {
   return json([bill.total, db.sum(BillLine .cents where .bill == id)])
 }
 
+// ---- the last place ----
+table Show { places: Int taken: Int = 0 }
+table Ticket { show: Id<Show> number: Int index .show, .number }
+route POST "/shows" access public form { places: Int min 0 max 99 } uses db.write { return json(db.insert(Show { places: form.places }).id) }
+// Whoever waits for the lock also counts what the one before them has added.
+route POST "/shows/{id: Id<Show>}" access public uses db.read, db.write {
+  let show = db.one(Show where .id == id lock)?
+  if db.count(Ticket where .show == id) >= show.places { return json(false) }
+  db.insert(Ticket { show: id, number: (db.max(Ticket .number where .show == id) ?? 0) + 1 })
+  return json(true)
+}
+route POST "/shows/{id: Id<Show>}/take" access public uses db.write {
+  return json(db.update(Show where .id == id and .taken < .places set .taken = .taken + 1))
+}
+route GET "/shows/{id: Id<Show>}" access public uses db.read {
+  return json([t.number for t in db.all(Ticket where .show == id order .number limit 99)])
+}
+
 // ---- which route gets an address ----
-route GET "/either/{n: Int}" access public { return json("number {n}") }
+route GET "/either/{n: Int min -9_000 max 9_000}" access public { return json("number {n}") }
 route GET "/either/{path: [Text]}" access public { return json("path {path.len()}") }
-route GET "/pick/{n: Int}/next" access public { return json("after {n}") }
+route GET "/pick/{n: Int min 0 max 99}/next" access public { return json("after {n}") }
 route GET "/{word: Text}/{name: Text}/next" access public { return json("{word} {name}") }
 
 // ---- yes or no ----
@@ -33,7 +51,7 @@ route GET "/yes" access public query { ok: Bool } {
 }
 
 // ---- comparing what can be empty ----
-table Odd { a: Int? b: Int? tags: [Int] max 9 = [] both: Bool = false }
+table Odd { a: Int? b: Int? tags: [Int] max 9 = [] both: Bool = false index .a index .b }
 route POST "/odd" access public uses db.read, db.write {
   let some: [Int?] = [none, 1, 2]
   for a in some { for b in some { db.insert(Odd { a: a, b: b, tags: [2] }) } }
@@ -46,7 +64,7 @@ route POST "/odd" access public uses db.read, db.write {
     db.all(Odd where (.a in .tags) == false order .id limit 99) == [o for o in all if (if let a = o.a { a in o.tags } else { false }) == false],
     db.all(Odd where (not (.a == 2)) == (.b == none) order .id limit 99) == [o for o in all if (not (o.a == 2)) == (o.b == none)],
     db.count(Odd where (.a == .b) == true) == [o for o in all if o.a == o.b].len(),
-    // Written so that an index can find them, these have to stay the same rows.
+    // The index has to find the same rows.
     db.count(Odd where .a == .b) == [o for o in all if o.a == o.b].len(),
     db.count(Odd where .a == nothing) == [o for o in all if o.a == nothing].len(),
     db.count(Odd where .a == one or .b == nothing) == [o for o in all if o.a == one or o.b == nothing].len(),
@@ -71,17 +89,49 @@ route POST "/found" access public form { text: Text max 60_000 } {
 }
 
 // ---- numbers ----
-route GET "/share" access public query { a: Float, b: Float } { return json([query.a / query.b, query.a % query.b]) }
-route GET "/cents" access public query { a: Float } { return json(query.a.to_decimal(2)) }
-route GET "/later" access public query { day: Date, days: Int, months: Int } { return json([query.day.plus_days(query.days), query.day.plus_months(query.months)]) }
+route GET "/share" access public query { a: Float min -100 max 100, b: Float min -100 max 100 } { return json([query.a / query.b, query.a % query.b]) }
+route GET "/cents" access public query { a: Float min -1_000_000_000_000_000 max 1_000_000_000_000_000 } { return json(query.a.to_decimal(2)) }
+// Whoever wants to take any number at all has to say so.
+type Far { day: Date days: Int min -9_223_372_036_854_775_807 max 9_223_372_036_854_775_807 months: Int min -9_223_372_036_854_775_807 max 9_223_372_036_854_775_807 }
+route GET "/later" access public query Far { return json([query.day.plus_days(query.days), query.day.plus_months(query.months)]) }
 // A Float that gets too large is no number anymore, and neither is one that does not fit an Int.
-route GET "/large" access public query { a: Float, b: Float, how: Text max 9 } {
-  if query.how == "times" { return json(query.a * query.b) }
-  if query.how == "plus" { return json(query.a + query.b) }
-  if query.how == "minus" { return json(query.a - query.b) }
-  if query.how == "over" { return json(query.a / query.b) }
-  if query.how == "sum" { return json([query.a, query.b].sum()) }
-  return json(query.a.round())
+table Large { a: Float b: Float how: Text max 9 }
+fn work_out(n: Large) -> Float? {
+  if n.how == "times" { return n.a * n.b }
+  if n.how == "plus" { return n.a + n.b }
+  if n.how == "minus" { return n.a - n.b }
+  if n.how == "over" { return n.a / n.b }
+  if n.how == "rest" { return n.a % n.b }
+  return [n.a, n.b].sum()
+}
+route GET "/large/{id: Id<Large>}" access public uses db.read {
+  let n = db.one(Large where .id == id)?
+  return if n.how == "round" { json(n.a.round()) } else { json(work_out(n)) }
+}
+// The program and the database work out the same, also where there is nothing to divide by.
+table Part { a: Int b: Int c: Float d: Float e: Decimal<2> f: Decimal<2> }
+type PartSum { a: Int? b: Int? c: Float? d: Float? }
+route POST "/divided" access public uses db.read, db.write {
+  let some = [-7, 0, 2, 3]
+  for a in some { for b in some { db.insert(Part { a: a, b: b, c: a.to_float(), d: b.to_float(), e: a.to_decimal(2), f: b.to_decimal(2) }) } }
+  let all = db.all(Part order .id limit 99)
+  let fifth = all.get(4)?.id
+  let same = [
+    db.all(Part where .id > fifth order .id limit 3) == [p for p in all if p.id > fifth].take(3),
+    db.all(Part where .a / .b == 1 order .id limit 99) == [p for p in all if p.a / p.b == 1],
+    db.all(Part where (.a / .b ?? 5) > 1 order .id limit 99) == [p for p in all if (p.a / p.b ?? 5) > 1],
+    db.all(Part where .c / .d == none order .id limit 99) == [p for p in all if p.c / p.d == none],
+    db.all(Part where .a / -2 == 3 order .id limit 99) == [p for p in all if p.a / -2 == 3],
+    db.sum(Part .a / .b) == [p.a / p.b ?? 0 for p in all].sum(),
+    db.sum(Part .a / 2) == [p.a / 2 for p in all].sum(),
+    db.sum(Part .c / .d) == [p.c / p.d ?? 0.0 for p in all].sum(),
+    [p.e.divide(p.f, 4) == none for p in all] == [p.b == 0 for p in all],
+    db.group(Part into PartSum { a: min(.a / .b), b: max(.b / .a), c: min(.c / .d), d: max(.c / .d) }) == [PartSum {
+      a: [p.a / p.b ?? 0 for p in all if p.b != 0].min(), b: [p.b / p.a ?? 0 for p in all if p.a != 0].max(),
+      c: [p.c / p.d ?? 0.0 for p in all if p.b != 0].min(), d: [p.c / p.d ?? 0.0 for p in all if p.b != 0].max()
+    }]
+  ]
+  return json(["{i}" for i in range(0, same.len()) if same.get(i) != true])
 }
 
 // ---- records with a time of day, in a list ----
@@ -95,6 +145,20 @@ route POST "/weeks" access public uses db.write, db.read {
 }
 // Reads what others may have written there too.
 route GET "/weeks" access public uses db.read { return json([w.slots.len() for w in db.all(Week order .id desc limit 5)]) }
+
+// ---- ids and addresses that are only text so far ----
+fn bill_in(t: Text) -> Text { return if let id = t.to_id(Bill) { "{id}" } else { "-" } }
+
+test "an id from a text" {
+  assert [bill_in(t) for t in ["12", "1", "9223372036854775807", " 12 ", "+3"]] == ["12", "1", "9223372036854775807", "12", "3"]
+  assert [bill_in(t) for t in ["", "0", "-1", "1.5", "x", "9223372036854775808", "1 2"]] == ["-", "-", "-", "-", "-", "-", "-"]
+}
+fn shared(all: Int, by: [Int]) -> Int? { return all / by.len() }
+test "what is left when there is nothing to divide by" {
+  assert shared(7, []) == none and shared(7, [1, 2]) == 3 and 7 % many().take(0).len() == none and 7.5 / many().take(0).len().to_float() == none
+  assert (shared(10, []) ?? 3) == 3 and 100.to_decimal(2).divide(many().take(0).len(), 2) == none and 100.to_decimal(2).divide([1, 2].len(), 2) == 50
+  assert -7 / 2 == -3 and -7 % 2 == -1 and 7 / -2 == -3 and -7.5 / 2.5 == -3.0
+}
 
 fn cost(vip: Bool, member: Bool) -> Int { return if vip { 1 } else if member { 2 } else { 3 } + 10 }
 fn first(a: Int?, b: Int?) -> Int { return a ?? b ?? 3 }

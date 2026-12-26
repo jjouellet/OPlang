@@ -24,7 +24,7 @@ route GET "/plain" access public { return plain_text("a & <b> \"c\" é") }
 
 // Shown for everything that goes wrong. It can go wrong too.
 fn error_page(status: Int, message: Text) -> Reply {
-  let odd = if message == "break the page" { status / (status - status) } else { 0 }
+  let odd = if message == "break the page" { status * 9_223_372_036_854_775_807 } else { 0 }
   return page("Sorry {status}", <main class="sorry"><h1>{status}</h1><p>{message}</p>{if odd > 0 { <b>{odd}</b> }}</main>)
 }
 
@@ -62,7 +62,7 @@ route GET "/feed.xml" access public query { text: Text max 99, more: Text? max 9
 }
 
 // ---- paths ----
-route GET "/files/{path: [Text]}" access public query { v: Int? } { return json({"path": path, "v": ["{query.v ?? 0}"]}) }
+route GET "/files/{path: [Text]}" access public query { v: Int? min 0 max 99 } { return json({"path": path, "v": ["{query.v ?? 0}"]}) }
 route GET "/files/{one: Text}/edit" access public { return json("edit {one}") }
 route GET "/files/new/{path: [Text]}" access public { return json(path.len()) }
 
@@ -80,12 +80,12 @@ route GET "/links" access public query { a: Text max 50, b: Text max 50 } {
 route POST "/shops/{name: Text}" access public { return json("shop {name}") }
 
 // ---- fields for several routes ----
-type PartInput { name: Text min 2 max 9 size: Int min 1 tags: [Text max 5] max 2 note: Text? max 9 }
+type PartInput { name: Text min 2 max 9 size: Int min 1 max 1_000 tags: [Text max 5] max 2 note: Text? max 9 }
 fn refused(p: PartInput) -> Text? { return if p.size > 100 { "{p.name} is too big." } else { none } }
 fn answer(p: PartInput) -> Reply { return if let why = refused(p) { bad_request(why) } else { json(p) } }
 route GET "/parts" access public query PartInput { return answer(query) }
 route POST "/parts" access public form PartInput { return answer(form) }
-route POST "/parts/{n: Int}" access public form PartInput { return if n > 0 { answer(form) } else { not_found() } }
+route POST "/parts/{n: Int min 0 max 99}" access public form PartInput { return if n > 0 { answer(form) } else { not_found() } }
 route PUT "/parts" access public body PartInput { return answer(body) }
 
 // ---- changes inside stored values ----
@@ -96,8 +96,8 @@ table Shelf {
   spot: Spot?
   base: Spot
 }
-type Spot { city: Text max 9 n: Int min 0 note: Text? max 5 inner: Inner? }
-type Inner { x: Decimal<2> more: [Int] max 9 }
+type Spot { city: Text max 9 n: Int min 0 max 1_000 note: Text? max 5 inner: Inner? }
+type Inner { x: Decimal<2> min 0 max 1_000 more: [Int min 0 max 1_000] max 9 }
 fn mark(tag: Text) -> Spot { return Spot { city: tag, n: tag.len(), inner: Inner { x: 1.5, more: [1] } } }
 route POST "/shelves" access public body { base: Spot, spot: Spot? } uses db.write { return json(db.insert(Shelf { base: body.base, spot: body.spot })) }
 route GET "/shelves/{id: Id<Shelf>}" access public uses db.read { return json(db.one(Shelf where .id == id)?) }
@@ -110,7 +110,7 @@ route POST "/shelves/{id: Id<Shelf>}/drop" access public form { tag: Text max 9 
 route POST "/shelves/{id: Id<Shelf>}/city" access public form { city: Text max 20 } uses db.write {
   return json(db.update(Shelf where .id == id set .base.city = form.city, .spot.city = form.city))
 }
-route POST "/shelves/{id: Id<Shelf>}/n" access public form { n: Int, x: Decimal<2> } uses db.write {
+route POST "/shelves/{id: Id<Shelf>}/n" access public form { n: Int min -9 max 99, x: Decimal<2> min 0 max 99 } uses db.write {
   return json(db.update(Shelf where .id == id set .base.n = form.n, .base.inner.x = form.x, .spot.inner = Inner { x: form.x, more: [form.n] }))
 }
 route POST "/shelves/{id: Id<Shelf>}/note" access public form { note: Text? max 20 } uses db.write {
@@ -134,7 +134,7 @@ route GET "/drawers" access public uses db.read { return json(db.all(Drawer limi
 
 // ---- languages ----
 route POST "/speaks" access public form { langs: [Language] max 3 } { return json([l.name() for l in form.langs]) }
-table Reader { lang: Language = language("pt-PT") more: [Language] max 3 = [] maybe: Language? }
+table Reader { lang: Language = language("pt-PT") more: [Language] max 3 = [] maybe: Language? index .lang index .maybe index .more }
 type Tongue { of: Map<Language, Int> all: [Text] }
 route POST "/readers" access public body { lang: Language, more: [Language] max 3, maybe: Language? } uses db.write {
   db.insert(Reader {})
@@ -144,7 +144,7 @@ route GET "/readers" access public query { l: Language } uses db.read {
   let n = db.count(Reader where .lang == query.l or .maybe == query.l or query.l in .more)
   return json(Tongue { of: {query.l: n}, all: [r.lang.name() for r in db.all(Reader order .lang limit 9)] })
 }
-route GET "/written" access public query { l: Text max 20, day: Date, amount: Decimal<2> } {
+route GET "/written" access public query { l: Text max 20, day: Date, amount: Decimal<2> min -9_999_999 max 9_999_999 } {
   let l = query.l.to_language()?
   return page("x", <p lang={l} title="{l}">{query.day.long(l)} | {query.amount.money("EUR", l)} | {l.name()}</p>, PageInfo { language: l })
 }

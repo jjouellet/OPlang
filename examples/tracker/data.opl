@@ -13,6 +13,7 @@ table Project owned by owner {
   description: Text max 5_000
   is_public: Bool = false
   created: Time = now
+  index .is_public, .created desc, .id desc
 }
 
 table Issue {

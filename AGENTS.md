@@ -6,6 +6,7 @@
 2. Run `./oplang check --json <folder>` after every change and fix each problem it reports.
 3. When it passes, write `test` blocks and run `./oplang test <folder>`.
 4. Run `./oplang explain <folder>` and compare what it says with what was asked for.
+5. If the app keeps anything about people, ask which countries it is for. Then tell the person which data about people it keeps (`DATA`), which cookies it sets and how long they stay (`COOKIES`), and which other services get some of it (`OTHER SERVICES`, `SENDS MAIL`). Say that the law in those countries can ask for more, like a privacy statement, a question before a cookie is set, or a way to delete an account, and that someone who knows that law has to say what. Do not decide that yourself, and do not write that the app follows it.
 
 Never add `any_owner`, make a route `public`, or widen `uses` only to silence an error. If the app needs it, tell the person why. Never ask for a secret key, and never write one down: say which setting needs one, and that `openssl rand -hex 32` makes it.
 

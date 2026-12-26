@@ -721,6 +721,8 @@ pub struct Column {
     pub name: &'static str,
     /// Its type, written the way Postgres does.
     pub sql: &'static str,
+    /// Whether that is a mail address, or a list of them.
+    pub email: bool,
     pub null: bool,
     pub unique: bool,
     pub default: Option<&'static str>,
@@ -1011,6 +1013,14 @@ pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -
     if files {
         client.batch_execute("UPDATE op_file SET data = data || '' WHERE pg_column_size(data) < octet_length(data)").await.map_err(refused)?;
     }
+    for t in tables {
+        for c in t.columns.iter().filter(|c| c.email) {
+            // Without this, only the few who have such an address notice.
+            if let Err(e) = known_addresses(client, t.name, c).await {
+                log!("[note] Mail addresses in {}.{} with letters outside of English after the `@` stay as they are: {}", t.name, c.name, why(&e));
+            }
+        }
+    }
 
     // Others can read and save while this looks at all rows. It also finishes
     // what an earlier run did not get to.
@@ -1023,6 +1033,35 @@ pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -
         tx.commit().await.map_err(refused)?;
     }
     verify(client, tables).await
+}
+
+/// Earlier versions kept `ann@bücher.example` as it was typed. A form gives the
+/// name that mail servers know now, and with that Ann would not be found.
+async fn known_addresses(client: &Client, table: &str, c: &Column) -> Result<(), tokio_postgres::Error> {
+    let (n, many) = (c.name, c.sql.ends_with("[]"));
+    let (all, text) = if many { (format!("\"{n}\""), format!("array_to_string(\"{n}\", ' ')")) } else { (format!("ARRAY[\"{n}\"]"), format!("\"{n}\"")) };
+    // Only what is not English takes more than one byte for a letter.
+    let find = format!("SELECT id::bigint, {all}::text[] FROM \"{table}\" WHERE id > $1 AND octet_length({text}) <> char_length({text}) ORDER BY id LIMIT 1000");
+    let change = format!("UPDATE \"{table}\" SET \"{n}\" = {} WHERE id = $1 AND {all}::text[] = $3::text[]", if many { "$2::text[]" } else { "($2::text[])[1]" });
+    let mut last = 0i64;
+    loop {
+        let rows = client.query(&find, &[&last]).await?;
+        for r in &rows {
+            let old: Vec<&str> = r.get(1);
+            last = r.get(0);
+            let new: Vec<String> = old.iter().map(|a| crate::address::known(a).unwrap_or(a.to_string())).collect();
+            if new == old {
+                continue;
+            }
+            match client.execute(&change, &[&last, &new, &old]).await {
+                Err(e) if e.code().is_some_and(|c| c.code() == "23505") => log!("[note] {table}.{n} of row {last} stays as it is, because another row has the same mail address, written the way mail servers do."),
+                done => _ = done?,
+            }
+        }
+        if rows.len() < 1000 {
+            return Ok(());
+        }
+    }
 }
 
 /// The step of `migrate` that changes tables: new ones, new columns, and the
@@ -1256,7 +1295,7 @@ mod tests {
     #[test]
     fn names_of_indexes() {
         const fn column(name: &'static str, refs: Option<(&'static str, bool)>) -> Column {
-            Column { name, sql: "bigint", null: false, unique: false, default: None, check: None, refs }
+            Column { name, sql: "bigint", email: false, null: false, unique: false, default: None, check: None, refs }
         }
         static COLUMNS: [Column; 2] = [column("owner", Some(("user", true))), column("at", None)];
         let names = |indexes, uniques| {

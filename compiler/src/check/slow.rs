@@ -1,0 +1,371 @@
+//! Queries that read all of a table to find a few rows, because no index says
+//! where those are. That is fast with a hundred rows, and not with a million.
+
+use super::*;
+
+/// What a query looks for.
+pub(super) struct Need<'p> {
+    table: &'p Table,
+    s: Span,
+    /// Columns that have to be equal to something, or one of a few values.
+    same: Vec<&'p str>,
+    /// Columns that lie between two values, or on one side of one.
+    range: Vec<&'p str>,
+    /// Lists that have to have a value.
+    lists: Vec<&'p str>,
+    /// Conditions on the day of a time.
+    days: Vec<Day<'p>>,
+    /// Where one of several things has to be true: `.from == me or .to == me`.
+    either: Vec<Vec<Need<'p>>>,
+    order: Vec<(&'p str, bool)>,
+    /// Whether this is one of those, and not a whole query.
+    side: bool,
+}
+impl<'p> Need<'p> {
+    fn new(table: &'p Table, s: Span, side: bool) -> Self {
+        Need { table, s, same: vec![], range: vec![], lists: vec![], days: vec![], either: vec![], order: vec![], side }
+    }
+    /// What `range` would be with the times in the place of their days. A column
+    /// that has a value on both sides is there twice.
+    fn ranges(&self) -> Vec<&'p str> {
+        let days = self.days.iter().flat_map(|d| std::iter::repeat_n(d.col, if d.op == Op::Eq { 2 } else { 1 }));
+        self.range.iter().copied().chain(days).collect()
+    }
+}
+/// A column that has to lie between two values. That is mostly a small part.
+fn between<'p>(range: &[&'p str]) -> Option<&'p str> {
+    range.iter().enumerate().find(|(i, c)| range[..*i].contains(c)).map(|c| *c.1)
+}
+/// `.created.date() == day`, which an index on `.created` does not help with.
+#[derive(Clone, Copy)]
+struct Day<'p> {
+    col: &'p str,
+    op: Op,
+    day: &'p Expr,
+    /// The time zone in `.created.date_in(zone)`.
+    zone: Option<&'p Expr>,
+    /// The whole condition.
+    s: Span,
+    /// Whether the day is always there. An empty one has no start.
+    sure: bool,
+}
+/// Columns, each with whether it runs downwards.
+type Line<'p> = Vec<(&'p str, bool)>;
+/// The indexes that there are, by their table and the column that they begin with.
+#[derive(Default)]
+struct Indexes<'p> {
+    lines: HashMap<(&'p str, &'p str), Vec<Line<'p>>>,
+    /// Lists that can be searched for a value.
+    lists: HashSet<(&'p str, &'p str)>,
+}
+
+/// Whether many rows have the same in such a column, so that looking for one
+/// value leaves most of the work to be done.
+pub(super) fn few_values(t: &Ty) -> bool {
+    matches!(bare(t), Ty::Bool | Ty::Enum(_))
+}
+
+/// `.created` and the zone in `.created.date_in(zone)`. If that is a column, each
+/// row has a day of its own.
+fn day_of(e: &Expr) -> Option<(&str, Option<&Expr>)> {
+    let E::Call(f, args) = &e.k else { return None };
+    match &f.k {
+        E::Field(on, m, _) if (m == "date" || m == "date_in") && !args.iter().any(sql::has_col) => if let E::Col(c) = &on.k { Some((c, args.first())) } else { None },
+        _ => None,
+    }
+}
+fn conditions<'p>(e: &'p Expr, need: &mut Need<'p>) {
+    let col = |e: &'p Expr| if let E::Col(n) = &e.k { Some(n.as_str()) } else { None };
+    match &e.k {
+        E::Bin(Op::And, a, b) => {
+            conditions(a, need);
+            conditions(b, need);
+        }
+        E::Bin(Op::Or, ..) => {
+            need.either.push(crate::walk::row(Op::Or, e).into_iter().map(|e| {
+                let mut side = Need::new(need.table, e.s, true);
+                conditions(e, &mut side);
+                side
+            }).collect());
+        }
+        E::Bin(op @ (Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge), a, b) if day_of(a).or(day_of(b)).is_some() => {
+            let turned = match op {
+                Op::Lt => Op::Gt,
+                Op::Le => Op::Ge,
+                Op::Gt => Op::Lt,
+                Op::Ge => Op::Le,
+                _ => Op::Eq,
+            };
+            match (day_of(a), day_of(b)) {
+                (Some((col, zone)), None) if !sql::has_col(b) => need.days.push(Day { col, op: *op, day: b, zone, s: e.s, sure: false }),
+                (None, Some((col, zone))) if !sql::has_col(a) => need.days.push(Day { col, op: turned, day: a, zone, s: e.s, sure: false }),
+                _ => {}
+            }
+        }
+        E::Bin(op, a, b) => match (op, col(a), col(b)) {
+            (Op::Eq, Some(c), _) if !sql::has_col(b) => need.same.push(c),
+            (Op::Eq, _, Some(c)) if !sql::has_col(a) => need.same.push(c),
+            (Op::In, Some(c), _) if !sql::has_col(b) => need.same.push(c),
+            (Op::In, _, Some(c)) => need.lists.push(c),
+            (Op::Lt | Op::Le | Op::Gt | Op::Ge, Some(c), _) if !sql::has_col(b) => need.range.push(c),
+            (Op::Lt | Op::Le | Op::Gt | Op::Ge, _, Some(c)) if !sql::has_col(a) => need.range.push(c),
+            _ => {}
+        },
+        // A Bool on its own, and `.tags.has_any(list)`.
+        E::Col(c) => need.same.push(c),
+        E::Not(x) => need.same.extend(col(x)),
+        E::Call(f, _) => if let E::Field(on, m, _) = &f.k {
+            if m == "has_any" || m == "has_all" {
+                need.lists.extend(col(on));
+            }
+        },
+        _ => {}
+    }
+}
+
+impl<'p> Gen<'p> {
+    /// Remembers what this query looks for. Which index helps is decided when
+    /// all of them are known.
+    pub fn searches(&mut self, op: &str, t: &'p Table, q: &'p Query, s: Span) {
+        let mut need = Need::new(t, s, false);
+        q.filter.iter().for_each(|e| conditions(e, &mut need));
+        if op == "one" || op == "all" {
+            need.order = q.order.iter().map(|o| (o.0.as_str(), o.2)).collect();
+        }
+        for d in need.days.iter_mut().chain(need.either.iter_mut().flatten().flat_map(|n| &mut n.days)) {
+            d.sure = self.quiet(|g| g.expr(d.day, None)).0 == Ty::Date;
+        }
+        if self.is_right(&need) {
+            self.needs.push(need);
+        }
+    }
+    /// Whether it has all of these columns. If not, that was said already.
+    fn is_right(&self, n: &Need<'p>) -> bool {
+        let known = |c: &str| c == "id" || self.col(n.table, c).is_some_and(|c| *bare(&c.ty) != Ty::Password);
+        let list = |c: &str| self.col(n.table, c).is_some_and(|c| matches!(&c.ty, Ty::List(t) if !sql::is_json(t)));
+        let one = n.same.iter().chain(&n.range).copied().chain(n.order.iter().map(|o| o.0)).chain(n.days.iter().map(|d| d.col));
+        one.into_iter().all(known) && n.lists.iter().all(|c| list(c)) && n.either.iter().flatten().all(|n| self.is_right(n))
+    }
+
+    /// Whether many rows can have the same in this column.
+    fn vague(&self, t: &Table, c: &str) -> bool {
+        self.col(t, c).is_some_and(|c| few_values(&c.ty))
+    }
+    /// How far a query has to be sorted by an index: up to the first column that
+    /// tells most rows apart. What is equal in all of them needs no sorting.
+    fn sorted_by(&self, n: &Need<'p>) -> Line<'p> {
+        let order: Line = n.order.iter().copied().filter(|o| !n.same.contains(&o.0)).collect();
+        let far = order.iter().position(|o| !self.vague(n.table, o.0)).map_or(order.len(), |i| i + 1);
+        order[..far].to_vec()
+    }
+    /// Whether an index on these columns finds the rows of a query.
+    fn helps(&self, line: &[(&str, bool)], n: &Need<'p>) -> bool {
+        let used = line.iter().take_while(|c| n.same.contains(&c.0)).count();
+        if line[..used].iter().any(|c| !self.vague(n.table, c.0)) {
+            return true;
+        }
+        let rest = &line[used..];
+        if rest.first().is_some_and(|c| between(&n.range) == Some(c.0)) {
+            return true;
+        }
+        // One value of many has to be looked up, and going through the rest in
+        // some order does not find it.
+        if self.looks_up(n) {
+            return false;
+        }
+        let by = self.sorted_by(n);
+        let same_way = by.len() <= rest.len() && {
+            let turned: Vec<bool> = rest.iter().zip(&by).map(|(a, b)| a.1 != b.1).collect();
+            rest.iter().zip(&by).all(|(a, b)| a.0 == b.0) && turned.windows(2).all(|w| w[0] == w[1])
+        };
+        rest.first().is_some_and(|c| n.range.contains(&c.0)) || !by.is_empty() && same_way
+    }
+    /// Whether a query asks for a few rows out of many, with one value for them,
+    /// or two that they lie between.
+    fn looks_up(&self, n: &Need<'p>) -> bool {
+        self.by_value(n) || between(&n.ranges()).is_some() || n.either.iter().any(|sides| sides.iter().all(|s| self.looks_up(s)))
+    }
+    /// The same, for what has to be true in any case, and that an index helps with.
+    fn by_value(&self, n: &Need<'p>) -> bool {
+        n.same.iter().any(|c| !self.vague(n.table, c)) || !n.lists.is_empty() || between(&n.range).is_some()
+    }
+    /// Whether one of these indexes finds the rows of a query.
+    fn found(&self, all: &Indexes<'p>, n: &Need<'p>) -> bool {
+        let t = n.table.name.as_str();
+        let begins = n.same.iter().chain(&n.range).copied().chain(n.order.iter().map(|o| o.0));
+        n.lists.iter().any(|c| all.lists.contains(&(t, *c)))
+            || begins.filter_map(|c| all.lines.get(&(t, c))).flatten().any(|l| self.helps(l, n))
+            // With `or`, each side needs one.
+            || n.either.iter().any(|sides| sides.iter().all(|s| self.found(all, &self.with(n, s))))
+    }
+    /// One side of an `or`, with all that has to be true as well.
+    fn with(&self, n: &Need<'p>, side: &Need<'p>) -> Need<'p> {
+        let both = |a: &[&'p str], b: &[&'p str]| [a, b].concat();
+        Need {
+            same: both(&n.same, &side.same),
+            range: both(&n.range, &side.range),
+            lists: both(&n.lists, &side.lists),
+            days: [&n.days[..], &side.days].concat(),
+            ..Need::new(n.table, side.s, true)
+        }
+    }
+    /// The index that would find the rows of a query, if there can be one.
+    fn best(&self, n: &Need<'p>) -> Option<Line<'p>> {
+        let list = n.lists.first().filter(|_| n.same.iter().all(|c| self.vague(n.table, c)));
+        list.map(|c| vec![(*c, false)]).or_else(|| self.wanted(n))
+    }
+    /// The columns that an index for this query has. Nothing if there can be none,
+    /// or if it would not help.
+    fn wanted(&self, n: &Need<'p>) -> Option<Line<'p>> {
+        let t = n.table;
+        // A long text does not fit into an index, and a record means nothing in one.
+        let room = |c: &str| match self.col(t, c) {
+            Some(c) if sql::is_json(&c.ty) || matches!(c.ty, Ty::List(_)) => MOST_INDEXED + 1,
+            Some(c) if *bare(&c.ty) == Ty::Text => c.limits.max.as_ref().map_or(0, |n| n.parse().unwrap_or(0)),
+            _ => 0,
+        };
+        let mut left = MOST_INDEXED;
+        let mut fits = |c: &str| {
+            let size = room(c);
+            let ok = size <= left;
+            left -= if ok { size } else { 0 };
+            ok
+        };
+        let mut line: Line = vec![];
+        for c in &n.same {
+            if !line.iter().any(|l| l.0 == *c) && fits(c) {
+                line.push((c, false));
+            }
+        }
+        if line.iter().all(|c| self.vague(t, c.0)) && n.same.iter().any(|c| !self.vague(t, c)) {
+            return None;
+        }
+        let by = self.sorted_by(n);
+        let between = between(&n.range).filter(|c| by.first().is_none_or(|b| b.0 != *c));
+        if let Some(c) = between {
+            line.extend(fits(c).then_some((c, false)));
+        } else if by.is_empty() {
+            line.extend(n.range.iter().filter(|c| fits(c)).take(1).map(|c| (*c, false)));
+        } else {
+            // All that it is sorted by, as far as that fits.
+            line.extend(n.order.iter().copied().filter(|o| !n.same.contains(&o.0)).take_while(|o| fits(o.0)));
+        }
+        Some(line).filter(|l| l.iter().any(|c| !self.vague(t, c.0)))
+    }
+
+    /// Asks for an index for every query that has none, one for all that it helps.
+    pub(super) fn indexes(&mut self) {
+        let mut all = std::mem::take(&mut self.needs);
+        let mut ready = Indexes::default();
+        for t in &self.p.tables {
+            let own = t.cols.iter().filter(|c| c.unique || matches!(bare(&c.ty), Ty::Id(_))).map(|c| vec![(c.name.as_str(), false)]);
+            let more = t.indexes.iter().chain(&t.uniques).map(|l| l.iter().map(|c| (c.0.as_str(), c.2)).collect());
+            for l in own.chain(more).chain([vec![("id", false)]]) {
+                ready.lines.entry((&t.name, l[0].0)).or_default().push(l);
+            }
+            ready.lists.extend(t.indexes.iter().map(|l| (t.name.as_str(), l[0].0.as_str())));
+        }
+        all.retain(|n| !self.found(&ready, n));
+        // Those with the most columns first, because they can also help others.
+        let mut lines: Vec<(Need, Line)> = vec![];
+        let mut by_day: Vec<Need> = vec![];
+        for n in all {
+            // What has to be true in any case is the best to go by.
+            let plain = n.either.is_empty() && n.days.is_empty();
+            if plain || self.by_value(&n) || !self.looks_up(&n) && !n.order.is_empty() {
+                lines.extend(self.best(&n).map(|line| (n, line)));
+                continue;
+            }
+            let sides = n.either.iter().find_map(|sides| {
+                let all = sides.iter().map(|s| self.with(&n, s)).filter(|n| !self.found(&ready, n)).map(|n| {
+                    let line = if n.days.is_empty() || self.by_value(&n) { Some(self.best(&n)?) } else { None };
+                    Some((n, line))
+                });
+                all.collect::<Option<Vec<_>>>()
+            });
+            match sides {
+                Some(sides) => sides.into_iter().for_each(|(n, line)| match line {
+                    Some(line) => lines.push((n, line)),
+                    None => by_day.push(n),
+                }),
+                None if !n.days.is_empty() => by_day.push(n),
+                None => lines.extend(self.best(&n).filter(|l| self.helps(l, &n)).map(|line| (n, line))),
+            }
+        }
+        lines.sort_by_key(|(n, line)| (std::cmp::Reverse(line.len()), n.s));
+        for (n, line) in lines {
+            let (t, list) = (n.table, n.lists.contains(&line[0].0));
+            // One that was asked for already.
+            if self.found(&ready, &n) {
+                continue;
+            }
+            let cols: Vec<_> = line.iter().map(|c| format!(".{}{}", c.0, if c.1 { " desc" } else { "" })).collect();
+            let text = format!("index {}", cols.join(", "));
+            let open = line.iter().filter_map(|l| self.col(t, l.0)).find(|c| matches!(bare(&c.ty), Ty::Text) && c.limits.max.is_none());
+            let mut help = format!("Add `{text}` to the table.");
+            if let Some(c) = open {
+                help += &format!(" `.{}` also needs a `max` then, because a long text does not fit in an index.", c.name);
+            } else if let ([(c, _)], false) = (&line[..], list) {
+                if n.same.contains(c) {
+                    help += &format!(" If no two rows can have the same `.{c}`, write `unique` after its type instead.");
+                }
+            }
+            let edit = open.is_none().then(|| self.new_line(t, &text));
+            let rows = if n.side { format!("the rows where `{}`", one_line(self.src, &self.p.comments, n.s)) } else { "these rows".into() };
+            let d = self.err("OP406", format!("This reads all of {}, because no index helps to find {rows}.", t.name), n.s);
+            (d.help, d.edit) = (Some(help), edit);
+            let begins = (t.name.as_str(), line[0].0);
+            if list {
+                ready.lists.insert(begins);
+            } else {
+                ready.lines.entry(begins).or_default().push(line);
+            }
+        }
+        for n in by_day {
+            // It could be found with one, if that was written in another way.
+            let better = Need { range: n.ranges(), days: vec![], ..n };
+            let line = if self.found(&ready, &better) { None } else { self.best(&better) };
+            let first = n.days[0];
+            let mut help = format!("Compare with the start of that day: `{}`.", self.by_time(first));
+            if let Some(line) = line {
+                let cols: Vec<_> = line.iter().map(|c| format!(".{}{}", c.0, if c.1 { " desc" } else { "" })).collect();
+                help += &format!(" Then `index {}` in the table helps.", cols.join(", "));
+            }
+            let part = if first.zone.is_some() { "date_in(...)" } else { "date()" };
+            let edit = first.sure.then(|| (first.s, self.by_time(first)));
+            let d = self.err("OP406", format!("This reads all of {}, because an index does not help with `.{}.{part}`.", n.table.name, first.col), first.s);
+            (d.help, d.edit) = (Some(help), edit);
+        }
+    }
+    /// The same condition on the time itself.
+    fn by_time(&self, d: Day<'p>) -> String {
+        let text = |e: &Expr| {
+            let text = one_line(self.src, &self.p.comments, e.s);
+            if matches!(e.k, E::Name(_) | E::Field(..) | E::Call(..)) { text } else { format!("({text})") }
+        };
+        let (c, day) = (d.col, text(d.day));
+        let start = |day: &str| match d.zone {
+            Some(z) => format!("{day}.at(time_of_day(\"00:00\"), {})", text(z)),
+            None => format!("{day}.start()"),
+        };
+        let (from, to) = (start(&day), start(&format!("{day}.plus_days(1)")));
+        match d.op {
+            Op::Lt => format!(".{c} < {from}"),
+            Op::Le => format!(".{c} < {to}"),
+            Op::Gt => format!(".{c} >= {to}"),
+            Op::Ge => format!(".{c} >= {from}"),
+            _ => format!(".{c} >= {from} and .{c} < {to}"),
+        }
+    }
+    /// An edit that adds a line to a table, before its `}`.
+    fn new_line(&self, t: &Table, line: &str) -> (Span, String) {
+        let before = &self.src[..t.end];
+        let start = before.rfind('\n').map_or(0, |n| n + 1);
+        let blank = &before[start..];
+        if blank.trim().is_empty() && start > t.s.0 {
+            return ((start, start), format!("{blank}  {line}\n"));
+        }
+        let space = if before.ends_with(' ') { "" } else { " " };
+        ((t.end, t.end), format!("{space}{line} "))
+    }
+}

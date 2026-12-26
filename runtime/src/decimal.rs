@@ -33,9 +33,13 @@ impl<const N: u32> Decimal<N> {
     pub fn times<const M: u32, const R: u32>(self, by: Decimal<M>) -> Decimal<R> {
         Decimal(self.0 * by.0)
     }
-    /// Keeps `R` decimals.
+    /// Keeps `R` decimals. Only for what cannot be zero.
     pub fn divide<const M: u32, const R: u32>(self, by: Decimal<M>) -> Decimal<R> {
         Decimal(if R + M >= N { divide(self.0 * unit(R + M - N), by.0) } else { divide(self.0, by.0 * unit(N - R - M)) })
+    }
+    /// The same for what can be zero. Then there is no answer.
+    pub fn over<const M: u32, const R: u32>(self, by: Decimal<M>) -> Option<Decimal<R>> {
+        (by.0 != 0).then(|| self.divide(by))
     }
     /// The Float that is closest.
     pub fn to_float(self) -> f64 {
@@ -241,6 +245,7 @@ mod tests {
             assert_eq!(d::<2>(a).divide::<0, 2>(d(b)).to_string(), to, "{a} / {b}");
         }
         assert_eq!((d::<6>("1.000001").divide::<0, 2>(d("1")), d::<0>("1").divide::<4, 3>(d("0.0003"))), (d::<2>("1"), d::<3>("3333.333")));
+        assert_eq!((d::<2>("20").over::<0, 2>(d("3")), d::<2>("20").over::<2, 2>(d("-0.00")), d::<2>("0").over::<0, 0>(d("0"))), (Some(d::<2>("6.67")), None, None));
         assert_eq!(divide(i128::MAX, i128::MAX - 1), 1);
     }
 

@@ -18,6 +18,7 @@ pub(crate) fn write_line(mut to: impl std::io::Write, line: std::fmt::Arguments)
     let _ = to.write_all(format!("{line}\n").as_bytes());
 }
 
+mod address;
 mod auth;
 mod db;
 mod decimal;
@@ -105,8 +106,9 @@ pub struct Ctx<'a> {
     pub(crate) signed: Cell<bool>,
     /// Whether only some people may use this route.
     pub(crate) chosen: Cell<bool>,
-    /// The last password this request hashed, and the hash.
-    pub(crate) made: RefCell<Option<(String, String)>>,
+    /// The last password this request hashed, and the hash. Without a password,
+    /// it is one that nothing fits.
+    pub(crate) made: RefCell<Option<(Option<String>, String)>>,
     budget: Cell<u64>,
     /// Since when this request has had its turn, which is what its loops may
     /// take time from.

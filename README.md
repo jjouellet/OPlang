@@ -136,7 +136,10 @@ Told to stop, it answers the requests that have arrived and finishes what it is 
 - A link, form or picture that leads to a route or file that does not exist, or a form that lacks a field which the route needs
 - A call to another server that is not declared, or that lets a visitor choose where it goes
 - A link that changes data
-- A database read inside a loop, or one that could load a whole table
+- A database read inside a loop, one that could load a whole table, or one that searches all of it because an index is missing
+- A row that is loaded, changed and saved while someone else could change it too
+- A division that has no answer when there is nothing to count
+- A field, button, link or picture without a text for people who cannot see it
 
 ## Speed
 

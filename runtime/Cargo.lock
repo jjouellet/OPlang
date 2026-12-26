@@ -590,6 +590,7 @@ dependencies = [
  "tokio-rustls",
  "tz-rs",
  "tzdb_data",
+ "unicode-normalization",
  "webpki-roots",
 ]
 

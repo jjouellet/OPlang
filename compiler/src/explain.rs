@@ -89,6 +89,55 @@ fn keys(v: &Service) -> Vec<&str> {
     out
 }
 
+/// How long a cookie stays, if `e` says after how many days it goes.
+fn days(e: Option<&Expr>, code: &dyn Fn(&Expr) -> String) -> String {
+    match e.map(|e| (&e.k, e)) {
+        Some((E::Int(1), _)) => "for 1 day".into(),
+        Some((E::Int(n), _)) => format!("for {n} days"),
+        Some((_, e)) => format!("for as many days as `{}` says, at most 400", code(e)),
+        None => "for as long as the program says".into(),
+    }
+}
+/// How long someone stays signed in. `keep` is what they chose, if they can.
+fn stays(keep: Option<&Expr>, code: &dyn Fn(&Expr) -> String) -> String {
+    const SHORT: &str = "until the browser closes, and at most 16 hours";
+    match keep.map(|e| (&e.k, e)) {
+        None | Some((E::Bool(false), _)) => SHORT.into(),
+        Some((E::Bool(true), _)) => "for 30 days, also for people who did not ask for that".into(),
+        Some((_, e)) => format!("{SHORT}, or for 30 days if `{}`", code(e)),
+    }
+}
+/// Where a cookie is set, the call that does it, and how long it stays then.
+type Setting<'p> = (String, &'p Expr, String);
+/// Every cookie, with the places that set it.
+fn cookies<'p>(p: &'p Program, code: &dyn Fn(&Expr) -> String) -> Vec<(String, Vec<Setting<'p>>)> {
+    let mut all: Vec<(String, Vec<_>)> = vec![];
+    for (place, e) in each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if n == "cookie" || n == "auth")))) {
+        let E::Call(f, a) = &e.k else { continue };
+        let E::Field(b, m, _) = &f.k else { continue };
+        let ours = matches!(&b.k, E::Name(n) if n == "auth");
+        let long = match (ours, m.as_str()) {
+            (true, "login") => stays(a.get(2), code),
+            (true, "sign_in") => stays(a.get(1), code),
+            (true, "logout") | (false, "remove") => "removes it".into(),
+            (false, "set") => days(a.get(2), code),
+            _ => continue,
+        };
+        let named = match a.first().map(|e| &e.k) {
+            _ if ours => "session: who is signed in".into(),
+            Some(E::Str(parts)) => parts.iter().map(|p| if let Part::Lit(l) = p { l.as_str() } else { "..." }).collect(),
+            _ => "...".to_string(),
+        };
+        let named = format!("__Host-{named}");
+        let at = all.iter().position(|c| c.0 == named).unwrap_or_else(|| {
+            all.push((named, vec![]));
+            all.len() - 1
+        });
+        all[at].1.push((place, e, long));
+    }
+    all
+}
+
 /// Most files that are listed by name.
 const SHOWN: usize = 50;
 
@@ -131,7 +180,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         _ = writeln!(out, "  {} {}", r.method, r.path);
         _ = writeln!(out, "    who:   {who}");
         let trusted = match &r.access {
-            Some(Access::SignedIn(who, _, Some(e))) => picks.get_or_insert_with(|| Picks::new(p)).picked(who, e),
+            Some(Access::SignedIn(who, s, Some(e))) => picks.get_or_insert_with(|| Picks::new(p)).picked(who, *s, e),
             by => matches!(by, Some(Access::SignedBy { .. })),
         };
         let does: Vec<_> = r.uses.names.iter().map(|e| match &*e.0 {
@@ -200,6 +249,17 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             _ = writeln!(out, "  {name} ({})\n    {}", place(e.s.0), code(e));
         }
     };
+    out.push_str("\nCOOKIES (kept in the browser of a visitor)\n");
+    let all = cookies(p, &code);
+    if all.is_empty() {
+        out.push_str("  none\n");
+    }
+    for (name, places) in all {
+        _ = writeln!(out, "  {}", name.escape_debug());
+        for (who, e, long) in places {
+            _ = writeln!(out, "    {who} ({}): {long}", place(e.s.0));
+        }
+    }
     let away = each(p, &|e| match &e.k {
         E::Call(f, a) => match &f.k {
             E::Name(n) if n == "redirect_outside" => true,

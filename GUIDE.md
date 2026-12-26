@@ -31,7 +31,7 @@ route GET "/tasks" access signed_in(user) uses db.read {
       }}
     </ul>
     <form method="post" action="/tasks">
-      <input name="title" required/>
+      <label>New task <input name="title" required/></label>
       <button>Add</button>
     </form>
   </main>)
@@ -62,14 +62,14 @@ route POST "/tasks"
 | Type | Notes |
 | --- | --- |
 | `Int` `Float` `Bool` `Text` | No automatic conversion. `n.to_float()`, `f.round()`, `t.to_int()` (gives `Int?`), `"{n}"` |
-| `Email` | A valid, lowercase address that mail can go to: plain letters, digits and signs like `.` `+` `-` `_` `'`, which every mail server takes. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
+| `Email` | A valid, lowercase address that mail can go to: plain letters, digits and signs like `.` `+` `-` `_` `'`, which every mail server takes. After the `@`, letters of all languages are fine, and are kept the way that mail servers write them: `info@bücher.example` becomes `info@xn--bcher-kva.example`. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
 | `Decimal<2>` | An exact number with 2 decimals (0 to 12 are possible). For money, because a Float is not exact |
 | `Time` | A moment. `time.now()`. Not a form field, so ask for a `Date` and a `TimeOfDay` |
 | `Date` | A calendar day, like a birthday or a due date. Shown and read as `2026-01-31` |
 | `TimeOfDay` | What a clock shows: `14:30`, or `14:30:15` |
 | `Zone` | A time zone, shown and read as `Europe/Paris` |
 | `Language` | A language that people read, shown and read as `nl` or `en-GB` |
-| `Id<Table>` | Every table has `id` automatically. Ids of different tables do not mix |
+| `Id<Table>` | Every table has `id` automatically, and a later row has a higher one. Ids of different tables do not mix |
 | `T?` | Optional. The empty value is `none` |
 | `[T]` | List |
 | `Map<K, V>` | Lookup table, with one value for each key |
@@ -106,7 +106,7 @@ return value
 
 ## Expressions
 
-- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Dividing by zero ends the request with status 500, and so does a result that is too large, so check first and give numbers in input a `max`. That goes for a Float too: there is no `Infinity` and no `NaN`, not in a program and not in the database, and `f.round()` ends the request when the result does not fit an Int. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
+- `+ - * / %`, `== != < <= > >=`, `and or not`. Integer `/` drops the remainder. Nothing can be divided by 0, so `a / b` and `a % b` are optional: write `total / n ?? 0`, or `if let each = total / n { ... } else { ... }`. In a longer sum, that goes in parentheses: `1 + (total / n ?? 0)`. Only with a fixed number, like `n / 2`, there always is a result. One that is too large ends the request with status 500, so give numbers in input a `max` that your sums can take. That goes for a Float too: there is no `Infinity` and no `NaN`, not in a program and not in the database, and `f.round()` ends the request when the result does not fit an Int. `==` compares whole values, also lists, records and lookup tables (unless a `Password` or `Html` is in them).
 - Text: `"Hello {name}, {n + 1}"`. Escapes: `\n \t \" \\ \{ \}`.
 - Between three quotes, text is exactly what is written, without escapes or values: `"""\d{4} "x" {y}"""`. If it starts on a new line, that line break and the indentation are left out.
 - Fixed days, times, zones and languages: `date("2026-01-31")`, `time_of_day("14:30")`, `zone("Europe/Paris")`, `language("nl")`. The compiler checks that they exist.
@@ -120,11 +120,11 @@ return value
 - `key in table`, `table.get(key)` (optional). A lookup table keeps the order in which its keys were added. A key can be a choice, an id, a text, a date and so on, but not a Float.
 
 Methods:
-- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t)`, and `to_int() to_decimal(2) to_date() to_time_of_day() to_zone() to_language()`, which give optionals. For patterns, see below.
+- Text: `len() is_empty() trim() lower() upper() starts_with(t) ends_with(t) replace(a, b) first(n) split(t)`, and `to_int() to_decimal(2) to_date() to_time_of_day() to_zone() to_language() to_id(Note)`, which give optionals. For patterns, see below.
 - List: `len() is_empty() first() last() get(i) take(n) concat(list) without(value)`, `has_any(list) has_all(list)` (whether some or all of those values are in it), `join(t)` on `[Text]`, `sum()` on numbers, `min() max()` on numbers, text, dates and times. `first`, `last`, `get`, `min` and `max` give optionals. There is no `list[i]`.
 - Map: `get(key) len() is_empty() keys() values()`.
 - Int: `to_float() to_decimal(2) with_commas()` (`1,234,567`), `min(n) max(n)`. Float: `round() to_decimal(2) min(n) max(n)`. Optional: `is_some() is_none()`.
-- Decimal: `round(2) divide(b, 2) to_float() with_commas() min(n) max(n)`, and `round(0).to_int()`.
+- Decimal: `round(2) divide(b, 2)` (optional, like `/`) `to_float() with_commas() min(n) max(n)`, and `round(0).to_int()`.
 - Date: `year() month() day() weekday()` (Monday is 1, Sunday is 7), `month_name() weekday_name()` (in English), `plus_days(n) plus_months(n)` (January 31 plus one month is the last day of February), `days_until(date)` (below 0 for an earlier one), `at(time, zone)` (the Time when clocks there show this), `start()` (its first moment in UTC).
 - TimeOfDay: `hour() minute() am_pm()` (`2:30 PM`), `plus_minutes(n)` (after midnight it goes on at 00:00), `minutes_until(t)` (below 0 for an earlier one).
 - Time: `date_in(zone) time_in(zone) plus_days(n) plus_seconds(n) seconds_until(time)`. In UTC: `date() time() hour() minute() iso() rfc2822()` (`Wed, 23 Dec 2026 14:30:00 +0000`, for feeds).
@@ -132,7 +132,7 @@ Methods:
 - Dates and times stay within the years 1 to 9999. When `plus_days`, `plus_months` or `plus_seconds` would leave them, the request ends with status 500, like for a number that is too large.
 - Url: `full()` is the whole address as Text, for places outside of this site: `url.to("/posts/{id}").full()`. For pages of this site it starts with what the server has in `OP_URL`, like `https://example.com`. Without that, it only works on the server itself.
 
-Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. Keep a `zone: Zone` in the User table, and let people choose: `<select name="zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
+Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. Keep a `zone: Zone` in the User table, and let people choose: `<select name="zone" aria-label="Time zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
 
 Languages: dates and numbers are written differently in each. These methods take a `Language`:
 
@@ -168,7 +168,7 @@ fn one_space(t: Text) -> Text { return t.replace_matches("""\s+""", " ") }      
 Exact numbers: a number in the code is a Decimal where one is needed (`price * 1.21`, `price > 0`, `Item { price: 9.90 }`), and an Int can multiply one (`price * count`). Where nothing asks for one, `5.00` is a Float: write `let price: Decimal<2> = 5.00`.
 
 - `+ - *` lose nothing, so a product has the decimals of both sides: `Decimal<2>` times `Decimal<4>` gives `Decimal<6>`. Where fewer are expected, round: `(price * rate).round(2)`. Halves go away from zero.
-- There is no `/`, because the result may never end. `a.divide(b, 2)` says how many decimals to keep.
+- There is no `/`, because the result may never end. `a.divide(b, 2)` says how many decimals to keep. It is optional unless `b` is a fixed number: `total.divide(n, 2) ?? 0`.
 - With other Ints and Floats, convert first: `n.to_decimal(2)`. A Float is rounded as it reads, like the database does: `1.005.to_decimal(2)` is `1.01`.
 
 ## Functions and effects
@@ -184,7 +184,7 @@ fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task where .
 | --- | --- |
 | `db.read` | `db.one` `db.all` `db.count` `db.sum` `db.avg` `db.min` `db.max` `db.group` |
 | `db.write` | `db.insert` `db.update` `db.delete` |
-| `auth` | `auth.login` `auth.logout` `auth.token` `auth.redeem` `password.hash` |
+| `auth` | `auth.login` `auth.sign_in` `auth.logout` `auth.token` `auth.redeem` `password.hash` `password.none` |
 | `secrets` | Reading a `SecretKey` from `settings` |
 | `clock` `random` `log` | `time.now()`, `random.token()`, which gives 32 letters and digits that nobody can guess, `log.info(text)` |
 | `request` | `request.header` `request.bearer` `request.language` `cookie.get` |
@@ -207,9 +207,9 @@ table Post owned by author {
 
 Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
 
-A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
+A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). A list that something is added to needs a `max`, because without one it grows until the row is too large to load. Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
-`index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. Add one for each common `where` plus `order`. `contains` cannot use an index. `index .tags` makes looking in a list fast. All text in one `index` or `unique` together can have at most 2600 letters, so give those columns a `max`.
+`index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. The compiler asks for one where a query would read the whole table to find its rows, and says which. With `or`, each side needs one, and so does a value between two others, also when the list is sorted by something else. `contains` cannot use an index. `index .tags` makes looking in a list fast. All text in one `index` or `unique` together can have at most 2600 letters, so give those columns a `max`.
 
 `unique .post, .user` on a line of its own allows each combination once, such as one vote per person per post. A row where one of these columns is `none` never counts as taken. The line is also an index for queries on its first columns. `migrate` refuses to add it while the table holds duplicates.
 
@@ -227,10 +227,12 @@ db.update(Post where .id == id and .author == user.id set .body = b, .views = .v
 db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
 ```
 
-- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. An optional value that is `none` finds the rows where the column is empty, so take a code or key out first: `.code == query.code?`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
+- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. An optional value that is `none` finds the rows where the column is empty, so take a code or key out first: `.code == query.code?`. When a field of a search can stay empty, every row has to fit then: `(term == "" or .title contains term)`, and for a choice `.kind in kinds`, after `let kinds = if let k = query.kind { [k] } else { Kind.all() }`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
 - The only functions on a column are `.created.date()` (the day in UTC), `.created.date_in(zone)`, `.price.round(2)`, also as `(.price * 1.055).round(2)`, and for lists `.tags.has_any(list)` and `.tags.has_all(list)`.
-- `limit` is required on `db.all`, and never gives more than 10_000 rows. For pages use `offset`. `where` is required on one, update and delete.
-- To find a day in a Time column, compare with its start, which can use an index: `.created >= d.start() and .created < d.plus_days(1).start()`. For a zone, the start is `d.at(time_of_day("00:00"), zone)`.
+- `limit` is required on `db.all`, and never gives more than 10_000 rows. `where` is required on one, update and delete.
+- For pages, use `offset`. The database reads all rows that it passes over, so if that is not a fixed number, say how far it goes, at most `100_000`: `limit 50 offset (query.page - 1) * 50 max 5_000`. After that, the list is empty. In a longer list, go on after the last row that someone has seen: `where .id < query.before order .id desc limit 50`.
+- In a query, `/` and `%` are optional too: `set .each = .cents / .amount ?? 0`. There is no `%` for a Float there.
+- To find a day in a Time column, compare with its start: `.created >= d.start() and .created < d.plus_days(1).start()`. No index helps with `.created.date() == d`, so the compiler only takes that when something else finds the rows. For a zone, the start is `d.at(time_of_day("00:00"), zone)`.
 - There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
 - An insert into a table with a `unique` column or line gives `none` if the value or combination is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
@@ -239,7 +241,7 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 - **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
 - Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
 - Everything a non-GET route does is one transaction. It is undone if the route crashes or answers with an error.
-- **Two people at once:** do not load a value, change it and save it, because what someone else saved in between gets lost. Let the update itself do it:
+- **Two people at once:** do not load a value, change it and save it, because what someone else saved in between gets lost. The compiler refuses that where it sees it. Let the update itself do it:
 
 ```
 db.update(Post where .id == id set .views = .views + 1)
@@ -249,7 +251,9 @@ db.update(Post where .id == id set .address.city = city, .address.note = none)  
 ```
 
   The other fields stay as they are. Where the record around a field is `none`, nothing changes. In a list of records, one record cannot be reached like this.
-- When a new value needs more than that, load the row with `lock`, the last word in the query: `let p = db.one(Post where .id == id lock)?`. Then calculate and save. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value. When a route locks several rows, load them with one `db.all` that has an `order`. Two requests that wait for each other's rows cannot both go on, and one of them is answered with 409.
+- When a new value needs more than that, load the row with `lock`, the last word in the query: `let p = db.one(Post where .id == id lock)?`. Then calculate and save. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value. The compiler asks for it where a row is saved with something that was worked out from what it had, also when functions lie in between, and when it is only the next state: `if task.state == State.Open { State.Busy } else { State.Done }`. When a route locks several rows, load them with one `db.all` that has an `order`. Two requests that wait for each other's rows cannot both go on, and one of them is answered with 409.
+- Looking first and then saving has the same problem: two people can both see that there is one place left, and both take it. So load the row that they share with `lock` before you look: `let course = db.one(Course where .id == id lock)?`, then `if db.count(Booking where .course == id) >= course.places { return bad_request("Full.") }`, and then `db.insert(...)`. The same goes for spending what is left, and for a new number, like `db.max(Invoice .number)` plus 1. An update can also ask for it itself: `db.update(Course where .id == id and .taken < .places set .taken = .taken + 1)` gives 0 when it is full. Where there can only be one, `unique` in the table is enough. The compiler asks for one of these.
+- While someone has a form open, nothing can be locked. Give the table `version: Int = 1`, send that along in the form, and count it up: `db.update(Page where .id == id and .version == form.version set .text = form.text, .version = .version + 1)` gives 0 if someone else was faster. A `Bool` or an enum cannot do that, because it can be the same again.
 
 ### Totals
 
@@ -295,12 +299,13 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 ```
 
 - For a day, use a `Date` field and `<input type="date" name="due"/>`. For a time, `TimeOfDay` and `type="time"`. For money, `Decimal<2>` and `type="number" step="0.01"`.
-- For several choices, use a list: `colors: [Color] max 3`, or `tags: [Text max 20] min 1 max 5`. It takes every input with that name, like `{for c in Color.all() { <input type="checkbox" name="colors" value={c} checked={c in chosen}/> }}` or a `<select name="colors" multiple>`. Nothing chosen gives an empty list.
-- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. An Id or an Int only fits a number. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
+- For several choices, use a list: `colors: [Color] max 3`, or `tags: [Text max 20] min 1 max 5`. It takes every input with that name, like `{for c in Color.all() { <label><input type="checkbox" name="colors" value={c} checked={c in chosen}/> {c}</label> }}` or a `<select name="colors" multiple>`. Empty ones are left out, and nothing chosen gives an empty list.
+- Text of several lines comes from `<textarea name="body">{post.body}</textarea>`. A page shows its line breaks where the style says `white-space: pre-wrap`.
+- Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. An Id or an Int only fits a number, and an Int only one within its limits, which it needs: `"/weeks/{n: Int min 1 max 53}"`. What nobody else may see, like a token, does not go in a path, but in `query` or `form`: paths are written to the log when a request fails. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
 - `access` is required: `public`, `public(visitor)`, `signed_in(user)`, `signed_in(user) when condition`, or `signed_by(...)`, see What other services send.
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
-- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs `max`. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`, and so is an `Upload?` when no file was chosen.
-- JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every Text and list in it needs `max`. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
+- Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs a `max`, and a number both a `min` and a `max`. Otherwise someone orders -5 pieces, or so many that nothing can add them up. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`, and so is an `Upload?` when no file was chosen.
+- JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every number, Text and list in it needs its limits. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
 - In JSON, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is sent as text (`"19.99"`), because many programs read numbers as Float. What comes in can have an Id and a Decimal as a number or as text. Dates, choices and languages look as they do everywhere.
 - GET routes cannot use `db.write`, `auth`, `cookies`, `http.write` or `mail`, because browsers and mail programs open links by themselves. Use a POST route and a form. A form needs no secret token, because the server refuses what other sites make a browser send. Other programs can post to the same routes.
 - Every way through a route ends in a reply:
@@ -344,9 +349,11 @@ Written in place, like JSX. `<>...</>` groups elements.
 
 - `{value}` takes Text, numbers, an Id, Date, TimeOfDay, Zone, Language, an enum or Html. It is always escaped.
 - A true or false attribute: `checked={is_on}`, or just `required`. Others, like `aria-hidden={is_on}`, get the text `true` or `false`. Close empty elements: `<br/>`, `<input name="q"/>`.
+- An attribute, and a part of an address, need a value. For one that can be missing, say what to write then: `value={note ?? ""}` for a Text, and `value={if let d = due { "{d}" } else { "" }}` for others. Only directly in a page, an `if` needs no `else`.
 - Addresses start with a fixed path, and the route or file must exist: `href="/posts/{p.id}"`. Outside links are written in full, or come from `url.parse`: `if let u = url.parse(text) { <a href={u}>link</a> }`.
 - Every `{value}` inside an address is encoded for you, also after `?`: `href="/?q={search}&page={n}"` is right for any text. A list is repeated: `href="/items?tag={tags}"` becomes `/items?tag=a&tag=b`, and an empty one is read as empty. Only names in that route's `query` can be used, and the required ones must be there. Do not encode or replace anything yourself. In a path, a value that is empty, `.` or `..` becomes `%00`, which is never found, so no value can lead to another page or site than the one you wrote. The address must be written where it is used: a `Text` variable or parameter cannot be an `href`, `action` or `redirect`. A `Url` can be an `href`, `src` or `cite`. To share form fields between pages, put the inputs in a function and write each `<form>` in place.
 - A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `<button name="to" value={x}>` counts as one too. Inputs that a function makes are not checked, so look at those yourself. A `Secret` needs `type="password"`, and an `Image` or `Upload` `type="file"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
+- **People who cannot see the page** have it read to them, and that needs words. So every field has a label, `<label>Title <input name="title"/></label>`, or `<label for="t">Title</label>` and the `id="t"` on the field. A label is only for the first field in it. Where there is no room for one, use `aria-label="Search"`. A `placeholder` is not enough. Every button and link has text in it, or an `aria-label`. Every `<img>` has an `alt` that says what it shows, and `alt=""` if it is only there for its looks.
 - Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
 - Not available: scripts, frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
@@ -400,7 +407,9 @@ Everything in the folder `public` becomes part of the program, and anyone can op
 table Photo owned by owner { owner: Id<User> cascade title: Text max 80 file: File }
 route GET "/photos/new" access signed_in(user) {
   return page("New photo", <form method="post" action="/photos">
-    <input name="title"/><input name="picture" type="file" accept="image/*"/><button>Send</button>
+    <label>Title <input name="title"/></label>
+    <label>Picture <input name="picture" type="file" accept="image/*"/></label>
+    <button>Send</button>
   </form>)
 }
 route POST "/photos" access signed_in(user) form { title: Text max 80, picture: Image max 5_000_000 } uses db.write {
@@ -440,7 +449,7 @@ route POST "/language" access public form { to: Language } uses cookies {
 
 - `request.language([...])` gives the one of these languages that the visitor's browser likes best, or else the first. Someone who asks for `nl-BE` gets `nl`.
 - `request.header("user-agent")` is a `Text?`, and `request.bearer()` a `Secret?`: the key in `Authorization: Bearer ...`, to check with `settings.api_key.equals(key)`. A visitor can send any header, so none of the others says who someone is.
-- `cookie.set(name, text, days)` keeps up to 3500 bytes for up to 400 days, `cookie.get(name)` is a `Text?`, and there is `cookie.remove(name)`. Only this site gets them. People can change what is in them, so what they must not change belongs in the database. An answer that is an error sets no cookies.
+- `cookie.set(name, text, days)` keeps up to 3500 bytes for up to 400 days, `cookie.get(name)` is a `Text?`, and there is `cookie.remove(name)`. Only this site gets them. People can change what is in them, so what they must not change belongs in the database. An answer that is an error sets no cookies. `oplang explain` lists every cookie and how long it stays.
 - The names of headers and cookies are written in place, in small letters.
 
 ## Accounts
@@ -450,11 +459,14 @@ Signing in needs `table User` with `email: Email unique` and `password: Password
 ```
 route GET "/login" access public {
   return page("Sign in", <form method="post" action="/login">
-    <input name="email" type="email"/><input name="password" type="password"/><button>Sign in</button>
+    <label>Email <input name="email" type="email"/></label>
+    <label>Password <input name="password" type="password"/></label>
+    <label><input name="remember" type="checkbox"/> Keep me signed in on this device</label>
+    <button>Sign in</button>
   </form>)
 }
-route POST "/login" access public form { email: Email, password: Secret } uses auth {
-  if auth.login(form.email, form.password) { return redirect("/tasks") }
+route POST "/login" access public form { email: Email, password: Secret, remember: Bool } uses auth {
+  if auth.login(form.email, form.password, form.remember) { return redirect("/tasks") }
   return bad_request("The email or password is wrong.")
 }
 route POST "/register" access public form { email: Email, password: Secret min 10 } uses db.write, auth {
@@ -466,6 +478,8 @@ route POST "/register" access public form { email: Email, password: Secret min 1
 }
 route POST "/logout" access signed_in(user) uses auth { auth.logout() return redirect("/login") }
 ```
+
+Someone stays signed in until the browser closes, and for 16 hours at most. With `true` as the last value of `auth.login`, it is 30 days. That is for them to say, so ask with a box like this one, and do not tick it for them.
 
 A forgotten password needs mail, see Mail:
 
@@ -479,7 +493,9 @@ route POST "/forgot" access public form { email: Email } uses db.read, auth, mai
 }
 route GET "/reset" access public query { token: Text max 100 } {
   return page("New password", <form method="post" action="/reset">
-    <input type="hidden" name="token" value={query.token}/><input name="password" type="password" minlength="10"/><button>Save</button>
+    <input type="hidden" name="token" value={query.token}/>
+    <label>New password <input name="password" type="password" minlength="10"/></label>
+    <button>Save</button>
   </form>)
 }
 route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
@@ -490,8 +506,36 @@ route POST "/reset" access public form { token: Text max 100, password: Secret m
 }
 ```
 
+In the same way, a link can let someone in without a password:
+
+```
+route POST "/link" access public form { email: Email } uses db.read, auth, mail {
+  if let user = db.one(User any_owner where .email == form.email) {
+    let token = auth.token(user.id, "sign in as {form.email}", 15)
+    mail.send(user.email, "Sign in", <p><a href="/enter?token={token}&email={form.email}">Sign in</a></p>)
+  }
+  return page("Sent", <main>If this address has an account, there is mail for it.</main>)
+}
+route GET "/enter" access public query { token: Text max 100, email: Email } {
+  return page("Sign in", <form method="post" action="/enter">
+    <input type="hidden" name="token" value={query.token}/><input type="hidden" name="email" value={query.email}/>
+    <label><input name="remember" type="checkbox"/> Keep me signed in on this device</label>
+    <button>Sign in as {query.email}</button>
+  </form>)
+}
+route POST "/enter" access public form { token: Text max 100, email: Email, remember: Bool } uses db.write, auth {
+  let user = auth.redeem(form.token, "sign in as {form.email}")?
+  if not user.confirmed { db.update(User where .id == user.id set .confirmed = true, .password = password.none()) }
+  auth.sign_in(user, form.remember)
+  return redirect("/tasks")
+}
+```
+
+- **A token shows that someone reads the mail at an address, and not that the account is theirs.** Anyone can have signed up with that address, and knows the password then. So `/enter` takes the password away when nobody has confirmed the address yet, with `confirmed: Bool = false` in `User`. And a route that confirms an address, changes it, or makes someone an admin is only for who is signed in to that account, like `/email/confirm` below.
+- `auth.sign_in(user, remember)` signs in a `SignedIn`, which only a token gives, or the session that someone already has. The page says as whom, and because the address is part of what the token is for, that is always true. Otherwise someone could send people a link into an account of their own, and read what they write there.
+- For accounts that only work with such links, let people join in the same way, with `db.insert(User { email: form.email, password: password.none() })` in the place of `db.one(...)`. No password fits that one.
 - `auth.token(user.id, "what it is for", minutes)` makes a token for one person, for at most 30 days. Whoever sends it back got the message that it was in. `auth.redeem(token, "what it is for")` uses it up and gives that person, a `SignedIn?`. A token has 64 letters and digits, works once, and only for the thing in that text, which is written in place and the same on both sides. A new token does not end the ones before it. When a route ends in an error, its token still works.
-- Whoever has a token gets into that account. So it can only be written inside `mail.send(...)`, or inside a call to a `service` that passes it on, for example as a text message. And the id has to be the `.id` of a `User`, like the one that `db.one(User any_owner ...)` finds, and not one from a form or another row.
+- Whoever has a token gets into that account. So it can only be written inside `mail.send(...)`, to the address of that account, or inside a call to a `service` that passes it on, for example as a text message. And the id has to be the `.id` of a `User`, like the one that `db.one(User any_owner ...)` finds or `db.insert(User { ... })` gives, and not one from a form or another row.
 - When a token is about a value, put that in the text, and send it along. Only whoever reads the mail at a new address can then make it theirs:
 
 ```
@@ -500,20 +544,22 @@ route POST "/email" access signed_in(user) form { email: Email } uses auth, mail
   mail.send(form.email, "Your new address", <p><a href="/email?token={token}&email={form.email}">Use this address</a></p>)
   return page("Sent", <main>There is mail for {form.email}.</main>)
 }
-route GET "/email" access public query { token: Text max 100, email: Email } {
+route GET "/email" access signed_in(user) query { token: Text max 100, email: Email } {
   return page("New address", <form method="post" action="/email/confirm">
     <input type="hidden" name="token" value={query.token}/><input type="hidden" name="email" value={query.email}/><button>Use {query.email}</button>
   </form>)
 }
-route POST "/email/confirm" access public form { token: Text max 100, email: Email } uses db.write, auth {
+route POST "/email/confirm" access signed_in(me) form { token: Text max 100, email: Email } uses db.write, auth {
   let user = auth.redeem(form.token, "change address to {form.email}")?
-  db.update(User where .id == user.id set .email = form.email)
-  return redirect("/login")
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .email = form.email, .confirmed = true)
+  return redirect("/tasks")
 }
 ```
 
 - A new password signs that person out everywhere and ends their tokens, also when another program sets it. A new email address ends the tokens too.
-- To know that an address is theirs, add `confirmed: Bool = false` to `User`, send a token for `"confirm address"` after signing up, and set it in the same way. Let the link open a page with a button, as above, because mail programs open links by themselves.
+- To know that an address is theirs, send a token for `"confirm address"` to `user.email` after signing up, and set `.confirmed = true` in the same way, also after `if user.id != me.id { return forbidden() }`. Let the link open a page with a button, as above, because mail programs open links by themselves. Someone who opens it on another device signs in there first. Or make both routes `public`, and let the page ask for the password too: `if not auth.login(user.email, form.password) { return bad_request("The password is wrong.") }`.
+- Until then, anyone can sign up with an address that is not theirs. So where the address says who someone is, ask for both: `when user.confirmed and user.email == settings.owner`, or `if user.confirmed and user.email.ends_with("@example.com") { ... }`. To send everyone else away, put both in one condition: `if not (user.confirmed and user.email == settings.owner) { return forbidden() }`. A route that changes the address needs a token for the new one, as above, or also sets `.confirmed = .confirmed and .email == form.email`. Do not make someone an admin for their address when they sign up, but in the route that takes the token: `set .confirmed = true, .admin = user.email == settings.owner`. Find an invitation by a code that was sent there, and not by the address: `db.one(Invite where .code == form.code)`, with `random.token()` in `.code`. Anything else that is found by the address needs `if not user.confirmed { return forbidden() }` before it, like `db.all(Order where .email == user.email limit 50)`. The compiler looks after all this.
 - Answer the same whether or not there is an account, as `/forgot` does.
 - Someone who comes back by a link on another site, such as after paying there, is still signed in.
 
@@ -614,7 +660,7 @@ route POST "/hooks/stripe" access signed_by(stripe, settings.stripe_hook) body E
 }
 ```
 
-- `signed_by(way, key)` lets in only what was signed with that key, and nobody else. The key comes from `settings`, and it is the one that the service shows for this, often called a signing secret. It needs no `uses secrets`.
+- `signed_by(way, key)` lets in only what was signed with that key, and nobody else. The key comes from `settings`, and it is the one that the service shows for this, often called a signing secret. It needs no `uses secrets`. Numbers in such a message need no `min` and `max`.
 - The ways are `stripe`, `slack` and `standard`, which is what standardwebhooks.com says and many services do. For others, it is the name of the header that has an HMAC-SHA256 of the message, in hex or base64: `signed_by("x-hub-signature-256", settings.github_hook)`.
 - Services send a message again when they are not sure that it arrived. So do everything only once, as above, or keep the id of the message in a `unique` column, and answer a second one with success. Someone who gets hold of a message cannot use it later: after 5 minutes it is refused, except with a header of its own, which does not say when it was signed.
 
@@ -628,10 +674,13 @@ route POST "/contact" access public form { from: Email, text: Text max 2000 } us
 }
 ```
 
-- `mail.send(to, subject, html)` sends to an `Email`. People who do not see markup get the same as plain text. Links to your own pages become whole addresses. There are no styles in mail yet.
+- `mail.send(to, subject, html)` sends to an `Email`. People who do not see markup get the same as plain text. Links to your own pages become whole addresses. There are no styles in mail yet. An address that the program knows is a setting, like `settings.office`.
 - Mail goes out when the route has ended well, so an error sends none. When the mail server does not answer, it is tried again for two days. After that it is gone, and the log says so.
 - The server needs `OP_MAIL=smtps://name:password@smtp.example.com`, `OP_MAIL_FROM="Shop <hello@example.com>"` and `OP_URL`. While trying things out, `OP_MAIL=log` writes mail to the log instead.
-- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each person can send 10 messages in 5 minutes to the same address. Nobody can send more than 100 in that time: the request that wants to ends in an error, and sends none. Only a route for people that someone picked can write to everyone: `when user.admin` for a `Bool` that is not on from the start, `when user.role == Role.Editor` for a choice that nobody starts with, or `when user.email == settings.owner`. What everyone can get picks nobody: when a `public` route, or one for every signed-in person, sets `.confirmed = true` or makes accounts with `role: Role.Editor`, then `when user.confirmed` and `when user.role == Role.Editor` keep the limit. An address is different, because only one account can have it: whoever signs up with the owner's address first is the owner. So make that account before others can sign up, or also ask for something that only a mail to that address gives, like `when user.confirmed and user.email == settings.owner`. `explain` says which routes send any number of mails. After a call to a service, a mail that is too much is left out, and the route goes on. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
+- When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each person can send 10 messages in 5 minutes to the same address, and 100 in all. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
+- When there are too many for one address, that mail is left out and the route goes on. `mail.send` gives `false` then, so `if not mail.send(...) { ... }` can say so. `true` means that it goes out, and not that it arrived. In a `public` route it always gives `true`, because the answer would tell who has an account.
+- With more than 100 in all, the whole request ends with status 429, and nothing of it is saved or sent. So a loop over 200 people sends nothing. Only after a call to a service, which nobody can take back, a mail that is too much is left out instead, with `false`.
+- Only a route for people that someone picked can write to everyone: `when user.admin` for a `Bool` that is not on from the start, `when user.role == Role.Editor` for a choice that nobody starts with, `when user.confirmed and user.email == settings.owner`, or the same with `user.email.ends_with("@example.com")`. What everyone can get picks nobody: when a `public` route, or one for every signed-in person, sets `.confirmed = true` or makes accounts with `role: Role.Editor`, then `when user.confirmed` and `when user.role == Role.Editor` keep the limit. Such a route may set it after it has asked for someone who was picked, like `if not user.admin { return forbidden() }`. `explain` says which routes send any number of mails.
 
 ## Habits from other languages that do not work here
 
@@ -642,6 +691,7 @@ Every line on the left is refused. Write the right side.
 | `let s = "Hi " + form.title` | `let s = "Hi {form.title}"` |
 | `let s = 'text'` | `let s = "text"` |
 | `let n = notes[0]` | `let n = notes.get(0)` |
+| `if user.email contains "@example.com" { return not_found() }` | `if user.email.ends_with("@example.com") { return not_found() }` |
 | `let m = {a: 1}` | `let m = {"a": 1}` |
 | `let m = {"a": 1} let n = m["a"]` | `let m = {"a": 1} let n = m.get("a")` |
 | `var m = {"a": 1} m["b"] = 2` | `let m = {"a": 1, "b": 2}` |
@@ -657,6 +707,7 @@ Every line on the left is refused. Write the right side.
 | `for i in 0..10 { log.info("{i}") }` | `for i in range(0, 10) { log.info("{i}") }` |
 | `for i, n in notes { log.info("{i} {n.title}") }` | `for i in range(0, notes.len()) { log.info("{i} {notes.get(i)?.title}") }` |
 | `let d: Date = "2026-01-31"` | `let d = date("2026-01-31")` |
+| `let each: Int = 100 / notes.len()` | `let each = 100 / notes.len() ?? 0` |
 | `let each = 100.to_decimal(2) / 3` | `let each = 100.to_decimal(2).divide(3, 2)` |
 | `let s = "{time.now()}"` | `let s = time.now().iso()` |
 | `let t = notes.first()?.tag ?? "none"` | `let t = if let n = notes.first() { n.tag ?? "none" } else { "none" }` |
@@ -670,6 +721,7 @@ Every line on the left is refused. Write the right side.
 | `if form.title.matches(/a+/) { return not_found() }` | `if form.title.matches("a+") { return not_found() }` |
 | `let h = <p className="a">x</p>` | `let h = <p class="a">x</p>` |
 | `let h = <button onclick="go()">x</button>` | `let h = <form method="post" action="/save"><button>x</button></form>` |
+| `let h = <input name="q" placeholder="Search"/>` | `let h = <input name="q" aria-label="Search"/>` |
 | `let h = <p>{form.on}</p>` | `let h = <p>{if form.on { "yes" } else { "no" }}</p>` |
 | `fn twice(n) { return n * 2 }` | `fn twice(n: Int) -> Int { return n * 2 }` |
 | `let l = notes.sort()` | `let l = [n for n in notes order n.title]` |
@@ -708,7 +760,7 @@ columns   = "." name [ "desc" ] { "," "." name [ "desc" ] } ;
 fn        = "fn" name "(" [ name ":" kind { "," name ":" kind } ] ")" [ "->" kind ] [ uses ] block ;
 uses      = "uses" effect { "," effect } ;
 route     = "route" METHOD path { access | input | uses } block ;
-path      = '"' { "/" ( text | "{" name ":" kind "}" ) } '"' ;            (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
+path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
 access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
@@ -747,7 +799,7 @@ string    = '"' { text | "{" expr "}" } '"' | '"""' text '"""' ;
 (* the parts of a query come in this order *)
 query     = "db." name "(" Name [ "any_owner" ] [ expr ] [ [ "into" Name ] "{" name ":" expr { "," name ":" expr } "}" ]
             [ "where" expr ] [ "set" change { "," change } ]
-            [ "order" columns ] [ "limit" expr ] [ "offset" expr ] [ "lock" ] ")" ;
+            [ "order" columns ] [ "limit" expr ] [ "offset" expr [ "max" int ] ] [ "lock" ] ")" ;
 change    = "." name { "." name } "=" expr ;
 (* inside where, set, into and totals, a value can also be a column: "." name. A total starts with a column, a number, `-` or `(` *)
 

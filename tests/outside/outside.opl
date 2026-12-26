@@ -4,6 +4,7 @@ table User { email: Email unique password: Password name: Text max 50 = "Ann" co
 table Photo { title: Text max 50 file: File }
 table Message { key: Text max 100 unique kind: Text max 50 note: Text? max 50 }
 table Order { item: Text max 50 paid: Bool = false }
+table Team { mails: [Email] max 9 boss: Email? index .boss, .id }
 settings {
   hub_url: Text = "https://hub.example/v1/"
   hub_key: SecretKey
@@ -40,7 +41,7 @@ route POST "/theme/forget" access public uses cookies {
 }
 
 // ---- what other services send ----
-type Mixed { id: Id<Photo>, maybe: Id<Photo>?, price: Decimal<2>, other: Decimal<2> }
+type Mixed { id: Id<Photo>, maybe: Id<Photo>?, price: Decimal<2> min 0 max 1_000, other: Decimal<2> min 0 max 1_000 }
 route POST "/mixed" access public body Mixed { return json(body) }
 type Hook { id: Text max 100 kind: Text max 50 as "type" data: HookData }
 type HookData { note: Text? max 50 as "the-note" to: Email? }
@@ -56,10 +57,10 @@ route POST "/hooks/slack" access signed_by(slack, settings.hook_key) form { id: 
 }
 route POST "/hooks/standard" access signed_by(standard, settings.hook_key) body Hook uses db.write, mail { return heard(body) }
 route POST "/hooks/hub" access signed_by("x-hub-signature-256", settings.hook_key) body Hook { return json(body) }
-route POST "/kinds" access public form { kind: Text max 20 as "type", many: [Int] max 3 as "many[]" } { return json([form.kind, "{form.many.len()}"]) }
+route POST "/kinds" access public form { kind: Text max 20 as "type", many: [Int min 0 max 99] max 3 as "many[]" } { return json([form.kind, "{form.many.len()}"]) }
 route GET "/kinds" access public query { kind: Text? max 20 as "type" } {
   return page("Kinds", <>
-    <form method="post" action="/kinds"><input name="type" value={query.kind ?? ""}/><input name="many[]" type="number"/><button>Go</button></form>
+    <form method="post" action="/kinds"><input name="type" value={query.kind ?? ""} aria-label="Kind"/><input name="many[]" type="number" aria-label="How many"/><button>Go</button></form>
     <a href="/kinds?type={query.kind ?? "x"}">Same</a>
   </>)
 }
@@ -72,12 +73,51 @@ route POST "/register" access public form { email: Email, password: Secret min 1
   mail.send(user.email, "Welcome, {user.name}", <p>Is this <b>your</b> address? <a href="/confirm?token={token}">Yes</a></p>)
   return json(auth.login(form.email, form.password))
 }
-route POST "/login" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }
+route POST "/login" access public form { email: Email, password: Secret, remember: Bool } uses auth { return json(auth.login(form.email, form.password, form.remember)) }
+// An account without a password, and a link that signs in. The answer is the same for everyone.
+route POST "/join" access public form { email: Email } uses db.write, auth, mail {
+  let made = db.insert(User { email: form.email, password: password.none() })
+  let sent = if let user = made { mail.send(user.email, "Come in", <p><a href="/enter?token={auth.token(user.id, "sign in", 15)}">Sign in</a></p>) } else { true }
+  return json(sent)
+}
+route POST "/link" access public form { email: Email } uses db.read, auth, mail {
+  let found = db.one(User any_owner where .email == form.email)
+  let sent = if let user = found { mail.send(user.email, "Come in", <p><a href="/enter?token={auth.token(user.id, "sign in", 15)}">Sign in</a></p>) } else { true }
+  return json(sent)
+}
+route GET "/enter" access public query { token: Text max 100 } {
+  return page("Sign in", <form method="post" action="/enter"><input type="hidden" name="token" value={query.token}/><label><input name="remember" type="checkbox"/> Keep me signed in</label><button>Sign in</button></form>)
+}
+route POST "/enter" access public form { token: Text max 100, remember: Bool } uses db.write, auth {
+  let user = auth.redeem(form.token, "sign in")?
+  // Someone else can have signed up with this address, and then knows the password.
+  if not user.confirmed { db.update(User where .id == user.id set .confirmed = true, .password = password.none()) }
+  auth.sign_in(user, form.remember)
+  return json("in")
+}
+// With a new password, which ends all other sessions, and this one starts after that.
+route POST "/enter/new" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
+  let user = auth.redeem(form.token, "sign in")?
+  db.update(User where .id == user.id set .password = password.hash(form.password))
+  auth.sign_in(user)
+  return json("in")
+}
+// Whoever is signed in can start another session, and then stay for longer.
+route POST "/stay" access signed_in(user) uses auth { auth.sign_in(user, true) return json("in") }
+route POST "/teams" access public body { mails: [Email] max 9, boss: Email? } uses db.write { return json(db.insert(Team { mails: body.mails, boss: body.boss }).mails) }
+route GET "/teams" access public query { boss: Email? } uses db.read { return json([t.mails.join(",") for t in db.all(Team where .boss == query.boss order .id limit 50)]) }
 route GET "/confirm" access public query { token: Text max 100 } {
   return page("Confirm", <form method="post" action="/confirm"><input type="hidden" name="token" value={query.token}/><button>Yes, this is my address</button></form>)
 }
-route POST "/confirm" access public form { token: Text max 100 } uses db.write, auth {
+// The mail shows that someone reads it, and not that they made this account.
+route POST "/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
   let user = auth.redeem(form.token, "confirm address")?
+  if user.id != me.id { return forbidden() }
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/confirm/here" access public form { token: Text max 100, password: Secret } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm address")?
+  if not auth.login(user.email, form.password) { return bad_request("The password is wrong.") }
   return json(db.update(User where .id == user.id set .confirmed = true))
 }
 route POST "/forgot" access public form { email: Email } uses db.read, auth, mail {
@@ -89,7 +129,7 @@ route POST "/forgot" access public form { email: Email } uses db.read, auth, mai
 }
 route GET "/reset" access public query { token: Text max 100 } {
   return page("New password", <form method="post" action="/reset">
-    <input type="hidden" name="token" value={query.token}/><input name="password" type="password" minlength="10" required/><button>Save</button>
+    <input type="hidden" name="token" value={query.token}/><label>New password <input name="password" type="password" minlength="10" required/></label><button>Save</button>
   </form>)
 }
 route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
@@ -104,21 +144,21 @@ route POST "/reset/fail" access public form { token: Text max 100 } uses auth {
   auth.redeem(form.token, "reset password")?
   return bad_request("Not today.")
 }
-route POST "/email" access signed_in(user) form { email: Email } uses db.write { return json(db.update(User where .id == user.id set .email = form.email)) }
+route POST "/email" access signed_in(user) form { email: Email } uses db.write { return json(db.update(User where .id == user.id set .email = form.email, .confirmed = false)) }
 // Only whoever reads the mail at the new address can make it count.
 route POST "/email/ask" access signed_in(user) form { email: Email } uses auth, mail {
   let token = auth.token(user.id, "change address to {form.email}", 60)
-  mail.send(form.email, "Your new address", <p><a href="/email?token={token}&email={form.email}">Use it</a></p>)
-  return json("sent")
+  return json(if mail.send(form.email, "Your new address", <p><a href="/email?token={token}&email={form.email}">Use it</a></p>) { "sent" } else { "too many" })
 }
 route GET "/email" access public query { token: Text max 100, email: Email } {
   return page("New address", <form method="post" action="/email/confirm">
     <input type="hidden" name="token" value={query.token}/><input type="hidden" name="email" value={query.email}/><button>Use {query.email}</button>
   </form>)
 }
-route POST "/email/confirm" access public form { token: Text max 100, email: Email } uses db.write, auth {
+route POST "/email/confirm" access signed_in(me) form { token: Text max 100, email: Email } uses db.write, auth {
   let user = auth.redeem(form.token, "change address to {form.email}")?
-  return json(db.update(User where .id == user.id set .email = form.email))
+  if user.id != me.id { return forbidden() }
+  return json(db.update(User where .id == user.id set .email = form.email, .confirmed = true))
 }
 route GET "/me" access signed_in(user) { return json([user.email, if user.confirmed { "confirmed" } else { "-" }, if user.avatar == none { "-" } else { "a picture" }]) }
 
@@ -139,7 +179,7 @@ route POST "/invite" access signed_in(user) when not user.confirmed form { to: [
   for to in form.to { mail.send(to, "{user.name} invites you", <p><a href="/photos">Look</a></p>) }
   return json(form.to.len())
 }
-route POST "/invite/all" access signed_in(user) when user.email == "boss@example.com" form { to: [Email] max 100 } uses mail {
+route POST "/invite/all" access signed_in(user) when user.confirmed and user.email == "boss@example.com" form { to: [Email] max 100 } uses mail {
   for to in form.to { mail.send(to, "News", <p>Hi</p>) }
   return json(form.to.len())
 }
@@ -148,9 +188,9 @@ route POST "/invite/all" access signed_in(user) when user.email == "boss@example
 route GET "/photos" access public uses db.read {
   return page("Photos", <>
     <form method="post" action="/photos">
-      <input name="title" required/><input name="picture" type="file" accept="image/*" required/><button>Send</button>
+      <input name="title" required aria-label="Title"/><input name="picture" type="file" accept="image/*" required aria-label="Picture"/><button>Send</button>
     </form>
-    <form method="post" action="/papers"><input name="papers" type="file" multiple/><button>Send</button></form>
+    <form method="post" action="/papers"><input name="papers" type="file" multiple aria-label="Papers"/><button>Send</button></form>
     {for p in db.all(Photo order .id limit 50) { <img src="/photos/{p.id}/file" alt={p.title}/> }}
   </>)
 }
@@ -211,8 +251,7 @@ route POST "/buy/mail" access signed_in(user) form { item: Text max 50 } uses db
   let order = db.insert(Order { item: form.item })
   if not hub.post("/things/{form.item}", {"order": "{order.id}"}).ok() { return with_status(502, json("not paid")) }
   db.update(Order where .id == order.id set .paid = true)
-  mail.send(user.email, "Thank you", <p>{form.item}</p>)
-  return json(order.id)
+  return json([if mail.send(user.email, "Thank you", <p>{form.item}</p>) { "sent" } else { "not sent" }])
 }
 route POST "/buy/print" access public form { id: Id<Order>, picture: Image max 5_000_000 } uses db.write, http.write {
   if not hub.post("/things/print", {"order": "{form.id}"}).ok() { return with_status(502, json("not paid")) }
@@ -220,7 +259,7 @@ route POST "/buy/print" access public form { id: Id<Order>, picture: Image max 5
   return json(db.update(Order where .id == form.id set .item = "print", .paid = true))
 }
 // Pays before anything is saved, and answers with a page of any length.
-route POST "/pay" access public form { items: [Text max 50] max 4, tell: Text? max 50, id: Id<Order>?, rows: Int? max 200_000 } uses db.read, db.write, http.write {
+route POST "/pay" access public form { items: [Text max 50] max 4, tell: Text? max 50, id: Id<Order>?, rows: Int? min 0 max 200_000 } uses db.read, db.write, http.write {
   var said = ""
   for item in form.items {
     let answer = hub.post("/things/{item}", {"for": item})

@@ -47,28 +47,29 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [x] The old and the new version of a site as two users, so that whoever breaks into the old one during an update cannot look into the new one
 
 ## 5. Safer programs
-Found with small programs that the compiler accepts and that still go wrong. These come first, because the compiler will then refuse some programs that it accepts today, and that is best done before the repository is public.
+Found with small programs that the compiler accepted and that still went wrong. Some of what it accepted before, it refuses now, which was best done before the repository is public.
 
-- [ ] Dividing says what happens at zero: `/`, `%` and `divide` give an optional, like `get(i)`, unless they divide by a fixed number. In queries too. Now a page with `total / n` ends in an error 500 as long as there is nothing to count
-- [ ] Numbers from visitors need a `min` and a `max`, as text needs a `max`. Now someone can order -5 pieces, or so many that every page that adds up the orders ends in an error 500
-- [ ] The server ends when one of its threads breaks down outside a request, so that it gets started again. Now it goes on without that thread, and when all are gone, nobody gets in and nothing notices
-- [ ] "Remember me" as a choice when signing in. Without it, the login ends when the browser closes. Now every login lasts 30 days, and the guide does not say so. The privacy regulators of the EU want people to agree to that first (opinion 04/2012, WP 194)
-- [ ] A text for every form field, button and link, for people who cannot see the page, as pictures need an `alt`. The search box of `examples/blog` has none either
-- [ ] What an app knows about people: `explain` names its cookies and how long they stay, where it now only says "sets cookies". And `AGENTS.md` tells the AI to ask which countries the app is for, to name the personal data and the other services that get it, and to leave what the law wants to a person
-- [ ] A hint for a route that loads a row, changes it and saves it without `lock`. When two visitors do that at once, one of the two changes is lost
-- [ ] A stored list needs a `max` when visitors can add to it. Now it can grow until the row is too large to load
-- [ ] `offset` from a visitor needs a `max` too. Now someone can ask for page 1,000,000 of a list, and the database reads every row before it. And a hint for a list that is sorted or searched by a column without an index
-- [ ] A hint for a secret in the path of a link, like `/reset/{token}`. Paths are written to the log when a request fails, and what comes after `?` is not
-- [ ] A route can see whether its mail went into the queue. Now mail past the limit for one address is dropped, and the route goes on as if it was sent
-- [ ] Mail addresses with letters outside of English after the `@`, like `bücher.example`. Now `Email` refuses them, because the mail code cannot send to them yet. It has to write such a name the way mail servers know it (`xn--bcher-kva.example`). An account that an older version made with such an address cannot sign in until then, because the sign-in form refuses the address
-- [ ] Signing in with a link from a mail, without a password. Now `auth.redeem` says whose link it was, but only `auth.login` with the password signs someone in. An AI with only the guide built such a link, and it did nothing
-- [ ] Ask for a confirmed address where an address picks the owner. Now whoever signs up first with the address in `when user.email == settings.owner` is the owner. The guide says so, and the compiler does not notice
-- [ ] `when user.admin` picks someone only while no route that is open to everyone sets `admin`. A route that sets it after a check of its own counts as open too, so admins keep the limit of 100 mails there. Look at the check as well
-- [ ] Decide whether a program may make an `Id` from a number or a text that it already has, like the number in a link from a mail. Now only a path, a form field or a row gives one
-- [ ] A hint for a long row of `else if` in a page. From the 96th one the compiler only says "This is nested too deeply."
-- [ ] The hint for a `Bool?` in a page names `if let`, and whoever follows it gets the next message, because a Bool cannot be shown either. Say at once: choose what to show with `if`, after `?? false`
+- [x] Dividing says what happens at zero: `/`, `%` and `divide` give an optional, like `get(i)`, unless they divide by a fixed number. In queries too
+- [x] Numbers from visitors need a `min` and a `max`, as text needs a `max`. Those that a service signs do not
+- [x] The server ends when one of its threads breaks down outside a request, so that it gets started again
+- [x] "Remember me" as a choice when signing in. Without it, the login ends when the browser closes, and after 16 hours at most. The privacy regulators of the EU want people to agree to more than that first (opinion 04/2012, WP 194)
+- [x] A text for every form field, button and link, for people who cannot see the page, as pictures need an `alt`
+- [x] What an app knows about people: `explain` names its cookies and how long they stay. And `AGENTS.md` tells the AI to ask which countries the app is for, to name the personal data and the other services that get it, and to leave what the law wants to a person
+- [x] A row that is loaded, changed and saved without `lock` is refused, also when functions lie in between. When two visitors did that at once, one of the two changes was lost. Looking whether there is a place left and then taking it is refused as well
+- [x] A stored list that something is added to needs a `max`
+- [x] `offset` from a visitor needs a `max` too. And the compiler asks for an index where a query would read the whole table without one, also for each side of an `or`, and for the day of a time
+- [x] A secret in the path of a link, like `/reset/{token}`, is refused. Paths are written to the log when a request fails, and what comes after `?` is not
+- [x] A route can see whether its mail went into the queue
+- [x] Mail addresses with letters outside of English after the `@`, like `bücher.example`. They are kept the way mail servers know them (`xn--bcher-kva.example`), and `migrate` changes the ones that an older version kept
+- [x] Signing in with a link from a mail, without a password
+- [x] Ask for a confirmed address where an address picks the owner, makes someone an admin who signs up, or finds something in the database. And a token that lets someone in only goes to the address of that account
+- [x] `when user.admin` also picks someone when a route that is open to everyone sets `admin`, if it does so after a check of its own
+- [x] An `Id` from a text that a program already has, like the number in a link from a mail: `text.to_id(Note)`
+- [x] A hint for a long row of `else if`. Up to 500 of them work
+- [x] The hint for a `Bool?` in a page says at once to choose what to show with `if`, after `?? false`
 
 ## 6. Bigger apps
+- [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
 - [ ] Background and scheduled jobs
@@ -117,6 +118,5 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0
 - [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
-- [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] A security review by someone outside the project
 - [ ] Regular scans for known security holes: `cargo audit` on `compiler/app.lock`, `runtime/Cargo.lock` and `bench/*/Cargo.lock`, `npm audit` in `bench/node`, and the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand

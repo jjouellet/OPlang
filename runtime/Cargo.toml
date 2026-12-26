@@ -41,6 +41,8 @@ tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", optional = true, default-features = false }
 tz-rs = { version = "0.7", default-features = false }
 tzdb_data = { version = "0.2", default-features = false }
+# For names of places in mail addresses. The database driver uses it too.
+unicode-normalization = "0.1"
 webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]

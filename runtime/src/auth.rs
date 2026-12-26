@@ -11,11 +11,19 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const COOKIE: &str = "__Host-session";
+/// How long someone stays signed in who asked for that.
 const SESSION_DAYS: i64 = 30;
+/// And everyone else, if the browser does not close before that. Many never do,
+/// or keep the cookie when they do. Long enough that it does not end on someone
+/// who came in this morning, and over before the next one. `OLD_SESSIONS` in the
+/// compiler goes by this too.
+const SESSION_HOURS: i64 = 16;
+/// How the password of an account starts that has none. Nothing fits it.
+const NO_PASSWORD: char = '!';
 /// How long a token may work, in minutes: 30 days.
 const MAX_MINUTES: i64 = 30 * 24 * 60;
 
-const TOKEN: Column = Column { name: "hash", sql: "bytea", null: false, unique: true, default: None, check: None, refs: None };
+const TOKEN: Column = Column { name: "hash", sql: "bytea", email: false, null: false, unique: true, default: None, check: None, refs: None };
 /// Tokens that work once.
 pub const TOKENS_TABLE: Table = Table {
     name: "op_token",
@@ -216,6 +224,13 @@ fn too_many() -> Stop {
     Stop::Refused(429, "Too many attempts. Try again in a few minutes.")
 }
 
+/// What the browser gets, and when it ends. Only the hash of it is stored, so a
+/// leaked database does not leak sessions.
+fn new_session(keep: bool) -> (String, crate::Time) {
+    let now = crate::now();
+    (hex(&random::<32>()), if keep { now.plus_days(SESSION_DAYS) } else { now.plus_seconds(SESSION_HOURS * 3600) })
+}
+
 pub(crate) fn hex(b: &[u8]) -> String {
     let digit = |n: u8| char::from(if n < 10 { b'0' + n } else { b'a' - 10 + n });
     let mut out = String::with_capacity(2 * b.len());
@@ -259,15 +274,24 @@ impl<'a> Ctx<'a> {
     pub async fn hash_password(&self, s: Secret<'_>) -> Result<Password<'a>, Stop> {
         let (slot, given) = (self.turn(1).await?, s.0.to_owned());
         let h = blocking(slot, move || hash(&given)).await?.ok_or_else(|| Stop::Internal("hashing failed".into()))?;
-        let password = Password(self.arena.alloc_str(&h));
-        *self.made.borrow_mut() = Some((s.0.to_owned(), h));
-        Ok(password)
+        Ok(self.keep_made(Some(s.0.to_owned()), h))
+    }
+    fn keep_made(&self, password: Option<String>, hash: String) -> Password<'a> {
+        let new = Password(self.arena.alloc_str(&hash));
+        *self.made.borrow_mut() = Some((password, hash));
+        new
+    }
+    /// For an account that nobody gets into with a password. No two are the same,
+    /// so that giving an account another one ends its sessions, as always.
+    pub fn no_password(&self) -> Password<'a> {
+        self.keep_made(None, format!("{NO_PASSWORD}{}", hex(&random::<16>())))
     }
 
-    /// Starts a session if the password is right. `find` returns (id, hash).
-    pub async fn login(&self, find: &Query, start: &Query, email: &str, s: Secret<'_>) -> Result<bool, Stop> {
+    /// Starts a session if the password is right. `find` returns (id, hash), and
+    /// `keep` says whether it should last.
+    pub async fn login(&self, find: &Query, start: &Query, email: &str, s: Secret<'_>, keep: bool) -> Result<bool, Stop> {
         let who = hashed((self.req.visitor(), email));
-        let made = self.made.borrow().clone().filter(|(password, _)| password == s.0);
+        let made = self.made.borrow().clone().filter(|(password, _)| password.as_deref() == Some(s.0));
         if made.is_none() && used_up(who) {
             return Err(too_many());
         }
@@ -283,9 +307,9 @@ impl<'a> Ctx<'a> {
             true
         } else {
             // A hash that asks for too much is treated like no account: the
-            // same work, and the same answer.
+            // same work, and the same answer. So is one that is none at all.
             let slots = stored.as_deref().map_or(Some(1), slots_for);
-            let stored = stored.filter(|_| slots.is_some());
+            let stored = stored.filter(|s| slots.is_some() && PasswordHash::new(s).is_ok());
             let (slot, given) = (self.turn(slots.unwrap_or(1)).await?, s.0.to_owned());
             if !may_try(who) {
                 return Err(too_many());
@@ -294,12 +318,27 @@ impl<'a> Ctx<'a> {
         };
         let (Some(user), Some(password), true) = (user, password, good) else { return Ok(false) };
         lock(&TRIES).seen.remove(&who);
-        // Only the hash is stored, so a leaked database does not leak sessions.
-        let token = hex(&random::<32>());
-        let expires = crate::now().plus_days(SESSION_DAYS);
+        let (token, expires) = new_session(keep);
         self.exec(start, &[&Sha256::digest(&token).as_slice(), &user, &expires, &password.as_slice()]).await?;
-        self.set_cookie(COOKIE, &token, SESSION_DAYS * 86_400);
+        self.remember(&token, keep);
         Ok(true)
+    }
+    /// Starts one for someone who has shown who they are in another way. `password`
+    /// is what the account had when they did.
+    pub async fn sign_in(&self, start: &Query, user: i64, password: Password<'_>, keep: bool) -> Result<(), Stop> {
+        // Another one that this request has made is fine too.
+        let made = self.made.borrow().as_ref().map(|(_, hash)| hash.clone());
+        let (token, expires) = new_session(keep);
+        let started = self.exec(start, &[&Sha256::digest(&token).as_slice(), &user, &expires, &password.0, &made]).await?;
+        if started != 1 {
+            // Someone else has just changed it, which ends all sessions.
+            return Err(Stop::SignIn);
+        }
+        self.remember(&token, keep);
+        Ok(())
+    }
+    fn remember(&self, token: &str, keep: bool) {
+        self.set_cookie(COOKIE, token, keep.then_some(SESSION_DAYS * 86_400));
     }
 
     pub async fn logout(&self, end: &Query) -> Result<(), Stop> {
@@ -308,7 +347,7 @@ impl<'a> Ctx<'a> {
                 self.user.set(self.user.get().map(|u| (u.0, None)));
             }
         }
-        self.set_cookie(COOKIE, "", 0);
+        self.set_cookie(COOKIE, "", Some(0));
         Ok(())
     }
 

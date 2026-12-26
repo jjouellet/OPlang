@@ -1,95 +1,126 @@
 //! Visits every expression in a statement.
 use crate::syntax::*;
 
+/// The parts of `a and b and c`, or of `a or b or c`.
+pub fn row(op: Op, e: &Expr) -> Vec<&Expr> {
+    fn add<'p>(op: Op, e: &'p Expr, out: &mut Vec<&'p Expr>) {
+        match &e.k {
+            E::Bin(o, a, b) if *o == op => [a, b].into_iter().for_each(|e| add(op, e, out)),
+            _ => out.push(e),
+        }
+    }
+    let mut out = vec![];
+    add(op, e, &mut out);
+    out
+}
+
 pub fn stmt<'p>(s: &'p Stmt, f: &mut dyn FnMut(&'p Expr)) {
+    stmt_if(s, &mut |e| {
+        f(e);
+        true
+    });
+}
+pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
+    expr_if(e, &mut |e| {
+        f(e);
+        true
+    });
+}
+
+/// The same, but only goes into an expression if `f` says so.
+pub fn stmt_if<'p>(s: &'p Stmt, f: &mut dyn FnMut(&'p Expr) -> bool) {
     match s {
-        Stmt::Let { e, .. } | Stmt::Set(_, _, e) | Stmt::Ex(e) | Stmt::Return(_, Some(e)) => expr(e, f),
+        Stmt::Let { e, .. } | Stmt::Set(_, _, e) | Stmt::Ex(e) | Stmt::Return(_, Some(e)) => expr_if(e, f),
         Stmt::Return(_, None) => {}
-        Stmt::If(c, y, n) => {
-            cond(c, f);
-            y.iter().chain(n).for_each(|s| stmt(s, f));
+        Stmt::If(all, no) => {
+            for (c, yes) in all {
+                expr_if(c.value(), f);
+                yes.iter().for_each(|s| stmt_if(s, f));
+            }
+            no.iter().for_each(|s| stmt_if(s, f));
         }
         Stmt::For(l, body) => {
-            expr(&l.over, f);
-            body.iter().for_each(|s| stmt(s, f));
+            expr_if(&l.over, f);
+            body.iter().for_each(|s| stmt_if(s, f));
         }
     }
 }
-fn cond<'p>(c: &'p Cond, f: &mut dyn FnMut(&'p Expr)) {
-    match c {
-        Cond::If(e) | Cond::Let(_, _, e) => expr(e, f),
-    }
-}
-fn parts<'p>(p: &'p [Part], f: &mut dyn FnMut(&'p Expr)) {
+fn parts<'p>(p: &'p [Part], f: &mut dyn FnMut(&'p Expr) -> bool) {
     for p in p {
         if let Part::Ex(e) = p {
-            expr(e, f);
+            expr_if(e, f);
         }
     }
 }
-fn nodes<'p>(n: &'p [Node], f: &mut dyn FnMut(&'p Expr)) {
+pub fn nodes_if<'p>(n: &'p [Node], f: &mut dyn FnMut(&'p Expr) -> bool) {
     for n in n {
         match n {
             Node::Text(_) => {}
-            Node::Ex(e) => expr(e, f),
+            Node::Ex(e) => expr_if(e, f),
             Node::For(l, kids) => {
-                expr(&l.over, f);
-                nodes(kids, f);
+                expr_if(&l.over, f);
+                nodes_if(kids, f);
             }
-            Node::If { cond: c, yes, no } => {
-                cond(c, f);
-                nodes(yes, f);
-                nodes(no, f);
+            Node::If(all, no) => {
+                for (c, yes) in all {
+                    expr_if(c.value(), f);
+                    nodes_if(yes, f);
+                }
+                nodes_if(no, f);
             }
             Node::Elem { attrs, kids, .. } => {
                 for (_, _, a) in attrs {
                     match a {
                         Attr::Flag => {}
                         Attr::Str(p) => parts(p, f),
-                        Attr::Ex(e) => expr(e, f),
+                        Attr::Ex(e) => expr_if(e, f),
                     }
                 }
-                nodes(kids, f);
+                nodes_if(kids, f);
             }
         }
     }
 }
-pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
-    f(e);
+pub fn expr_if<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr) -> bool) {
+    if !f(e) {
+        return;
+    }
     match &e.k {
         E::Int(_) | E::Float(_) | E::Bool(_) | E::None | E::Name(_) | E::Col(_) => {}
         E::Str(p) => parts(p, f),
-        E::Field(e, ..) | E::Try(e) | E::Neg(e) | E::Not(e) => expr(e, f),
+        E::Field(e, ..) | E::Try(e) | E::Neg(e) | E::Not(e) => expr_if(e, f),
         E::Call(c, a) => {
-            expr(c, f);
-            a.iter().for_each(|e| expr(e, f));
+            expr_if(c, f);
+            a.iter().for_each(|e| expr_if(e, f));
         }
         E::Bin(_, a, b) => {
-            expr(a, f);
-            expr(b, f);
+            expr_if(a, f);
+            expr_if(b, f);
         }
-        E::Rec(_, v) => v.iter().for_each(|x| expr(&x.2, f)),
-        E::List(v) => v.iter().for_each(|e| expr(e, f)),
-        E::Map(v) => v.iter().flat_map(|(k, v)| [k, v]).for_each(|e| expr(e, f)),
+        E::Rec(_, v) => v.iter().for_each(|x| expr_if(&x.2, f)),
+        E::List(v) => v.iter().for_each(|e| expr_if(e, f)),
+        E::Map(v) => v.iter().flat_map(|(k, v)| [k, v]).for_each(|e| expr_if(e, f)),
         E::Comp(c) => {
-            c.turns.iter().for_each(|l| expr(&l.over, f));
-            c.key.iter().chain([&c.value]).chain(&c.cond).chain(&c.group).for_each(|e| expr(e, f));
-            c.order.iter().for_each(|k| expr(&k.0, f));
+            c.turns.iter().for_each(|l| expr_if(&l.over, f));
+            c.key.iter().chain([&c.value]).chain(&c.cond).chain(&c.group).for_each(|e| expr_if(e, f));
+            c.order.iter().for_each(|k| expr_if(&k.0, f));
         }
-        E::If(c, a, b) => {
-            cond(c, f);
-            expr(a, f);
-            expr(b, f);
+        E::If(all, no) => {
+            for (c, yes) in all {
+                expr_if(c.value(), f);
+                expr_if(yes, f);
+            }
+            expr_if(no, f);
         }
         E::Match(e, arms) => {
-            expr(e, f);
-            arms.iter().for_each(|a| expr(&a.2, f));
+            expr_if(e, f);
+            arms.iter().for_each(|a| expr_if(&a.2, f));
         }
-        E::Html(n) | E::Xml(n) => nodes(n, f),
+        E::Html(n) | E::Xml(n) => nodes_if(n, f),
         E::Db(_, q) => {
-            q.of.iter().chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr(e, f));
-            q.fields.iter().for_each(|x| expr(&x.2, f));
-            q.paths.iter().for_each(|p| expr(&p.value, f));
+            q.of.iter().chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr_if(e, f));
+            q.fields.iter().for_each(|x| expr_if(&x.2, f));
+            q.paths.iter().for_each(|p| expr_if(&p.value, f));
         }
     }
 }

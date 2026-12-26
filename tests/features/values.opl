@@ -6,7 +6,7 @@ fn moment(day: Text, clock: Text, z: Zone) -> Text? {
   let t = day.to_date()?.at(clock.to_time_of_day()?, z)
   return "{t.iso()} {t.date_in(z)} {t.time_in(z)}"
 }
-fn hours(z: Zone) -> Int {
+fn hours(z: Zone) -> Int? {
   let noon = time_of_day("12:00")
   return date("2026-07-01").at(noon, z).seconds_until(date("2026-07-01").at(noon, zone("UTC"))) / 3600
 }
@@ -94,8 +94,8 @@ route GET "/tables/page" access public {
 
 // ---- lists and JSON, in forms, requests and columns ----
 enum Color { Red, Green, Blue }
-type Line { sku: Text max 20 amount: Int min 1 max 99 price: Decimal<2> min 0 note: Text? max 30 gift: Bool colors: [Color] max 3 }
-type Address { street: Text max 60 zip: Text? max 10 since: Date? open: TimeOfDay? zone: Zone? at: Time? weight: Float? email: Email? }
+type Line { sku: Text max 20 amount: Int min 1 max 99 price: Decimal<2> min 0 max 1_000_000 note: Text? max 30 gift: Bool colors: [Color] max 3 }
+type Address { street: Text max 60 zip: Text? max 10 since: Date? open: TimeOfDay? zone: Zone? at: Time? weight: Float? min 0 max 1_000 email: Email? }
 table Order {
   code: Text max 20 unique
   lines: [Line] min 1 max 50
@@ -112,11 +112,14 @@ table Order {
   due: Date = date("2026-12-31")
   at: Time = now
   index .tags
+  index .colors
+  index .prices
   index .total desc
+  index .open, .zone
 }
 fn worth(lines: [Line]) -> Decimal<2> { return [l.price * l.amount for l in lines].sum() }
 route POST "/orders" access public
-  body { code: Text max 20, lines: [Line] min 1 max 50, address: Address?, tags: [Text max 12] max 6, colors: [Color]? max 3, at: Time?, rate: Decimal<4>? } uses db.write, clock {
+  body { code: Text max 20, lines: [Line] min 1 max 50, address: Address?, tags: [Text max 12] max 6, colors: [Color]? max 3, at: Time?, rate: Decimal<4>? min 0 max 1 } uses db.write, clock {
   if let o = db.insert(Order {
     code: body.code, lines: body.lines, address: body.address, tags: body.tags, colors: body.colors ?? [],
     total: worth(body.lines), at: body.at ?? time.now(), rate: body.rate
@@ -142,7 +145,7 @@ test "some and all" {
   assert ["a", "b"].has_all(["b", "a", "a"]) and not ["a", "b"].has_all(["b", "c"]) and ["a"].has_all([]) and members().has_all(members().take(2))
 }
 route GET "/orders/{id: Id<Order>}" access public uses db.read { return json(db.one(Order where .id == id)?) }
-route GET "/orders" access public query { tag: [Text max 10] max 3, above: Decimal<4>?, color: Color? } uses db.read {
+route GET "/orders" access public query { tag: [Text max 10] max 3, above: Decimal<4>? min 0 max 99_999, color: Color? } uses db.read {
   var found = db.all(Order where .total > query.above ?? -1 order .total, .id limit 100)
   for t in query.tag { found = [o for o in found if t in o.tags] }
   if let c = query.color { found = [o for o in found if c in o.colors] }
@@ -151,7 +154,7 @@ route GET "/orders" access public query { tag: [Text max 10] max 3, above: Decim
 route GET "/orders/tagged/{tag: Text}" access public uses db.read {
   return json([db.count(Order where tag in .tags), db.count(Order where not (tag in .tags)), db.count(Order where Color.Red in .colors), db.count(Order where 5 in .sizes and 1.5 in .prices and date("2026-01-31") in .days)])
 }
-route POST "/orders/{id: Id<Order>}" access public form { sizes: [Int max 20] max 9, prices: [Decimal<2>] max 9, days: [Date] max 9, tags: [Text max 20] max 9, up: Decimal<2>? } uses db.write {
+route POST "/orders/{id: Id<Order>}" access public form { sizes: [Int min 0 max 20] max 9, prices: [Decimal<2> min 0 max 99] max 9, days: [Date] max 9, tags: [Text max 20] max 9, up: Decimal<2>? min 0 max 99_999 } uses db.write {
   if form.sizes.is_empty() { return json(db.update(Order where .id == id set .total = (.total * 1.055 + (form.up ?? 0)).round(2), .address = none, .rate = none)) }
   return json(db.update(Order where .id == id set .sizes = form.sizes, .prices = form.prices, .days = form.days, .tags = form.tags))
 }
@@ -185,14 +188,14 @@ route GET "/guests" access public uses db.read { return json({g.at: [v.at for v 
 route GET "/guests/clock" access public uses db.read { return json({g.clock: g.at for g in db.all(Guest order .id limit 9)}) }
 
 type Prefs { colors: [Color] tags: [Text] sizes: [Int] ids: [Id<Order>] days: [Date] at: Time time: TimeOfDay zone: Zone amount: Decimal<2> all: Bool kind: Kind? }
-route GET "/prefs" access public query { colors: [Color] max 3, page: Int? } {
+route GET "/prefs" access public query { colors: [Color] max 3, page: Int? min 1 max 9 } {
   return page("Prefs", <form method="post" action="/prefs">
     {for c in Color.all() { <label><input type="checkbox" name="colors" value={c} checked={c in query.colors}/>{c}</label> }}
-    <select name="tags" multiple><option>a</option><option>b</option></select>
-    <input type="date" name="day" value={date("2026-01-31")}/> <input type="time" name="time" value={time_of_day("14:30")}/>
-    <select name="zone">{for z in time.zones() { <option selected={z == zone("UTC")}>{z}</option> }}</select>
-    {for k in [Kind.Small, Kind.Big] { <input type="radio" name="kind" value={k}/> }}
-    <input name="amount" type="number" step="0.01" value={price("9.90")}/> <input type="checkbox" name="all"/>
+    <select name="tags" multiple aria-label="Tags"><option>a</option><option>b</option></select>
+    <label for="day">Day</label> <input type="date" id="day" name="day" value={date("2026-01-31")}/> <input type="time" name="time" aria-label="Time" value={time_of_day("14:30")}/>
+    <select name="zone" aria-label="Zone">{for z in time.zones() { <option selected={z == zone("UTC")}>{z}</option> }}</select>
+    {for k in [Kind.Small, Kind.Big] { <label><input type="radio" name="kind" value={k}/>{k}</label> }}
+    <label>Amount <input name="amount" type="number" step="0.01" value={price("9.90")}/></label> <label><input type="checkbox" name="all"/> All</label>
     <a href="/prefs?colors={query.colors}&page=1">same</a> <button>Save</button>
   </form>)
 }

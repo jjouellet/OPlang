@@ -17,7 +17,7 @@ impl<'a> FromRow<'a> for Note<'a> {
 static ONE: Query = Query { id: 0, sql: "SELECT id, title, body FROM \"note\" WHERE id = $1::bigint LIMIT 1" };
 static LIST: Query = Query { id: 1, sql: "SELECT id, title, body FROM \"note\" ORDER BY id DESC LIMIT $1::bigint" };
 
-const COL: Column = Column { name: "title", sql: "text", null: false, unique: false, default: None, check: None, refs: None };
+const COL: Column = Column { name: "title", sql: "text", email: false, null: false, unique: false, default: None, check: None, refs: None };
 struct Hand;
 impl App for Hand {
     const TABLES: &'static [Table] = &[Table { name: "note", columns: &[COL, Column { name: "body", ..COL }], indexes: &[], uniques: &[], inserts: false }];

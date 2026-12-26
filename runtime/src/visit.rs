@@ -90,15 +90,17 @@ impl<'a> Ctx<'a> {
         if o.len() > MAX_COOKIE {
             return Err(Stop::Invalid("This is too long to remember.".into()));
         }
-        self.set_cookie(&format!("{OURS}{name}"), &o, days.clamp(0, MAX_DAYS) * 86_400);
+        self.set_cookie(&format!("{OURS}{name}"), &o, Some(days.clamp(0, MAX_DAYS) * 86_400));
         Ok(())
     }
-    /// Sends a cookie with the answer, if that says that all went well.
-    pub(crate) fn set_cookie(&self, name: &str, value: &str, age: i64) {
+    /// Sends a cookie with the answer, if that says that all went well. `age` is
+    /// for how many seconds browsers keep it. Without that, until they close.
+    pub(crate) fn set_cookie(&self, name: &str, value: &str, age: Option<i64>) {
         let mut all = self.cookies.borrow_mut();
         // The last one counts, and browsers should not have to know that.
         all.retain(|c| !c.strip_prefix(name).is_some_and(|c| c.starts_with('=')));
-        all.push(format!("{name}={value}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Lax"));
+        let age = age.map_or(String::new(), |n| format!(" Max-Age={n};"));
+        all.push(format!("{name}={value}; Path=/;{age} Secure; HttpOnly; SameSite=Lax"));
     }
 
     /// Refuses a request that nobody with this key has signed.

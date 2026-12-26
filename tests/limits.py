@@ -1,7 +1,7 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program [-v] [names of checks]"""
 import asyncio, concurrent.futures, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
-from client import PG, Server, ask, check, finish, psql, someone, token, until, waiting
+from client import Holding, PG, Server, ask, check, finish, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
@@ -101,7 +101,7 @@ def clean_stop():
     s = Server(FEATURES, OP_THREADS=2)
     used, silent = s.connect(get("/who")), s.connect()
     used.recv(4096)
-    lock = someone(s.db, "lock table item", 2)
+    lock = Holding(s.db, "lock table item")
     with concurrent.futures.ThreadPoolExecutor() as ex:
         saving = ex.submit(s.ask, "POST", "/items", js={"name": "last"}); until(lambda: waiting(s.db, "Lock"))
         start = time.time(); s.p.send_signal(signal.SIGTERM)
@@ -110,12 +110,38 @@ def clean_stop():
             try: s.connect().close()
             except ConnectionRefusedError: return True
         check("nobody new gets in, while a request still runs", until(shut) and not saving.done())
+        lock.done()
         try: status = saving.result()[0]
         except OSError as e: status = e
     check("a request that is running may finish", status == 200, status)
     code = s.p.wait(20)
     check("then the server stops", code == 0 and time.time() - start < 5, (code, time.time() - start))
-    lock.wait()
+
+def broken_thread():
+    """The system says no to one of the threads, while it waits for visitors. It cannot go on after that."""
+    with open("/tmp/broken.c", "w") as f: f.write(r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+int epoll_wait(int fd, struct epoll_event *events, int most, int ms) {
+  int (*real)(int, struct epoll_event *, int, int) = dlsym(RTLD_NEXT, "epoll_wait");
+  int found = real(fd, events, most, ms);
+  if (gettid() == getpid() || unlink(getenv("BREAK"))) return found;
+  errno = EBADF;
+  return -1;
+}""")
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", "/tmp/broken.so", "/tmp/broken.c"], check=True)
+    s = Server(FEATURES, OP_THREADS=3, LD_PRELOAD="/tmp/broken.so", BREAK="/tmp/break")
+    before = s.ask("GET", "/who")[0]
+    open("/tmp/break", "w").close()
+    try: s.ask("GET", "/who", timeout=5)
+    except OSError: pass
+    ended = until(lambda: s.p.poll() is not None)
+    check("a server that lost a thread ends, so that it is started again", before == 200 and ended and s.p.returncode == 1 and "so it has stopped" in s.said(), (before, s.p.returncode, s.said()[-900:]))
+    if not ended: s.p.kill()
 
 def waiting_at_the_stop():
     s = Server(FEATURES, OP_THREADS=1)
@@ -425,7 +451,7 @@ def server_settings():
     check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

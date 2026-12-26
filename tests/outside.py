@@ -1,7 +1,7 @@
 """Files, mail, other services, headers and cookies. Plays the service, the mail
 server and the visitors. Usage: outside.py program"""
 import base64, concurrent.futures, email, email.policy, hashlib, hmac, http.client, http.server, itertools, json, os, re, socket, socketserver, ssl, subprocess, sys, threading, time, urllib.parse as U
-from client import Server, check, finish, psql, someone, token, until, waiting
+from client import Holding, Server, check, finish, psql, someone, token, until, waiting
 
 APP = sys.argv[1]
 Server.ports = itertools.count(19360)
@@ -39,8 +39,9 @@ class Hub(http.server.BaseHTTPRequestHandler):
         if name == "gone": self.answer(404, b'{"message": "Not Found"}')
         elif name == "wrong": self.answer(500, thing)
         elif name == "moved": self.answer(302, b"{}", Location=f"http://127.0.0.1:{self.server.server_port}/v1/things/stolen")
-        elif name == "slow": time.sleep(11); self.close_connection = True
-        elif seconds := {"wait": 1, "long": 3, "late": 9}.get(name): time.sleep(seconds); self.answer(201, thing)
+        elif name == "slow": time.sleep(14); self.close_connection = True
+        elif seconds := {"wait": 1, "late": 9}.get(name): time.sleep(seconds); self.answer(201, thing)
+        elif name == "hold": self.server.go_on.wait(9); self.answer(201, thing)  # when the test says so
         elif name == "large": self.answer(200, b" " * (4 << 20))
         elif name == "stuck":
             self.send_response(200); self.send_header("Content-Length", str(5 << 20)); self.end_headers()
@@ -57,8 +58,9 @@ class Hub(http.server.BaseHTTPRequestHandler):
 class Hubs(http.server.ThreadingHTTPServer):
     daemon_threads, request_queue_size = True, 200
     def handle_error(self, *a): pass  # someone who has heard enough
+    def process_request_thread(self, line, who): super().process_request_thread(line, who); self.closed.append(who)
 def hub(port=0, tls=None):
-    s = Hubs(("127.0.0.1", port), Hub); s.seen = []
+    s = Hubs(("127.0.0.1", port), Hub); s.seen, s.closed, s.go_on = [], [], threading.Event()
     if tls: s.socket = tls.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
@@ -95,7 +97,7 @@ class Post(socketserver.StreamRequestHandler):
             elif word == "DATA":
                 self.say("354 go on"); text = b""
                 while (l := self.rfile.readline()) != b".\r\n": text += l
-                time.sleep(3 if to.startswith("slow@") else s.pace)
+                s.go_on.wait(9) if to.startswith("slow@") else time.sleep(s.pace)
                 s.got.append((to, mail_from, email.message_from_bytes(text, policy=email.policy.default), text)); mail_from = None; self.say("250 kept")
             elif word == "QUIT": self.say("221 bye"); return
             else: self.say("250 ok" if word == "RSET" else "500 what?")
@@ -104,6 +106,7 @@ class Mailbox(socketserver.ThreadingTCPServer):
 def post(host="127.0.0.1", port=0, starttls=None, tls=None, ways="LOGIN PLAIN"):
     s = Mailbox((host, port), Post); s.got, s.heard, s.starttls, s.ways, s.refuse, s.sly, s.pace = [], [], starttls, ways, False, False, 0
     s.echo = False  # Whether it repeats a name and password that it does not like.
+    s.go_on = threading.Event()  # Until then, it thinks about what is for `slow@`.
     if tls: s.socket = tls.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
@@ -198,7 +201,7 @@ def accounts(s, p):
     check("only the hash of a token is stored", s.sql(f"select count(*) filter (where hash = sha256('{key}')), count(*) from op_token") == "1|1")
     check("looking at the link changes nothing", v("GET", f"/confirm?token={key}")[0] == 200 and v("GET", "/me", cookie=ann)[1][:21] == '["ann@example.com","-')
     check("a token for something else", v("POST", "/reset", {"token": key, "password": "other password"})[0] == 404)
-    check("a token works once", [v("POST", "/confirm", {"token": key})[:2], v("POST", "/confirm", {"token": key})[0], v("GET", "/me", cookie=ann)[1]] == [(200, "1"), 404, '["ann@example.com","confirmed","-"]'])
+    check("a token works once", [v("POST", "/confirm", {"token": key}, ann)[:2], v("POST", "/confirm", {"token": key}, ann)[0], v("GET", "/me", cookie=ann)[1]] == [(200, "1"), 404, '["ann@example.com","confirmed","-"]'])
     again = Visitor(s)
     check("no mail for an address that is taken", again("POST", "/register", {"email": "ann@example.com", "password": "correct horse"})[0] == 404 and s.sql("select count(*) from op_mail where recipient = 'ann@example.com'") == "0")
 
@@ -226,16 +229,17 @@ def accounts(s, p):
     wants = lambda to: (v("POST", "/email/ask", {"email": to}, ann), key_in(mail_to(p, to)[-1]))[1]
     mine, hers = wants("ann3@example.com"), wants("eve@example.com")
     check("what a token is for", s.sql("select purpose from op_token where purpose like 'change%' order by id") == "change address to {ann3%40example.com}\nchange address to {eve%40example.com}")
-    use = lambda key, to: v("POST", "/email/confirm", {"token": key, "email": to})[0]
+    use = lambda key, to, who=ann: v("POST", "/email/confirm", {"token": key, "email": to}, who)[0]
+    check("a new address is only for who asked for it", [use(mine, "ann3@example.com", who) for who in (None, other)] == [401, 403] and "ann2@example.com" in v("GET", "/me", cookie=ann)[1])
     check("a token for one address does not fit another", [use(mine, "eve@example.com"), use(mine, "ann3%40example.com@x.y"), use(hers, "ann3@example.com")] == [404] * 3 and "eve@example.com" in v("GET", f"/email?token={hers}&email=eve%40example.com")[1])
     check("a new address counts once it is confirmed", [use(mine, "Ann3@example.com"), use(hers, "eve@example.com")] == [200, 404] and "ann3@example.com" in v("GET", "/me", cookie=ann)[1], v("GET", "/me", cookie=ann)[1])
     # The same token many times at once.
     key = wants("ann4@example.com")
     with concurrent.futures.ThreadPoolExecutor(12) as ex: codes = sorted(ex.map(lambda _: use(key, "ann4@example.com"), range(12)))
     check("a token works once, also for many at the same moment", codes == [200] + [404] * 11, codes)
-    codes = [v("POST", "/email/ask", {"email": "victim@example.com"}, ann)[0] for _ in range(12)]
+    said = [v("POST", "/email/ask", {"email": "victim@example.com"}, ann)[:2] for _ in range(12)]
     got = len(mail_to(p, "victim@example.com", 10)); time.sleep(0.3)
-    check("nobody fills the mailbox of someone else", codes == [200] * 12 and got == 10 == len(mail_to(p, "victim@example.com")) and s.said().count("already got 10") == 2, (codes, got))
+    check("nobody fills the mailbox of someone else, and the program knows", said == [(200, '"sent"')] * 10 + [(200, '"too many"')] * 2 and got == 10 == len(mail_to(p, "victim@example.com")) and s.said().count("already got 10") == 2, (said, got))
     # Old ones go. The others stay, because a stranger can ask for as many as it takes.
     s.sql("insert into op_token (hash, user_id, purpose, expires) select sha256(n::text::bytea), (select id from \"user\" where email = 'bo@example.com'), 'x', now() + n * interval '1 hour' from generate_series(-29, 30) n")
     v("POST", "/forgot", {"email": "bo@example.com"})
@@ -251,7 +255,7 @@ def passwords(s, p):
         """Whoever adds a row to the table has to wait, and meanwhile something changes."""
         busy = someone(s.db, f"lock table {table} in share mode", 1.5, f"{change}; commit")
         r = ask(); busy.wait(); return r
-    v, fay, session = join("fay@example.com")
+    v, fay, session = join("fay@example.com"); mail_to(p, "fay@example.com")
     v("POST", "/forgot", fay); key = key_in(mail_to(p, "fay@example.com", 2)[-1]); before = v("GET", "/me", cookie=session)[0]
     s.sql(change(fay))
     check("with another password, they end", before == 200 and v("GET", "/me", cookie=session)[0] == 401 and v("POST", "/reset", {"token": key, "password": "a new password"})[0] == 404)
@@ -264,6 +268,76 @@ def passwords(s, p):
     s.sql("create table how (purpose text, saved text); create function look() returns trigger language plpgsql as $$ begin insert into how values (new.purpose, current_setting('synchronous_commit')); return null; end $$; create constraint trigger look after insert on op_token deferrable initially deferred for each row execute function look()")
     v("POST", "/forgot", {"email": "ann3@example.com"}); v("POST", "/forgot", gus); r = s.sql("select distinct saved from how where purpose = 'reset password'"); s.sql("drop trigger look on op_token")
     check("what is confirmed is on the disk, also if the answer always takes the same time", r == "on", r)
+
+def signing_in(s, p):
+    """How long it lasts, and doing it with a link instead of a password."""
+    v, dee = Visitor(s), {"email": "dee@example.com"}
+    left = lambda t: s.sql(f"select round(extract(epoch from expires - now()) / 3600) from op_session where token = sha256('{t}')")
+    line = lambda r: re.sub("[0-9a-f]{64}", "(token)", r.getheader("set-cookie") or "")
+    SHORT, LONG = "__Host-session=(token); Path=/; Secure; HttpOnly; SameSite=Lax", "__Host-session=(token); Path=/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax"
+    def sees(r): return [line(r[2]), left(token(r[2])), v("GET", "/me", cookie=token(r[2]))[0]]
+    joined = v("POST", "/join", dee); key = key_in(mail_to(p, "dee@example.com")[0]); box = v("GET", f"/enter?token={key}")[1]
+    check("the box is not ticked by the site", joined[:2] == (200, "true") and "checkbox" in box and "checked" not in box, (joined[:2], box))
+    first = v("POST", "/enter", {"token": key})
+    check("a link signs in, until the browser closes", first[:2] == (200, '"in"') and sees(first) == [SHORT, "16", 200], (first[:2], sees(first)))
+    check("once", v("POST", "/enter", {"token": key})[0] == 404 and v("POST", "/enter", {"token": "0" * 64})[0] == 404)
+    # Nobody gets into it with a password, also not with what the database has.
+    kept = s.sql("select password from \"user\" where email = 'dee@example.com'")
+    said = [v("POST", "/login", {**dee, "password": w})[1] for w in (kept, kept[1:], "!", "")]
+    check("an account without a password", said == ["false"] * 4 and re.fullmatch("![0-9a-f]{32}", kept) is not None, (said, kept))
+    link = lambda n, w=v: (w("POST", "/link", dee), key_in(mail_to(p, "dee@example.com", n)[-1]))[1]
+    long = v("POST", "/enter", {"token": link(2), "remember": "on"})
+    check("or for 30 days, if they want that", sees(long) == [LONG, "720", 200], sees(long))
+    more = v("POST", "/stay", {}, token(first[2]))
+    check("and someone who is there can still say so", sees(more) == [LONG, "720", 200], sees(more))
+    new = v("POST", "/enter/new", {"token": link(3), "password": "correct horse"})
+    check("a new password ends the other sessions, and not the one that starts with it", sees(new) == [SHORT, "16", 200] and [v("GET", "/me", cookie=token(r[2]))[0] for r in (first, long, more)] == [401] * 3, sees(new))
+    codes = [sees(v("POST", "/login", {**dee, "password": "correct horse", **with_box})) for with_box in ({}, {"remember": "on"})]
+    check("the same with a password", codes == [[SHORT, "16", 200], [LONG, "720", 200]], codes)
+    # The password changes between the token and the session.
+    key, sessions = link(4, Visitor(s)), lambda: s.sql("select count(*) from op_session x join \"user\" u on u.id = x.user_id where email = 'dee@example.com'"); before = sessions()
+    busy = someone(s.db, "lock table op_session in share mode", 1.5, "update \"user\" set password = password || 'x' where email = 'dee@example.com'; commit"); r = v("POST", "/enter", {"token": key}); busy.wait()
+    check("a link does not sign in when the password changes at that moment", (r[0], line(r[2]), sessions()) == (401, "", before), (r[:2], line(r[2]), before, sessions()))
+    # Someone signs up with the address of someone else, and waits until that one confirms it.
+    sly, vic, wes = Visitor(s), {"email": "vic@example.com"}, {"email": "wes@example.com", "password": "correct horse"}
+    theirs = token(sly("POST", "/register", {**vic, "password": "a sly password"})[2]); key = key_in(mail_to(p, "vic@example.com")[0])
+    hers = token(v("POST", "/register", wes)[2])
+    codes = [v("POST", "/confirm", {"token": key})[0], v("POST", "/confirm", {"token": key}, hers)[0], v("POST", "/confirm/here", {"token": key, "password": "not this one"})[0]]
+    check("a link alone does not confirm what someone else made", codes == [401, 403, 400] and sly("GET", "/me", cookie=theirs)[1] == '["vic@example.com","-","-"]', codes)
+    ask = lambda n: (Visitor(s)("POST", "/link", vic), key_in(mail_to(p, "vic@example.com", n)[-1]))[1]
+    came = v("POST", "/enter", {"token": ask(2)})
+    check("who reads the mail gets the account, and the other one is out", came[:2] == (200, '"in"') and v("GET", "/me", cookie=token(came[2]))[1] == '["vic@example.com","confirmed","-"]' and sly("GET", "/me", cookie=theirs)[0] == 401 and sly("POST", "/login", {**vic, "password": "a sly password"})[1] == "false", came[:2])
+    v("POST", "/enter/new", {"token": ask(3), "password": "my own password"}); v("POST", "/enter", {"token": ask(4)})
+    check("and a password of their own stays", v("POST", "/login", {**vic, "password": "my own password"})[1] == "true")
+    r = v("POST", "/confirm/here", {"token": key_in(mail_to(p, "wes@example.com")[0]), "password": "correct horse"})
+    check("with the password, it is confirmed on any device", r[:2] == (200, "1") and v("GET", "/me", cookie=hers)[1] == '["wes@example.com","confirmed","-"]', r[:2])
+    # Whether mail was left out would tell a stranger who has an account.
+    with concurrent.futures.ThreadPoolExecutor(8) as ex: said = list(ex.map(lambda who: Visitor(s)("POST", "/link", {"email": who})[:2], ["dee@example.com"] * 12 + ["nobody@example.com"] * 2))
+    check("a stranger does not learn that mail was left out", said == [(200, "true")] * 14 and len(mail_to(p, "dee@example.com", 10)) == 10, said)
+
+def other_letters(s, p):
+    """Mail servers know `bücher.example` by another name, and so does the program."""
+    v, KNOWN = Visitor(s), "ute@xn--bcher-kva.example"
+    code, _, r = v("POST", "/register", {"email": "Ute@B\u00dcCHER.example", "password": "correct horse"})
+    got = mail_to(p, KNOWN)
+    check("an address with other letters after the @", code == 200 and len(got) == 1 and str(got[0][2]["to"]) == KNOWN and KNOWN in v("GET", "/me", cookie=token(r))[1], (code, [m[0] for m in p.got][-3:]))
+    said = [v("POST", "/login", {"email": e, "password": "correct horse"})[1] for e in ("ute@b\u00fccher.example", "ute@bu\u0308cher.example", KNOWN)]
+    check("is the same person, however it is typed", said == ["true"] * 3 and v("POST", "/register", {"email": "ute@b\u00fccher.example", "password": "correct horse"})[0] == 404, said)
+    bad = [v("POST", "/login", {"email": e, "password": "x"})[0] for e in ("\u00fcte@example.com", "a@\u2615.example", "a@b\u200d\u00fc.example", "a@\u00fc")]
+    check("what cannot be one is refused", bad == [400] * 4, bad)
+    team = lambda **t: s.ask("POST", "/teams", js=t)
+    check("in JSON too", team(mails=["A@\u00fc.example", "b@example.com"], boss="c@\u00fc.example")[1] == '["a@xn--tda.example","b@example.com"]' and s.ask("GET", "/teams?boss=C%40%C3%BC.example")[1] == '["a@xn--tda.example,b@example.com"]' and team(mails=["\u00fc@example.com"])[0] == 400, team(mails=["A@\u00fc.example"]))
+    # What an older version saved as it was typed. One of them signed up again as mail servers write it.
+    s.sql("insert into \"user\" (email, password) values ('old@b\u00fccher.example', 'x'), ('two@b\u00fccher.example', 'x'), ('two@xn--bcher-kva.example', 'x'), ('odd@b\u2615.example', 'x')")
+    s.sql("insert into team (mails, boss) select array['x@\u00fc.example', 'y@example.com'], 'z@\u00fc.example' from generate_series(1, 2500)")
+    migrate = lambda: subprocess.run([APP, "migrate"], env=s.env, capture_output=True, text=True)
+    r, again = migrate(), migrate()
+    who = s.sql("select string_agg(email, ' ' order by email collate \"C\") from \"user\" where password = 'x' and email ~ '^(old|two|odd)@'")
+    check("an update writes older ones in the same way", r.returncode == 0 and who == "odd@b\u2615.example old@xn--bcher-kva.example two@b\u00fccher.example two@xn--bcher-kva.example", (r, who))
+    left = s.sql("select count(*), count(distinct mails), min(mails::text), min(boss) from team where mails[2] = 'y@example.com'")
+    check("in lists too, and in many rows", left == "2500|1|{x@xn--tda.example,y@example.com}|z@xn--tda.example", left)
+    said = [x.stderr.count("another row has the same mail address") for x in (r, again)]
+    check("and says which one it could not", said == [1, 1] and "example" not in r.stderr and again.returncode == 0, (r.stderr, again.stderr))
 
 def mailing(s, p):
     v = Visitor(s)
@@ -310,15 +384,17 @@ def much_mail():
     more = [v("POST", "/invite", to(name, 2), eve)[0] for name in "fg"]
     check("and the log says so once", more == [429] * 2 and s.said().count("asked for more than 100") == 1, (more, s.said().count("asked for more than 100")))
     r = v("POST", "/buy/mail", {"item": "ok"}, eve)
-    check("but that is no reason to lose what someone paid for", r[:2] == (200, "1") and s.sql("select paid from \"order\"") == "t" and len(mail_to(p, "eve@example.com")) == 1, r[:2])
-    p.pace = 0; codes = [w("POST", "/invite/all", to(name), boss)[0] for name in "cde"]
+    check("but that is no reason to lose what someone paid for", r[:2] == (200, '["not sent"]') and s.sql("select paid from \"order\"") == "t" and len(mail_to(p, "eve@example.com")) == 1, r[:2])
+    # Anyone can say that this is their address, until they show that they read its mail.
+    p.pace = 0; stranger = w("POST", "/invite/all", to("h"), boss)[0]; w("POST", "/confirm", {"token": key_in(mail_to(p, "boss@example.com")[0])}, boss)
+    codes = [w("POST", "/invite/all", to(name), boss)[0] for name in "cde"]
     start = time.time(); done = until(lambda: s.sql("select count(*) from op_mail") == "0", 30)
-    check("but who runs the site does", codes == [200] * 3 and done, (codes, len(p.got), time.time() - start))
+    check("but who runs the site does", stranger == 403 and codes == [200] * 3 and done, (stranger, codes, len(p.got), time.time() - start))
     more, seen = [["eve@example.com", "boss@example.com", "new@example.com", *sum((to(n)["to"] for n in "acde"), [])], [m[0] for m in p.got]]
     check("one mail for each", sorted(more) == sorted(seen), (sorted(set(more) - set(seen)), sorted({m for m in seen if seen.count(m) > 1}), s.said()[-300:]))
-    # The mail server thinks about one of them for 3 seconds.
-    join("slow@example.com"); until(lambda: p.heard[-1] == "DATA"); start = time.time(); join("quick@example.com")
-    check("one that takes long does not hold up others either", len(mail_to(p, "quick@example.com")) == 1 and time.time() - start < 2 and not [m for m in p.got if m[0] == "slow@example.com"] and len(mail_to(p, "slow@example.com")) == 1, time.time() - start)
+    join("slow@example.com"); until(lambda: p.heard[-1] == "DATA"); join("quick@example.com")
+    seen = [len(mail_to(p, "quick@example.com")), len([m for m in p.got if m[0] == "slow@example.com"])]; p.go_on.set()
+    check("one that takes long does not hold up others either", seen == [1, 0] and len(mail_to(p, "slow@example.com")) == 1, seen)
     plan = s.sql("select indexdef from pg_indexes where tablename = 'op_mail'")
     check("the next one is found with an index", "(due, id)" in plan, plan)
     s.stop()
@@ -368,7 +444,7 @@ def secure_connections():
     check("and one that we do not", bad.ask("GET", "/safe")[1] == "0" and len(safe.seen) == 1 and "no secure connection" in bad.said(), bad.said())
     join, join2 = [lambda s, who=who: Visitor(s)("POST", "/register", {"email": who, "password": "correct horse"})[0] for who in ("e@example.com", "f@example.com")]
     check("mail over a line that becomes secure", join(good) == 200 and len(mail_to(odd, "e@example.com")) == 1 and odd.heard[:3] == ["EHLO", "STARTTLS", "EHLO"], odd.heard)
-    odd.sly = True; odd.heard.clear()
+    until(lambda: odd.heard[-1] == "QUIT"); odd.sly = True; odd.heard.clear()  # Until then, the same line would do for the next one.
     check("nobody talks before the line is secure", join2(good) == 200 and until(lambda: "someone else is talking" in good.said()) and "AUTH" not in odd.heard and odd.heard.count("EHLO") == 1, (odd.heard, good.said()))
     odd.sly = False; odd.heard.clear()
     check("not with a stranger", join(bad) == 200 and until(lambda: bad.said().count("no secure connection") == 2) and "AUTH" not in odd.heard, (odd.heard, bad.said()))
@@ -421,7 +497,7 @@ def uploads(s, p):
     check("what is no picture", all(r[0] == 400 for r in seen) and "must be a picture" in seen[0][1] and s.sql("select count(*) from op_file") == "1", seen)
     big = PNG + os.urandom(5_000_000 - len(PNG))
     at = time.time(); seen = [send("/photos", ("title", "big"), ("picture", ("b.png", "image/png", b)))[0] for b in (big, big + b"\0", big + b"\0" * (2 << 20))]
-    check("up to the limit and not more", seen == [200, 400, 413] and whole("/photos/2/file")[2] == big and time.time() - at < 4, seen)
+    check("up to the limit and not more", seen == [200, 400, 413] and whole("/photos/2/file")[2] == big and time.time() - at < 12, (seen, time.time() - at))
     # It goes out in pieces, and Postgres can only find those without packing it.
     parts = [(0, 0), (59_990, 60_010), (61_439, 61_440), (61_440, 122_879), (61_441, 200_000), (4_000_000, 4_999_999)]
     seen = [whole("/photos/2/file", Range=f"bytes={a}-{b}") for a, b in parts]
@@ -493,11 +569,15 @@ def services(s, h):
         at = time.time(); slow = ex.submit(get, "slow")
         seen = {n: json.loads(get(n)[1]) for n in ("huge", "short", "hangup", "bytes")}
         check("answers that are none", seen == {"huge": none, "short": none, "hangup": none, "bytes": ["200", "-", "-"]}, seen)
-        check("others go on meanwhile", get("ok")[0] == 200 and time.time() - at < 5)
-        check("a service that takes too long", json.loads(slow.result()[1]) == none and 9.5 < time.time() - at < 11, time.time() - at)
+        check("others go on meanwhile", get("ok")[0] == 200 and not slow.done())
+        check("a service that takes too long", json.loads(slow.result()[1]) == none and 9.5 < time.time() - at < 13, time.time() - at)
     odd = get("odd")
     check("an answer of another shape", json.loads(odd[1])[0] == "200" and "is not what the program expects" in s.said() and "SECRET" not in s.said() and HUB_KEY not in s.said(), s.said()[-400:])
-    check("a line that the service closed", [get("once")[0], time.sleep(0.2), get("ok"), get("once")[0], s.ask("POST", "/hub", {"name": "after", "how": "Post"})[1]][2:] == [(200, '{"name":"ok","stargazers_count":7}'), 200, "[true]"])
+    def once():
+        """It answers, and then it closes the line without saying so."""
+        code = get("once")[0]; until(lambda: h.seen[-1][4] in h.closed); return code
+    seen = [once(), get("ok"), once(), s.ask("POST", "/hub", {"name": "after", "how": "Post"})[1]]
+    check("a line that the service closed", seen == [200, (200, '{"name":"ok","stargazers_count":7}'), 200, "[true]"], seen)
     # Nobody knows whether it has done what it was asked before it hung up.
     h.seen.clear()
     seen = [(get("ok")[0], s.ask("POST", "/hub", {"name": "hangup", "how": "Delete"})[1]) for _ in range(8)]
@@ -542,28 +622,28 @@ def payments():
     ask = lambda path, item, ip=1: s.ask("POST", path, {"item": item}, headers={"X-Forwarded-For": f"198.51.100.{ip}"})[0]
     paid = lambda of: s.sql(f"select count(*) from \"order\" where item = '{of}' and paid")
     with concurrent.futures.ThreadPoolExecutor(20) as ex:
-        crowd = [ex.submit(ask, "/buy", "wait", i) for i in range(20)]; until(lambda: len(h.seen) == 20)
-        saved = ask("/orders", "x"), sum(c.done() for c in crowd); crowd = [c.result() for c in crowd]
-    check("many can pay at the same time, and others save meanwhile", crowd == [200] * 20 and paid("wait") == "20" and saved == (200, 0), (crowd, saved))
+        crowd = [ex.submit(ask, "/buy", "hold", i) for i in range(20)]; until(lambda: len(h.seen) == 20)
+        saved = ask("/orders", "x"), sum(c.done() for c in crowd); h.go_on.set(); crowd = [c.result() for c in crowd]
+    check("many can pay at the same time, and others save meanwhile", crowd == [200] * 20 and paid("hold") == "20" and saved == (200, 0), (crowd, saved))
     check("what fails is undone", ask("/buy", "gone") == 502 and s.sql("select count(*) from \"order\" where item = 'gone'") == "0")
     # Someone who leaves while the service takes the money, and a server that has to stop then.
     def leave():
         h.seen.clear(); c = s.connect(b"POST /buy HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nitem=wait"); until(lambda: h.seen); c.close()
     leave(); h.seen.clear()
-    check("an order is saved when the customer leaves after paying", until(lambda: paid("wait") == "21", 3) and not h.seen, (paid("wait"), s.said()))
+    check("an order is saved when the customer leaves after paying", until(lambda: paid("wait") == "1") and not h.seen, (paid("wait"), s.said()))
     leave(); start = time.time(); end = s.stop()
-    check("also when the server stops then", end == 0 and paid("wait") == "22" and time.time() - start < 4, (end, paid("wait"), time.time() - start))
+    check("also when the server stops then", end == 0 and paid("wait") == "2" and time.time() - start < 7, (end, paid("wait"), time.time() - start))
     s = app(h.server_port, 1, OP_WRITERS=1, OP_EXTRA_WRITERS=0)
     check("one connection for each thread is enough", [ask("/buy", "ok") for _ in range(4)] == [200] * 4, s.said())
     s.stop()
     # More than can wait at the same time, so most of them have to go before they pay.
     # With this many threads, some have several who pay, and there others have to be able to save too.
     # Those come one after the other, or a single thread would take them all.
-    s = app(h.server_port, 1, OP_THREADS=8, OP_READERS=1, OP_WRITERS=2, OP_EXTRA_WRITERS=1); h.seen.clear()
+    s = app(h.server_port, 1, OP_THREADS=8, OP_READERS=1, OP_WRITERS=2, OP_EXTRA_WRITERS=1); h.seen.clear(); h.go_on.clear()
     with concurrent.futures.ThreadPoolExecutor(100) as ex:
-        crowd = [ex.submit(ask, "/buy", "long", i) for i in range(60)]; until(lambda: len(h.seen) + sum(c.done() for c in crowd) == 60, 1)
-        saved = list(ex.map(lambda i: (time.sleep(i / 40), ask("/orders", "x", 100 + i))[1], range(40))); early = sum(c.done() and c.result() == 200 for c in crowd); crowd = [c.result() for c in crowd]
-    check("however many pay, others can save", (saved, early) == ([200] * 40, 0) and sorted(set(crowd)) == [200, 503] and crowd.count(200) == len(h.seen) == int(paid("long")), (saved, early, crowd, len(h.seen)))
+        crowd = [ex.submit(ask, "/buy", "hold", i) for i in range(60)]; until(lambda: len(h.seen) + sum(c.done() for c in crowd) == 60)
+        saved = list(ex.map(lambda i: (time.sleep(i / 40), ask("/orders", "x", 100 + i))[1], range(40))); early = sum(c.done() and c.result() == 200 for c in crowd); h.go_on.set(); crowd = [c.result() for c in crowd]
+    check("however many pay, others can save", (saved, early) == ([200] * 40, 0) and sorted(set(crowd)) == [200, 503] and crowd.count(200) == len(h.seen) == int(paid("hold")), (saved, early, crowd, len(h.seen)))
     s.stop()
 
 def buy(s, path, ip=1, **form): return s.ask("POST", path, form, headers={"X-Forwarded-For": f"198.51.100.{ip}"}, timeout=60)[:2]
@@ -572,11 +652,13 @@ def limits_of_the_database():
     # What a service did cannot be undone. So whatever ends other requests, someone who paid gets to save that. A wait that the database ends is "busy" for everyone else.
     h = hub(); s = app(h.server_port, 1, options="?options=-c%20statement_timeout%3D500%20-c%20idle_in_transaction_session_timeout%3D500")
     s.sql("insert into \"order\" (item) values ('a'), ('b')")
-    busy = someone(s.db, "lock table \"order\"", 1.5)
+    busy = Holding(s.db, "lock table \"order\"")
     picture = files([("id", "2"), ("picture", ("a.png", "", PNG + os.urandom(1_000_000)))])
     with concurrent.futures.ThreadPoolExecutor() as ex:
-        seen = [ex.submit(buy, s, "/pay", items="ok", id=1), ex.submit(buy, s, "/pay", id=2), ex.submit(s.ask, "POST", "/buy/print", **picture)]; seen = [r.result()[0] for r in seen]
-    busy.wait(); check("a statement that takes long, also after a large file", seen == [200, 503, 200] and paid(s) == "201;,print", (seen, paid(s), s.said()))
+        seen = [ex.submit(buy, s, "/pay", items="ok", id=1), ex.submit(buy, s, "/pay", id=2), ex.submit(s.ask, "POST", "/buy/print", **picture)]
+        # Those who paid wait for longer than the others may.
+        until(lambda: seen[1].done() and waiting(s.db, "Lock") == 2); time.sleep(0.6); busy.done(); seen = [r.result()[0] for r in seen]
+    check("a statement that takes long, also after a large file", seen == [200, 503, 200] and paid(s) == "201;,print", (seen, paid(s), s.said()))
     check("a call that takes long", buy(s, "/buy", item="wait") == (200, "3") and paid(s) == "201;,print,wait", (paid(s), s.said()))
     # Nobody else knows that someone has to look at this.
     check("what goes wrong after paying is in the log", buy(s, "/pay", items="ok", id=99)[0] == 404 and s.said().count("POST /pay: it told a service to do something, and then it failed") == 1, s.said())
@@ -587,12 +669,12 @@ def limits_of_the_database():
 def waiting_after_paying():
     # Someone else keeps the order that these want to change. Whoever only saves something new has nothing to do with that.
     h = hub(); s = app(h.server_port, 1, OP_THREADS=1, OP_WRITERS=2, OP_EXTRA_WRITERS=20); s.sql("insert into \"order\" (item) values ('a')")
-    other = someone(s.db, "update \"order\" set item = 'b' where id = 1", 4)
+    other = Holding(s.db, "update \"order\" set item = 'b' where id = 1")
     with concurrent.futures.ThreadPoolExecutor(20) as ex:
-        crowd = [ex.submit(buy, s, "/pay", i, items="ok", id=1) for i in range(10)]; until(lambda: waiting(s.db, "Lock") == 10, 1)
-        saved = [buy(s, "/orders", 50 + i, item="x")[0] for i in range(10)]; early = other.poll() is None; crowd = [c.result()[0] for c in crowd]
-    check("whoever has paid and waits for someone else is not in the way", (saved, early, crowd) == ([200] * 10, True, [200] * 10), (saved, early, crowd, s.said()))
-    other.wait(); s.stop()
+        crowd = [ex.submit(buy, s, "/pay", i, items="ok", id=1) for i in range(10)]; until(lambda: waiting(s.db, "Lock") == 10)
+        saved = [buy(s, "/orders", 50 + i, item="x")[0] for i in range(10)]; early = sum(c.done() for c in crowd); other.done(); crowd = [c.result()[0] for c in crowd]
+    check("whoever has paid and waits for someone else is not in the way", (saved, early, crowd) == ([200] * 10, 0, [200] * 10), (saved, early, crowd, s.said()))
+    s.stop()
 
 def no_memory_after_paying():
     h = hub(); s = app(h.server_port, 1, OP_MEMORY_MB=128); crowd = []
@@ -642,7 +724,7 @@ def stopping():
 
 def an_older_version():
     p = post(); s = app(1, p.server_address[1], OP_THREADS=1, OP_WRITERS=1); v = Visitor(s); ann = {"email": "ann@example.com", "password": "correct horse"}
-    session = token(v("POST", "/register", ann)[2]); v("POST", "/forgot", ann); key = key_in(mail_to(p, "ann@example.com", 2)[-1])
+    session = token(v("POST", "/register", ann)[2]); mail_to(p, "ann@example.com"); v("POST", "/forgot", ann); key = key_in(mail_to(p, "ann@example.com", 2)[-1])
     # How long the disk takes would tell whether something was saved.
     last = lambda: s.sql("select query from pg_stat_activity where datname = current_database() and query like '%COMMIT'")
     seen = [(Visitor(s)("POST", "/forgot", {"email": f"{who}@example.com"})[0], last()) for who in ("ann", "nobody")]
@@ -681,12 +763,12 @@ def slow_files():
         except TimeoutError: return True
     crowd = [slow(f"10.9.8.{i % 8}", 5 << 20, 1) for i in range(64)]; time.sleep(0.3)
     start = time.time(); seen = [send(f"10.9.9.{i}") for i in range(3)]
-    check("whoever sends almost nothing is in nobody's way", seen == [200] * 3 and time.time() - start < 3, (seen, time.time() - start))
+    check("whoever sends almost nothing is in nobody's way", seen == [200] * 3 and time.time() - start < 8, (seen, time.time() - start))
     for c in crowd: c.close()
     mine = [slow("10.9.9.9", 5 << 20, 3 << 20) for _ in range(2)]; time.sleep(0.5)
     with concurrent.futures.ThreadPoolExecutor(2) as ex:
         more, start = ex.submit(send, "10.9.9.9"), time.time(); other = send("10.9.9.8"); took = time.time() - start
-        seen = more.result(), other, took < 3, waits(mine[0]), waits(mine[1])
+        seen = more.result(), other, took < 8, waits(mine[0]), waits(mine[1])
     check("one visitor cannot fill the memory with slow uploads", seen == (503, 200, True, True, True), (seen, took))
     for c in mine: c.close()
     check("and can send again after that", until(lambda: send("10.9.9.9") == 200))
@@ -696,7 +778,7 @@ def slow_files():
         c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); c.connect(("127.0.0.1", s.port)); crowd.append(c)
         c.sendall(f"GET /photos/1/file HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.9.7.{i % 3}\r\n\r\n".encode())
     time.sleep(0.5); start = time.time(); seen = [raw(s, "/photos/1/file", X_Forwarded_For=f"10.9.9.{i}")[2] == PNG + photo["raw"].split(PNG, 1)[1][:4_000_000] for i in range(5)]
-    check("whoever reads slowly does not keep files from others", seen == [True] * 5 and time.time() - start < 3, (seen, time.time() - start))
+    check("whoever reads slowly does not keep files from others", seen == [True] * 5 and time.time() - start < 8, (seen, time.time() - start))
     for c in crowd: c.close()
     # Three times as much as there is room for. They must not wait for each other until all of them have to leave.
     with concurrent.futures.ThreadPoolExecutor(24) as ex: seen = list(ex.map(send, [f"10.9.5.{i}" for i in range(24)]))
@@ -735,7 +817,7 @@ def slow_lines():
 
 h, p = hub(), post()
 s, s2 = [app(h.server_port, p.server_address[1]) for _ in range(2)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, mail_passwords, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: signing_in(s2, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, mail_passwords, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

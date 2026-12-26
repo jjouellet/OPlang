@@ -1,19 +1,19 @@
 // Public pages
 
-route GET "/" access public(visitor) query { q: Text? max 100, page: Int? min 1 max 100_000 } uses db.read {
+route GET "/" access public(visitor) query { q: Text? max 100, page: Int? min 1 max 1_000 } uses db.read {
   let p = query.page ?? 1
   let search = query.q ?? ""
   let found = if let term = query.q {
-    db.all(Post any_owner where .status == Status.Published and (.title contains term or .body contains term) order .created desc, .id desc limit 11 offset page_offset(p))
+    db.all(Post any_owner where .status == Status.Published and (.title contains term or .body contains term) order .created desc, .id desc limit 11 offset page_offset(p) max 10_000)
   } else {
-    db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 11 offset page_offset(p))
+    db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 11 offset page_offset(p) max 10_000)
   }
   let more = found.len() > 10
   let shown = found.take(10)
   return layout("Posts", visitor, <>
     <h1>Posts</h1>
     <form method="get" action="/">
-      <input name="q" value={search}/>
+      <input name="q" value={search} aria-label="Search"/>
       <button>Search</button>
     </form>
     <ul>
@@ -48,12 +48,13 @@ route GET "/login" access public(visitor) {
   return layout("Sign in", visitor, <form method="post" action="/login">
     <label>Email <input name="email" type="email" required/></label>
     <label>Password <input name="password" type="password" required/></label>
+    <label><input name="remember" type="checkbox"/> Keep me signed in on this device</label>
     <button>Sign in</button>
   </form>)
 }
 
-route POST "/login" access public form { email: Email, password: Secret } uses auth {
-  if auth.login(form.email, form.password) { return redirect("/my/posts") }
+route POST "/login" access public form { email: Email, password: Secret, remember: Bool } uses auth {
+  if auth.login(form.email, form.password, form.remember) { return redirect("/my/posts") }
   return bad_request("The email or password is wrong.")
 }
 

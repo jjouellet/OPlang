@@ -1,7 +1,7 @@
 //! Database queries. SQL text is assembled here from names the compiler has
 //! checked. Every value becomes a numbered parameter.
 
-use crate::check::{also, bare, fixed, from_json, limit, list, opt, result, rust, show, table_name, written, Gen};
+use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, result, rust, show, table_name, written, Gen};
 use crate::parse;
 use crate::syntax::*;
 use std::collections::HashSet;
@@ -298,7 +298,8 @@ pub fn schema(p: &Program) -> String {
                 _ => "None".into(),
             };
             let def = c.default.as_ref().and_then(|e| default(p, base, e));
-            _ = writeln!(out, "Column {{ name: {:?}, sql: {:?}, null: {}, unique: {}, default: {def:?}, check: {:?}, refs: {refs} }},",
+            let email = *base == Ty::Email || matches!(base, Ty::List(t) if **t == Ty::Email);
+            _ = writeln!(out, "Column {{ name: {:?}, sql: {:?}, email: {email}, null: {}, unique: {}, default: {def:?}, check: {:?}, refs: {refs} }},",
                 c.name, pg(&c.ty), matches!(c.ty, Ty::Opt(_)), c.unique, check(p, c).flatten());
         }
         let lists: HashSet<&str> = t.cols.iter().filter(|c| matches!(c.ty, Ty::List(_))).map(|c| c.name.as_str()).collect();
@@ -317,6 +318,10 @@ fn sorted(cols: &Index) -> String {
 
 /// Most rows one query may load.
 const MAX_LIMIT: i64 = 10_000;
+/// Most rows that it may pass over. The database reads all of those too.
+const MAX_OFFSET: i64 = 100_000;
+/// How to get further than that.
+const FURTHER: &str = "To go through all of a long list, start where the last page ended: `where .id < last order .id desc limit 50`.";
 
 /// Parameters collected while a query is built.
 #[derive(Default)]
@@ -344,9 +349,16 @@ fn within(n: &str, t: &Ty, limit: Option<String>, v: String) -> String {
     }
 }
 
-fn has_col(e: &Expr) -> bool {
+pub fn has_col(e: &Expr) -> bool {
+    // The end of a long row is near, and its start is not.
+    if let E::Bin(_, a, b) = &e.k {
+        return has_col(b) || has_col(a);
+    }
     let mut found = false;
-    crate::walk::expr(e, &mut |e| found |= matches!(e.k, E::Col(_)));
+    crate::walk::expr_if(e, &mut |e| {
+        found |= matches!(e.k, E::Col(_));
+        !found
+    });
     found
 }
 
@@ -392,7 +404,7 @@ impl<'p> Gen<'p> {
             let v = ps.add(&t, &c);
             return (t, v);
         }
-        let c = self.fit(t, c, beside, e.s);
+        let c = self.suit(e, t, c, beside);
         (beside.clone(), ps.add(beside, &c))
     }
 
@@ -409,10 +421,11 @@ impl<'p> Gen<'p> {
             E::Neg(x) => {
                 let (ty, c) = self.sql(t, x, None, ps, false);
                 if !matches!(ty, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Err) {
-                    self.err("OP105", format!("Cannot do arithmetic on {}.", show(&ty)), e.s);
+                    self.err("OP105", format!("Cannot do arithmetic on {}.", show(&ty)), e.s).help = matches!(ty, Ty::Opt(_)).then(|| maybe(x));
                 }
                 (ty, format!("(-{c})"))
             }
+            E::Bin(Op::Else, a, b) => self.instead(t, a, b, ps),
             E::Bin(op @ (Op::And | Op::Or), a, b) => {
                 let (x, y) = (self.truth(t, a, ps, not), self.truth(t, b, ps, not));
                 (Ty::Bool, format!("({x} {} {y})", if *op == Op::And { "AND" } else { "OR" }))
@@ -431,6 +444,29 @@ impl<'p> Gen<'p> {
                 (Ty::Err, String::new())
             }
         }
+    }
+    /// `.nick ?? .name`: the second one where the first is empty.
+    fn instead(&mut self, t: &'p Table, a: &'p Expr, b: &'p Expr, ps: &mut Params) -> (Ty, String) {
+        let (ta, x) = self.sql(t, a, None, ps, false);
+        let Ty::Opt(of) = &ta else {
+            if ta != Ty::Err {
+                self.err("OP105", format!("`??` needs an optional on the left, this is {}.", show(&ta)), a.s);
+            }
+            return (Ty::Err, x);
+        };
+        let (tb, y) = match has_col(b) {
+            true => self.sql(t, b, None, ps, false),
+            false if self.is_optional(b) => self.param(b, Some(&ta), ps),
+            false => self.value(b, of, Op::Else, ps),
+        };
+        let (of, other) = (&**of, bare(&tb));
+        if !(also(of, other) || also(other, of) || matches!((of, other), (Ty::Decimal(_), Ty::Decimal(_)) | (Ty::Err, _) | (_, Ty::Err))) {
+            self.err("OP105", format!("Expected {}, found {}.", show(of), show(&tb)), b.s);
+            return (Ty::Err, x);
+        }
+        let both = common(of, other);
+        let order = if has_col(a) && has_col(b) { order(of) } else { "" };
+        (if let Ty::Opt(_) = tb { opt(both) } else { both }, format!("COALESCE({x}, {y}{order})"))
     }
     /// The methods that the database can run.
     fn computed(&mut self, t: &'p Table, x: &'p Expr, m: &str, args: &'p [Expr], ps: &mut Params, s: Span) -> (Ty, String) {
@@ -566,16 +602,21 @@ impl<'p> Gen<'p> {
                 let c = format!("(position(lower({y} COLLATE \"default\") in lower({x} COLLATE \"default\")) > 0)");
                 return (Ty::Bool, if not && nullable { format!("COALESCE({c}, false)") } else { c });
             }
-            Op::Add | Op::Sub | Op::Mul | Op::Div => {
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
                 let o = match op {
                     Op::Add => "+",
                     Op::Sub => "-",
                     Op::Mul => "*",
+                    Op::Rem => "%",
                     _ => "/",
                 };
-                if op == Op::Div {
-                    self.no_zero(b);
+                if op == Op::Rem && (ta == Ty::Float || tb == Ty::Float) {
+                    self.err("OP105", "A query has no `%` for a Float.", s).help = Some("Load the row and work it out there, or count in whole numbers, like cents.".into());
+                    return (Ty::Err, x);
                 }
+                // Without this, a zero would end the request.
+                let maybe_zero = matches!(op, Op::Div | Op::Rem) && self.may_be_zero(b);
+                let y = if maybe_zero { format!("nullif({y}, 0)") } else { y };
                 let gives = result(op, &ta, &tb);
                 if gives.is_none() && ta != Ty::Err && tb != Ty::Err {
                     if matches!((&ta, &tb), (Ty::Decimal(_), Ty::Decimal(_))) && op == Op::Div {
@@ -583,10 +624,12 @@ impl<'p> Gen<'p> {
                     } else if matches!((&ta, &tb), (Ty::Decimal(_), Ty::Decimal(_))) {
                         self.no_math(op, &ta, &tb, s);
                     } else {
-                        self.err("OP105", format!("Cannot do arithmetic on {}.", show(if let Ty::Opt(_) = tb { &tb } else { &ta })), s);
+                        let (t, e) = if let Ty::Opt(_) = tb { (&tb, b) } else { (&ta, a) };
+                        self.err("OP105", format!("Cannot do arithmetic on {}.", show(t)), s).help = matches!(t, Ty::Opt(_)).then(|| maybe(e));
                     }
                 }
-                return (gives.unwrap_or(Ty::Err), format!("({x} {o} {y})"));
+                let gives = gives.unwrap_or(Ty::Err);
+                return (if maybe_zero { opt(gives) } else { gives }, format!("({x} {o} {y})"));
             }
             _ => {
                 self.err("OP401", "This cannot run inside a query.", s);
@@ -596,7 +639,7 @@ impl<'p> Gen<'p> {
         if matches!(base, Ty::List(_)) || is_json(base) {
             let help = if is_json(base) { "Queries cannot look inside JSON. Give what you search by a column of its own." } else { "Look for one value: `x in .tags`." };
             self.err("OP105", format!("{} cannot be compared in a query.", show(&ta)), s).help = Some(help.into());
-        } else if sorts && !matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Email | Ty::Err) {
+        } else if sorts && !matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Err) {
             self.err("OP105", format!("{} has no order to compare.", show(&ta)), s);
         }
         let order = if has_col(a) && has_col(b) { order(base) } else { "" };
@@ -771,7 +814,7 @@ impl<'p> Gen<'p> {
 
     /// The field that `.address.city` leads to. Every step before it has to be
     /// one record.
-    fn inside(&mut self, t: &'p Table, names: &'p [(String, Span)]) -> Option<&'p Column> {
+    pub fn inside(&mut self, t: &'p Table, names: &'p [(String, Span)]) -> Option<&'p Column> {
         let (mut of, mut found) = (t, None);
         for (i, (n, s)) in names.iter().enumerate() {
             let Some(c) = self.col(of, n) else {
@@ -865,6 +908,23 @@ impl<'p> Gen<'p> {
                 self.err("OP405", format!("A query loads at most {MAX_LIMIT} rows."), *s).help = Some("Use `offset` for more pages.".into());
             }
         }
+        if let Some(e) = &q.offset {
+            let far = |n: i64| !(0..=MAX_OFFSET).contains(&n);
+            match (&q.reach, self.always(e)) {
+                (Some((n, s)), _) if n.parse().map_or(true, far) => {
+                    self.err("OP405", format!("A query passes over at most {MAX_OFFSET} rows."), *s).help = Some(FURTHER.into());
+                }
+                (_, Some(n)) if far(n) => {
+                    self.err("OP405", format!("A query passes over at most {MAX_OFFSET} rows."), e.s).help = Some(FURTHER.into());
+                }
+                (None, None) => {
+                    let d = self.err("OP405", "This can pass over any number of rows, and the database reads all of them first.", e.s);
+                    d.help = Some(format!("Say how far it goes, for example `max 10000`. After that, the list is empty. {FURTHER}"));
+                    d.edit = Some(((q.reach_at, q.reach_at), " max 10000".into()));
+                }
+                _ => {}
+            }
+        }
 
         // Rows that belong to someone. An account belongs to the person it is
         // for, and creating one crosses nothing.
@@ -893,6 +953,7 @@ impl<'p> Gen<'p> {
             d.edit = Some((a, String::new()));
         }
 
+        self.searches(op, t, q, s);
         let mut ps = Params::default();
         let name = format!("\"{}\"", table_name(&t.name));
         let cols: String = std::iter::once("id".to_string()).chain(t.cols.iter().map(|c| format!("\"{}\"", c.name))).collect::<Vec<_>>().join(", ");
@@ -910,9 +971,13 @@ impl<'p> Gen<'p> {
                 let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, true);
                 if !takes(&c.ty, &ty) {
                     let d = self.err("OP105", format!("`{n}` is {}, this is {}.", show(&c.ty), show(&ty)), *fs);
-                    if let (Ty::Decimal(_), Ty::Decimal(places)) = (bare(&ty), bare(&c.ty)) {
-                        d.help = Some(format!("Say that it may be rounded: `(...).round({places})`."));
-                    }
+                    d.help = match (&ty, &c.ty) {
+                        (Ty::Opt(of), to) if takes(to, of) => Some(maybe(e)),
+                        (from, to) => match (bare(from), bare(to)) {
+                            (Ty::Decimal(_), Ty::Decimal(places)) => Some(format!("Say that it may be rounded: `(...).round({places})`.")),
+                            _ => None,
+                        },
+                    };
                 }
                 v
             } else if *bare(&c.ty) == Ty::File {
@@ -1015,17 +1080,21 @@ impl<'p> Gen<'p> {
         if one {
             sql.push_str(" LIMIT 1");
         }
-        for (word, e) in [("LIMIT", &q.limit), ("OFFSET", &q.offset)] {
-            // Written in place, so that Postgres knows it when it makes a plan.
-            if let Some(E::Int(n)) = e.as_ref().map(|e| &e.k) {
-                _ = write!(sql, " {word} {}", if word == "LIMIT" { *n.min(&MAX_LIMIT) } else { *n });
-            } else if let Some(e) = e {
-                let v = self.param(e, Some(&Ty::Int), &mut ps).1;
-                _ = match word {
-                    "LIMIT" => write!(sql, " LIMIT least(greatest({v}, 0), {MAX_LIMIT})"),
-                    _ => write!(sql, " OFFSET greatest({v}, 0)"),
-                };
-            }
+        // Written in place, so that Postgres knows it when it makes a plan.
+        if let Some(E::Int(n)) = q.limit.as_ref().map(|e| &e.k) {
+            _ = write!(sql, " LIMIT {}", n.min(&MAX_LIMIT));
+        } else if let Some(e) = &q.limit {
+            let v = self.param(e, Some(&Ty::Int), &mut ps).1;
+            _ = write!(sql, " LIMIT least(greatest({v}, 0), {MAX_LIMIT})");
+        }
+        // Too far is after the end of the list, and the database is not asked.
+        let mut reach = None;
+        if let Some(E::Int(n)) = q.offset.as_ref().map(|e| &e.k) {
+            _ = write!(sql, " OFFSET {n}");
+        } else if let Some(e) = &q.offset {
+            let skip = self.want(e, &Ty::Int);
+            _ = write!(sql, " OFFSET greatest({}, 0)", ps.add(&Ty::Int, if q.reach.is_some() { "skip" } else { &skip }));
+            reach = q.reach.as_ref().map(|r| (skip, &r.0));
         }
         if q.lock.is_some() {
             // Not `FOR UPDATE`. That also waits for everyone who has just added a
@@ -1061,6 +1130,9 @@ impl<'p> Gen<'p> {
             _ if password || tokens => (Ty::Int, run("count")),
             _ => (Ty::Int, run("exec")),
         };
+        if let Some((skip, most)) = reach {
+            return (ty, format!("{{ let skip: i64 = {skip}; {lets}if skip <= {most} {{ {call} }} else {{ &[] }} }}"));
+        }
         (ty, format!("{{ {lets}{call} }}"))
     }
 }

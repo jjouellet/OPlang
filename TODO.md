@@ -63,6 +63,10 @@ Found with small programs that the compiler accepts and that still go wrong. The
 - [ ] Mail addresses with letters outside of English after the `@`, like `bücher.example`. Now `Email` refuses them, because the mail code cannot send to them yet. It has to write such a name the way mail servers know it (`xn--bcher-kva.example`). An account that an older version made with such an address cannot sign in until then, because the sign-in form refuses the address
 - [ ] Signing in with a link from a mail, without a password. Now `auth.redeem` says whose link it was, but only `auth.login` with the password signs someone in. An AI with only the guide built such a link, and it did nothing
 - [ ] Ask for a confirmed address where an address picks the owner. Now whoever signs up first with the address in `when user.email == settings.owner` is the owner. The guide says so, and the compiler does not notice
+- [ ] `when user.admin` picks someone only while no route that is open to everyone sets `admin`. A route that sets it after a check of its own counts as open too, so admins keep the limit of 100 mails there. Look at the check as well
+- [ ] Decide whether a program may make an `Id` from a number or a text that it already has, like the number in a link from a mail. Now only a path, a form field or a row gives one
+- [ ] A hint for a long row of `else if` in a page. From the 96th one the compiler only says "This is nested too deeply."
+- [ ] The hint for a `Bool?` in a page names `if let`, and whoever follows it gets the next message, because a Bool cannot be shown either. Say at once: choose what to show with `if`, after `?? false`
 
 ## 6. Bigger apps
 - [ ] Browser interactivity

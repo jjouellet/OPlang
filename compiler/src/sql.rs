@@ -4,6 +4,7 @@
 use crate::check::{also, bare, fixed, from_json, limit, list, opt, result, rust, show, table_name, written, Gen};
 use crate::parse;
 use crate::syntax::*;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// The type of a column, written the way Postgres does.
@@ -98,7 +99,7 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
             _ => return None,
         },
         (E::Field(b, v, _), Ty::Enum(n)) => match &b.k {
-            E::Name(m) if m == n && p.enums.iter().any(|e| e.0 == *n && e.2.iter().any(|x| x.0 == *v)) => format!("'{v}'"),
+            E::Name(m) if m == n && p.has_choice(n, v) => format!("'{v}'"),
             _ => return None,
         },
         _ => return None,
@@ -107,7 +108,7 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
 
 /// The names of an enum's choices, as SQL.
 fn choices(p: &Program, name: &str) -> String {
-    let all: Vec<_> = p.enums.iter().filter(|e| e.0 == *name).flat_map(|e| &e.2).map(|v| format!("'{}'", v.0)).collect();
+    let all: Vec<_> = p.choices(name).unwrap_or_default().iter().map(|v| format!("'{}'", v.0)).collect();
     all.join(", ")
 }
 
@@ -237,7 +238,7 @@ fn shape(p: &Program, t: &Ty, at: &str, whole: &str, out: &mut String, names: &m
         Ty::TimeOfDay => _ = write!(out, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{{1,6}})?)?$\""),
         Ty::Zone | Ty::Language => names.push((*t == Ty::Zone, whole.into())),
         Ty::Enum(n) => {
-            let all: Vec<_> = p.enums.iter().filter(|e| e.0 == *n).flat_map(|e| &e.2).map(|v| format!("{at} == \"{}\"", v.0)).collect();
+            let all: Vec<_> = p.choices(n).unwrap_or_default().iter().map(|v| format!("{at} == \"{}\"", v.0)).collect();
             _ = write!(out, " && ({})", all.join(" || "));
         }
         _ => {}
@@ -278,6 +279,15 @@ fn plainly(p: &Program, t: &Ty, x: &str, depth: usize) -> String {
 
 pub fn schema(p: &Program) -> String {
     let mut out = String::new();
+    // The tables that the program adds rows to.
+    let mut added = HashSet::new();
+    for s in p.routes.iter().flat_map(|r| &r.body).chain(p.funcs.iter().flat_map(|f| &f.body)) {
+        crate::walk::stmt(s, &mut |e| if let E::Db(op, q) = &e.k {
+            if op == "insert" {
+                added.insert(q.table.as_str());
+            }
+        });
+    }
     for t in p.tables.iter().filter(|t| t.stored) {
         _ = writeln!(out, "Table {{ name: {:?}, columns: &[", table_name(&t.name));
         for c in &t.cols {
@@ -291,21 +301,12 @@ pub fn schema(p: &Program) -> String {
             _ = writeln!(out, "Column {{ name: {:?}, sql: {:?}, null: {}, unique: {}, default: {def:?}, check: {:?}, refs: {refs} }},",
                 c.name, pg(&c.ty), matches!(c.ty, Ty::Opt(_)), c.unique, check(p, c).flatten());
         }
-        let list = |n: &str| t.cols.iter().any(|c| c.name == n && matches!(c.ty, Ty::List(_)));
-        let indexes: Vec<_> = t.indexes.iter().map(|i| format!("{}({})", if i.iter().any(|c| list(&c.0)) { "USING gin " } else { "" }, sorted(i))).collect();
+        let lists: HashSet<&str> = t.cols.iter().filter(|c| matches!(c.ty, Ty::List(_))).map(|c| c.name.as_str()).collect();
+        let indexes: Vec<_> = t.indexes.iter().map(|i| format!("{}({})", if i.iter().any(|c| lists.contains(c.0.as_str())) { "USING gin " } else { "" }, sorted(i))).collect();
         let uniques: Vec<_> = t.uniques.iter().map(sorted).collect();
-        _ = writeln!(out, "], indexes: &{indexes:?}, uniques: &{uniques:?}, inserts: {} }},", inserts(p, &t.name));
+        _ = writeln!(out, "], indexes: &{indexes:?}, uniques: &{uniques:?}, inserts: {} }},", added.contains(t.name.as_str()));
     }
     out
-}
-
-/// Whether the program adds rows to this table.
-fn inserts(p: &Program, table: &str) -> bool {
-    let mut found = false;
-    for s in p.routes.iter().flat_map(|r| &r.body).chain(p.funcs.iter().flat_map(|f| &f.body)) {
-        crate::walk::stmt(s, &mut |e| found |= matches!(&e.k, E::Db(op, q) if op == "insert" && q.table == table));
-    }
-    found
 }
 
 /// Columns as SQL, for an index or ORDER BY.
@@ -354,10 +355,10 @@ impl<'p> Gen<'p> {
         if n == "id" {
             return Ty::Id(t.name.clone());
         }
-        match t.cols.iter().find(|c| c.name == n) {
+        match self.col(t, n) {
             Some(c) => c.ty.clone(),
             None => {
-                let mut known: Vec<_> = t.cols.iter().map(|c| c.name.clone()).collect();
+                let mut known = self.others(t.cols.iter().map(|c| &c.name));
                 known.push("id".into());
                 let best = known.iter().find(|k| k.eq_ignore_ascii_case(n)).cloned();
                 let d = self.err("OP401", format!("{} has no column `{n}`.", t.name), s);
@@ -773,7 +774,7 @@ impl<'p> Gen<'p> {
     fn inside(&mut self, t: &'p Table, names: &'p [(String, Span)]) -> Option<&'p Column> {
         let (mut of, mut found) = (t, None);
         for (i, (n, s)) in names.iter().enumerate() {
-            let Some(c) = of.cols.iter().find(|c| c.name == *n) else {
+            let Some(c) = self.col(of, n) else {
                 if i == 0 {
                     // Only `id` is a column without being declared.
                     let ty = self.column(t, n, *s);
@@ -781,7 +782,7 @@ impl<'p> Gen<'p> {
                         self.err("OP105", format!("`.{n}` is {}, which has no fields.", show(&ty)), *s);
                     }
                 } else {
-                    let known: Vec<_> = of.cols.iter().map(|c| c.name.clone()).collect();
+                    let known = self.others(of.cols.iter().map(|c| &c.name));
                     self.unknown("OP101", &format!("field on {}", of.name), n, *s, &known);
                 }
                 return None;
@@ -811,7 +812,7 @@ impl<'p> Gen<'p> {
         let unused = std::mem::take(&mut self.unused);
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
         let Some(t) = self.table(&q.table).filter(|t| t.stored) else {
-            let known: Vec<_> = self.p.tables.iter().filter(|t| t.stored).map(|t| t.name.clone()).collect();
+            let known = self.others(self.p.tables.iter().filter(|t| t.stored).map(|t| &t.name));
             let d = self.err("OP401", format!("There is no table `{}`.", q.table), q.ts);
             d.help = Some(format!("Tables: {}.", known.join(", ")));
             return bad;
@@ -901,7 +902,7 @@ impl<'p> Gen<'p> {
         }
         let mut sets = vec![];
         for (n, fs, e) in q.fields.iter().filter(|_| !group) {
-            let Some(c) = t.cols.iter().find(|c| c.name == *n) else { continue };
+            let Some(c) = self.col(t, n) else { continue };
             let changed = if update { self.changed(c, e, &mut ps) } else { None };
             let v = if let Some(v) = changed {
                 v

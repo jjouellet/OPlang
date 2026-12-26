@@ -1125,15 +1125,108 @@ mod tests {
         assert_eq!(made(unix.replace('\n', "\r\n")), made(unix.into()));
     }
 
-    /// Many functions that call each other must not take longer and longer.
+    /// Large programs, one for each thing that a program can have many of. One
+    /// with 8 times as many takes about as long as 8 of them. When each is
+    /// compared with all others, it takes 8 times as long as those.
     #[test]
-    fn many_calls() {
-        let n = 3000;
-        let start = std::time::Instant::now();
-        let all: String = (0..n).map(|i| format!("fn f{i}() -> Int {{ return {} }}\n", (1..4).filter(|k| i + k < n).map(|k| format!("f{}() + ", i + k)).collect::<String>() + "1")).collect();
-        assert_eq!(codes(all.clone()), Vec::<String>::new());
-        assert_eq!(codes(all.replace("f2999() -> Int { return 1", "f2999() -> Int { return f0()")).len(), n);
-        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    fn large_programs() {
+        // What it is, how many of them, how many mistakes there are in that many, and the program.
+        type Kind = (&'static str, usize, fn(usize) -> usize, fn(usize) -> String);
+        fn many(n: usize, one: impl Fn(usize) -> String) -> String {
+            (0..n).map(one).collect()
+        }
+        fn list(n: usize, one: impl Fn(usize) -> String) -> String {
+            (0..n).map(one).collect::<Vec<_>>().join(", ")
+        }
+        let all: [Kind; 45] = [
+            ("some of everything", 100, |_| 0, |n| "table User { email: Email unique password: Password }\nroute GET \"/\" access public { return page(\"a\", <a href=\"/t0\">x</a>) }\n".to_string() + &many(n, |i| format!(
+                "enum E{i} {{ A, B }}\ntable T{i} owned by owner {{ owner: Id<User> cascade name: Text max 20 kind: E{i} index .owner, .name desc }}\n\
+                 type B{i} {{ name: Text max 20 }}\nfn list{i}(all: [T{i}]) -> Html {{ return <ul>{{for t in all {{ <li>{{t.name}}</li> }}}}</ul> }}\n\
+                 route GET \"/t{i}\" access signed_in(user) uses db.read {{ let all = db.all(T{i} where .owner == user.id order .name limit 10)\nreturn page(\"a\", <>{{list{i}(all)}}\
+                 <form method=\"post\" action=\"/t{i}\"><input name=\"name\" required maxlength=\"20\"></form><a href=\"/t{}\">next</a></>) }}\n\
+                 route POST \"/t{i}\" access signed_in(user) form {{ name: Text max 20 }} uses db.write {{ db.insert(T{i} {{ owner: user.id, name: form.name, kind: E{i}.A }})\nreturn redirect(\"/t{i}\") }}\n\
+                 route POST \"/api/t{i}\" access signed_in(user) body B{i} {{ return json(body.name) }}\ntest \"t{i}\" {{ assert \"a\" != \"b\" }}\n", (i + 1) % n))),
+            ("functions", 1500, |_| 0, |n| many(n, |i| format!("fn f{i}() -> Int {{ return {i} }}\n"))),
+            ("calls", 1000, |_| 0, |n| many(n, |i| format!("fn f{i}() -> Int {{ return {}1 }}\n", many(3, |k| if i + k + 1 < n { format!("f{}() + ", i + k + 1) } else { String::new() })))),
+            ("calls in a circle", 1500, |n| n, |n| many(n, |i| format!("fn f{i}() -> Int {{ return f{}() }}\n", (i + 1) % n))),
+            ("names that build on each other", 1500, |_| 0, |n| format!("fn f() -> Int {{\nlet v0 = 0\n{}return v{n} }}\n", many(n, |i| format!("let v{} = {i} + v{i}\n", i + 1)))),
+            ("uses of the first name", 1500, |_| 0, |n| format!("fn f(a: Int) -> Int {{\n{}return a }}\n", many(n, |i| format!("let v{i} = {i} + a\n")))),
+            ("changes of a name", 1500, |_| 0, |n| format!("fn f(a: Int) -> Int {{\nvar x = 0\n{}return x }}\n", "x = x + a\n".repeat(n))),
+            ("ifs", 1500, |_| 0, |n| format!("fn f(a: Int) -> Int {{\nvar x = 0\n{}return x }}\n", many(n, |i| format!("if a == {i} {{ x = {i} }}\n")))),
+            ("loops", 1000, |_| 0, |n| format!("fn f(a: [Int]) -> Int {{\nvar x = 0\n{}return x }}\n", "for n in a { x = x + n }\n".repeat(n))),
+            ("parameters", 1500, |_| 0, |n| format!("fn f({}) -> Int {{ return p0 }}\nfn g() -> Int {{ return f({}) }}\n", list(n, |i| format!("p{i}: Int")), list(n, |i| i.to_string()))),
+            ("choices", 1500, |_| 0, |n| format!("enum E {{ {} }}\nfn f(e: E) -> Int {{ return match e {{ {} }} }}\n", list(n, |i| format!("C{i}")), list(n, |i| format!("E.C{i} => {i}")))),
+            ("choices that are left out", 1500, |_| 1, |n| format!("enum E {{ {} }}\nfn f(e: E) -> Int {{ return match e {{ {} }} }}\n", list(n, |i| format!("C{i}")), list(n / 2, |i| format!("E.C{i} => {i}")))),
+            ("enums", 1000, |_| 0, |n| many(n, |i| format!("enum E{i} {{ A, B }}\nfn f{i}() -> E{i} {{ return E{i}.B }}\n"))),
+            ("types", 1000, |_| 0, |n| many(n, |i| format!("type T{i} {{ a: Int }}\nfn f{i}() -> T{i} {{ return T{i} {{ a: 1 }} }}\n"))),
+            ("fields", 1500, |_| 0, |n| format!("type T {{ {} }}\nfn f() -> T {{ return T {{ {} }} }}\nfn g(t: T) -> [Int] {{ return [{}] }}\n", many(n, |i| format!("c{i}: Int ")), list(n, |i| format!("c{i}: {i}")), list(n, |i| format!("t.c{i}")))),
+            ("tables", 400, |_| 0, |n| "table T0 { a: Int }\n".to_string() + &many(n, |i| format!("table T{} {{ to: Id<T{i}> }}\n", i + 1))),
+            ("columns", 300, |_| 0, |n| format!("table T {{ {} }}\nfn f() uses db.write {{ db.insert(T {{ {} }}) }}\n", many(n, |i| format!("c{i}: Int ")), list(n, |i| format!("c{i}: {i}")))),
+            ("indexes", 400, |_| 0, |n| format!("table T {{ {} }}\n", many(n, |i| format!("c{i}: Int\nindex .c{i}\n")))),
+            ("queries", 500, |_| 0, |n| "table T { a: Int unique }\n".to_string() + &many(n, |i| format!("fn f{i}() -> T? uses db.read {{ return db.one(T where .a == {i}) }}\n"))),
+            ("settings", 1500, |_| 0, |n| format!("settings {{ {} }}\n{}", many(n, |i| format!("s{i}: Int ")), many(n, |i| format!("fn f{i}() -> Int {{ return settings.s{i} }}\n")))),
+            ("services", 500, |_| 0, |n| many(n, |i| format!("service s{i} \"https://a{i}.example.com\"\nfn f{i}() -> Text? uses http.read {{ return s{i}.get(\"/\").text() }}\n"))),
+            ("effects", 1000, |_| 0, |n| many(n, |i| format!("fn f{i}() uses log {{ log.info(\"a\") }}\n"))),
+            ("routes", 500, |_| 0, |n| many(n, |i| format!("route GET \"/p{i}/{{id: Int}}\" access public {{ return json(id) }}\n"))),
+            ("routes that begin alike", 500, |_| 0, |n| many(n, |i| format!("route GET \"/a/p{i}/{{id: Int}}\" access public {{ return json(id) }}\n"))),
+            ("links", 500, |_| 0, |n| many(n, |i| format!("route GET \"/p{i}\" access public {{ return page(\"a\", <a href=\"/p{}\">x</a>) }}\n", (i + 1) % n))),
+            ("links that begin alike", 500, |_| 0, |n| many(n, |i| format!("route GET \"/a/p{i}/{{id: Int}}\" access public {{ return page(\"a\", <a href=\"/a/p{}/{{id}}\">x</a>) }}\n", (i + 1) % n))),
+            ("forms", 300, |_| 0, |n| many(n, |i| format!("route GET \"/g{i}\" access public {{ return page(\"a\", <form method=\"post\" action=\"/x{i}\"><input name=\"a\" type=\"number\" required></form>) }}\nroute POST \"/x{i}\" access public form {{ a: Int }} {{ return json(form.a) }}\n"))),
+            ("elements", 2000, |_| 0, |n| format!("fn f() -> Html {{ return <div>{}</div> }}\n", many(n, |i| format!("<p>{i}</p>")))),
+            ("values in a page", 2000, |_| 0, |n| format!("fn f(x: Int) -> Html {{ return <div>{}</div> }}\n", "<p>{x}</p>".repeat(n))),
+            ("values in a text", 3000, |_| 0, |n| format!("fn f(x: Int) -> Text {{ return \"{}\" }}\n", " {x}".repeat(n))),
+            ("letters", 100_000, |_| 0, |n| format!("fn f() -> Text {{ return \"{}\" }}\n", "x".repeat(n))),
+            ("items of a list", 3000, |_| 0, |n| format!("fn f() -> [Int] {{ return [{}] }}\n", list(n, |i| i.to_string()))),
+            ("fields of JSON", 2000, |_| 0, |n| format!("route GET \"/\" access public {{ return json({{{}}}) }}\n", list(n, |i| format!("\"k{i}\": {i}")))),
+            ("patterns", 100, |_| 0, |n| many(n, |i| format!("fn f{i}(t: Text) -> Bool {{ return t.matches(\"a{i}+\") }}\n"))),
+            ("styles", 1500, |_| 0, |n| many(n, |i| format!("style \"\"\"\n.c{i} {{ margin: 0 }}\n\"\"\"\n"))),
+            ("comments", 5000, |_| 0, |n| "// nothing\n".repeat(n) + "fn f() -> Int { return 1 }\n"),
+            ("empty lines", 100_000, |_| 0, |n| "\n".repeat(n) + "fn f() -> Int { return 1 }\n"),
+            ("tests", 1000, |_| 0, |n| many(n, |i| format!("test \"t{i}\" {{ assert 1 == 1 }}\n"))),
+            ("things that one test asserts", 1000, |_| 0, |n| format!("test \"t\" {{\n{}}}\n", "assert 1 == 1\n".repeat(n))),
+            ("functions with one name", 1500, |n| n - 1, |n| "fn f() -> Int { return 1 }\n".repeat(n)),
+            ("unknown names", 1000, |n| n, |n| many(n, |i| format!("fn f{i}() -> Int {{ return missing{i} }}\n"))),
+            // From here on, there are more than the ones that a name is suggested for.
+            ("unknown names in one function", 1000, |n| n, |n| format!("fn f() -> Int {{\n{}return 1 }}\n", many(n, |i| format!("let v{i} = missing{i}\n")))),
+            ("unknown functions", 600, |n| n, |n| many(n, |i| format!("fn f{i}() -> Int {{ return missing{i}() }}\n"))),
+            ("unknown fields", 600, |n| 2 * n, |n| format!("type T {{ {} }}\nfn f() -> T {{ return T {{ {} }} }}\n", many(n, |i| format!("c{i}: Int ")), list(n, |i| format!("d{i}: {i}")))),
+            ("unknown tables", 600, |n| n, |n| format!("table T {{ a: Int }}\n{}", many(n, |i| format!("fn f{i}() uses db.write {{ db.delete(M{i} where true) }}\n")))),
+        ];
+        // How long this thread has been at work. Unlike a clock, that does not
+        // count when others have the processor.
+        let worked = || fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
+        let took = |programs: usize, text: &str, wrong: usize, what: &str| {
+            let all: Vec<_> = (0..programs).map(|_| Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into())).collect();
+            let start = worked();
+            // All of it is kept until the end, so that both need as much memory.
+            let done: Vec<_> = all.iter().map(|s| {
+                let (p, made, found) = analyze(s);
+                (s.json(&found), p, made, found)
+            }).collect();
+            let took = worked() - start;
+            done.iter().for_each(|d| assert_eq!(d.3.len(), wrong, "{what}: {:?}", d.3.first()));
+            took
+        };
+        let slow = std::sync::Mutex::new(vec![]);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            while let Some((what, n, wrong, make)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let (one, large) = (make(*n), make(8 * n));
+                let (mut few, mut more) = (u64::MAX, u64::MAX);
+                // A computer that is busy can make one of the two look slow, but not every time.
+                let calm = (0..8).any(|_| {
+                    few = few.min(took(8, &one, wrong(*n), what));
+                    more = more.min(took(1, &large, wrong(8 * n), what));
+                    more < 3 * few
+                });
+                if !calm {
+                    slow.lock().unwrap().push(format!("{what}: {} in one program take {} ms, and {n} in each of 8 take {} ms", 8 * n, more / 1_000_000, few / 1_000_000));
+                }
+            }
+        };
+        std::thread::scope(|s| (0..4).for_each(|_| _ = s.spawn(work)));
+        let slow = slow.into_inner().unwrap();
+        assert!(slow.is_empty(), "\n{}", slow.join("\n"));
     }
 
     /// Braces that a block does not need, next to all kinds of neighbours.

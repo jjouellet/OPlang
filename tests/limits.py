@@ -127,14 +127,41 @@ def waiting_at_the_stop():
     check("requests that had arrived when it was told to stop get an answer", seen == [b"500", b"200", b"200"], seen)
     check("and then it stops", s.p.wait(20) == 0)
 
+def silent_database():
+    psql("postgres", "create database silent")
+    def between(word):
+        """Someone between a program and its database. When the program says this word, nobody gets to hear anything any more, also not who connects then."""
+        door, still = socket.socket(), threading.Event(); door.bind(("127.0.0.1", 0)); door.listen()
+        def pair(c, d):
+            while not still.is_set():
+                for one in select.select([c, d], [], [], .1)[0]:
+                    data = one.recv(65536)
+                    if not data: c.close(); d.close(); return
+                    if one is c and word in data: still.set(); break
+                    (d if one is c else c).sendall(data)
+            kept.append((c, d))
+        def let_in():
+            while True:
+                c = door.accept()[0]
+                if still.is_set(): kept.append(c)
+                else: threading.Thread(target=pair, args=(c, socket.create_connection(PG.split(":"))), daemon=True).start()
+        threading.Thread(target=let_in, daemon=True).start()
+        return door.getsockname()[1]
+    def run(command, port):
+        env, start = {**os.environ, "DATABASE_URL": f"postgres://postgres:test@127.0.0.1:{port}/silent"}, time.time()
+        try: r = subprocess.run([FEATURES, command], env=env, capture_output=True, text=True, timeout=60); return r.returncode, r.stderr, time.time() - start
+        except subprocess.TimeoutExpired: return None, "it still waits", 60
+    kept = []; mute = socket.socket(); mute.bind(("127.0.0.1", 0)); mute.listen()
+    subprocess.run([FEATURES, "migrate"], env={**os.environ, "DATABASE_URL": f"postgres://postgres:test@{PG}/silent"}, check=True, stdout=subprocess.DEVNULL)
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        # One that takes a connection and then says nothing, and one that goes silent in the middle of the work.
+        first = [ex.submit(run, command, mute.getsockname()[1]) for command in ("serve", "migrate")]
+        later = [ex.submit(run, "serve", between(b"pg_attribute")), ex.submit(run, "migrate", between(b"pg_advisory_xact_lock"))]
+        first, later = [r.result() for r in first], [r.result() for r in later]
+    check("nobody waits forever for a database that says nothing", all(code == 1 and "did not answer within" in said for code, said, _ in first), first)
+    check("also not when it goes silent later", all(code == 1 and "the database stopped answering" in said and 25 < took < 50 for code, said, took in later) and "run `migrate` again" in later[1][1], later)
+
 def database_trouble():
-    # One that takes a connection and then says nothing, as when it is stuck.
-    mute = socket.socket(); mute.bind(("127.0.0.1", 0)); mute.listen()
-    def run(command):
-        env = {**os.environ, "DATABASE_URL": f"postgres://postgres:test@127.0.0.1:{mute.getsockname()[1]}/x"}
-        try: r = subprocess.run([FEATURES, command], env=env, capture_output=True, text=True, timeout=30); return r.returncode, r.stderr
-        except subprocess.TimeoutExpired: return None, "it still waits"
-    silent = [concurrent.futures.ThreadPoolExecutor().submit(run, command) for command in ("serve", "migrate")]  # these take 10 seconds, so the rest goes on meanwhile
     # A wait for what someone else holds, which the database ends. Someone there does that, and no short
     # limit for every statement: on a busy computer, what the server asks at its start can take longer.
     s = Server(FEATURES, OP_THREADS=1); lock = someone(s.db, "lock table item", 8)
@@ -155,26 +182,44 @@ def database_trouble():
                     if not data: return
                     if one is c and lose == ["commit"] and b"COMMIT" in data: time.sleep(40); return  # it never gets there, and nobody says so
                     (d if one is c else c).sendall(data)
-                    if one is c and lose == ["answer"] and b"COMMIT" in data:
-                        d.recv(65536); return  # the database has saved it and says so, but nobody hears that
+                    if one is c and lose and b"COMMIT" in data:
+                        d.recv(65536)  # the database has saved it and says so, but nobody hears that
+                        if lose == ["crash"]: psql("postgres", "select pg_stat_reset_shared('bgwriter')")  # all that is left to see of one afterwards
+                        if lose == ["everything"]: lose.append("since")
+                        return
         except OSError: pass
         finally: c.close(); d.close()
     def between():
-        while True: threading.Thread(target=pair, args=(door.accept()[0], socket.create_connection(PG.split(":"))), daemon=True).start()
+        kept = []
+        while True:
+            c = door.accept()[0]
+            if "since" in lose: kept.append(c)
+            else: threading.Thread(target=pair, args=(c, socket.create_connection(PG.split(":"))), daemon=True).start()
     threading.Thread(target=between, daemon=True).start()
     s = Server(FEATURES, OP_THREADS=1); s.stop()
     s.env["DATABASE_URL"] = f"postgres://postgres:test@127.0.0.1:{door.getsockname()[1]}/{s.db}"
     s.p = subprocess.Popen([FEATURES, "serve"], env=s.env, stdout=open(s.log, "w"), stderr=subprocess.STDOUT)
     until(lambda: "Listening" in s.said())
-    lose.append("answer"); r = s.ask("POST", "/items", js={"name": "kept"}, headers={"Accept": "application/json"}); lose.clear()
-    saved = s.sql("select count(*) from item where name = 'kept'")
-    check("when the answer to a commit is lost, nobody is told that it failed", r[0] == 500 and "does not know whether this was saved" in r[1] and saved == "1" and "It did not say whether that is saved" in s.said(), (r[:2], saved, s.said()))
-    check("and the next one can save", s.ask("POST", "/items", js={"name": "next"})[0] == 200, s.said())
-    lose.append("commit"); r = s.ask("POST", "/items", js={"name": "never"}, headers={"Accept": "application/json"}); lose.clear()
-    check("a commit that the database says nothing about is not waited for forever", r[0] == 500 and "does not know whether this was saved" in r[1] and "did not say within 15 seconds" in s.said(), (r[:2], s.said()))
+    def save(name, how=None):
+        """The answer, how often it is saved, and what the log says about it."""
+        lose[:] = [how] * bool(how); before = len(s.said()); r = s.ask("POST", "/items", js={"name": name}, headers={"Accept": "application/json"}); lose.clear()
+        return r[0], r[1], s.sql(f"select count(*) from item where name = '{name}'"), s.said()[before:]
+    r = save("kept", "answer")
+    check("when the answer to a commit is lost, the database is asked again", r[0] == 200 and "kept" in r[1] and r[2] == "1" and "it says that this is saved" in r[3], r)
+    check("and the next one can save", save("next")[0] == 200, s.said())
+    r = save("never", "commit")
+    check("a commit that never gets there is not waited for forever, and nothing of it is saved", r[0] == 503 and r[2] == "0" and "no answer within 15 seconds" in r[3] and "nothing of this is saved" in r[3], r)
+    check("and the database has given up on it too", s.sql("select count(*) from pg_stat_activity where datname = current_database() and state = 'idle in transaction'") == "0")
+    for how, why in [("crash", "after a crash, the number of a commit can be of someone else"), ("everything", "a database that does not answer again")]:
+        r = save(how, how)
+        check(f"{why}: then nobody is told that it failed, or that it worked", r[0] == 500 and "does not know whether this was saved" in r[1] and r[2] == "1" and "it does not say whether this is saved" in r[3] and "nobody knows whether this is saved" in r[3], r)
+    # Whoever only waits for an answer hears nothing when the computer of the database is gone. So the system has to ask.
+    def timers():
+        ours = {os.readlink(f"/proc/{s.p.pid}/fd/{f}") for f in os.listdir(f"/proc/{s.p.pid}/fd") if os.path.lexists(f"/proc/{s.p.pid}/fd/{f}")}
+        lines = [l.split() for l in open("/proc/net/tcp").read().splitlines()[1:]]
+        return [(int(when, 16) / 100, kind) for l in lines if f"socket:[{l[9]}]" in ours and l[2].endswith(f":{door.getsockname()[1]:04X}") for kind, when in [l[5].split(":")]]
+    seen = timers(); check("a line to the database that has nothing to say is asked about soon", seen and all(kind == "02" and wait <= 30 for wait, kind in seen), seen)
     s.stop()
-    seen = [run.result() for run in silent]
-    check("nobody waits forever for a database that says nothing", all(code == 1 and "did not answer within" in said for code, said in seen), seen)
 
 def few_database_connections():
     psql("postgres", "create role few login password 'few' connection limit 8")
@@ -365,7 +410,7 @@ def server_settings():
     check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, waiting_at_the_stop, database_trouble, silent_database, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

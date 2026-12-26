@@ -6,15 +6,16 @@ use bumpalo::Bump;
 use bytes::{BufMut, Bytes, BytesMut};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
+use std::future::Future;
 use futures_util::{SinkExt, TryStreamExt};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout_at;
+use tokio::time::{sleep, timeout, timeout_at};
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
-use tokio_postgres::{Client, Config, NoTls, Row, Statement, Transaction};
+use tokio_postgres::{Client, Config, NoTls, Row, SimpleQueryMessage, Statement, Transaction};
 
 pub type Param<'p> = &'p (dyn ToSql + Sync);
 
@@ -159,6 +160,10 @@ pub struct Tx {
     /// What lets it wait for something else, from the first time until the end.
     aside: Option<(Place, OwnedSemaphorePermit)>,
     open: bool,
+    /// The number that the database gave it, and when it had not begun yet. To
+    /// ask what became of it, in case the answer gets lost.
+    number: Option<i64>,
+    before: Instant,
 }
 
 impl Pool {
@@ -235,9 +240,44 @@ impl Pool {
             Some(c) => c,
             None => self.connect(false).await?,
         };
-        let tx = Tx { conn, pool: self.clone(), permit: Some(permit), aside: None, open: true };
-        tx.conn.client.batch_execute("BEGIN").await?;
+        let mut tx = Tx { conn, pool: self.clone(), permit: Some(permit), aside: None, open: true, number: None, before: Instant::now() };
+        let said = tx.conn.client.simple_query("BEGIN; SELECT txid_current()").await?;
+        tx.number = said.iter().find_map(|m| if let SimpleQueryMessage::Row(r) = m { r.get(0)?.parse().ok() } else { None });
         Ok(tx)
+    }
+
+    /// Whether the database has saved a transaction, asked with a connection of
+    /// its own. `None` if it cannot tell either, or does not answer in time.
+    async fn saved(&self, number: i64, before: Instant) -> Option<bool> {
+        let ask = async {
+            loop {
+                match self.look(number, before).await {
+                    Ok(Fate::Saved) => return Some(true),
+                    Ok(Fate::Gone) => return Some(false),
+                    Ok(Fate::Unknown) => return None,
+                    // It still runs, or the database is starting again.
+                    Ok(Fate::Running) | Err(_) => sleep(Duration::from_millis(200)).await,
+                }
+            }
+        };
+        timeout(ASK_TIME, ask).await.ok().flatten()
+    }
+    async fn look(&self, number: i64, before: Instant) -> Result<Fate, Stop> {
+        let db = &self.connect(false).await?.client;
+        // The statistics begin anew when the database has crashed.
+        let sql = "SELECT txid_status($1), extract(epoch FROM clock_timestamp() - stats_reset)::float8 FROM pg_stat_bgwriter";
+        let fate = match db.query_one(sql, &[&number]).await {
+            Ok(r) => Fate::of(r.get(0), r.get(1), before.elapsed()),
+            // Nobody has this number any more, or not yet again.
+            Err(e) if e.code().is_some_and(|c| c.code() == "22023") => Fate::Gone,
+            Err(e) => return Err(e.into()),
+        };
+        if fate == Fate::Running {
+            // What we sent may still be on its way there. This decides it: either
+            // the database is done with it by now, or it never will be.
+            db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_xid::text = ($1::bigint % 4294967296)::text", &[&number]).await?;
+        }
+        Ok(fate)
     }
     /// Keeps a connection for the next one who saves something. Without the
     /// place of a writer, only if there would be too few of them.
@@ -245,6 +285,30 @@ impl Pool {
         let mut idle = self.idle.borrow_mut();
         if !conn.large.get() && (writer || idle.len() < self.writers.available_permits()) {
             idle.push(conn);
+        }
+    }
+}
+
+/// What became of a transaction.
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Saved,
+    Gone,
+    Running,
+    Unknown,
+}
+impl Fate {
+    /// From what the database says about its number, how many seconds ago the
+    /// database last crashed (or was new), and how long ago the transaction began.
+    /// After a crash, a number that nothing was saved with is given out again. So
+    /// it can be of someone else then, but only if ours came to nothing.
+    fn of(status: Option<&str>, crashed: Option<f64>, began: Duration) -> Fate {
+        let since = crashed.map(|ago| ago <= began.as_secs_f64());
+        match (status, since) {
+            (Some("aborted"), _) | (Some("in progress"), Some(true)) => Fate::Gone,
+            (Some("committed"), Some(false)) => Fate::Saved,
+            (Some("in progress"), Some(false)) => Fate::Running,
+            _ => Fate::Unknown,
         }
     }
 }
@@ -258,27 +322,50 @@ impl Drop for Spare {
     }
 }
 
-/// What a visitor hears when the database did not say whether it saved their
-/// work. Not a 503, because then many programs try again by themselves.
+/// How long the database gets to say what became of a transaction whose answer
+/// got lost. It is enough for one that starts again after a crash.
+pub(crate) const ASK_TIME: Duration = Duration::from_secs(10);
+/// What a visitor hears when nobody could find out whether their work is saved.
+/// Not a 503, because then many programs try again by themselves.
 pub(crate) const UNSURE: &str = "The server does not know whether this was saved. Look before you try again.";
 
 impl Tx {
     /// Postgres only waits for the disk when there is something to keep. How long
     /// that takes would tell that something was saved, so for a `steady` answer
-    /// there always is.
-    pub(crate) async fn commit(mut self, steady: bool) -> Result<(), Stop> {
-        let saved = self.conn.client.batch_execute(if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" }).await;
-        if let Err(e) = saved {
-            // An answer that got lost: the database may have saved it all the same.
-            if e.as_db_error().is_none() {
-                log!("[error] database: {} while saving. It did not say whether that is saved, so it may be", why(&e).escape_debug());
-                return Err(Stop::Refused(500, UNSURE));
+    /// there always is. After `limit`, it is asked again in another way.
+    pub(crate) async fn commit(mut self, steady: bool, limit: Duration) -> Result<(), Stop> {
+        let sql = if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" };
+        let why = match timeout(limit, self.conn.client.batch_execute(sql)).await {
+            Ok(Ok(())) => {
+                self.open = false;
+                self.pool.put_back(self.conn.clone(), self.permit.is_some());
+                return Ok(());
             }
-            return Err(e.into());
+            // It says so itself.
+            Ok(Err(e)) if e.as_db_error().is_some() => return Err(e.into()),
+            Ok(Err(e)) => why(&e),
+            Err(_) => format!("no answer within {} seconds", limit.as_secs()),
+        };
+        // The answer got lost, and the database may have saved it all the same.
+        let saved = match self.number {
+            Some(n) => self.pool.saved(n, self.before).await,
+            None => None,
+        };
+        let why = why.escape_debug();
+        match saved {
+            Some(true) => {
+                log!("[note] database: {why} while saving. Asked again, it says that this is saved");
+                Ok(())
+            }
+            Some(false) => {
+                log!("[error] database: {why} while saving. Asked again, it says that nothing of this is saved");
+                Err(Stop::Busy)
+            }
+            None => {
+                log!("[error] database: {why} while saving. Asked again, it does not say whether this is saved, so it may be");
+                Err(Stop::Refused(500, UNSURE))
+            }
         }
-        self.open = false;
-        self.pool.put_back(self.conn.clone(), self.permit.is_some());
-        Ok(())
     }
 }
 
@@ -721,9 +808,50 @@ const REQUIRED: &str = "SELECT t.relname::text, a.attname::text FROM pg_attribut
 /// then says nothing would keep us waiting forever.
 const CONNECT_TIME: Duration = Duration::from_secs(10);
 
+/// When the computer of the database is gone, nobody says so. Someone who only
+/// waits for an answer would wait for two hours, so this asks after a minute. What
+/// DATABASE_URL says about it wins.
+pub(crate) fn notice_silence(config: &mut Config) {
+    if config.get_keepalives_idle() == Config::new().get_keepalives_idle() {
+        config.keepalives_idle(Duration::from_secs(30));
+    }
+    if config.get_keepalives_interval().is_none() {
+        config.keepalives_interval(Duration::from_secs(10));
+    }
+    if config.get_keepalives_retries().is_none() {
+        config.keepalives_retries(3);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(Duration::from_secs(30));
+    }
+}
+
+/// How often `migrate` looks whether the database is still there, and how long
+/// that gets to say something.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+const SILENCE: Duration = Duration::from_secs(30);
+
+/// Waits for `work`, which can take hours in a large table. But not for a database
+/// that has stopped answering anyone: that would be forever.
+pub(crate) async fn while_there<T>(config: &Config, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let gone = async {
+        loop {
+            sleep(LOOK_AGAIN).await;
+            // Whatever it says is an answer, also that it has no room for more.
+            if timeout(SILENCE, config.connect(NoTls)).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        _ = gone => Err(format!("the database stopped answering: for {} seconds it said nothing, also not to someone new. When it is back, run `migrate` again, which goes on from there", SILENCE.as_secs())),
+    }
+}
+
 pub async fn connect(config: &Config) -> Result<Client, String> {
     let silent = |_| format!("cannot reach the database: it did not answer within {} seconds", CONNECT_TIME.as_secs());
-    let (client, connection) = tokio::time::timeout(CONNECT_TIME, config.connect(NoTls)).await.map_err(silent)?.map_err(|e| format!("cannot reach the database: {}", why(&e)))?;
+    let (client, connection) = timeout(CONNECT_TIME, config.connect(NoTls)).await.map_err(silent)?.map_err(|e| format!("cannot reach the database: {}", why(&e)))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -1062,6 +1190,27 @@ pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the database says of a number, a while after its answer got lost.
+    #[test]
+    fn what_became_of_it() {
+        let year = Some(3e7);
+        for (status, crashed, fate) in [
+            (Some("committed"), year, Fate::Saved),
+            (Some("aborted"), year, Fate::Gone),
+            (Some("in progress"), year, Fate::Running),
+            // Since then the database crashed, so the number may be of someone else by now.
+            (Some("committed"), Some(2.0), Fate::Unknown),
+            (Some("aborted"), Some(2.0), Fate::Gone),
+            (Some("in progress"), Some(2.0), Fate::Gone),
+            // It has forgotten the number, or does not say when it crashed.
+            (None, year, Fate::Unknown),
+            (Some("committed"), None, Fate::Unknown),
+            (Some("in progress"), None, Fate::Unknown),
+        ] {
+            assert_eq!(Fate::of(status, crashed, Duration::from_secs(5)), fate, "{status:?} {crashed:?}");
+        }
+    }
 
     #[test]
     fn smaller_numbers_are_usable() {

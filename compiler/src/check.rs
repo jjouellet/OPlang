@@ -52,6 +52,70 @@ struct Var {
     /// Whether a token went into what it stands for.
     token: bool,
 }
+/// Routes, by the parts of their paths.
+#[derive(Default)]
+struct Paths<'p> {
+    /// What comes next, where that is written in the program.
+    words: HashMap<&'p str, Paths<'p>>,
+    /// And where it is a value.
+    value: Option<Box<Paths<'p>>>,
+    /// The routes that end here.
+    ends: Vec<usize>,
+}
+impl<'p> Paths<'p> {
+    fn add(&mut self, segs: &'p [Seg], route: usize) {
+        let mut at = self;
+        for s in segs {
+            at = match s {
+                Seg::Lit(word) => at.words.entry(word).or_default(),
+                _ => at.value.get_or_insert_default(),
+            };
+        }
+        at.ends.push(route);
+    }
+    /// Those that an address could lead to, as far as its words say.
+    fn along(&self, segs: &[(String, Vec<Ty>)], found: &mut Vec<usize>) {
+        let Some(((text, values), rest)) = segs.split_first() else { return found.extend(&self.ends) };
+        if let Some(next) = self.words.get(text.as_str()).filter(|_| values.is_empty()) {
+            next.along(rest, found);
+        }
+        if let Some(next) = &self.value {
+            next.along(rest, found);
+            // A list takes all that is left.
+            if !rest.is_empty() {
+                found.extend(&next.ends);
+            }
+        }
+    }
+}
+
+/// The names in sight, and where the last one of each is. A long function has
+/// thousands, and each use of one would look at all of them.
+#[derive(Default)]
+struct Names {
+    all: Vec<Var>,
+    /// Where each block inside the function begins.
+    blocks: Vec<usize>,
+    by_name: HashMap<String, Vec<usize>>,
+}
+impl Names {
+    fn find(&self, name: &str) -> Option<&Var> {
+        self.by_name.get(name)?.last().map(|at| &self.all[*at])
+    }
+    fn add(&mut self, v: Var) {
+        self.by_name.entry(v.name.clone()).or_default().push(self.all.len());
+        self.all.push(v);
+    }
+    /// Those of the innermost block.
+    fn inner(&mut self) -> &mut [Var] {
+        &mut self.all[self.blocks.last().copied().unwrap_or(0)..]
+    }
+    fn leave(&mut self) {
+        for v in self.all.drain(self.blocks.pop().unwrap_or(0)..) {
+            self.by_name.get_mut(&v.name).and_then(Vec::pop);
+        }
+    }
+}
 #[derive(Clone, PartialEq)]
 enum Ret {
     Route,
@@ -61,12 +125,15 @@ enum Ret {
 
 pub(crate) struct Gen<'p> {
     pub p: &'p Program,
-    /// Tables and functions by name, and routes by their method and the fixed
-    /// word that their path starts with, if any. A large program has thousands,
-    /// and each use of one would look at all of them.
+    /// Things by name, columns also by that of their table, and routes by their
+    /// method and path. A large program has thousands, and each use of one
+    /// would look at all of them.
     by_table: HashMap<&'p str, &'p Table>,
+    by_column: HashMap<(&'p str, &'p str), &'p Column>,
     by_func: HashMap<&'p str, &'p Func>,
-    by_start: HashMap<(&'p str, Option<&'p str>), Vec<usize>>,
+    by_setting: HashMap<&'p str, usize>,
+    by_service: HashMap<&'p str, usize>,
+    by_path: HashMap<&'p str, Paths<'p>>,
     src: &'p str,
     files: &'p [Public],
     pub diags: Vec<Diag>,
@@ -101,7 +168,7 @@ pub(crate) struct Gen<'p> {
     pub unused: bool,
     /// While checking what goes into a mail or to another service.
     sending: Option<Sending>,
-    scopes: Vec<Vec<Var>>,
+    names: Names,
     /// Effects used by the function being checked, and where first.
     used: BTreeMap<&'static str, Span>,
     loops: usize,
@@ -416,6 +483,12 @@ impl<'p> Gen<'p> {
         self.diags.push(Diag { code, msg: msg.into(), span, help: None, edit: None });
         self.diags.last_mut().unwrap()
     }
+    /// The names that a wrong one could be meant to be. After so many mistakes
+    /// there are none: each would be compared with all names, and whoever
+    /// corrects the first ones, or has them corrected, gets to the rest later.
+    pub fn others<'x>(&self, all: impl Iterator<Item = &'x String>) -> Vec<String> {
+        if self.diags.len() < 500 { all.cloned().collect() } else { vec![] }
+    }
     pub fn unknown(&mut self, code: &'static str, what: &str, name: &str, span: Span, known: &[String]) {
         let best = closest(name, known);
         let d = self.err(code, format!("There is no {what} `{name}`."), span);
@@ -433,11 +506,16 @@ impl<'p> Gen<'p> {
     pub fn table(&self, n: &str) -> Option<&'p Table> {
         self.by_table.get(n).copied()
     }
-    /// The routes that an address leads to, in the order of the program. Only
-    /// those are tried that start with the same fixed word, or with a value.
+    /// A column of a table or type, except for `id`.
+    pub fn col(&self, t: &Table, n: &str) -> Option<&'p Column> {
+        self.by_column.get(&(t.name.as_str(), n)).copied()
+    }
+    /// The routes that an address leads to, in the order of the program.
     fn goes(&self, method: &str, segs: &[(String, Vec<Ty>)]) -> Vec<&'p Route> {
-        let word = segs.first().filter(|s| s.1.is_empty()).map(|s| s.0.as_str());
-        let mut found: Vec<usize> = word.map(Some).into_iter().chain([None]).filter_map(|start| self.by_start.get(&(method, start))).flatten().copied().collect();
+        let mut found = vec![];
+        if let Some(all) = self.by_path.get(method) {
+            all.along(segs, &mut found);
+        }
         found.sort_unstable();
         found.into_iter().map(|i| &self.p.routes[i]).filter(|r| goes_to(r, segs)).collect()
     }
@@ -482,11 +560,11 @@ impl<'p> Gen<'p> {
                 self.check_type(t, s)
             }
             Ty::Id(n) if !self.is_table(n) => {
-                let known: Vec<_> = self.p.tables.iter().filter(|t| t.stored).map(|t| t.name.clone()).collect();
+                let known = self.others(self.p.tables.iter().filter(|t| t.stored).map(|t| &t.name));
                 self.unknown("OP101", "table", n, self.word(n, s), &known)
             }
             Ty::Row(n) if self.table(n).is_none() => {
-                let ours: Vec<_> = self.p.tables.iter().map(|t| t.name.clone()).chain(self.p.enums.iter().map(|e| e.0.clone())).collect();
+                let ours = self.others(self.p.tables.iter().map(|t| &t.name).chain(self.p.enums.iter().map(|e| &e.0)));
                 let best = closest(n, &[ours.clone(), BUILT_IN.map(String::from).to_vec()].concat());
                 self.unknown("OP101", "type", n, self.word(n, s), &best.map_or(ours, |b| vec![b]))
             }
@@ -665,7 +743,7 @@ impl<'p> Gen<'p> {
             Ty::Zone => "`zone(\"Europe/Paris\")`".into(),
             Ty::Language => "`language(\"nl\")`".into(),
             Ty::List(_) => "`[]`".into(),
-            Ty::Enum(n) => format!("one of its choices, like `{n}.{}`", self.p.enums.iter().find(|e| e.0 == *n)?.2.first()?.0),
+            Ty::Enum(n) => format!("one of its choices, like `{n}.{}`", self.p.choices(n)?.first()?.0),
             _ => return None,
         })
     }
@@ -676,7 +754,7 @@ impl<'p> Gen<'p> {
             let small = small_name(&c.name);
             self.err("OP003", format!("A setting is written in small letters: `{small}`."), c.s).help = Some(format!("On the server it is called `{}`.", env_name(&small)));
         }
-        if self.p.settings.iter().any(|k| k.ty == Ty::SecretKey && format!("{}_file", k.name) == c.name) {
+        if c.name.strip_suffix("_file").and_then(|key| self.by_setting.get(key)).is_some_and(|k| self.p.settings[*k].ty == Ty::SecretKey) {
             self.err("OP102", format!("`{}` already is the name of the file that the key can be in.", env_name(&c.name)), c.s);
         }
         let secret = c.name.rsplit('_').next().is_some_and(like_a_key);
@@ -881,15 +959,15 @@ impl<'p> Gen<'p> {
                 }
             }
             for lines in [&t.indexes, &t.uniques] {
-                let names = |l: &Index| l.iter().map(|c| (c.0.clone(), c.2)).collect::<Vec<_>>();
-                for (i, line) in lines.iter().enumerate() {
-                    if lines[..i].iter().any(|l| names(l) == names(line)) {
+                let mut seen = HashSet::new();
+                for line in lines {
+                    if !seen.insert(line.iter().map(|c| (&c.0, c.2)).collect::<Vec<_>>()) {
                         self.err("OP102", "This line is in the table twice.", line[0].1);
                     }
                 }
             }
             for line in t.indexes.iter().chain(&t.uniques) {
-                let cols: Vec<_> = line.iter().filter_map(|l| t.cols.iter().find(|c| c.name == l.0)).collect();
+                let cols: Vec<_> = line.iter().filter_map(|l| self.col(t, &l.0)).collect();
                 self.indexed(&cols, line[0].1);
             }
             for u in &t.uniques {
@@ -957,7 +1035,7 @@ impl<'p> Gen<'p> {
     // ---- scopes and effects -------------------------------------------------
 
     fn find(&self, n: &str) -> Option<&Var> {
-        self.scopes.iter().flatten().rev().find(|v| v.name == n)
+        self.names.find(n)
     }
     fn declare(&mut self, name: &str, s: Span, ty: Ty, var: bool) -> String {
         if self.find(name).is_some() {
@@ -966,17 +1044,17 @@ impl<'p> Gen<'p> {
         if ["db", "settings"].contains(&name) || NAMESPACES.contains(&name) {
             self.err("OP102", format!("`{name}` is built in. Pick a different name."), s);
         }
-        if self.p.services.iter().any(|v| v.name == name) {
+        if self.by_service.contains_key(name) {
             self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
-        self.scopes.last_mut().unwrap().push(Var { name: name.into(), ty, code: code.clone(), var, token: false });
+        self.names.add(Var { name: name.into(), ty, code: code.clone(), var, token: false });
         code
     }
     fn scoped<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
-        self.scopes.push(vec![]);
+        self.names.blocks.push(self.names.all.len());
         let r = f(self);
-        self.scopes.pop();
+        self.names.leave();
         r
     }
 
@@ -1054,7 +1132,7 @@ impl<'p> Gen<'p> {
                 };
                 self.scoped(|g| {
                     let v = g.declare(n, *s, inner, false);
-                    g.scopes.last_mut().unwrap()[0].token = token;
+                    g.names.inner()[0].token = token;
                     let y = yes(g);
                     (format!("if let Some({v}) = {c}"), y)
                 })
@@ -1108,7 +1186,7 @@ impl<'p> Gen<'p> {
         self.loops += 1;
         let r = self.scoped(|g| {
             let names: Vec<_> = l.names.iter().zip(each).map(|((n, s), t)| g.declare(n, *s, t, false)).collect();
-            g.scopes.last_mut().unwrap().iter_mut().for_each(|v| v.token = token);
+            g.names.inner().iter_mut().for_each(|v| v.token = token);
             let names = if let [n] = &names[..] { n.clone() } else { format!("({})", names.join(", ")) };
             (names, f(g))
         });
@@ -1233,7 +1311,7 @@ impl<'p> Gen<'p> {
             d.edit = Some((s, "none".into()));
             return;
         }
-        let known: Vec<_> = self.scopes.iter().flatten().map(|v| v.name.clone()).collect();
+        let known = self.others(self.names.all.iter().map(|v| &v.name));
         let func = self.by_func.contains_key(n);
         if n == "settings" || ["env", "process", "config", "secrets"].contains(&n) && !func && closest(n, &known).is_none() {
             let help = match self.p.settings.first() {
@@ -1243,8 +1321,8 @@ impl<'p> Gen<'p> {
             self.err("OP101", format!("`{n}` is not a value."), s).help = Some(help);
             return;
         }
-        let kind = if let Some(e) = self.p.enums.iter().find(|e| e.0 == n) {
-            Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", e.2.first().map_or("Name", |v| &v.0))))
+        let kind = if let Some(all) = self.p.choices(n) {
+            Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", all.first().map_or("Name", |v| &v.0))))
         } else if func {
             Some(("a function", format!("Call it: `{n}(...)`.")))
         } else {
@@ -1377,7 +1455,7 @@ impl<'p> Gen<'p> {
                 let other = match &**of {
                     Ty::Text => Some("\"\"".to_string()),
                     Ty::Int => Some("0".into()),
-                    Ty::Enum(n) => self.p.enums.iter().find(|e| e.0 == *n).and_then(|e| Some(format!("{n}.{}", e.2.first()?.0))),
+                    Ty::Enum(n) => self.p.choices(n).and_then(|all| Some(format!("{n}.{}", all.first()?.0))),
                     _ => None,
                 };
                 let help = other.map_or("Use `if let`, which leaves it out when there is none.".into(), |o| format!("Give it a default with `?? {o}`, or use `if let`."));
@@ -1552,7 +1630,7 @@ impl<'p> Gen<'p> {
             E::Int(_) | E::Float(_) | E::Bool(_) | E::None => true,
             E::Neg(e) => self.written_out(e),
             E::Str(parts) => parts.iter().all(|p| matches!(p, Part::Lit(_))),
-            E::Field(b, ..) => matches!(&b.k, E::Name(n) if self.p.enums.iter().any(|e| e.0 == *n)),
+            E::Field(b, ..) => matches!(&b.k, E::Name(n) if self.p.choices(n).is_some()),
             E::Call(f, _) => matches!(&f.k, E::Name(n) if ["date", "time_of_day", "zone", "language"].contains(&n.as_str())),
             _ => false,
         }
@@ -1677,8 +1755,8 @@ impl<'p> Gen<'p> {
             }
             return (Ty::Err, String::new());
         };
-        let all = &self.p.enums.iter().find(|e| e.0 == *name).unwrap().2;
-        let mut left: Vec<&str> = all.iter().map(|v| v.0.as_str()).collect();
+        let all = self.p.choices(name).unwrap_or_default();
+        let mut left: HashSet<&str> = all.iter().map(|v| v.0.as_str()).collect();
         let (out, codes) = self.alike(&arms.iter().map(|a| &a.2).collect::<Vec<_>>(), want);
         let mut code = format!("(match {c} {{ ");
         let mut rest = false;
@@ -1691,13 +1769,13 @@ impl<'p> Gen<'p> {
                     code.push_str("_ => ");
                 }
                 Some((en, v)) => {
-                    if en != name || !all.iter().any(|a| a.0 == *v) {
-                        let known: Vec<_> = all.iter().map(|a| format!("{name}.{}", a.0)).collect();
+                    if en != name || !self.p.has_choice(name, v) {
+                        let known: Vec<_> = self.others(all.iter().map(|a| &a.0)).iter().map(|a| format!("{name}.{a}")).collect();
                         self.unknown("OP101", "choice", &format!("{en}.{v}"), *ps, &known);
                     } else {
-                        late |= !left.contains(&v.as_str());
+                        late |= !left.contains(v.as_str());
                     }
-                    left.retain(|l| l != v);
+                    left.remove(v.as_str());
                     _ = write!(code, "E_{en}::V_{v} => ");
                 }
             }
@@ -1707,6 +1785,7 @@ impl<'p> Gen<'p> {
             }
         }
         if !left.is_empty() {
+            let left: Vec<_> = all.iter().map(|v| v.0.as_str()).filter(|v| left.contains(v)).collect();
             self.err("OP108", format!("This `match` does not cover {}.", left.join(", ")), s);
         }
         (out, code + "})")
@@ -1714,7 +1793,7 @@ impl<'p> Gen<'p> {
 
     fn record(&mut self, n: &str, fields: &'p [(String, Span, Expr)], s: Span) -> Typed {
         let Some(t) = self.table(n) else {
-            let known: Vec<_> = self.p.tables.iter().filter(|t| !t.stored).map(|t| t.name.clone()).collect();
+            let known = self.others(self.p.tables.iter().filter(|t| !t.stored).map(|t| &t.name));
             self.unknown("OP101", "type", n, s, &known);
             return (Ty::Err, String::new());
         };
@@ -1726,9 +1805,10 @@ impl<'p> Gen<'p> {
         // Rust needs the parentheses after `match` and `if`.
         let mut code = format!("(T_{n} {{ _p: PhantomData, ");
         self.known_fields(t, fields);
+        let given: HashMap<&str, &'p Expr> = fields.iter().rev().map(|f| (f.0.as_str(), &f.2)).collect();
         for c in &t.cols {
-            match fields.iter().find(|f| f.0 == c.name) {
-                Some((_, _, e)) => _ = write!(code, "c_{}: {}, ", c.name, self.want(e, &c.ty)),
+            match given.get(c.name.as_str()) {
+                Some(e) => _ = write!(code, "c_{}: {}, ", c.name, self.want(e, &c.ty)),
                 None if matches!(c.ty, Ty::Opt(_)) => _ = write!(code, "c_{}: None, ", c.name),
                 None => _ = self.err("OP109", format!("`{}` is missing.", c.name), s),
             }
@@ -1738,8 +1818,8 @@ impl<'p> Gen<'p> {
     pub fn known_fields(&mut self, t: &'p Table, fields: &'p [(String, Span, Expr)]) {
         let mut seen = HashSet::new();
         for (n, s, e) in fields {
-            if !t.cols.iter().any(|c| c.name == *n) {
-                let known: Vec<_> = t.cols.iter().map(|c| c.name.clone()).collect();
+            if self.col(t, n).is_none() {
+                let known = self.others(t.cols.iter().map(|c| &c.name));
                 self.unknown("OP101", &format!("field on {}", t.name), n, *s, &known);
                 self.expr(e, None);
             } else if !seen.insert(n) {
@@ -1751,8 +1831,8 @@ impl<'p> Gen<'p> {
     /// `settings.shop_name`
     fn setting(&mut self, n: &str, s: Span) -> Typed {
         let all = &self.p.settings;
-        let Some(i) = all.iter().position(|c| c.name == n) else {
-            let known: Vec<_> = all.iter().map(|c| c.name.clone()).collect();
+        let Some(&i) = self.by_setting.get(n) else {
+            let known = self.others(all.iter().map(|c| &c.name));
             self.unknown("OP101", "setting", n, s, &known);
             let d = self.diags.last_mut().unwrap();
             if d.edit.is_none() {
@@ -1772,9 +1852,9 @@ impl<'p> Gen<'p> {
             if en == "settings" {
                 return self.setting(n, s);
             }
-            if let Some(e) = self.p.enums.iter().find(|e| e.0 == *en) {
-                if !e.2.iter().any(|v| v.0 == n) {
-                    let known: Vec<_> = e.2.iter().map(|v| v.0.clone()).collect();
+            if let Some(all) = self.p.choices(en) {
+                if !self.p.has_choice(en, n) {
+                    let known = self.others(all.iter().map(|v| &v.0));
                     self.unknown("OP101", &format!("choice in {en}"), n, s, &known);
                 }
                 return (Ty::Enum(en.clone()), format!("E_{en}::V_{n}"));
@@ -1805,10 +1885,15 @@ impl<'p> Gen<'p> {
         if id && n == "id" {
             return (Ty::Id(name), format!("{c}.c_id"));
         }
-        if let Some(col) = cols.iter().find(|k| k.name == n) {
+        let col = match &t {
+            // What a route takes has no name of its own.
+            Ty::Input(_) => cols.iter().find(|k| k.name == n),
+            _ => self.by_column.get(&(name.as_str(), n)).copied(),
+        };
+        if let Some(col) = col {
             return (col.ty.clone(), format!("{c}.c_{n}"));
         }
-        let mut known: Vec<_> = cols.iter().map(|c| c.name.clone()).collect();
+        let mut known = self.others(cols.iter().map(|c| &c.name));
         if id {
             known.push("id".into());
         }
@@ -2066,15 +2151,15 @@ impl<'p> Gen<'p> {
                     if NAMESPACES.contains(&ns.as_str()) {
                         return self.namespace(ns, m, a, s);
                     }
-                    if let Some(i) = self.p.services.iter().position(|v| v.name == *ns) {
+                    if let Some(&i) = self.by_service.get(ns.as_str()) {
                         return self.ask(i, m, a, s);
                     }
-                    if let Some(e) = self.p.enums.iter().find(|e| e.0 == *ns) {
+                    if let Some(all) = self.p.choices(ns) {
                         if m != "all" || !a.is_empty() {
                             self.err("OP101", format!("The only function of an enum is `{ns}.all()`."), s).help = Some("It gives a list of all choices.".into());
                             self.visit(a);
                         }
-                        let all: String = e.2.iter().map(|v| format!("E_{ns}::V_{}, ", v.0)).collect();
+                        let all: String = all.iter().map(|v| format!("E_{ns}::V_{}, ", v.0)).collect();
                         return (list(Ty::Enum(ns.clone())), format!("(&[{all}] as &'a [E_{ns}])"));
                     }
                 }
@@ -2195,7 +2280,7 @@ impl<'p> Gen<'p> {
                 };
             }
             _ => {
-                let known: Vec<_> = self.p.funcs.iter().map(|f| f.name.clone()).chain(FUNCTIONS.map(String::from)).collect();
+                let known = [self.others(self.p.funcs.iter().map(|f| &f.name)), FUNCTIONS.map(String::from).to_vec()].concat();
                 self.unknown("OP101", "function", n, c.s, &known);
                 self.visit(a);
                 return bad;
@@ -3749,7 +3834,7 @@ impl<'p> Gives<'p> {
             E::Db(op, q) if q.table == "User" && ["insert", "update"].contains(&op.as_str()) => {
                 all.given.extend(q.fields.iter().map(|f| (f.0.as_str(), match &f.2.k {
                     E::Bool(b) => Some(b.to_string()),
-                    E::Field(of, n, _) if matches!(&of.k, E::Name(t) if p.enums.iter().any(|e| e.0 == *t)) => Some(n.clone()),
+                    E::Field(of, n, _) if matches!(&of.k, E::Name(t) if p.choices(t).is_some()) => Some(n.clone()),
                     _ => None,
                 })));
                 // A change inside a column can be anything.
@@ -3806,7 +3891,7 @@ impl<'p> Picks<'p> {
         let only = |a: &Expr, b: &Expr| {
             of(a).is_some_and(|c| match (&c.ty, &b.k) {
                 (Ty::Enum(t), E::Field(of, n, _)) => {
-                    let choice = matches!(&of.k, E::Name(o) if o == t) && self.p.enums.iter().any(|e| e.0 == *t && e.2.iter().any(|c| c.0 == *n));
+                    let choice = matches!(&of.k, E::Name(o) if o == t) && self.p.has_choice(t, n);
                     choice && !matches!(&c.default, Some(Expr { k: E::Field(_, d, _), .. }) if d == n) && kept(c, n)
                 }
                 (Ty::Email, E::Str(parts)) => matches!(&parts[..], [Part::Lit(_)]),
@@ -4104,20 +4189,19 @@ fn structure(name: &str, cols: &[Column], id: bool, equal: bool) -> String {
 pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> (Made, Vec<Diag>) {
     settle_all(p, src);
     let p = &*p;
-    let mut by_start: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut by_path: HashMap<_, Paths> = HashMap::new();
     for (i, r) in p.routes.iter().enumerate() {
-        let start = match r.segs.first() {
-            Some(Seg::Lit(word)) => Some(word.as_str()),
-            _ => None,
-        };
-        by_start.entry((r.method.as_str(), start)).or_default().push(i);
+        by_path.entry(r.method.as_str()).or_default().add(&r.segs, i);
     }
     let mut g = Gen {
         p,
         // The first of a name counts, as it does for whoever reads the program.
         by_table: p.tables.iter().rev().map(|t| (t.name.as_str(), t)).collect(),
+        by_column: p.tables.iter().rev().flat_map(|t| t.cols.iter().rev().map(|c| ((t.name.as_str(), c.name.as_str()), c))).collect(),
         by_func: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
-        by_start,
+        by_setting: p.settings.iter().enumerate().rev().map(|(i, c)| (c.name.as_str(), i)).collect(),
+        by_service: p.services.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
+        by_path,
         src,
         files,
         diags: vec![],
@@ -4137,7 +4221,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         purposes: vec![],
         unused: false,
         sending: None,
-        scopes: vec![],
+        names: Names::default(),
         used: BTreeMap::new(),
         loops: 0,
         count: 0,
@@ -4177,7 +4261,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
 
     for f in &p.funcs {
         g.ret = Ret::Func { ty: f.ret.clone(), awaits: awaits(&f.uses) };
-        g.scopes = vec![vec![]];
+        g.names = Names::default();
         let mut params = String::new();
         for (n, s, t) in &f.params {
             let v = g.declare(n, *s, t.clone(), false);
@@ -4206,7 +4290,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     let mut bodies = String::new();
     for (i, (name, asserts)) in p.tests.iter().enumerate() {
         g.ret = Ret::Pure;
-        g.scopes = vec![vec![]];
+        g.names = Names::default();
         let mut b = String::new();
         for e in asserts {
             let c = g.want(e, &Ty::Bool);
@@ -4339,7 +4423,7 @@ impl<'p> Gen<'p> {
 
     fn route(&mut self, i: usize, r: &'p Route, out: &mut String) {
         self.ret = Ret::Route;
-        self.scopes = vec![vec![]];
+        self.names = Names::default();
         let mut params = String::new();
         for (i, seg) in r.segs.iter().enumerate() {
             if let Seg::Param(n, s, t) = seg {
@@ -4464,7 +4548,7 @@ impl<'p> Gen<'p> {
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
-            self.scopes[0].push(Var { name: kind.clone(), ty, code: v.clone(), var: false, token: false });
+            self.names.add(Var { name: kind.clone(), ty, code: v.clone(), var: false, token: false });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         if r.uses.names.iter().any(|n| n.0 == "mail") {

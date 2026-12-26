@@ -410,6 +410,9 @@ const SLOW: (u16, &str) = (408, "The request took too long.");
 /// How long the database gets to say that everything is saved. It gives up by
 /// itself after 10 seconds, and then says so.
 const COMMIT_TIME: Duration = Duration::from_secs(15);
+/// And from whoever told a service to do something: as long as anything of theirs
+/// can take, but with time left to ask what became of it.
+const LAST_COMMIT_TIME: Duration = LAST_TIME.saturating_sub(crate::db::ASK_TIME);
 
 /// Reads what someone sends, up to `max` bytes. Fails with the status and text
 /// to answer. It takes memory for what is there, and not for what was announced,
@@ -545,17 +548,15 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         // Commit before answering, so success is never reported for lost work.
         if ok {
             // Whoever told a service to do something gets as long as anything of theirs can.
-            let limit = if cx.sure() { LAST_TIME } else { COMMIT_TIME };
-            match timeout(limit, tx.commit(cx.steady.get().is_some())).await {
-                Ok(Ok(())) if cx.mails.get() > 0 => MAILED.notify_one(),
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
+            let limit = if cx.sure() { LAST_COMMIT_TIME } else { COMMIT_TIME };
+            match tx.commit(cx.steady.get().is_some(), limit).await {
+                Ok(()) if cx.mails.get() > 0 => MAILED.notify_one(),
+                Ok(()) => {}
+                Err(e) => {
+                    if matches!(e, Stop::Refused(_, m) if m == crate::db::UNSURE) {
+                        log!("[error] {} {}: nobody knows whether this is saved", cx.method(), cx.req.parts.uri.path().escape_debug());
+                    }
                     result = Err(e);
-                    ok = false;
-                }
-                Err(_) => {
-                    log!("[error] {} {}: the database did not say within {} seconds whether this is saved. It may be", cx.method(), cx.req.parts.uri.path().escape_debug(), limit.as_secs());
-                    result = Err(Stop::Refused(500, crate::db::UNSURE));
                     ok = false;
                 }
             }
@@ -961,15 +962,22 @@ fn run<A: App>() -> Result<(), String> {
     if !A::TABLES.is_empty() {
         let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
         config = url.parse().map_err(|_| "DATABASE_URL is not a valid Postgres address")?;
+        crate::db::notice_silence(&mut config);
         let mut client = main.block_on(crate::connect(&config))?;
         if command == "migrate" {
-            main.block_on(crate::migrate(&mut client, A::TABLES, std::env::args().nth(2).as_deref()))?;
+            let how = std::env::args().nth(2);
+            main.block_on(crate::db::while_there(&config, crate::migrate(&mut client, A::TABLES, how.as_deref())))?;
             say!("The database is up to date.");
             return Ok(());
         }
-        main.block_on(crate::verify(&client, A::TABLES))?;
-        allowed = main.block_on(crate::db::allowed(&client)).unwrap_or(100);
-        let unknown = if A::ZONES { main.block_on(crate::db::unknown_zones(&client)) } else { vec![] };
+        // It gets as long for these as for a request.
+        let first = async {
+            crate::verify(&client, A::TABLES).await?;
+            Ok::<_, String>((crate::db::allowed(&client).await, if A::ZONES { crate::db::unknown_zones(&client).await } else { vec![] }))
+        };
+        let silent = |_| format!("the database stopped answering: it said nothing for {} seconds", REQUEST_TIME.as_secs());
+        let (most, unknown) = main.block_on(async { timeout(REQUEST_TIME, first).await.map_err(silent)? })?;
+        allowed = most.unwrap_or(100);
         if let Some(first) = unknown.first() {
             log!("[note] The database does not know {} of the time zones, like {first}. A query with `.date_in(zone)` fails for them. Update Postgres.", unknown.len());
         }
@@ -977,9 +985,6 @@ fn run<A: App>() -> Result<(), String> {
         // Ours first, so options in DATABASE_URL are kept and win.
         let theirs = config.get_options().unwrap_or("").to_string();
         config.options(format!("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=30000 {theirs}").trim());
-        if config.get_tcp_user_timeout().is_none() {
-            config.tcp_user_timeout(Duration::from_secs(30));
-        }
         if A::TABLES.iter().any(|t| t.name == "user") {
             crate::auth::prepare();
         }

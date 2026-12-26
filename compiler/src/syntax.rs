@@ -1,6 +1,9 @@
 //! Source text to syntax tree. Strings and HTML are read straight from the
 //! characters, everything else through one token of lookahead.
 
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+
 pub type Span = (usize, usize);
 
 /// A problem, in a form a program can act on.
@@ -320,6 +323,24 @@ pub struct Program {
     pub styles: Vec<Span>,
     /// Where its comments are, from the first to the last.
     pub comments: Vec<Span>,
+    /// Where each enum is in `enums`, and the names of its choices. Made when
+    /// the first one is looked up: a program can have thousands of them, and
+    /// each use would look at all.
+    known: OnceCell<HashMap<String, (usize, HashSet<String>)>>,
+}
+impl Program {
+    fn known(&self, name: &str) -> Option<&(usize, HashSet<String>)> {
+        // The first of a name counts, as it does for whoever reads the program.
+        let all = || self.enums.iter().enumerate().rev().map(|(i, e)| (e.0.clone(), (i, e.2.iter().map(|c| c.0.clone()).collect()))).collect();
+        self.known.get_or_init(all).get(name)
+    }
+    /// The choices of an enum, if there is one with that name.
+    pub fn choices(&self, name: &str) -> Option<&[(String, Span)]> {
+        self.known(name).map(|k| &self.enums[k.0].2[..])
+    }
+    pub fn has_choice(&self, name: &str, choice: &str) -> bool {
+        self.known(name).is_some_and(|k| k.1.contains(choice))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

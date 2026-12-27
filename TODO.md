@@ -63,6 +63,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] Mail addresses with letters outside of English after the `@`, like `bücher.example`. They are kept the way mail servers know them (`xn--bcher-kva.example`), and `migrate` changes the ones that an older version kept
 - [x] Signing in with a link from a mail, without a password
 - [x] Ask for a confirmed address where an address picks the owner, makes someone an admin who signs up, or finds something in the database. And a token that lets someone in only goes to the address of that account
+- [x] A table that points to a person says whose its rows are: `owned by student`, or `owned by nobody`. Without that, a school app let every student read the grades of all others
 - [x] `when user.admin` also picks someone when a route that is open to everyone sets `admin`, if it does so after a check of its own
 - [x] An `Id` from a text that a program already has, like the number in a link from a mail: `text.to_id(Note)`
 - [x] A hint for a long row of `else if`. Up to 500 of them work
@@ -80,8 +81,11 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [ ] Databases other than Postgres, and encrypted database connections
 - [ ] Sign-in with Google and others, two-factor codes, API keys
 - [ ] Check ownership through links between tables, like comments on a private note. Now a row of one's own can point to the row of someone else, when the visitor sends that id
+- [ ] Sharing as a part of the table: who may read a row and who may change it, next to who owns it. Now every query on something shared says `any_owner`, and a function that the app writes itself decides. In the test against TypeScript, half of the mistakes that still went online were there
 - [x] The visitor's real address behind a proxy, for the login limit
 - [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of a transaction)
+- [ ] A search for any number of words in the database, and one `where` for a list, its count and its sum. Now each word is written out, or a program loads all rows to look through them
+- [ ] A limit of its own for any route, such as how many accounts one address can make in an hour. Now only signing in and sending mail have one
 - [ ] Reading only the columns that a page uses. Now `db.all` and `db.one` always load whole rows
 - [ ] Caching
 
@@ -114,9 +118,10 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [ ] Replace the fixed pauses that are left in `tests/outside.py` by waiting for the thing itself, as `tests/live.py` and `tests/limits.py` do
 - [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead, as "everyone can go on while a new rule is compared with all rows" does now: it asks the database how long someone waited. Two servers in `tests/outside.py` also start with half a second or a second for every statement, and on a busy computer the first questions of a server can take longer
 - [ ] Measure when there is time: the memory of the mail worker, a pattern search in a long text, and packages that are built in two versions (`cargo tree -d`)
-- [ ] Random programs (`./test random`) with owned tables, accounts and forms too, and running them instead of only compiling them
+- [ ] Random programs (`./test random`) that sign people in and out, and running them instead of only compiling them
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0
-- [ ] The full comparison in SPEC.md: the same app by AI in OPlang, TypeScript and Rust
+- [x] The test in SPEC.md: the same app by AI in OPlang and in TypeScript, twelve times
+- [ ] The same test with Rust, and with an app of another kind that OPlang was not made for
 - [ ] A security review by someone outside the project
 - [ ] Regular scans for known security holes: `cargo audit` on `compiler/app.lock`, `runtime/Cargo.lock` and `bench/*/Cargo.lock`, `npm audit` in `bench/node`, and the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand

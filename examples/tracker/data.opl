@@ -16,7 +16,8 @@ table Project owned by owner {
   index .is_public, .created desc, .id desc
 }
 
-table Issue {
+// Issues and comments are for whoever may see the project, so each route looks at that first.
+table Issue owned by nobody {
   project: Id<Project> cascade
   author: Id<User> cascade
   title: Text max 200
@@ -26,7 +27,7 @@ table Issue {
   created: Time = now
 }
 
-table Comment {
+table Comment owned by nobody {
   issue: Id<Issue> cascade
   author: Id<User> cascade
   body: Text max 5_000

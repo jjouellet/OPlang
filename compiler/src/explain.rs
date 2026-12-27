@@ -1,5 +1,5 @@
 //! `oplang explain`: what a program can do, in plain English.
-use crate::check::{env_name, show, Picks, Public};
+use crate::check::{env_name, people, show, Picks, Public};
 use crate::syntax::*;
 use std::fmt::Write;
 
@@ -146,7 +146,8 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     let mut picks = None;
     let mut out = String::from("DATA\n");
     for t in p.tables.iter().filter(|t| t.stored) {
-        let who = t.owner.as_ref().map_or(String::new(), |(o, _)| format!(" (each belongs to its `{o}`)"));
+        let nobody = if t.nobody.is_some() { " (belongs to nobody)" } else { "" };
+        let who = t.owner.as_ref().map_or(nobody.to_string(), |(o, _)| format!(" (each belongs to its `{o}`)"));
         _ = writeln!(out, "  {}{who}", t.name);
         t.cols.iter().for_each(|c| out.push_str(&field(c)));
         for u in &t.uniques {
@@ -284,8 +285,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     }
     out.push_str("\nCROSSES ACCOUNTS (worth a human look)\n");
     let all = each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some()));
-    if all.is_empty() {
+    if all.is_empty() && p.tables.iter().all(|t| t.nobody.is_none()) {
         out.push_str("  nothing\n");
+    }
+    for t in p.tables.iter().filter(|t| t.nobody.is_some()) {
+        _ = writeln!(out, "  {} ({})\n    points to a person with {}, but belongs to nobody, so each route decides who may see and change it", t.name, place(t.s.0), people(t));
     }
     show(&mut out, all);
     out

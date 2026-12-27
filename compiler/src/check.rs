@@ -287,6 +287,11 @@ pub(crate) fn rust(t: &Ty) -> String {
 pub(crate) fn bare(t: &Ty) -> &Ty {
     if let Ty::Opt(t) = t { t } else { t }
 }
+/// The columns of a table that point to a person, for a message.
+pub(crate) fn people(t: &Table) -> String {
+    let all: Vec<_> = t.cols.iter().filter(|c| matches!(bare(&c.ty), Ty::Id(of) if of == "User")).map(|c| format!("`{}`", c.name)).collect();
+    all.join(" and ")
+}
 /// What nobody may see.
 fn hidden(t: &Ty) -> bool {
     matches!(t, Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Token)
@@ -990,6 +995,30 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// A table that points to a person has to say whose its rows are. If it is
+    /// forgotten, a route for signed-in users shows everyone's to everyone.
+    fn belongs(&mut self, t: &Table) {
+        let (who, account) = (people(t), t.name == "User");
+        if let Some(s) = t.nobody {
+            let why = match account {
+                true => "An account always belongs to the person it is for.".to_string(),
+                false => format!("`owned by nobody` means nothing here, because {} does not point to a person.", t.name),
+            };
+            if account || who.is_empty() {
+                let d = self.err("OP301", why, s);
+                d.help = Some("Leave it out.".into());
+                d.edit = Some((s, String::new()));
+            }
+        } else if t.stored && t.owner.is_none() && !account && !who.is_empty() {
+            let column = t.cols.iter().find(|c| c.ty == Ty::Id("User".into()));
+            let first = match column {
+                Some(c) => format!("write `table {} owned by {} {{ ... }}`", t.name, c.name),
+                None => format!("make its column an `Id<User>` without the `?`, and write `table {} owned by` with the name of that column", t.name),
+            };
+            let d = self.err("OP301", format!("{} points to a person with {who}, but does not say whose its rows are. So no query on it has to limit itself to the signed-in user.", t.name), t.s);
+            d.help = Some(format!("If each row belongs to one person, {first}. If not, like the members of a team, write `owned by nobody`, and let each route decide who may see them."));
+        }
+    }
     /// Whether `t` contains the type `root`, at any depth.
     fn holds(&self, t: &Ty, root: &str, seen: &mut HashSet<String>) -> bool {
         match t {
@@ -1030,6 +1059,7 @@ impl<'p> Gen<'p> {
                     self.err("OP301", format!("`owned by {o}` needs a column `{o}: Id<User>`."), *s);
                 }
             }
+            self.belongs(t);
             for c in &t.cols {
                 if self.holds(&c.ty, &t.name, &mut HashSet::new()) {
                     self.err("OP103", format!("{} contains itself.", t.name), c.s).help = Some("Use a flat list, with an id that points to the parent.".into());
@@ -4206,7 +4236,7 @@ fn settle_all(p: &mut Program, src: &str) {
             name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None,
         };
         let cols = PAGE_INFO.map(col).into();
-        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, cols, indexes: vec![], uniques: vec![], stored: false, end: 0 });
+        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, nobody: None, cols, indexes: vec![], uniques: vec![], stored: false, end: 0 });
     }
     let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
     fn stmts(b: &mut [Stmt], e: &HashSet<String>) {

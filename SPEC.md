@@ -71,7 +71,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | --- | --- |
 | SQL injection, cross-site scripting | Queries and HTML are their own types. Raw text cannot become either |
 | Missing permission checks | Every route must declare access |
-| Reading or changing other people's data | Queries on owned tables, and on `User`, must limit themselves to the signed-in user, or say `any_owner`. A token that opens an account can only be made for a person whom such a query has found, and it can only go out by mail or to a service. `oplang explain` lists both |
+| Reading or changing other people's data | A table that points to a person says whose its rows are, or that they are nobody's. Queries on owned tables, and on `User`, must limit themselves to the signed-in user, or say `any_owner`. A token that opens an account can only be made for a person whom such a query has found, and it can only go out by mail or to a service. `oplang explain` lists every one of these |
 | Signing up with the address of someone else | An address counts for nothing until the person has shown that they read its mail. When a program lets people sign up, an access rule, a condition or a query that goes by the address, like `user.email == settings.owner`, has to ask for that too, or it does not compile. Neither does a route for signing up that makes someone an admin because of their address. A token from a mail shows that someone reads it, and not that they made the account, because whoever signed up with that address knows the password. So a route that confirms an address, or gives an account another one, has to ask who is signed in, or for the password. One that only makes the account then has to ask for a new password. And one that lets someone in with a link has to take away a password that nobody has confirmed |
 | Forged requests from other sites | Refused by the server. GET routes cannot change anything |
 | Links that lead people astray | `redirect` cannot leave the site. Leaving it is another function, with the site written in place or a checked `Url`, and `oplang explain` lists every one. No value in a path changes where it goes: an empty one, `.` or `..` becomes `%00`, which is never found. Browsers get a list of the sites that a form may end up at |
@@ -114,7 +114,7 @@ Mobile and desktop apps, databases other than Postgres, a public package registr
 1. **Speed proof.** Done, see `bench/`.
 2. **Compiler.** Done, see `compiler/`.
 3. **Web layer.** Done, see `runtime/`.
-4. **The test** below. Not done.
+4. **The test** below. Done with TypeScript, not yet with Rust.
 5. **Files, mail and other services.** Done.
 6. **Going online.** Done, see `deploy/`.
 7. **Later.** Browser interactivity, packages.
@@ -123,14 +123,38 @@ Mobile and desktop apps, databases other than Postgres, a public package registr
 
 AI builds the same app several times in OPlang, TypeScript and Rust: a multi-user notes app with login, search, sharing and file upload. Same models, same prompt, same hidden tests.
 
-| Measure | Target |
-| --- | --- |
-| Works | Hidden-test pass rate at least equal to TypeScript |
-| Security | Fewer holes than both, using the same attack suite |
-| Speed | Within 10% of the hand-written Rust version (met, see the README) |
-| AI cost | Fewer total tokens than Rust |
+| Measure | Target | December 2026 |
+| --- | --- | --- |
+| Works | Hidden-test pass rate at least equal to TypeScript | Met: 6 of 6 programs passed everything, with TypeScript 3 of 6 |
+| Security | Fewer holes than both, using the same attack suite | Not shown: no attack reached someone else's data in any program |
+| Speed | Within 10% of the hand-written Rust version | Met, see the README |
+| AI cost | Fewer total tokens than Rust | Not measured |
 
 If it misses on security or speed, the design changes before we add features.
+
+**What was done.** The app was a site where people keep contracts and receipts: accounts, a list with amounts and a search, files, sharing a paper with someone who may read or change it, and a public link that can be withdrawn. Claude wrote it twelve times: three times in each language with Sonnet 5.6, and three times with Haiku 5.5. For OPlang it got `GUIDE.md`, for TypeScript any packages that it wanted. Then came 77 hidden checks: 35 for what was asked, 33 attacks, and 9 for a second line of defense, such as the flags of a cookie. Except for the checks, the numbers below are averages.
+
+| | OPlang | TypeScript |
+| --- | --- | --- |
+| Checks passed, Sonnet | 77, 77, 77 | 77, 77, 77 |
+| Checks passed, Haiku | 77, 77, 77 | 74, 70, 76 |
+| Lines of code, without empty ones | 445 | 946 |
+| Minutes to write it, Sonnet and Haiku | 4.8 and 9.9 | 3.8 and 7.5 |
+| Tokens written, Sonnet and Haiku | 21,000 and 74,000 | 33,000 and 83,000 |
+| New tokens read, Sonnet and Haiku | 89,000 and 141,000 | 60,000 and 113,000 |
+| Pages per second with 2 processors, a list and a paper (Sonnet) | 5,900 and 10,000 | 2,000 and 2,000 |
+| Planted mistakes that went online | 10 of 34 | 34 of 34 |
+
+What went wrong in the three TypeScript programs by Haiku: two answered odd text with status 500, one of those also spoiled file names with other letters and refused a file of exactly the largest size, and in all three a stranger could lock someone out by guessing passwords.
+
+The planted mistakes were the same in both languages, one for each attack, put into one program one at a time. In OPlang, the compiler refused 11. Another 13 cannot be made, because the runtime does that part. The hidden checks noticed every one that went online.
+
+**What it showed about OPlang.** Both of these are in [TODO.md](TODO.md).
+
+- Of the 10 that went online, 5 were about who may see or change a shared paper. The compiler checks the owner of a row, but sharing switches that off: 121 of the 221 queries said `any_owner`.
+- A query cannot look for any number of words. Sonnet wrote them out one by one. Haiku loaded all papers to look through them, which ends in an error from 64 MB on.
+
+**Read this with care.** The author of the language wrote the task and the checks. It is one app, of a kind that OPlang was made for, written three times by each model, and both sides knew that it would be attacked.
 
 ## Open questions
 

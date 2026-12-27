@@ -1131,12 +1131,55 @@ mod tests {
         assert_eq!(syntax::escaped(&"&".repeat(100_000)).len(), 500_000);
     }
 
+    /// A table that points to a person says whose its rows are.
+    #[test]
+    fn whose_rows_they_are() {
+        let user = "table User { email: Email unique password: Password }\n";
+        let said = |code: &str| problems(format!("{user}{code}"));
+        let one = |code: &str| {
+            let all = said(code);
+            assert!(matches!(&all[..], [d] if d.code == "OP301"), "{code}: {all:?}");
+            (all[0].msg.clone(), all[0].help.clone().unwrap(), all[0].edit.clone())
+        };
+        let read = "\nroute GET \"/x/{id: Id<Grade>}\" access signed_in(user) uses db.read { return json(db.one(Grade where .id == id)?.mark) }";
+        for (cols, who, advice) in [
+            ("student: Id<User>", "`student`", "`table Grade owned by student { ... }`"),
+            ("by: Id<User>? student: Id<User> other: Id<User>", "`by` and `student` and `other`", "`table Grade owned by student { ... }`"),
+            ("student: Id<User>?", "`student`", "make its column an `Id<User>` without the `?`, and write `table Grade owned by` with the name of that column"),
+        ] {
+            let table = |owned: &str| format!("table Grade {owned}{{ {cols} mark: Int }}");
+            let (msg, help, edit) = one(&format!("{}{read}", table("")));
+            assert!(msg.starts_with(&format!("Grade points to a person with {who}, ")) && help.contains(advice) && edit.is_none(), "{msg} {help}");
+            // With what the advice says, the route that forgets to ask is found.
+            let (msg, ..) = one(&format!("{}{read}", table("owned by student ").replace("student: Id<User>?", "student: Id<User>")));
+            assert!(msg.starts_with("Grade rows belong to `student`"), "{msg}");
+            let text = format!("{user}{}{read}", table("owned by nobody "));
+            let s = Source::new(text.clone(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{diags:?}");
+            let shown = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+            assert!(shown.contains("\n  Grade (belongs to nobody)\n") && shown.ends_with(&format!("(worth a human look)\n  Grade (a.opl:2)\n    points to a person with {who}, but belongs to nobody, so each route decides who may see and change it\n")), "{shown}");
+        }
+        // Not to be switched off for accounts, and only where it says something.
+        let accounts = "table User owned by nobody { email: Email unique password: Password boss: Id<User>? }\nroute GET \"/x/{id: Id<User>}\" access signed_in(user) uses db.read { return json(db.one(User where .id == id)?.boss) }";
+        let all = problems(accounts.into());
+        assert!(matches!(&all[..], [a, b] if a.msg.starts_with("An account always") && b.msg.starts_with("User rows belong to")), "{all:?}");
+        let all = problems(accounts.replace("owned by nobody ", ""));
+        assert!(matches!(&all[..], [d] if d.msg.starts_with("User rows belong to")), "{all:?}");
+        for code in ["table Grade owned by nobody { mark: Int }", "table Grade owned by nobody { mark: Int next: Id<Grade>? }"] {
+            let (msg, _, edit) = one(code);
+            let ((a, b), new) = edit.unwrap();
+            let fixed = format!("{user}{code}");
+            assert!(msg.contains("means nothing here") && new.is_empty() && problems(format!("{}{}", &fixed[..a], &fixed[b..])).is_empty(), "{msg}");
+        }
+    }
+
     /// Two visitors at once, who both see that there is a place left.
     #[test]
     fn advice_for_two_at_once() {
         let help = |body: &str| {
             let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
-            let code = format!("table Course {{ places: Int taken: Int = 0 }}\ntable Booking {{ who: Id<User> course: Id<Course> day: Int = 0 index .course, .day }}\nroute POST \"/x/{{id: Id<Course>}}\" access signed_in(user) uses db.read, db.write {{ {body} return redirect(\"/login\") }}");
+            let code = format!("table Course {{ places: Int taken: Int = 0 }}\ntable Booking owned by nobody {{ who: Id<User> course: Id<Course> day: Int = 0 index .course, .day }}\nroute POST \"/x/{{id: Id<Course>}}\" access signed_in(user) uses db.read, db.write {{ {body} return redirect(\"/login\") }}");
             let all = problems(format!("{shared}{code}"));
             assert!(matches!(&all[..], [d] if d.code == "OP407" && d.edit.is_none()), "{body}: {all:?}");
             all[0].help.clone().unwrap()
@@ -2478,6 +2521,8 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             ("settings { a: time_of_day }", "There is no type `time_of_day`. Did you mean `TimeOfDay`?"),
             ("settings { a: Int max 5 = 6 }", "This default is outside its own limits. -"),
             ("settings { a: Text unique = \"a\" }", "`unique` and `cascade` only work in a table, and defaults also in `settings`. -"),
+            ("fn f(t: Text) -> Text { return t.replace_matches(\"\\s+\", \" \") }", r#"Unknown escape. Use \n, \t, \", \\, \{ or \}. For a pattern, write it between three quotes, where a `\` stays as it is: `"""\s+"""`."#),
+            ("fn f(t: Text) -> Text { return t.replace_matches(\"\"\"\\s+\"\"\", \" \") }", ""),
             ("fn config() -> Int { return 1 }\nfn f() -> Int { return config }", "`config` is a function, not a value. Call it: `config(...)`."),
             ("fn f(configs: Int) -> Int { return config }", "There is no name `config`. Did you mean `configs`?"),
             ("route GET \"/x/{id: Int}.xml\" access public { return not_found() }", "A path parameter must be a whole segment, like \"/notes/{id: Int}\". After the `}` comes a `/` or the end of the path. Give the ending a segment of its own, like \"/notes/{id: Int}/feed.xml\"."),

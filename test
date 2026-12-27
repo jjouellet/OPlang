@@ -18,15 +18,21 @@ if [ "${1:-}" = random ]; then
   exit
 fi
 inside bash -c '
-  unit() { # folder, build folder: its own tests, and no warnings
-    cd $1 && export CARGO_TARGET_DIR=/t/$2 && cargo test --quiet --locked --all-features && cargo clippy --quiet --locked --all-targets --all-features -- -D warnings
+  own() { # folder, build folder: its own tests
+    cd /w/$1 && export CARGO_TARGET_DIR=/t/$2 && cargo test --quiet --locked --all-features
   }
-  (unit compiler c) & a=$!
-  (unit runtime rt) & b=$!
-  (unit bench/hand hand) & c=$!
+  clippy() { # and no warnings
+    cd /w/$1 && export CARGO_TARGET_DIR=/t/$2 && cargo clippy --quiet --locked --all-targets --all-features -- -D warnings
+  }
+  # First, and alone: one of these compares computing times, and those say
+  # nothing while everything else is being built.
+  (own compiler c); own=$?
+  (clippy compiler c) & a=$!
+  (own runtime rt && clippy runtime rt) & b=$!
+  (own bench/hand hand && clippy bench/hand hand) & c=$!
   python3 tests/wrapper.py & d=$!
   CARGO_TARGET_DIR=/t/live tests/live.sh; live=$?
-  wait $a && wait $b && wait $c && wait $d && [ $live = 0 ]'
+  wait $a && wait $b && wait $c && wait $d && [ $own = 0 ] && [ $live = 0 ]'
 # Unlike some of those before, these do not mind when the computer is busy.
 tests/deploy.sh & deploy=$!
 inside python3 tests/random_programs.py

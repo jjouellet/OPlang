@@ -129,6 +129,7 @@ Told to stop, it answers the requests that have arrived and finishes what it is 
 
 - A route that does not say who may use it
 - A query on someone's data, or on accounts, that is not limited to the signed-in user (unless it says `any_owner`)
+- A table that points to a person, but does not say whose its rows are
 - Text put into a page, an address or a query without being made safe
 - A password or secret key that is shown, logged or sent, and a key written in the code or in a file that everyone can open
 - A character that nobody can see, because with it a program can look different from what it does
@@ -147,12 +148,12 @@ Requests per second on one laptop core (two hardware threads), 64 connections. M
 
 | | No database | One row | 50 rows |
 | --- | --- | --- | --- |
-| **OPlang** | **162,352** | **89,927** | **22,332** |
-| OPlang without its speed recording | 135,217 | 79,789 | 21,912 |
-| The same design, hand-written in Rust | 134,582 | 79,981 | 21,869 |
-| Rust: Axum, tuned database access | 115,463 | 55,883 | 18,894 |
-| Rust: Axum + sqlx, as usually written | 114,311 | 25,859 | 11,665 |
-| Node: Fastify + pg | 31,287 | 12,483 | 3,681 |
+| **OPlang** | **148,094** | **88,717** | **22,834** |
+| OPlang without its speed recording | 120,813 | 76,228 | 21,785 |
+| The same design, hand-written in Rust | 122,982 | 77,917 | 21,575 |
+| Rust: Axum, tuned database access | 118,174 | 55,419 | 20,799 |
+| Rust: Axum + sqlx, as usually written | 115,274 | 26,389 | 12,090 |
+| Node: Fastify + pg | 31,115 | 12,390 | 3,743 |
 
 The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build` and `deploy`, but so far only from one x86-64 processor to another, not with ARM. It was made from two example apps, with and without files and calls to other services, and not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
 

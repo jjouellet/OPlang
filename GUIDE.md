@@ -62,7 +62,7 @@ route POST "/tasks"
 | Type | Notes |
 | --- | --- |
 | `Int` `Float` `Bool` `Text` | No automatic conversion. `n.to_float()`, `f.round()`, `t.to_int()` (gives `Int?`), `"{n}"` |
-| `Email` | A valid, lowercase address that mail can go to: plain letters, digits and signs like `.` `+` `-` `_` `'`, which every mail server takes. After the `@`, letters of all languages are fine, and are kept the way that mail servers write them: `info@bücher.example` becomes `info@xn--bcher-kva.example`. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
+| `Email` | An address that mail can go to. What a visitor types in capitals is kept in small letters, so it is always written in one way. It can have plain letters, digits and signs like `.` `+` `-` `_` `'`, which every mail server takes. After the `@`, letters of all languages are fine, and are kept the way that mail servers write them: `info@bücher.example` becomes `info@xn--bcher-kva.example`. Usable wherever Text is, and `[Email]` where `[Text]` is, but not the other way around |
 | `Decimal<2>` | An exact number with 2 decimals (0 to 12 are possible). For money, because a Float is not exact |
 | `Time` | A moment. `time.now()`. Not a form field, so ask for a `Date` and a `TimeOfDay` |
 | `Date` | A calendar day, like a birthday or a due date. Shown and read as `2026-01-31` |
@@ -204,6 +204,8 @@ table Post owned by author {
   parent: Id<Post>?               // optional
 }
 ```
+
+A table with an `Id<User>` says whose its rows are, so that no query can forget it (see Database). If they are not for one person alone, like the members of a team, write `owned by nobody`, and let each route decide who may see them. People review every one of those too, so write it only when it is true.
 
 Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
 
@@ -426,7 +428,7 @@ route GET "/photos/{id: Id<Photo>}/file" access signed_in(user) uses db.read {
 ```
 
 - `Image` takes a PNG, JPEG, GIF, WebP or AVIF, and looks inside the file for that. `Upload` takes any file. Both need a `max` in bytes, of at most `25_000_000`. Several files are a list, `papers: [Upload max 1_000_000] max 5`, with `<input type="file" name="papers" multiple/>`. All files of one form together can be 100 MB. The form gets its `enctype` by itself.
-- A column keeps a `File`. Give it the `Image` or `Upload` of a form, or the `File` of another row. The files are in the database, so a backup has them too. One that no row has any more is removed by itself.
+- A column keeps a `File`. Give it the `Image` or `Upload` of a form, or the `File` of another row. The files are in the database, so a backup has them too. One that no row has any more is removed by itself, within two hours.
 - `file(p.file)` sends one. That route decides who gets it, so look up its row like on any other page. Browsers ask each time whether it is still the same, so a new picture can have the address of the old one. Browsers show pictures, video and sound. Everything else is saved, because the file of a stranger could have a script in it.
 - What a form has can also be asked: `form.picture.name()`, `.kind()`, like `image/png` or `application/pdf`, which comes from what is in the file and not from what the browser says, `.size()` in bytes, and `.text()`, a `Text?` that is there if the file is text, such as a CSV file.
 - Files stay as they are. A photo from a phone often says where it was taken, so tell people when others can open it.
@@ -748,7 +750,7 @@ A test holds nothing but `assert` lines. They can only call functions without ef
 
 ```ebnf
 program   = { table | type | enum | settings | service | fn | route | style | test } ;
-table     = "table" Name [ "owned" "by" name ] "{" { field | ( "index" | "unique" ) columns } "}" ;
+table     = "table" Name [ "owned" "by" ( name | "nobody" ) ] "{" { field | ( "index" | "unique" ) columns } "}" ;
 type      = "type" Name "{" { field } "}" ;
 enum      = "enum" Name "{" { Name } "}" ;
 settings  = "settings" "{" { field } "}" ;

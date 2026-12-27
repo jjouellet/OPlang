@@ -25,6 +25,8 @@ check("duplicate email refused, ignoring case", s == 400, (s, t))
 s, t, _ = notes("POST", "/register", {"name": "x", "email": "c@example.com", "password": "short"})
 check("short password refused", s == 400 and "at least 10" in t, (s, t))
 check("bad email refused", notes("POST", "/register", {"name": "x", "email": "nope", "password": "correct horse"})[0] == 400)
+capitals = {"name": "x", "email": " ANN@Example.COM ", "password": "correct horse"}
+check("an address in capitals is the same account", (notes("POST", "/register", capitals)[0], notes("POST", "/login", capitals)[0]) == (400, 303))
 check("password stored as argon2", sql("select count(*) from \"user\" where password like '$argon2id$%'") == "2")
 check("raw session token not stored", sql(f"select count(*) from op_session where token = '{ann}'::bytea") == "0")
 s, _, r = notes("GET", "/")

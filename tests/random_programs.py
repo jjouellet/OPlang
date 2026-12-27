@@ -6,8 +6,7 @@ mistakes prove that all of this would be noticed. No program is run, tests/live.
   ./test                           10 seconds of this, always with the same programs
   ./test random [seconds] [seed]   only this, with new programs each time
 
-What is new in the language belongs in `Writer` too. Not in there yet: owned tables and
-accounts."""
+What is new in the language belongs in `Writer` too."""
 import glob, json, os, random, re, shlex, shutil, subprocess, sys, time
 from multiprocessing import Pool
 
@@ -28,6 +27,9 @@ table Item {
 }
 table Part { name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
 table Kept { title: Text max 900 file: File more: File? index .title }
+table User { email: Email unique password: Password nick: Text max 90 = "" admin: Bool = false }
+table Mine owned by who { who: Id<User> cascade name: Text max 900 n: Int item: Id<Item>? index .who, .n }
+table Team owned by nobody { who: Id<User> cascade boss: Id<User>? n: Int unique .who, .n index .boss }
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
 service near "http://localhost:8080/api/"
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
@@ -410,8 +412,30 @@ class Writer:
         takes, name = "{ " + ", ".join(['o: Email as "e-mail"', "b: Text max 9", *files]) + " }", f"Outside{n}"
         kind, takes = (f"type {name} {takes}\n", name) if r.random() < .5 else ("", takes)
         return f'{kind}route POST "/outside/{n}" access {access} form {takes}{" uses " + ", ".join(uses) if uses else ""} {{\n  {text}\n}}'
+    def owned(s, n):
+        """Rows that belong to someone, or to nobody, and accounts."""
+        r, me = s.r, s.r.choice(["me", "user", "who_1"])
+        number, text = lambda: s.e("Int", 1), lambda: s.e("Text", 1)
+        more = lambda: r.choice([lambda: f"(.n {r.choice(['<', '==', '>='])} {number()})", lambda: f"(.name contains {text()} or .n == {number()})", lambda: f"not (.who != {me}.id)", lambda: "(.item == none)"])()
+        def mine():  # Every way to say it that counts.
+            w = r.choice([f".who == {me}.id", f"{me}.id == .who"])
+            for _ in range(r.randrange(3)): w = r.choice([f"{w} and {more()}", f"{more()} and ({w})", f"({w}) and {more()}"])
+            return w
+        team = lambda: r.choice([f".who == {me}.id or .boss == {me}.id", f".who == {me}.id and .n > {number()}", f".boss == {me}.id", f".who in [{me}.id]"])
+        reads = [lambda: f"db.count(Mine where {mine()})", lambda: f"db.all(Mine where {mine()} order .n desc, .name limit {number()}).len()", lambda: f"db.one(Mine where {mine()})?.name", lambda: f"db.sum(Mine .n where {mine()})",
+                lambda: f"look{n}({me}, {number()})", lambda: f"db.count(Mine any_owner where {more()})", lambda: f"db.count(Team where {team()})", lambda: f"db.one(User where .id == {me}.id)?.email",
+                lambda: f"db.count(User any_owner where .email == {me}.email)"]
+        # Looking first and then changing it is what two people at once is about, see `locked`.
+        writes = [lambda: f"db.update(Mine where {mine()} set .n = .n + {number()}{r.choice(['', f', .who = {me}.id', f', .name = {text()}'])})", lambda: f"db.delete(Mine where {mine()})",
+                lambda: f"db.insert(Mine {{ who: {me}.id, name: {text()}, n: {number()} }}).n", lambda: f"db.delete(Mine any_owner where .who != {me}.id and {more()})",
+                lambda: f"db.update(Team where {team()} set .boss = {r.choice(['none', me + '.id'])})", lambda: f"(if let made = db.insert(Team {{ who: {me}.id, n: {number()} }}) {{ made.n }} else {{ 0 }})",
+                lambda: f"db.update(User where {me}.id == .id set .nick = {text()})"]
+        does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, writes]), 4))) + "\n  return json(1)"
+        uses = [e for e, words in {"db.read": ["db.count(", "db.all(", "db.one(", "db.sum(", "look"], "db.write": ["db.insert(", "db.update(", "db.delete("]}.items() if any(w in does for w in words)]
+        start, end = (f"access public(visitor) uses {', '.join(uses)} {{\n  let {me} = visitor?\n  ", "\n}") if r.random() < .3 else (f"access signed_in({me}){r.choice(['', f' when {me}.admin'])} uses {', '.join(uses)} {{\n  ", "\n}")
+        return f"fn look{n}(who: SignedIn, n: Int) -> Int uses db.read {{ return db.count(Mine where .n > n and .who == who.id) }}\nroute POST \"/owned/{n}\" {start}{does}{end}"
     def program(s):
-        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3))]
+        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3))]
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)

@@ -48,6 +48,24 @@ route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.write { db.delete(
 route POST "/x/{who: Id<User>}" access signed_in(user) uses db.write { db.insert(Note { owner: who, title: "x" }) return redirect("/login") }
 //# OP301 giving a note away
 route POST "/x/{who: Id<User>}" access signed_in(user) uses db.write { db.update(Note where .owner == user.id set .owner = who) return redirect("/login") }
+//# OP301 OP301 OP301 OP301 tables that point to a person, and do not say whose they are
+table A { who: Id<User> text: Text max 9 }
+table B { who: Id<User>? }
+table C { from: Id<User> to: Id<User>? text: Text max 9 }
+table D { note: Id<Note> cascade who: Id<User> cascade unique .note, .who }
+route GET "/x" access signed_in(user) uses db.read { return json(db.count(A where .who == user.id)) }
+//# OP301 OP301 OP301 `owned by nobody` without a person, with a column of that name, and with `any_owner`
+table A owned by nobody { text: Text max 9 }
+table B owned by nobody { nobody: Id<User> text: Text max 9 }
+table C owned by nobody { who: Id<User> }
+route GET "/x/{id: Id<B>}" access signed_in(user) uses db.read { return json(db.one(B where .id == id)?.text) }
+route GET "/y" access signed_in(user) uses db.read { return json(db.count(C any_owner)) }
+//# ok tables that say whose they are, or that do not point to a person
+table A owned by who { who: Id<User> text: Text max 9 }
+table B owned by nobody { who: Id<User>? from: Id<User> }
+table C { note: Id<Note> text: Text max 9 }
+type D { who: Id<User> }
+route GET "/x" access signed_in(user) uses db.read { return json([db.count(A where .who == user.id), db.count(B), db.count(C)]) }
 //# OP301 any_owner where it is not needed
 route GET "/x" access signed_in(user) uses db.read { let n = db.count(Note any_owner where .owner == user.id) return json(n) }
 //# ok crossing accounts on purpose
@@ -230,7 +248,7 @@ table Row { a: Int index .b }
 //# OP001 an index outside a table
 type Row { a: Int index .a }
 //# ok a combination that is unique, right after a field, and a field called unique
-table Vote { note: Id<Note> cascade user: Id<User> cascade unique .note, .user unique: Bool = false unique .user, .unique }
+table Vote owned by nobody { note: Id<Note> cascade user: Id<User> cascade unique .note, .user unique: Bool = false unique .user, .unique }
 route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.write {
   if let v = db.insert(Vote { note: id, user: user.id }) { return json(v.id) }
   return bad_request("You already voted.")
@@ -2076,7 +2094,7 @@ route POST "/x/{id: Id<Item>}" access public form { empty: Bool, times: Int min 
 }
 //# OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 two people who take the last place at once
 table Course { places: Int taken: Int = 0 }
-table Booking { who: Id<User> course: Id<Course> number: Int = 0 index .course index .who }
+table Booking owned by nobody { who: Id<User> course: Id<Course> number: Int = 0 index .course index .who }
 fn full(id: Id<Course>, places: Int) -> Bool uses db.read { return db.count(Booking where .course == id) >= places }
 fn place(id: Id<Course>) -> Int? uses db.read { if db.count(Booking where .course == id) > 9 { return none } return 1 }
 fn book(who: SignedIn, id: Id<Course>) uses db.write { db.insert(Booking { who: who.id, course: id }) }
@@ -2142,7 +2160,7 @@ route POST "/g/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
 }
 //# OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 the same, inside of a value
 table Course { places: Int }
-table Booking { who: Id<User> course: Id<Course> number: Int = 0 index .course index .who }
+table Booking owned by nobody { who: Id<User> course: Id<Course> number: Int = 0 index .course index .who }
 route POST "/a/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
   let mine = db.one(Booking where .course == id and .who == user.id) ?? db.insert(Booking { who: user.id, course: id })
   return json(mine.number)
@@ -2177,7 +2195,7 @@ route POST "/h/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
   return redirect("/login")
 }
 //# OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 the same, where the query asks for it, or the signed-in person has it
-table Account { who: Id<User> balance: Int = 0 spent: Decimal<2> = 0.00 index .who }
+table Account owned by nobody { who: Id<User> balance: Int = 0 spent: Decimal<2> = 0.00 index .who }
 table Entry { account: Id<Account> amount: Int total: Int = 0 index .account }
 fn last(id: Id<Account>) -> Entry? uses db.read { return db.one(Entry where .account == id order .id desc) }
 fn add(before: Entry, amount: Int) uses db.write { db.insert(Entry { account: before.account, amount: amount, total: before.total + amount }) }
@@ -2219,7 +2237,7 @@ route POST "/g/{id: Id<Account>}" access public form { amount: Int min 1 max 999
   return redirect("/login")
 }
 //# ok or where it does not matter
-table Account { who: Id<User> balance: Int = 0 open: Bool = true limit: Int = 5 members: [Text max 9] max 9 = [] index .who }
+table Account owned by nobody { who: Id<User> balance: Int = 0 open: Bool = true limit: Int = 5 members: [Text max 9] max 9 = [] index .who }
 table Entry { account: Id<Account> amount: Int total: Int = 0 note: Text max 99 = "" index .account }
 route POST "/a/{id: Id<Account>}" access public form { amount: Int min 1 max 999 } uses db.read, db.write {
   let account = db.one(Account where .id == id and .balance >= form.amount lock)?
@@ -2259,7 +2277,7 @@ route POST "/c/{id: Id<Entry>}" access public uses db.read, db.write {
 }
 //# ok or where the others wait
 table Course { places: Int taken: Int = 0 }
-table Booking { who: Id<User> course: Id<Course> number: Int = 0 index .course index .who }
+table Booking owned by nobody { who: Id<User> course: Id<Course> number: Int = 0 index .course index .who }
 table Seat { course: Id<Course> number: Int unique .course, .number }
 table Label { name: Text max 9 unique taken: Int = 0 }
 table Coupon { name: Text max 9 unique taken: Int = 0 }
@@ -2320,8 +2338,8 @@ route POST "/d/{id: Id<Course>}" access public uses db.read, db.write, log {
   return redirect("/login")
 }
 //# OP407 OP407 OP407 OP407 OP407 OP407 a row that is found in other ways
-table Day { who: Id<User> day: Date hours: Int = 0 closed: Bool = false unique .who, .day }
-table Cart { who: Id<User> open: Bool = true hidden: Bool = false total: Int = 0 }
+table Day owned by nobody { who: Id<User> day: Date hours: Int = 0 closed: Bool = false unique .who, .day }
+table Cart owned by nobody { who: Id<User> open: Bool = true hidden: Bool = false total: Int = 0 }
 table Item { stock: Int = 0 code: Text max 9 unique }
 fn give(from: Id<Item>, to: Id<Item>) uses db.read, db.write { if let item = db.one(Item where .id == from) { db.update(Item where .id == to set .stock = item.stock - 1) } }
 route POST "/x/{id: Id<Item>}" access signed_in(user) form { day: Date, other: Id<Item>, code: Text max 9 } uses db.read, db.write {
@@ -2487,7 +2505,7 @@ route GET "/x" access public query { who: Text max 9 } uses db.read {
   ])
 }
 //# ok queries that an index helps
-table Post {
+table Post owned by nobody {
   by: Id<User> slug: Text max 99 unique kind: Status on: Bool created: Time = now seen: Date? tags: [Text max 9] max 9 long: Text
   index .kind, .created desc index .seen index .tags unique .by, .created
 }

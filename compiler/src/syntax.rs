@@ -317,6 +317,8 @@ pub struct Table {
     pub name: String,
     pub s: Span,
     pub owner: Option<(String, Span)>,
+    /// Where it says `owned by nobody`.
+    pub nobody: Option<Span>,
     pub cols: Vec<Column>,
     pub indexes: Vec<Index>,
     /// Columns that together may hold each combination only once.
@@ -674,14 +676,16 @@ impl<'s> Parser<'s> {
             "table" | "type" => {
                 let stored = kind == "table";
                 let (name, s) = self.cased(true, "a type name")?;
-                let mut owner = None;
+                let (mut owner, from) = (None, self.at.0);
                 if stored && self.eat("owned") {
                     self.expect("by")?;
                     owner = Some(self.cased(false, "a column name")?);
                 }
                 let (mut indexes, mut uniques) = (vec![], vec![]);
                 let cols = self.columns(stored.then_some((&mut indexes, &mut uniques)), false)?;
-                p.tables.push(Table { name, s, owner, cols, indexes, uniques, stored, end: self.prev - 1 });
+                // Unless there is a column with that name.
+                let nobody = owner.take_if(|o| o.0 == "nobody" && cols.iter().all(|c| c.name != "nobody")).map(|o| (from, o.1 .1));
+                p.tables.push(Table { name, s, owner, nobody, cols, indexes, uniques, stored, end: self.prev - 1 });
             }
             "enum" => {
                 let (name, s) = self.cased(true, "a type name")?;
@@ -1588,7 +1592,8 @@ impl<'s> Parser<'s> {
                         Some(c @ ('"' | '\\' | '{' | '}')) => lit.push(c),
                         _ => {
                             let s = (at, self.pos);
-                            self.diag("OP001", "Unknown escape. Use \\n, \\t, \\\", \\\\, \\{ or \\}.", s, None, None);
+                            let help = r#"For a pattern, write it between three quotes, where a `\` stays as it is: `"""\s+"""`."#;
+                            self.diag("OP001", "Unknown escape. Use \\n, \\t, \\\", \\\\, \\{ or \\}.", s, Some(help), None);
                         }
                     }
                 }

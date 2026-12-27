@@ -16,6 +16,7 @@ table Post owned by author {
   status: Status = Status.Draft
   created: Time = now
   index .status, .created desc
+  read by everyone where .status == Status.Published
 }
 
 // What a writer fills in for a new post, and to change one

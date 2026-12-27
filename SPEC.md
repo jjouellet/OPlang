@@ -17,16 +17,17 @@ table Note owned by owner {
   owner: Id<User> cascade
   title: Text max 200
   body: Text max 10_000
+  read by Share.person
 }
 
 route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
-  let note = db.one(Note where .id == id and .owner == user.id)?
+  let note = db.one(Note for user where .id == id)?
   return page(note.title, <article><h1>{note.title}</h1><p>{note.body}</p></article>)
 }
 ```
 
 - Leaving out `access` is a compile error. Public routes must say `public`.
-- Leaving out `.owner == user.id` is a compile error, because notes belong to someone.
+- Leaving out `for user` is a compile error, because notes belong to someone. With it, the query finds what the lines in the table let this person read: their own notes, and those that someone shared with them.
 - Writing to the database here is a compile error, because the route only declares `db.read`, and because it is a GET.
 - `note.body` is escaped automatically. Text cannot become HTML by accident.
 
@@ -40,6 +41,8 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | Errors | Returned values that must be handled. No exceptions, no null | AI tends to hide exceptions |
 | Side effects | Declared in every function signature | Shows exactly what code can touch |
 | Database | Postgres first. Queries are checked against the schema at compile time | Bad queries fail before they ship |
+| Who may do what | Lines in the table, `for user` in the query, and nothing in between. The compiler makes one condition for each way in which someone can have a right, and joins them with `or`. A list of people is read first, as `id = any(array(select ...))` | A rule that each page has to repeat gets forgotten on one of them. With a million papers and two million shares, a page of 100 that someone may read took 0.2 ms like this, and 170 with `exists` or `in` |
+| Searching | `all(... for w in words)` and `any(...)` in a condition, worked out by the database. Rows can get a name, and the compiler writes its whole condition into each query that uses it before it checks them | In the comparison with TypeScript, three of six programs in OPlang wrote out every word by hand, in 33 to 60 lines, and the other three loaded all rows and searched in memory. And a list, its count and its sum have to go by the same condition, also after someone changes it |
 | Input | Forms, addresses and JSON are read into declared types. A wrong kind, a missing or repeated field, or too much of anything is refused before the route runs. A text, a list or a number without a limit does not compile | Nobody has to remember to check |
 | Mail addresses | In small letters, and what comes after the `@` as mail servers know it: `bücher.example` is kept as `xn--bcher-kva.example` | However people type it, they are the same person, and mail arrives |
 | Stored lists and JSON | Have a declared type too. The database gets a rule made from that type, and keeps out what the program could not read, whoever writes it. Names of zones and languages are looked up by a small function next to the tables. Three things only the program checks, for what it writes itself: the limits of the fields inside a stored `type`, how long each text in a list is, and whether an `Email` looks like an address. Another program that writes to the same tables has to keep to those | One bad row would break every page that lists it. A rule with 400 names in it would make every save slower |
@@ -71,7 +74,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | --- | --- |
 | SQL injection, cross-site scripting | Queries and HTML are their own types. Raw text cannot become either |
 | Missing permission checks | Every route must declare access |
-| Reading or changing other people's data | A table that points to a person says whose its rows are, or that they are nobody's. Queries on owned tables, and on `User`, must limit themselves to the signed-in user, or say `any_owner`. A token that opens an account can only be made for a person whom such a query has found, and it can only go out by mail or to a service. `oplang explain` lists every one of these |
+| Reading or changing other people's data | A table that points to a person says whose its rows are, or that they are nobody's. It also says who else may read, change, add or delete them: everyone, the person in a column, whoever is in a list, or whoever may do that with what the row belongs to. A query `for user` can only do what that allows, because the database gets it as a part of the same query, so nothing can happen in between. Without `for` it must limit itself to what is theirs, or say `any_owner`. Adding a row to something, or moving it there, takes a right to that as well. Who is in a list is up to whoever has the thing that it is for. People cannot choose there what they may do themselves, unless a line says how far that goes, and nobody can both add themselves and say yes to it. `oplang explain` marks each line with which people let themselves in, or change who may do what. A calculation can go wrong, and that would say something about a row that they may not see, so the database only calculates with a row after it has found that they may. A token that opens an account can only be made for a person whom such a query has found, and it can only go out by mail or to a service. `oplang explain` lists every one of these |
 | Signing up with the address of someone else | An address counts for nothing until the person has shown that they read its mail. When a program lets people sign up, an access rule, a condition or a query that goes by the address, like `user.email == settings.owner`, has to ask for that too, or it does not compile. Neither does a route for signing up that makes someone an admin because of their address. A token from a mail shows that someone reads it, and not that they made the account, because whoever signed up with that address knows the password. So a route that confirms an address, or gives an account another one, has to ask who is signed in, or for the password. One that only makes the account then has to ask for a new password. And one that lets someone in with a link has to take away a password that nobody has confirmed |
 | Forged requests from other sites | Refused by the server. GET routes cannot change anything |
 | Links that lead people astray | `redirect` cannot leave the site. Leaving it is another function, with the site written in place or a checked `Url`, and `oplang explain` lists every one. No value in a path changes where it goes: an empty one, `.` or `..` becomes `%00`, which is never found. Browsers get a list of the sites that a form may end up at |
@@ -84,7 +87,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 | Text that becomes a header, in an answer or in mail | A subject is one line, an address is checked, and cookies are encoded |
 | A made-up name for the server | Whole addresses, as in feeds, start with the setting `OP_URL`, and never with what a request says |
 | Files that should not be public | Only what is in `public` when the program is built. Links to elsewhere, parts of the program and hidden files stay out. Scripts in drawings and in web pages from there do not run |
-| Runaway requests | No recursion or `while`, plus limits on loops, memory, rows, time and body size. A loop is stopped after 100 million turns, or after 5 seconds without a pause. Numbers from visitors have limits, and so do lists that they can add to. A query passes over at most 100,000 rows. One that reads a whole table because an index is missing does not compile, and only `contains` has none that could help |
+| Runaway requests | No recursion or `while`, plus limits on loops, memory, rows, time and body size. A loop is stopped after 100 million turns, or after 5 seconds without a pause. Numbers from visitors have limits, and so do lists that they can add to. A query passes over at most 100,000 rows. One that reads a whole table because an index is missing does not compile, and only `contains` and `all` have none that could help |
 | Slow or vanishing clients | Clients that take their answer too slowly are dropped, sooner when memory runs short. Whoever sends a form or a file may be as slow as a phone on a weak network, 8 kB a second. Less than that runs out of time, with status 408. Password hashing is capped even when the client hangs up |
 | One visitor, or a crowd, taking everything | Connections, waiting answers and uploads, pages being made, and password hashing each get a fixed share of the memory. What someone sends takes room when it arrives, and not when it is announced. One address gets at most a quarter of the connections, of the line for hashing, of the calls to other services, of the room for files on their way and for large answers, and of the places for requests that wait for something in the middle of saving. A request that does not fit is told "busy", at once or after 5 seconds. Whoever waits for a service in the middle of saving leaves room for people who only save something. When all places for that are taken, the next one is told so before it calls the service. When there is no room for all files on their way, the one that has come furthest goes first, and the others wait up to 30 seconds |
 | Guessing passwords | 10 tries per address and account in 5 minutes, then status 429. A password that another program stored is only checked if that takes at most 128 MB, a quarter of the memory, and 13 times the work of our own. So nobody who can write a hash can use up the server. An account has at most 100 sessions that end the same day and 100 that stay longer, so neither kind pushes out the other, and each ends with the password that it was started with, also if that changes at the same moment |
@@ -149,12 +152,31 @@ What went wrong in the three TypeScript programs by Haiku: two answered odd text
 
 The planted mistakes were the same in both languages, one for each attack, put into one program one at a time. In OPlang, the compiler refused 11. Another 13 cannot be made, because the runtime does that part. The hidden checks noticed every one that went online.
 
-**What it showed about OPlang.** Both of these are in [TODO.md](TODO.md).
+**What it showed about OPlang.**
 
-- Of the 10 that went online, 5 were about who may see or change a shared paper. The compiler checks the owner of a row, but sharing switches that off: 121 of the 221 queries said `any_owner`.
-- A query cannot look for any number of words. Sonnet wrote them out one by one. Haiku loaded all papers to look through them, which ends in an error from 64 MB on.
+- Of the 10 that went online, 5 were about who may see or change a shared paper. The compiler checked the owner of a row, but sharing switched that off: 121 of the 221 queries said `any_owner`.
+- A query could not look for any number of words. Sonnet wrote them out one by one. Haiku loaded all papers to look through them, which ended in an error from 64 MB on.
 
-**Read this with care.** The author of the language wrote the task and the checks. It is one app, of a kind that OPlang was made for, written three times by each model, and both sides knew that it would be attacked.
+**The same again, after both were in the language.** Now lines in a table say who may do what, and `all(... for w in words)` looks for any number of words. Haiku wrote the site three more times and Sonnet once, with the same task and the same checks. TypeScript did not change, so it was not written again.
+
+| OPlang | Before | After |
+| --- | --- | --- |
+| Checks passed | 77 of 77, six times | 77 of 77, four times |
+| Queries that say `any_owner` | 121 of 221 | 21 of 150 |
+| Lines of code, without empty ones | 445 | 394 |
+| Minutes to write it, Sonnet and Haiku | 4.8 and 9.9 | 4.1 and 6.9 |
+| Tokens written, Sonnet and Haiku | 21,000 and 74,000 | 18,000 and 73,000 |
+| New tokens read, Sonnet and Haiku | 89,000 and 141,000 | 94,000 and 141,000 |
+| Computing time for the list and for one paper, server and database together (Sonnet) | 0.83 and 0.48 ms | 0.59 and 0.62 ms |
+| Planted mistakes that went online | 10 of 34 | 9 of 34, and 2 of those change nothing |
+
+All four wrote the same lines about sharing into their tables. Of the 21 queries that still say `any_owner`, 14 look up an account, and the others are for the public link. Two of the mistakes about sharing went online. One takes the `where .can_edit` out of a line in a table, and then readers can change a paper. No compiler can know that this is wrong, but `oplang explain` lists the line. The other one shows papers that someone shared among one's own. The two that change nothing leave out checks that the table makes anyway. The other five went online before as well: saving over what someone else has just saved, three about the public link, and the limit of five files. The hidden checks noticed all 7 that do something.
+
+The page with one paper became slower, for two reasons. The database now checks in four queries whether this person may see the paper, which takes 0.10 ms. The rest comes from the program: this time Sonnet gave the public link a table of its own, and that takes one more query.
+
+Another AI, told to break the new rules, found eight ways around them and one correct query that did not compile. Among them were a list that anyone could join, an account that counted as part of a team, and a calculation that gave away an amount in a hidden row. All of that is fixed, and has a test.
+
+**Read this with care.** The author of the language wrote the task and the checks. It is one app, of a kind that OPlang was made for, written a few times by each model, and both sides knew that it would be attacked. After the changes to the language, Sonnet wrote it only once.
 
 ## Open questions
 

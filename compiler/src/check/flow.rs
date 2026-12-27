@@ -427,6 +427,7 @@ impl<'p> Flow<'_, 'p> {
                 let v = self.value(e);
                 self.bind(name, *s, v, *var);
             }
+            Stmt::Rows(..) => {}
             Stmt::Set(n, _, e) => {
                 let v = self.value(e);
                 let Some(old) = self.names.find(n) else { return };
@@ -673,6 +674,10 @@ impl<'p> Flow<'_, 'p> {
                 Val::of(self.made(all.into_iter().map(|v| v.from), How::Same))
             }
             E::Comp(c) => self.comp(c),
+            E::Holds(_, c) => {
+                let v = self.comp(c);
+                self.worked([v])
+            }
             E::If(all, no) => {
                 let (mut out, mut asked, before) = (None, vec![], self.asked.len());
                 for (c, yes) in all {

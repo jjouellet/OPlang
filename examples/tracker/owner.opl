@@ -43,8 +43,8 @@ route POST "/mine"
 }
 
 route GET "/mine/{id: Id<Project>}" access signed_in(user) uses db.read {
-  let p = db.one(Project where .id == id and .owner == user.id)?
-  let issues = db.all(Issue where .project == p.id order .created desc, .id desc limit 500)
+  let p = db.one(Project for user to change where .id == id)?
+  let issues = db.all(Issue for user where .project == p.id order .created desc, .id desc limit 500)
   return layout(p.name, <>
     {if p.is_public { <p><a href="/p/{p.slug}">View public page</a></p> } else { <p class="meta">This project is private.</p> }}
     <form method="post" action="/mine/{p.id}">
@@ -67,16 +67,16 @@ route POST "/mine/{id: Id<Project>}"
   form { description: Text max 5_000, is_public: Bool }
   uses db.write
 {
-  let changed = db.update(Project where .id == id and .owner == user.id set .description = form.description, .is_public = form.is_public)
+  let changed = db.update(Project for user where .id == id set .description = form.description, .is_public = form.is_public)
   if changed == 0 { return not_found() }
   return redirect("/mine/{id}")
 }
 
 // The owner's view of an issue: works for private projects too and can set the status.
 route GET "/mine/issues/{id: Id<Issue>}" access signed_in(user) uses db.read {
-  let issue = db.one(Issue where .id == id)?
-  let p = db.one(Project where .id == issue.project and .owner == user.id)?
-  let thread = issue_thread(issue)
+  let issue = db.one(Issue for user to change where .id == id)?
+  let p = db.one(Project for user where .id == issue.project)?
+  let thread = issue_thread(issue, user)
   return layout(issue.title, <>
     <p><a href="/mine/{p.id}">{p.name}</a></p>
     <form method="post" action="/issues/{issue.id}/status">
@@ -96,10 +96,9 @@ route GET "/mine/issues/{id: Id<Issue>}" access signed_in(user) uses db.read {
 route POST "/issues/{id: Id<Issue>}/status"
   access signed_in(user)
   form { status: Status }
-  uses db.read, db.write
+  uses db.write
 {
-  let issue = db.one(Issue where .id == id)?
-  db.one(Project where .id == issue.project and .owner == user.id)?
-  db.update(Issue where .id == issue.id set .status = form.status)
-  return redirect("/mine/issues/{issue.id}")
+  let changed = db.update(Issue for user where .id == id set .status = form.status)
+  if changed == 0 { return not_found() }
+  return redirect("/mine/issues/{id}")
 }

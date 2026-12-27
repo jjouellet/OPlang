@@ -3,6 +3,12 @@
 table User { email: Email unique password: Password name: Text max 80 admin: Bool = false }
 table Note owned by owner { owner: Id<User> title: Text max 200 tag: Text? views: Int = 0 created: Time = now index .title }
 table Tag { name: Text unique }
+table Paper owned by owner { owner: Id<User> cascade title: Text max 99 public: Bool = false kind: Text max 9 = "" read by everyone where .public read by Share.person change .title by Share.person where .can_edit }
+table Share owned by paper { paper: Id<Paper> cascade person: Id<User> cascade can_edit: Bool = false unique .paper, .person read, delete by .person }
+table Remark owned by author { paper: Id<Paper> cascade author: Id<User> cascade body: Text max 99 read, delete by .paper }
+table Sheet owned by paper { paper: Id<Paper> cascade name: Text max 99 read, add, delete by .paper }
+table Team { name: Text max 9 read by Member.person change .name by Member.person where .admin }
+table Member owned by team { team: Id<Team> cascade person: Id<User> cascade admin: Bool = false unique .team, .person read by Member.person add, delete by Member.person where .admin }
 enum Status { Open, Done }
 type Card { title: Text }
 settings { shop_name: Text = "My shop" link_key: SecretKey }
@@ -2964,3 +2970,350 @@ fn f() -> Html { return <><p>a</p> <p>b</p></> }
 fn f(on: Bool?) -> Html { return <p>{on}</p> }
 //# ok and what the message says about it
 fn f(on: Bool?) -> Html { return <p>{if on ?? false { "yes" } else { "no" }}</p> }
+//# ok all that a line can say, and columns with the names of those words
+table A owned by who { who: Id<User> t: Text max 9 u: Int o: Id<User>? read, add, delete by everyone where .u > 3 and not (.t == "x") change .t, .u, delete by .o, read by signed_in where .t in ["a", "b"] or .o == none }
+table B owned by who { who: Id<User> read: Bool change: Int add: Text max 9 delete: Bool index .read, .change }
+table C { until: Time state: Status read by signed_in where .until > time.now() and .state == Status.Open }
+//# OP301 OP301 OP301 OP301 OP301 `owned by` something that does not say whose a row is
+table A owned by owner { owner: Text max 9 }
+table B owned by owner { owner: Id<User>? }
+table C owned by owner { title: Text max 9 }
+table D owned by tag { tag: Id<Tag> cascade }
+table E owned by nobody { who: Id<User> read by .who }
+//# OP301 OP301 OP301 whose a row is, or who may read it, leads back to the row itself
+table A owned by b { b: Id<B> }
+table B owned by a { a: Id<A> }
+table C { up: Id<C>? who: Id<User> read by .up read by .who }
+//# OP001 a line that changes nothing in particular
+table A owned by who { who: Id<User> t: Text max 9 change by everyone }
+//# OP301 OP301 OP401 OP401 OP301 OP105 OP401 lines about columns that they cannot be about
+table B owned by who { who: Id<User> t: Text max 9 change .t, .who by everyone }
+table C owned by who { who: Id<User> t: Text max 9 change .id by everyone }
+table D owned by who { who: Id<User> t: Text max 9 change .x by everyone read by .y }
+table E owned by who { who: Id<User> t: Text max 9 read by .t }
+table F owned by who { who: Id<User> t: Text max 9 read by everyone where .t }
+table G owned by who { who: Id<User> t: Text max 9 read by everyone where .x == 1 }
+//# OP001 OP001 OP001 OP001 OP001 OP001 OP001 OP001 OP001 OP001 OP001 other words for the same
+table A owned by who { who: Id<User> t: Text max 9 read by public }
+table B owned by who { who: Id<User> t: Text max 9 read by owner }
+table C owned by who { who: Id<User> t: Text max 9 read by users }
+table D owned by who { who: Id<User> t: Text max 9 read by who }
+table E owned by who { who: Id<User> t: Text max 9 read by User }
+table F owned by who { who: Id<User> t: Text max 9 read by nobody }
+table G owned by who { who: Id<User> t: Text max 9 update .t by everyone }
+table H owned by who { who: Id<User> t: Text max 9 view by everyone }
+table I owned by who { who: Id<User> t: Text max 9 read, create by everyone }
+table J owned by who { who: Id<User> open: Bool read by everyone if .open }
+table K owned by who { who: Id<User> open: Bool read by everyone when .open }
+//# OP301 OP301 a line that depends on more than the row
+table A owned by who { who: Id<User> t: Text max 9 read by everyone where .t == user.name }
+table B owned by who { who: Id<User> t: Text max 9 read by everyone where db.count(User any_owner) > 3 }
+//# OP001 a line in a `type`
+type A { t: Text max 9 read by everyone }
+//# OP301 a list that people let themselves into, because who adds a row owns it
+table A owned by who { who: Id<User> read by In.person }
+table In owned by person { a: Id<A> cascade person: Id<User> cascade }
+//# OP301 the same, because every route may add one
+table A owned by who { who: Id<User> read by In.person }
+table In owned by nobody { a: Id<A> cascade person: Id<User> cascade }
+//# OP301 a list that says nothing about the table
+table A owned by who { who: Id<User> read by In.person }
+table In { t: Text max 9 person: Id<User> cascade read by .person }
+//# OP301 a list that could be about it in two ways
+table A owned by who { who: Id<User> read by In.person }
+table In owned by a { a: Id<A> cascade b: Id<A> cascade person: Id<User> cascade }
+//# OP301 OP101 a list without people, and one that is not there
+table A owned by who { who: Id<User> read by In.a }
+table B owned by who { who: Id<User> read by Inn.person }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade }
+//# OP301 nobody is in a list for a row that is not there yet
+table A owned by who { who: Id<User> add by In.person }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade }
+//# OP301 a list where people change what they may do
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool read by .person change .edit by .person }
+//# ok the same, when someone else decides that
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool note: Text max 9 read by .person change .note by .person change .edit by In.person where .edit }
+//# OP301 OP301 OP301 OP301 OP301 OP301 a list where people choose themselves what they may do
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade from: Id<User> edit: Bool change .edit by In.person change .person by signed_in add by .person add by .from add by signed_in add by In.person }
+//# OP301 a list that belongs to nobody, so that anyone could be put in there
+table A owned by who { who: Id<User> read by In.person }
+table In { a: Id<A> cascade person: Id<User> cascade read by .person add by .a change .a by .person }
+//# OP301 the same, where it goes by another column than the one that people may add to
+table A owned by who { who: Id<User> t: Text max 9 }
+table In { a: Id<A> cascade from: Id<User> cascade person: Id<User> cascade read by .person add by .a }
+table B owned by who { who: Id<User> read by In.person }
+//# ok friends of whoever has it
+table A owned by who { who: Id<User> t: Text max 9 read by Friend.friend }
+table Friend owned by who { who: Id<User> cascade friend: Id<User> cascade read by .friend }
+//# OP301 OP301 OP301 OP301 OP301 a list where a line has a condition, about something else than what people may do
+table A owned by who { who: Id<User> t: Text max 9 change .t by In.person where .edit and .until > time.now() }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool gone: Bool until: Time change .edit by .person where not .gone change .until by .person where not .edit change .edit by signed_in where .gone change .person by everyone where .edit add by .person where not .gone }
+//# OP301 a list where only one of two ways to more is kept from them
+table A owned by who { who: Id<User> t: Text max 9 change .t by In.person where .edit or .admin }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool admin: Bool add by .person where not .edit }
+//# ok the same, with conditions about that, like for an invitation
+table A owned by who { who: Id<User> t: Text max 9 change .t by In.person where .edit and .until > time.now() read by In.person where .yes }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool until: Time yes: Bool = false read by .person add by In.person where .edit and .yes change .yes by .person where not .yes change .edit by In.person where .edit and .yes }
+//# OP301 OP301 OP301 a list where people ask to get in, and then say yes themselves
+table A owned by who { who: Id<User> read by In.person where .yes }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade yes: Bool = false add by .person where not .yes change .yes by .person where not .yes }
+table B owned by who { who: Id<User> read by On.person where .yes }
+table On owned by b { b: Id<B> cascade person: Id<User> cascade from: Id<User> yes: Bool = false add by .from where not .yes change .yes by signed_in where not .yes }
+table C owned by who { who: Id<User> read by Up.person where .yes }
+table Up owned by c { c: Id<C> cascade person: Id<User> cascade yes: Bool = false no: Bool add by signed_in where not .yes change .yes by .person where not .yes and not .no }
+//# OP301 OP301 OP301 OP301 a list where more than one step leads to more, or where whoever added someone decides
+table A owned by who { who: Id<User> read by In.person where .yes }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade asked: Bool yes: Bool = false add by .person where not .yes and not .asked change .yes by .person where .asked and not .yes change .asked by .person }
+table B owned by who { who: Id<User> read by On.person where .yes }
+table On owned by b { b: Id<B> cascade person: Id<User> cascade from: Id<User> yes: Bool = false add by .from where not .yes change .yes by .from where not .yes }
+table C owned by who { who: Id<User> read by Up.person where .yes }
+table Up owned by c { c: Id<C> cascade person: Id<User> cascade from: Id<User> yes: Bool = false change .yes by .from change .person by .from }
+//# ok the same, when someone else says yes, or has to ask them first
+table A owned by who { who: Id<User> read by In.person where .yes }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade yes: Bool = false add by .person where not .yes change .yes by In.person where .yes }
+table B owned by who { who: Id<User> read by On.person where .yes }
+table On owned by b { b: Id<B> cascade person: Id<User> cascade asked: Bool = false yes: Bool = false add by .person where not .yes and not .asked change .yes by .person where .asked and not .yes change .asked by On.person where .yes }
+//# OP301 OP301 OP301 adding something with people in it, where no line says who may do that
+table Letter { sender: Id<User> to: Id<User> body: Text max 99 read by .sender read by .to }
+route POST "/a" access signed_in(user) form { from: Id<User>, to: Id<User> } uses db.write { db.insert(Letter { sender: form.from, to: form.to, body: "x" }) return json(1) }
+route POST "/b" access signed_in(user) form { to: Id<User> } uses db.write { db.insert(Letter { sender: user.id, to: form.to, body: "x" }) return json(1) }
+route POST "/c" access signed_in(user) form { to: Id<User> } uses db.write { db.insert(Letter for user { sender: user.id, to: form.to, body: "x" }) return json(1) }
+//# ok the same, with a line that says it, with an owner, and with `any_owner`
+table Letter { sender: Id<User> to: Id<User> body: Text max 99 read, add by .sender read by .to }
+table Postcard owned by sender { sender: Id<User> to: Id<User> body: Text max 99 read by .to }
+table Alarm { to: Id<User> body: Text max 99 read, delete by .to }
+route POST "/a" access signed_in(user) form { to: Id<User> } uses db.write { db.insert(Letter for user { sender: user.id, to: form.to, body: "x" }) db.insert(Letter { sender: user.id, to: form.to, body: "x" }) return json(1) }
+route POST "/b" access signed_in(user) form { to: Id<User> } uses db.write { db.insert(Postcard { sender: user.id, to: form.to, body: "x" }) db.insert(Alarm any_owner { to: form.to, body: "x" }) return json(1) }
+//# OP301 adding something for everyone, to what not everyone may read
+table Wish { team: Id<Team> cascade text: Text max 9 read by .team add by everyone }
+route POST "/a/{id: Id<Team>}" access public uses db.write { db.insert(Wish for everyone { team: id, text: "x" }) return json(1) }
+//# ok the same, for who may read it, for what is new, and for nothing
+table Wish { team: Id<Team> cascade text: Text max 9 read by .team add by everyone }
+table Answer { paper: Id<Paper> cascade text: Text max 9 read by .paper add by everyone }
+table Tip { team: Id<Team>? text: Text max 9 read by .team add by everyone }
+route POST "/a/{id: Id<Team>}" access signed_in(user) uses db.write { db.insert(Wish for user { team: id, text: "x" }) return json(1) }
+route POST "/b" access public uses db.write { let t = db.insert(Team { name: "x" }) db.insert(Wish for everyone { team: t.id, text: "x" }) return json(1) }
+route POST "/c/{id: Id<Paper>}" access public uses db.write { db.insert(Answer for everyone { paper: id, text: "x" }) db.insert(Tip for everyone { text: "x" }) return json(1) }
+//# ok counting per owner what they may read, which gives nothing to anyone
+type PerOwner { owner: Id<User>, n: Int }
+route GET "/a" access signed_in(user) uses db.read { return json(db.group(Paper for user into PerOwner { owner: .owner, n: count() } order .n desc limit 9)) }
+route GET "/b" access public uses db.read { return json(db.group(Paper for everyone into PerOwner { owner: .owner, n: count() } order .n desc limit 9)) }
+route GET "/c" access signed_in(user) uses db.read { return json(db.group(Paper into PerOwner { owner: .owner, n: count() } where .owner == user.id limit 9)) }
+//# ok the same, when the line says what they cannot choose, or who decides
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade from: Id<User> edit: Bool read, delete by .person add by .from where not .edit add by In.person where .edit change .person, .edit by In.person where .edit }
+//# ok a list that everyone can join, with the same for all who are in it
+table A owned by who { who: Id<User> t: Text max 9 read by everyone }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade note: Text max 9 read, add, delete, change .note by .person }
+table M owned by a { a: Id<A> cascade t: Text max 9 read by In.person }
+//# ok reading what the table lets them
+route GET "/a/{id: Id<Paper>}" access signed_in(user) uses db.read { return json([db.one(Paper for user where .id == id)?.title, db.one(Paper for user to change where .id == id)?.title, db.one(Paper for user to delete where .id == id)?.title]) }
+route GET "/b/{id: Id<Paper>}" access public uses db.read { return json([db.count(Paper for everyone), db.count(Sheet for everyone where .paper == id), db.count(Remark for everyone where .paper == id)]) }
+route GET "/c" access public(visitor) uses db.read { return json([db.count(Paper for visitor), db.count(Team for visitor), db.count(Share for visitor)]) }
+route GET "/d" access signed_in(user) uses db.read { return json([db.count(Paper for everyone), db.count(Paper where .owner == user.id), db.count(Share where .person == user.id), db.count(Note for user)]) }
+fn seen(who: SignedIn?) -> Int uses db.read { return db.count(Paper for who) }
+route GET "/e" access signed_in(user) uses db.read { return json([seen(user), seen(none)]) }
+route GET "/f" access public(visitor) uses db.read { return if let user = visitor { json(db.count(Sheet for user)) } else { json(0) } }
+//# ok changing, adding and deleting what the table lets them
+route POST "/a/{id: Id<Paper>}" access signed_in(user) uses db.read, db.write { let p = db.one(Paper for user to change where .id == id lock)? db.update(Paper for user where .id == p.id set .title = "{p.title}!") return json(1) }
+route POST "/b/{id: Id<Paper>}" access signed_in(user) uses db.write { db.update(Paper for user where .id == id set .public = true, .kind = "x") db.delete(Paper for user where .id == id) return json(1) }
+route POST "/c/{id: Id<Paper>}" access signed_in(user) form { to: Id<User> } uses db.write { db.insert(Sheet for user { paper: id, name: "x" }) db.insert(Remark for user { paper: id, author: user.id, body: "x" }) return json(db.insert(Share for user { paper: id, person: form.to }) == none) }
+route POST "/d" access signed_in(user) uses db.write { let p = db.insert(Paper { owner: user.id, title: "x" }) db.insert(Sheet { paper: p.id, name: "x" }) let t = db.insert(Team { name: "x" }) return json(db.insert(Member { team: t.id, person: user.id, admin: true }) == none) }
+route POST "/e/{id: Id<Team>}" access signed_in(user) form { p: Id<User> } uses db.write { return json([db.insert(Member for user { team: id, person: form.p }) == none, db.delete(Member for user where .team == id and .person == form.p) == 0]) }
+route POST "/f" access signed_in(user) uses db.write { return json([db.delete(Share where .person == user.id), db.update(Paper where .owner == user.id set .public = false)]) }
+//# OP301 OP301 OP301 OP301 a query that does not say for whom
+route GET "/a/{id: Id<Paper>}" access signed_in(user) uses db.read { return json(db.one(Paper where .id == id)?.title) }
+route GET "/b/{id: Id<Paper>}" access signed_in(user) uses db.read { return json(db.count(Sheet where .paper == id)) }
+route GET "/c/{id: Id<Team>}" access public uses db.read { return json(db.one(Team where .id == id)?.name) }
+fn both(a: SignedIn, b: SignedIn) -> Int uses db.read { return db.count(Paper where .public) }
+//# OP301 OP301 OP301 OP301 OP301 adding to something, or moving there, without asking whether they may
+route POST "/a/{id: Id<Paper>}" access signed_in(user) uses db.write { db.insert(Remark { paper: id, author: user.id, body: "x" }) return json(1) }
+route POST "/b/{id: Id<Paper>}" access signed_in(user) uses db.write { db.insert(Sheet { paper: id, name: "x" }) return json(1) }
+route POST "/c/{id: Id<Team>}" access signed_in(user) uses db.write { return json(db.insert(Member { team: id, person: user.id, admin: true }) == none) }
+route POST "/d/{id: Id<Remark>}" access signed_in(user) form { paper: Id<Paper> } uses db.write { db.update(Remark where .id == id and .author == user.id set .paper = form.paper) return json(1) }
+fn add(id: Id<Paper>, who: SignedIn) uses db.write { db.insert(Remark { paper: id, author: who.id, body: "x" }) }
+//# OP001 OP001 OP001 OP001 `for` in another form, or in another place
+route GET "/a" access signed_in(user) uses db.read { return json(db.count(Paper for user.id)) }
+route GET "/b" access signed_in(user) uses db.read { return json(db.count(Paper where .public for user)) }
+route GET "/c" access signed_in(user) uses db.read { return json(db.all(Paper order .id limit 5 for user)) }
+route GET "/d" access signed_in(user) uses db.read { return json(db.count(Paper where .public any_owner)) }
+//# OP101 OP301 OP301 OP301 OP301 `for` something that is not who asks, or that does not fit there
+route GET "/a" access public uses db.read { return json(db.count(Paper for user)) }
+route GET "/b" access signed_in(user) uses db.read { let n = 1 return json(db.count(Paper for n)) }
+route GET "/d" access signed_in(user) uses db.read { return json(db.count(Paper any_owner for user)) }
+route GET "/e" access signed_in(user) uses db.read { return json(db.count(Tag for user)) }
+route GET "/f" access signed_in(user) uses db.read { return json(db.count(User for user)) }
+//# OP301 OP301 OP301 `to` where it says nothing
+route POST "/a/{id: Id<Paper>}" access signed_in(user) uses db.write { db.update(Paper for user to change where .id == id set .title = "x") return json(1) }
+route GET "/b/{id: Id<Paper>}" access signed_in(user) uses db.read { return json(db.one(Paper for user to read where .id == id)?.title) }
+route GET "/c/{id: Id<Paper>}" access signed_in(user) uses db.read { return json(db.one(Paper for user to add where .id == id)?.title) }
+
+//# OP301 a value of someone who is loaded from the database
+route GET "/a/{id: Id<User>}" access public uses db.read { let u = db.one(User any_owner where .id == id)? return json(db.count(Paper for u)) }
+//# OP301 OP301 OP301 OP301 OP301 OP301 what no line lets anyone do
+route POST "/a/{id: Id<Paper>}" access public uses db.write { db.update(Paper for everyone where .id == id set .title = "x") return json(1) }
+route POST "/b/{id: Id<Paper>}" access public uses db.write { db.delete(Paper for everyone where .id == id) return json(1) }
+route POST "/c/{id: Id<Paper>}" access public uses db.write { db.insert(Sheet for everyone { paper: id, name: "x" }) return json(1) }
+route GET "/d" access public uses db.read { return json(db.count(Share for everyone)) }
+route POST "/e/{id: Id<Team>}" access signed_in(user) uses db.write { db.delete(Team for user where .id == id) return json(1) }
+route POST "/f/{id: Id<Member>}" access signed_in(user) uses db.write { db.update(Member for user where .id == id set .admin = true) return json(1) }
+//# OP301 OP301 OP301 more than a line allows
+route POST "/a/{id: Id<Paper>}" access signed_in(user) uses db.write { db.update(Paper for user where .id == id set .title = "x", .public = true) return json(1) }
+route POST "/b/{id: Id<Paper>}" access signed_in(user) form { to: Id<User> } uses db.write { db.update(Paper for user where .id == id set .owner = form.to) return json(1) }
+route POST "/c" access signed_in(user) form { to: Id<User> } uses db.write { db.insert(Paper for user { owner: form.to, title: "x" }) return json(1) }
+//# OP301 OP301 OP301 `any_owner` where a line allows it already
+route GET "/a" access signed_in(user) uses db.read { return json(db.count(Share any_owner where .person == user.id)) }
+route POST "/b" access signed_in(user) uses db.write { db.delete(Share any_owner where .person == user.id) return json(1) }
+route GET "/c" access signed_in(user) uses db.read { return json(db.count(Paper any_owner where .owner == user.id)) }
+//# OP301 OP301 changing their own place in a list, which no line lets them
+route POST "/a" access signed_in(user) uses db.write { db.update(Share where .person == user.id set .can_edit = true) return json(1) }
+route POST "/b" access signed_in(user) uses db.write { return json(db.insert(Share { paper: db.insert(Paper { owner: user.id, title: "x" }).id, person: user.id }) == none) }
+//# OP406 what everyone may read needs an index, and what they find by their own rights does not
+route GET "/a" access public uses db.read { return json([p.title for p in db.all(Paper for everyone where .kind == "a" order .id desc limit 10)]) }
+route GET "/b" access signed_in(user) uses db.read { return json([s.id for s in db.all(Share for user where .can_edit order .id desc limit 10)]) }
+//# ok `all` and `any`, in a program and in queries
+table Crate { code: Text max 40 nick: Text? max 40 mail: Email marks: [Text max 20] max 6 sizes: [Int] max 6 kind: Status made: Date at: Time cost: Decimal<2> index .code index .nick index .marks index .made index .mail }
+fn a(l: [Int], m: [[Int]], t: Map<Text, Int>) -> [Bool] { return [all(x > 0 for x in l), any(x > 0 for x in l if x != 5), any(x == y for x in l for y in l), all(any(x > 1 for x in y) for y in m), any(k == "a" and v > 1 for k, v in t), all(i > 2 for i in range(0, 5))] }
+fn b(all: Int, any: [Int]) -> Int { let some = any.len() return if any(n > all for n in any) { all + some } else { [n for n in any if all(n > m for m in [1, 2])].len() } }
+fn c(l: [Text], who: SignedIn) -> Html { return <p title={if any(w == who.name for w in l) { "you" } else { "others" }}>{if all(w != "" for w in l) { <b>all</b> }}{for w in l { if any(c == w for c in ["a", "b"]) { <i>{w}</i> } }}</p> }
+fn d(l: [Int]) -> Bool? uses db.read { let of = db.count(Crate) return any(n > l.first()? and n > of for n in [1, 2]) }
+route GET "/a" access public query { q: [Text max 9] max 5, n: [Int min 0 max 9] max 5, day: [Date] max 5, to: [Email] max 5 } uses db.read {
+  let words = [w for w in query.q if w != ""]
+  let first = words.first() ?? ""
+  return json([
+    db.count(Crate where all(.code contains w or .nick contains w for w in words)), db.count(Crate where any(.code == w or w in .marks for w in words)), db.count(Crate where not all(w in .marks for w in words) and .code == "a"),
+    db.count(Crate where any(any(m contains w for m in .marks) for w in words if w.len() > 2)), db.count(Crate where all(s > 5 and s < 9 for s in .sizes)), db.count(Crate where any(.kind == k for k in Status.all())),
+    db.count(Crate where any(.made > d and .made < d for d in query.day)), db.count(Crate where any(first == m for m in .marks)), db.count(Crate where all(most(query.n) * 2 > s for s in .sizes) and .code in words), db.count(Crate where all(.nick != w for w in words if .cost > 5)),
+    db.count(Crate where any(.mail == m for m in query.to)), db.count(Crate where all(.mail contains w and .cost > most(query.n).to_decimal(2) for w in words)), db.count(Crate where all(.at.date() != d for d in query.day)),
+  ])
+}
+fn most(l: [Int]) -> Int { return l.max() ?? 0 }
+route POST "/b" access public form { q: [Text max 9] max 5 } uses db.write { return json([db.update(Crate where all(.code contains w for w in form.q) set .kind = Status.Open), db.delete(Crate where any(.code == w for w in form.q))]) }
+//# OP402 OP402 a query for each value
+fn a(l: [Text]) -> Bool uses db.read { return any(db.count(Tag where .name == w) > 0 for w in l) }
+fn b(l: [Text]) -> Bool uses db.read { return all(w != "" for w in l if db.one(Tag where .name == w).is_some()) }
+//# ok `any` next to a value that has no column in it
+table Crate { days: [Date] max 9 kind: Status index .kind index .days }
+fn a(l: [Date], day: Date) -> Int uses db.read { return db.count(Crate where any(day == d or d in .days for d in l)) + db.count(Crate where .kind == Status.Open and any(day.plus_days(1) == d for d in l) or any(d in .days for d in l)) }
+//# ok functions named `all` and `any`
+fn all(a: Int, b: Int) -> Int { return a + b }
+fn any(l: [Int]) -> Bool { return any(x > 0 for x in l) }
+fn both(l: [Int]) -> Bool { return any(l) and all(1, 2) == 3 and all(x > all(1, x) for x in l) }
+//# ok rows with a name
+type Sums { n: Int most: Text? }
+table Sale owned by owner { owner: Id<User> cents: Int day: Date index .day }
+route GET "/a/{id: Id<Paper>}" access signed_in(user) query { q: Text? max 50, page: Int? min 1 max 99 } uses db.read {
+  let words = [w for w in (query.q ?? "").split(" ") if w != ""]
+  let found = Paper for user where all(.title contains w for w in words)
+  let open = Paper for everyone where .public
+  let mine = Sale for user where .day > date("2026-01-01")
+  let papers = db.all(found order .id desc limit 20 offset ((query.page ?? 1) - 1) * 20 max 1_000)
+  let sums = db.group(found into Sums { n: count(), most: max(.title) }).first()?
+  if papers.len() > 5 { let few = Sheet for user where .paper in [p.id for p in papers] return json([db.count(few), db.count(few where .name == "a" or .name == "b")]) }
+  return json([papers.len(), sums.n, db.count(found where .public), db.count(open), db.sum(mine .cents where .cents > 5), db.sum(mine .cents * 2), if let p = db.one(found where .id == id) { 1 } else { 0 }])
+}
+route POST "/b/{id: Id<Paper>}" access signed_in(user) uses db.read, db.write {
+  let one = Paper for user where .id == id
+  let theirs = Share any_owner where .paper == id
+  for s in db.all(theirs limit 5) { log(s.id) }
+  db.update(one set .title = "x")
+  db.delete(one where .title == "x")
+  return json([db.all(one limit 1 lock).len(), db.count(theirs)])
+}
+route POST "/c/{id: Id<Paper>}" access signed_in(user) form { title: Text max 99 } uses db.read, db.write {
+  let one = Paper for user to change where .id == id
+  let p = db.one(one lock)?
+  db.update(one set .title = "{p.title} {form.title}")
+  return json(db.count(one))
+}
+fn log(id: Id<Share>) { return }
+//# ok rows with a name, that start from other ones, and names that come back
+route GET "/a" access signed_in(user) query { q: [Text max 9] max 5 } uses db.read {
+  let found = Paper for user where all(.title contains w for w in query.q)
+  let open = found where .public
+  let few = open where .owner == user.id
+  let w = db.count(few)
+  if w > 5 { return json([db.count(few where .title == "a"), w]) }
+  return json([db.count(found) + w, [w3.len() for w2 in query.q for w3 in [w2]].len()])
+}
+//# OP401 a name for other rows that no query uses
+fn f() -> Int uses db.read { let a = Tag where .name == "a" let b = a where .name == "b" return 1 }
+//# OP401 a mistake in the first of them, which is said once
+fn f() -> [Int] uses db.read { let a = Tag where .nope == "a" let b = a where .name == "b" return [db.count(a), db.count(b), db.count(b where .name == "c")] }
+//# OP001 an `if` that chooses rows
+fn f(on: Bool) -> Int uses db.read { let found = if on { Tag where .name == "a" } else { Tag where .name == "b" } return db.count(found) }
+//# OP001 rows given to a function
+fn f() -> Int uses db.read { return g(Tag any_owner where .name == "a") }
+fn g(n: Int) -> Int { return n }
+//# OP105 OP105 `in` for a part of a text
+fn f(l: [Text]) -> Bool { return "a" in "abc" }
+fn g(l: [Text]) -> Int uses db.read { return db.count(Tag where all(w in .name for w in l)) }
+//# OP101 OP101 OP101 OP101 OP101 some and all as in other languages
+fn a(l: [Int]) -> Bool { return all([x > 0 for x in l]) }
+fn b(l: [Int]) -> Bool { return any(l) or l.any(true) or l.every(true) }
+fn c(l: [Int]) -> Int { return l.filter(true).len() }
+//# OP001 a function without a name
+fn a(l: [Int]) -> Bool { return l.every(x => x > 0) }
+//# OP105 OP105 OP105 OP105 `all` of something else
+fn a(l: [Int]) -> Bool { return all(x for x in l) }
+fn b(n: Int) -> Bool { return any(x > 0 for x in n) }
+fn c(l: [Int]) -> Bool { return any(x > 0 for x in l if x) }
+fn d(l: [Int]) -> Int { return all(x > 0 for x in l) }
+//# OP102 OP102 OP102 OP102 a name in it that is there already
+fn a(l: [Int]) -> Bool { return any(l > 0 for l in l) }
+fn b(l: [Int]) -> Bool { return any(any(x > 0 for x in l) for x in l) }
+route GET "/a" access public query { q: [Text max 9] max 5 } uses db.read { let w = 1 return json([w, db.count(Tag where any(.name == w for w in query.q))]) }
+route GET "/b" access public query { q: [Text max 9] max 5 } uses db.read { let w = 1 return json([w, db.count(Tag where any(.name contains w for w in query.q))]) }
+//# OP001 OP001 OP001 OP001 what it has no place for
+fn a(l: [Int]) -> Bool { return any(x > 0 for x in l order x) }
+fn b(l: [Int]) -> Bool { return any(x > 0 for x in l, true) }
+fn c(l: [Int]) -> Bool { return any(x > 0 for x in l if x > 1 for y in l) }
+fn d(l: [Int]) -> Bool { return any(x > 0, y > 0 for x in l) }
+//# OP401 OP401 OP401 OP401 what a query cannot do with each value
+route GET "/a" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any(.name == w.trim() for w in query.q))) }
+route GET "/b" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any(.name == a and .name != b for a in query.q for b in query.q))) }
+route GET "/c" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any(.name == k and v > 1 for k, v in {"a": 1}))) }
+route GET "/d" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any("{w}!" == .name for w in query.q))) }
+//# OP105 OP105 OP105 a query that goes through something else
+route GET "/a" access public uses db.read { return json(db.count(Tag where any(.name == c.title for c in [Card { title: "a" }]))) }
+route GET "/b" access public uses db.read { return json(db.count(Tag where any(.name contains w for w in "abc"))) }
+route GET "/c" access public uses db.read { return json(db.count(Tag where all(n > 5 and .name == "a" for n in ["a"]))) }
+//# OP406 OP406 `any` that needs an index
+table Crate { code: Text max 40 about: Text max 40 marks: [Text max 20] max 6 index .code }
+route GET "/a" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Crate where any(.code == w or .about == w for w in query.q))) }
+route GET "/b" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Crate where any(w in .marks for w in query.q))) }
+//# OP301 OP301 `any` does not limit it to whoever is signed in
+route GET "/a" access signed_in(user) uses db.read { return json(db.count(Note where any(.owner == u for u in [user.id]))) }
+route GET "/b" access signed_in(user) uses db.read { let found = Note where all(.owner == user.id for n in [1]) return json(db.count(found)) }
+//# OP401 OP401 rows with a name, used as something else, or never
+route GET "/a" access signed_in(user) { let found = Paper for user return json(1) }
+route GET "/b" access signed_in(user) uses db.read { let found = Paper for user where .public return json([p.title for p in found]) }
+//# OP001 OP001 OP001 OP001 what belongs in the query
+route GET "/a" access signed_in(user) uses db.read { let found = Paper for user where .public order .id desc return json(db.count(found)) }
+route GET "/b" access signed_in(user) uses db.read { let found = Paper for user limit 5 return json(db.count(found)) }
+route GET "/c" access signed_in(user) uses db.read { let found = Paper where .public return json(db.count(found for user)) }
+route GET "/d" access signed_in(user) uses db.read { let found = Paper where .public return json(db.count(found any_owner)) }
+//# OP001 OP001 rows that can change, or that get a type
+route GET "/a" access signed_in(user) uses db.read { var found = Paper for user where .public return json(db.count(found)) }
+route GET "/b" access signed_in(user) uses db.read { let found: [Paper] = Paper for user where .public return json(db.count(found)) }
+//# OP401 OP401 what can be something else in each query
+route GET "/a" access signed_in(user) uses db.read { var on = true let found = Share for user where .can_edit == on on = false return json([db.count(found), db.count(found where not .can_edit), if on { 1 } else { 2 }]) }
+route GET "/b" access signed_in(user) uses db.read { let found = Paper for user where .id in [s.paper for s in db.all(Share for user limit 5)] return json([db.count(found), db.count(found where .public)]) }
+//# OP401 OP401 a name that no rows have there
+route GET "/a" access signed_in(user) uses db.read { return json(db.count(paper for user)) }
+route GET "/b" access signed_in(user) uses db.read { if user.admin { let found = Paper for user return json(db.count(found)) } return json(db.count(found)) }
+//# OP102 OP102 a name for rows that is there already
+route GET "/a" access signed_in(user) uses db.read { let n = 1 let n = Paper for user return json(db.count(n)) }
+route GET "/b" access signed_in(user) uses db.read { let n = Paper for user let n = 1 return json(db.count(n)) }
+//# OP301 OP301 OP301 rows of others, said once for all queries on them
+route GET "/a" access signed_in(user) uses db.read { let found = Share where .can_edit return json([db.count(found), db.count(found where not .can_edit)]) }
+route GET "/b" access public uses db.read { let found = Share for everyone return json(db.count(found)) }
+route POST "/c" access signed_in(user) uses db.write { let found = Note where .title == "a" db.update(found set .views = 1) return json(db.delete(found)) }
+//# OP301 OP301 rows by a name, for something else than they are about
+route POST "/a/{id: Id<Paper>}" access signed_in(user) uses db.read, db.write { let one = Paper for user to change where .id == id return json([db.count(one), db.delete(one)]) }
+route POST "/b/{id: Id<Remark>}" access signed_in(user) uses db.read, db.write { let one = Remark for user to delete where .id == id db.update(one set .body = "x") return json([db.count(one), db.delete(one)]) }
+//# OP404 every row, by a name
+route POST "/a" access signed_in(user) uses db.write { let found = Paper for user return json(db.delete(found)) }

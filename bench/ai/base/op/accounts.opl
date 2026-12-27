@@ -1,0 +1,72 @@
+route GET "/" access public(visitor) {
+  if let user = visitor { return redirect("/papers") }
+  return redirect("/login")
+}
+
+route GET "/register" access public {
+  return page("Create an account", <main>
+    <h1>Create an account</h1>
+    <form method="post" action="/register">
+      <label>Email <input name="email" type="email" required/></label>
+      <label>Password, at least 10 characters <input name="password" type="password" minlength="10" required/></label>
+      <button>Create account</button>
+    </form>
+    <p><a href="/login">Sign in</a></p>
+  </main>)
+}
+
+route POST "/register" access public form { email: Email, password: Secret min 10 } uses db.write, auth {
+  let hash = password.hash(form.password)
+  if let u = db.insert(User { email: form.email, password: hash }) {
+    if auth.login(u.email, form.password) { return redirect("/papers") }
+  }
+  return bad_request("That email is already in use.")
+}
+
+route GET "/login" access public {
+  return page("Sign in", <main>
+    <h1>Sign in</h1>
+    <form method="post" action="/login">
+      <label>Email <input name="email" type="email" required/></label>
+      <label>Password <input name="password" type="password" required/></label>
+      <label><input name="remember" type="checkbox"/> Keep me signed in on this device</label>
+      <button>Sign in</button>
+    </form>
+    <p><a href="/register">Create an account</a></p>
+  </main>)
+}
+
+route POST "/login" access public form { email: Email, password: Secret, remember: Bool } uses auth {
+  if auth.login(form.email, form.password, form.remember) { return redirect("/papers") }
+  return bad_request("The email or password is wrong.")
+}
+
+route POST "/logout" access signed_in(user) uses auth {
+  auth.logout()
+  return redirect("/login")
+}
+
+route GET "/account" access signed_in(user) {
+  return layout("Account", <>
+    <p>Signed in as {user.email}</p>
+    <h2>Change password</h2>
+    <p>This signs you out on all other devices.</p>
+    <form method="post" action="/account/password">
+      <label>Current password <input name="current" type="password" required/></label>
+      <label>New password, at least 10 characters <input name="new" type="password" minlength="10" required/></label>
+      <button>Change password</button>
+    </form>
+  </>)
+}
+
+route POST "/account/password"
+  access signed_in(user)
+  form { current: Secret, new: Secret min 10 }
+  uses db.write, auth
+{
+  if not auth.login(user.email, form.current) { return bad_request("The current password is wrong.") }
+  let hash = password.hash(form.new)
+  db.update(User where .id == user.id set .password = hash)
+  if not auth.login(user.email, form.new) { return bad_request("The password could not be changed.") }
+  return redirect("/account")
+}

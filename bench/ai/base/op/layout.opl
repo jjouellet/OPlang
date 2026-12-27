@@ -1,0 +1,24 @@
+style """
+body { font-family: sans-serif; max-width: 45rem; margin: 0 auto; padding: 1rem; }
+label { display: block; margin: 0.5rem 0; }
+nav { display: flex; gap: 1rem; align-items: center; }
+.notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+h1, li, dd { overflow-wrap: anywhere; }
+"""
+
+fn layout(title: Text, body: Html) -> Reply {
+  return page(title, <>
+    <nav aria-label="Main">
+      <a href="/papers">My papers</a>
+      <a href="/papers/new">New paper</a>
+      <a href="/shared">Shared with me</a>
+      <a href="/account">Account</a>
+      <form method="post" action="/logout"><button>Sign out</button></form>
+    </nav>
+    <main><h1>{title}</h1>{body}</main>
+  </>, PageInfo { hidden: true })
+}
+
+fn error_page(status: Int, message: Text) -> Reply {
+  return page("Error {status}", <main><h1>{message}</h1><p><a href="/papers">Back to your papers</a></p></main>)
+}

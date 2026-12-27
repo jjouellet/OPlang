@@ -3,11 +3,8 @@
 route GET "/" access public(visitor) query { q: Text? max 100, page: Int? min 1 max 1_000 } uses db.read {
   let p = query.page ?? 1
   let search = query.q ?? ""
-  let found = if let term = query.q {
-    db.all(Post any_owner where .status == Status.Published and (.title contains term or .body contains term) order .created desc, .id desc limit 11 offset page_offset(p) max 10_000)
-  } else {
-    db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 11 offset page_offset(p) max 10_000)
-  }
+  let words = [w for w in search.split(" ") if w != ""]
+  let found = db.all(Post for everyone where all(.title contains w or .body contains w for w in words) order .created desc, .id desc limit 11 offset page_offset(p) max 10_000)
   let more = found.len() > 10
   let shown = found.take(10)
   return layout("Posts", visitor, <>
@@ -30,7 +27,7 @@ route GET "/" access public(visitor) query { q: Text? max 100, page: Int? min 1 
 }
 
 route GET "/posts/{slug: Text}" access public(visitor) uses db.read {
-  let post = db.one(Post any_owner where .slug == slug and .status == Status.Published)?
+  let post = db.one(Post for everyone where .slug == slug)?
   let author = db.one(User any_owner where .id == post.author)?
   let body = <article>
     <h1>{post.title}</h1>
@@ -81,13 +78,13 @@ route POST "/logout" access signed_in(user) uses auth {
 }
 
 route GET "/api/posts" access public uses db.read {
-  return json(db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 100))
+  return json(db.all(Post for everyone order .created desc, .id desc limit 100))
 }
 
 // For feed readers and search engines
 
 route GET "/feed.xml" access public uses db.read {
-  let posts = db.all(Post any_owner where .status == Status.Published order .created desc, .id desc limit 20)
+  let posts = db.all(Post for everyone order .created desc, .id desc limit 20)
   return xml(<rss version="2.0">
     <channel>
       <title>Posts</title>
@@ -110,7 +107,7 @@ route GET "/feed.xml" access public uses db.read {
 type Listed { slug: Text created: Time? }
 
 route GET "/sitemap.xml" access public uses db.read {
-  let posts = db.group(Post any_owner into Listed { slug: .slug, created: max(.created) } where .status == Status.Published order .created desc, .slug limit 10_000)
+  let posts = db.group(Post for everyone into Listed { slug: .slug, created: max(.created) } order .created desc, .slug limit 10_000)
   return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url><loc>{url.to("/").full()}</loc></url>
     {for post in posts { <url><loc>{url.to("/posts/{post.slug}").full()}</loc></url> }}

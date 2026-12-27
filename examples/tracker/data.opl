@@ -14,10 +14,11 @@ table Project owned by owner {
   is_public: Bool = false
   created: Time = now
   index .is_public, .created desc, .id desc
+  read by everyone where .is_public
 }
 
-// Issues and comments are for whoever may see the project, so each route looks at that first.
-table Issue owned by nobody {
+// Whoever has the project has its issues. Others can open one if they may read the project.
+table Issue owned by project {
   project: Id<Project> cascade
   author: Id<User> cascade
   title: Text max 200
@@ -25,11 +26,14 @@ table Issue owned by nobody {
   status: Status = Status.Open
   comment_count: Int = 0
   created: Time = now
+  read by .project
+  add by .author
 }
 
-table Comment owned by nobody {
+table Comment owned by author {
   issue: Id<Issue> cascade
   author: Id<User> cascade
   body: Text max 5_000
   created: Time = now
+  read by .issue
 }

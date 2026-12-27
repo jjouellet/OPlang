@@ -305,6 +305,7 @@ impl<'p> Pages<'_, 'p> {
                     self.names[n].words = WORDS;
                 }
             }
+            Stmt::Rows(..) => {}
             Stmt::Set(name, _, e) => {
                 let at = self.scope.find(name).map_or(Spot::Out, |n| Spot::Name(*n));
                 self.value(e, at);
@@ -366,6 +367,10 @@ impl<'p> Pages<'_, 'p> {
             E::Comp(c) => self.turn(&c.turns, |me| {
                 c.key.iter().chain(&c.cond).chain(&c.group).chain(c.order.iter().map(|o| &o.0)).for_each(|e| _ = me.value(e, Spot::Nowhere));
                 me.value(&c.value, at)
+            }),
+            E::Holds(_, c) => self.turn(&c.turns, |me| {
+                c.cond.iter().chain([&c.value]).for_each(|e| _ = me.value(e, Spot::Nowhere));
+                WORDS
             }),
             E::Call(f, args) => match &f.k {
                 E::Name(n) => self.call(n, args, at),

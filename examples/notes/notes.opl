@@ -4,12 +4,11 @@ route GET "/"
   uses db.read
 {
   let search = query.q ?? ""
+  let words = [w for w in search.split(" ") if w != ""]
   let mine = db.all(Note
-    where .owner == user.id and (.title contains search or .body contains search)
+    where .owner == user.id and all(.title contains w or .body contains w for w in words)
     order .created desc, .id desc limit 50)
-  let shares = db.all(Share any_owner where .with == user.id limit 200)
-  let ids = [s.note for s in shares]
-  let shared = db.all(Note any_owner where .id in ids order .id desc limit 50)
+  let shared = db.all(Note for user where .owner != user.id order .id desc limit 50)
   return layout("Home", <>
     <h1>Hello, {user.name}</h1>
     <form method="get" action="/">
@@ -49,17 +48,8 @@ route POST "/notes"
   return redirect("/notes/{note.id}")
 }
 
-// The note, if this person wrote it or it was shared with them.
-fn readable(user: SignedIn, id: Id<Note>) -> Note? uses db.read {
-  if let own = db.one(Note where .id == id and .owner == user.id) {
-    return own
-  }
-  db.one(Share any_owner where .note == id and .with == user.id)?
-  return db.one(Note any_owner where .id == id)
-}
-
 route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
-  let note = readable(user, id)?
+  let note = db.one(Note for user where .id == id)?
   let own = note.owner == user.id
   return layout(note.title, <article class={color_name(note.color)}>
     <h1>{note.title}</h1>
@@ -79,10 +69,11 @@ route POST "/notes/{id: Id<Note>}/share"
   form { email: Email }
   uses db.read, db.write
 {
-  let note = db.one(Note where .id == id and .owner == user.id)?
   if let other = db.one(User any_owner where .email == form.email) {
-    db.insert(Share { owner: user.id, note: note.id, with: other.id })
-    return redirect("/notes/{note.id}")
+    if db.insert(Share for user { note: id, with: other.id }) == none {
+      return bad_request("They can read it already.")
+    }
+    return redirect("/notes/{id}")
   }
   return bad_request("Nobody here uses that email.")
 }

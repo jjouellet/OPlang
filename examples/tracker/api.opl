@@ -2,6 +2,6 @@ type IssueRow { id: Id<Issue>, title: Text, status: Status, comment_count: Int }
 
 route GET "/api/p/{slug: Text}/issues" access public uses db.read {
   let p = public_project(slug)?
-  let issues = db.all(Issue where .project == p.id order .created desc, .id desc limit 1000)
+  let issues = db.all(Issue for everyone where .project == p.id order .created desc, .id desc limit 1000)
   return json([IssueRow { id: i.id, title: i.title, status: i.status, comment_count: i.comment_count } for i in issues])
 }

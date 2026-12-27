@@ -1,5 +1,5 @@
 //! `oplang explain`: what a program can do, in plain English.
-use crate::check::{env_name, people, show, Picks, Public};
+use crate::check::{bare, env_name, people, show, Picks, Public};
 use crate::syntax::*;
 use std::fmt::Write;
 
@@ -71,6 +71,101 @@ fn each<'p>(p: &'p Program, find: &dyn Fn(&'p Expr) -> bool) -> Vec<(String, &'p
         for s in body {
             crate::walk::stmt(s, &mut |e| if find(e) { out.push((name.clone(), e)) });
         }
+    }
+    out
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn listed(all: &[String]) -> String {
+    match all {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        all => all.concat(),
+    }
+}
+/// What the lines in a table say about others than the owner of a row, each with
+/// where it is.
+fn others(p: &Program, t: &Table, code: &dyn Fn(&Expr) -> String) -> Vec<(String, usize)> {
+    let thing = |c: &str| t.cols.iter().any(|x| x.name == c && !matches!(&x.ty, Ty::Id(to) if to == "User") && !matches!(&x.ty, Ty::Opt(of) if matches!(&**of, Ty::Id(to) if to == "User")));
+    let mut out = vec![];
+    // Whether people get rights by being in this table.
+    let list = p.tables.iter().flat_map(|o| &o.rules).any(|r| matches!(&r.by, By::Table { name, .. } if *name == t.name));
+    // The columns that say who may do what, here or with what this is a list for.
+    let mut decides: Vec<&str> = vec![];
+    for (o, r) in p.tables.iter().flat_map(|o| o.rules.iter().map(move |r| (o, r))) {
+        let about = match &r.by {
+            By::Table { name, .. } => *name == t.name,
+            _ => o.name == t.name,
+        };
+        if let (true, By::Table { person: c, .. } | By::Column(c, _)) = (about, &r.by) {
+            decides.push(c);
+        }
+        if let (true, Some(e)) = (about, &r.when) {
+            crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k { decides.push(c) });
+        }
+    }
+    for r in &t.rules {
+        let does = |all: &[May]| {
+            let cols: Vec<_> = r.cols.iter().map(|c| format!("`{}`", c.0)).collect();
+            listed(&all.iter().map(|m| match m {
+                May::Read => "read it".into(),
+                May::Change => format!("change its {}", listed(&cols)),
+                May::Add => "add one".into(),
+                May::Delete => "delete it".into(),
+            }).collect::<Vec<_>>())
+        };
+        // By a thing, reading takes less than the rest.
+        let (reads, rest): (Vec<May>, Vec<May>) = r.may.iter().partition(|m| **m == May::Read);
+        let who: Vec<(String, Vec<May>)> = match &r.by {
+            By::Everyone => vec![("everyone, also without an account,".into(), r.may.clone())],
+            By::SignedIn => vec![("everyone with an account".into(), r.may.clone())],
+            By::Table { name, person, .. } => {
+                // A list belongs to what it is for, and that can be this row, or
+                // what one of its columns points to.
+                let of = p.tables.iter().find(|l| l.name == *name).and_then(|l| l.cols.iter().find(|c| l.owner.as_ref().is_some_and(|o| o.0 == c.name)));
+                let what = match of {
+                    Some(c) if *name == t.name => format!("its `{}`", c.name),
+                    Some(c) if *bare(&c.ty) != Ty::Id(t.name.clone()) => match t.cols.iter().find(|x| bare(&x.ty) == bare(&c.ty)) {
+                        Some(x) => format!("its `{}`", x.name),
+                        None => format!("the same `{}`", c.name),
+                    },
+                    _ => "it".into(),
+                };
+                vec![(format!("whoever is in `{name}.{person}` for {what}"), r.may.clone())]
+            }
+            By::Column(c, _) if thing(c) => vec![(format!("whoever may read its `{c}`"), reads), (format!("whoever may change its `{c}`"), rest)],
+            By::Column(c, _) => vec![(format!("the person in its `{c}`"), r.may.clone())],
+        };
+        let same = |o: &Rule| match (&r.by, &o.by) {
+            (By::Everyone, By::Everyone) | (By::SignedIn, By::SignedIn) => true,
+            (By::Column(a, _), By::Column(b, _)) => a == b,
+            (By::Table { name: a, person: x, .. }, By::Table { name: b, person: y, .. }) => a == b && x == y,
+            _ => false,
+        };
+        for (who, may) in who.into_iter().filter(|w| !w.1.is_empty()) {
+            let there = if matches!(r.by, By::Table { .. }) { " there" } else { "" };
+            let when = r.when.as_ref().map_or(String::new(), |e| format!(", if `{}`{there}", code(e)));
+            // That is a part of it, and not said by another line.
+            let sees = may.iter().any(|m| matches!(m, May::Change | May::Delete)) && !may.contains(&May::Read);
+            let sees = sees && !t.rules.iter().any(|o| o.may.contains(&May::Read) && same(o) && o.when.is_none());
+            let sees = if sees { ", and then also read it" } else { "" };
+            let joins = list && may.contains(&May::Add) && !matches!(r.by, By::Table { .. }) && !matches!(&r.by, By::Column(c, _) if thing(c));
+            let so = if joins {
+                ". So people can let themselves in"
+            } else if may.contains(&May::Change) && r.cols.iter().any(|c| decides.contains(&c.0.as_str())) {
+                ". So they can change who may do what"
+            } else {
+                ""
+            };
+            out.push((format!("{who} may {}{when}{sees}{so}", does(&may)), r.s.0));
+        }
+    }
+    if t.owner.is_none() && t.rules.iter().all(|r| !r.may.contains(&May::Add)) {
+        let hangs = t.rules.iter().any(|r| match &r.by {
+            By::Column(c, _) => thing(c),
+            By::Table { name, person, .. } => !p.tables.iter().any(|l| l.name == *name && l.cols.iter().any(|c| c.name != *person && matches!(&c.ty, Ty::Id(to) if *to == t.name))),
+            _ => false,
+        });
+        out.push((if hangs || !people(t).is_empty() { "nobody may add one" } else { "every route may add one" }.into(), t.s.0));
     }
     out
 }
@@ -147,7 +242,10 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     let mut out = String::from("DATA\n");
     for t in p.tables.iter().filter(|t| t.stored) {
         let nobody = if t.nobody.is_some() { " (belongs to nobody)" } else { "" };
-        let who = t.owner.as_ref().map_or(nobody.to_string(), |(o, _)| format!(" (each belongs to its `{o}`)"));
+        let who = t.owner.as_ref().map_or(nobody.to_string(), |(o, _)| match t.cols.iter().find(|c| c.name == *o) {
+            Some(Column { ty: Ty::Id(to), .. }) if to != "User" => format!(" (each belongs to whoever has its `{o}`)"),
+            _ => format!(" (each belongs to its `{o}`)"),
+        });
         _ = writeln!(out, "  {}{who}", t.name);
         t.cols.iter().for_each(|c| out.push_str(&field(c)));
         for u in &t.uniques {
@@ -247,7 +345,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     }
     let show = |out: &mut String, all: Vec<(String, &Expr)>| {
         for (name, e) in all {
-            _ = writeln!(out, "  {name} ({})\n    {}", place(e.s.0), code(e));
+            let rows: String = match &e.k {
+                E::Db(_, q) => q.named.iter().rev().map(|(n, s)| format!("\n    where {n} = {}", one_line(src, &p.comments, *s))).collect(),
+                _ => String::new(),
+            };
+            _ = writeln!(out, "  {name} ({})\n    {}{rows}", place(e.s.0), code(e));
         }
     };
     out.push_str("\nCOOKIES (kept in the browser of a visitor)\n");
@@ -282,6 +384,15 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     if !tokens.is_empty() {
         out.push_str("\nLETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)\n");
         show(&mut out, tokens);
+    }
+    if p.tables.iter().any(|t| !t.rules.is_empty()) {
+        out.push_str("\nWHO ELSE MAY DO WHAT (worth a human look)\n");
+    }
+    for t in p.tables.iter().filter(|t| !t.rules.is_empty()) {
+        _ = writeln!(out, "  {}", t.name);
+        for (line, at) in others(p, t, &code) {
+            _ = writeln!(out, "    {line} ({})", place(at));
+        }
     }
     out.push_str("\nCROSSES ACCOUNTS (worth a human look)\n");
     let all = each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some()));

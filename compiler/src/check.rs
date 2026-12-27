@@ -11,6 +11,7 @@ use std::rc::Rc;
 mod address;
 mod flow;
 mod picked;
+pub(crate) mod rights;
 mod slow;
 mod spoken;
 pub(crate) use picked::Picks;
@@ -60,6 +61,12 @@ struct Var {
     token: bool,
     /// The number that it always is.
     number: Option<Number>,
+    /// Whether it is a row that this has just added.
+    made: bool,
+    /// Whether it only says which rows: `let found = Note for user where ...`.
+    rows: bool,
+    /// Where it was declared.
+    at: usize,
 }
 /// A number that the program itself has, so that no visitor can change it.
 #[derive(Clone, Copy, PartialEq)]
@@ -205,9 +212,22 @@ pub(crate) struct Gen<'p> {
     names: Names<'p, Var>,
     /// What the queries look for.
     needs: Vec<slow::Need<'p>>,
+    /// Who may do what with the rows of each table.
+    rights: HashMap<&'p str, Rc<rights::Rights<'p>>>,
+    /// And for how many people that is.
+    reach: HashMap<&'p str, rights::Reach>,
+    /// What SQL calls the columns, where that is not just their names.
+    pub place: Option<rights::At>,
+    /// The names of the loops that the database runs here, with their SQL.
+    pub turns: Vec<(&'p str, Ty, String)>,
+    /// Where the conditions of rows with a name are, in what is being checked.
+    copied: Vec<Span>,
     /// Effects used by the function being checked, and where first. Also the
     /// functions that it calls.
     used: BTreeMap<&'static str, Span>,
+    /// What a query would need that is not there yet, because of a mistake with the
+    /// rows that it is about. Whoever declares that means to repair it.
+    meant: BTreeSet<&'static str>,
     called: BTreeSet<&'p str>,
     /// The same for functions that need more than they say, and for those that say
     /// more than they seem to need.
@@ -313,7 +333,7 @@ fn holds_key(t: &Ty) -> bool {
     }
 }
 /// Types that a column or a form field can hold in one piece.
-fn plain(t: &Ty) -> bool {
+pub fn plain(t: &Ty) -> bool {
     use Ty::*;
     matches!(t, Int | Float | Decimal(_) | Bool | Text | Email | Date | TimeOfDay | Zone | Language | Id(_) | Enum(_) | Err)
 }
@@ -340,6 +360,14 @@ fn divides(e: &Expr) -> bool {
     match &e.k {
         E::Bin(Op::Div | Op::Rem, ..) => true,
         E::Call(f, _) => matches!(&f.k, E::Field(_, m, _) if m == "divide"),
+        _ => false,
+    }
+}
+/// Whether `e` is the row that an insert gives.
+fn adds(e: &Expr) -> bool {
+    match &e.k {
+        E::Db(op, _) => op == "insert",
+        E::Try(e) => adds(e),
         _ => false,
     }
 }
@@ -999,6 +1027,10 @@ impl<'p> Gen<'p> {
     /// forgotten, a route for signed-in users shows everyone's to everyone.
     fn belongs(&mut self, t: &Table) {
         let (who, account) = (people(t), t.name == "User");
+        if let (true, Some((o, s))) = (account, &t.owner) {
+            self.err("OP301", "An account always belongs to the person it is for.", *s).help =
+                Some(format!("Leave out `owned by {o}`. What someone has to do with something else goes into a table of its own, like `table Member owned by team {{ team: Id<Team> cascade  person: Id<User> cascade }}`."));
+        }
         if let Some(s) = t.nobody {
             let why = match account {
                 true => "An account always belongs to the person it is for.".to_string(),
@@ -1009,14 +1041,15 @@ impl<'p> Gen<'p> {
                 d.help = Some("Leave it out.".into());
                 d.edit = Some((s, String::new()));
             }
-        } else if t.stored && t.owner.is_none() && !account && !who.is_empty() {
+        } else if t.stored && t.owner.is_none() && t.rules.is_empty() && !account && !who.is_empty() {
             let column = t.cols.iter().find(|c| c.ty == Ty::Id("User".into()));
             let first = match column {
                 Some(c) => format!("write `table {} owned by {} {{ ... }}`", t.name, c.name),
                 None => format!("make its column an `Id<User>` without the `?`, and write `table {} owned by` with the name of that column", t.name),
             };
             let d = self.err("OP301", format!("{} points to a person with {who}, but does not say whose its rows are. So no query on it has to limit itself to the signed-in user.", t.name), t.s);
-            d.help = Some(format!("If each row belongs to one person, {first}. If not, like the members of a team, write `owned by nobody`, and let each route decide who may see them."));
+            let c = column.or_else(|| t.cols.iter().find(|c| *bare(&c.ty) == Ty::Id("User".into()))).map_or("author", |c| &c.name);
+            d.help = Some(format!("If each row belongs to one person, {first}. If it is a part of something, like the members of a team, write `owned by` with the column for that. Or say who may do what in lines, like `read by .{c}`. `owned by nobody` leaves that to each route."));
         }
     }
     /// Whether `t` contains the type `root`, at any depth.
@@ -1054,11 +1087,6 @@ impl<'p> Gen<'p> {
         }
         for t in &p.tables {
             self.columns(&t.cols, if t.stored { "table" } else { "type" }, false);
-            if let Some((o, s)) = &t.owner {
-                if !t.cols.iter().any(|c| c.name == *o && c.ty == Ty::Id("User".into())) {
-                    self.err("OP301", format!("`owned by {o}` needs a column `{o}: Id<User>`."), *s);
-                }
-            }
             self.belongs(t);
             for c in &t.cols {
                 if self.holds(&c.ty, &t.name, &mut HashSet::new()) {
@@ -1115,6 +1143,7 @@ impl<'p> Gen<'p> {
                 self.err("OP102", format!("Postgres keeps names that start with `pg_` for itself, and this table is `{sql}` there."), t.s).help = Some("Pick a name that does not start with `Pg`.".into());
             }
         }
+        self.who_may();
         let mut fns = HashSet::new();
         for f in &p.funcs {
             if !fns.insert(&f.name) || FUNCTIONS.contains(&f.name.as_str()) || f.name == "range" {
@@ -1162,8 +1191,11 @@ impl<'p> Gen<'p> {
     fn find(&self, n: &str) -> Option<&Var> {
         self.names.find(n)
     }
-    fn declare(&mut self, name: &'p str, s: Span, ty: Ty, var: bool) -> String {
-        if self.find(name).is_some() {
+    pub fn declare(&mut self, name: &'p str, s: Span, ty: Ty, var: bool) -> String {
+        // A condition of rows with a name is checked in the queries that use it. What
+        // came after that condition is not in its way.
+        let copied = self.copied.iter().find(|c| (c.0..c.1).contains(&s.0));
+        if self.find(name).is_some_and(|v| copied.is_none_or(|c| v.at < c.1)) {
             self.err("OP102", format!("`{name}` already exists here. Pick a different name."), s);
         }
         if ["db", "settings"].contains(&name) || NAMESPACES.contains(&name) {
@@ -1173,7 +1205,7 @@ impl<'p> Gen<'p> {
             self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
-        self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None });
+        self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None, made: false, rows: false, at: s.0 });
         code
     }
     /// The whole number that `e` always is.
@@ -1213,7 +1245,7 @@ impl<'p> Gen<'p> {
             _ => return None,
         })
     }
-    fn scoped<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
+    pub fn scoped<X>(&mut self, f: impl FnOnce(&mut Self) -> X) -> X {
         self.names.enter();
         let r = f(self);
         self.names.leave();
@@ -1222,7 +1254,8 @@ impl<'p> Gen<'p> {
 
     /// `f` is the name of the function that declares them.
     fn check_effects(&mut self, uses: &'p Uses, what: &str, f: Option<&'p str>) {
-        let (used, called) = (std::mem::take(&mut self.used), std::mem::take(&mut self.called));
+        let (used, called, meant) = (std::mem::take(&mut self.used), std::mem::take(&mut self.called), std::mem::take(&mut self.meant));
+        self.copied.clear();
         if let Some(f) = f {
             self.calls.insert(f, called.clone());
         }
@@ -1243,7 +1276,7 @@ impl<'p> Gen<'p> {
             }
         }
         if uses.names.iter().any(|(n, _)| !used.contains_key(n.as_str())) {
-            self.spare.push(Spare { what: what.into(), uses, used: used.into_keys().collect(), called });
+            self.spare.push(Spare { what: what.into(), uses, used: used.into_keys().chain(meant).collect(), called });
         }
     }
     /// What nothing needs. When a function needs something and does not say so,
@@ -1314,6 +1347,7 @@ impl<'p> Gen<'p> {
                 self.scoped(|g| {
                     let v = g.declare(n, *s, inner, false);
                     g.names.newest().token = token;
+                    g.names.newest().made = adds(e);
                     let y = yes(g);
                     (format!("if let Some({v}) = {c}"), y)
                 })
@@ -1418,7 +1452,26 @@ impl<'p> Gen<'p> {
                 let number = if *var { None } else { self.number_of(e) };
                 let (r, v) = (rust(&t), self.declare(name, *s, t, *var));
                 self.names.newest().number = number;
+                self.names.newest().made = !*var && adds(e);
                 format!("let {}{v}: {r} = {c};\n", if *var { "mut " } else { "" })
+            }
+            Stmt::Rows(name, s, when, idle) => {
+                if *idle {
+                    self.meant.extend(["db.read", "db.write"]);
+                }
+                self.copied.extend(when.iter().map(|w| w.s));
+                // The condition is checked in each query. What can change would not
+                // be the same in all of them.
+                let mut loose = vec![];
+                when.iter().for_each(|e| crate::walk::expr(e, &mut |e| loose.extend(if let E::Name(n) = &e.k { Some((n, e.s)) } else { None })));
+                for (n, at) in loose {
+                    if self.find(n).is_some_and(|v| v.var) {
+                        self.err("OP401", format!("`{n}` can change before a query uses `{name}`."), at).help = Some("Give the value that it has here a name of its own, with `let`.".into());
+                    }
+                }
+                self.declare(name, *s, Ty::Err, false);
+                self.names.newest().rows = true;
+                String::new()
             }
             Stmt::Set(n, s, e) => match self.find(n).cloned() {
                 None => {
@@ -1595,6 +1648,7 @@ impl<'p> Gen<'p> {
                     (Ty::Xml, Ty::Reply) => Some("Use `xml(...)`.".into()),
                     (Ty::Xml, Ty::Html) => Some("Elements inside `xml(...)` are XML. Make the page in a function that returns Html.".into()),
                     (Ty::Text, Ty::Email) => Some("Declare it as `Email` where it comes in, like `form { email: Email }`. Then it is checked, and in lower case.".into()),
+                    (Ty::List(g), Ty::List(t)) if **g == Ty::Text && **t == Ty::Email => Some("Declare them as Email where they come in, like `form { to: [Email] max 50 }`. Then each of them is checked, and in lower case.".into()),
                     (Ty::Text, Ty::Url) => Some("Use `url.to(\"/notes/{id}\")` for a page of this site, or `url.parse(text)`, which returns `Url?`.".into()),
                     (Ty::Html, Ty::Reply) => Some("Use `page(title, html)`.".into()),
                     (Ty::Row(u), Ty::SignedIn) if u == "User" => Some("Only the user from the route's `access` line is SignedIn, and whoever `auth.redeem` gives.".into()),
@@ -1725,6 +1779,10 @@ impl<'p> Gen<'p> {
                     if v.token && !self.sends_token() {
                         self.err("OP302", format!("There is a token in `{n}`."), e.s).help = Some(ONLY_SENT.into());
                     }
+                    if v.rows {
+                        self.meant.insert("db.read");
+                        self.err("OP401", format!("`{n}` only says which rows, and has none of them."), e.s).help = Some(format!("Load them first, for example with `db.all({n} limit 100)`."));
+                    }
                     (v.ty, v.code)
                 }
                 None => {
@@ -1779,6 +1837,7 @@ impl<'p> Gen<'p> {
             }
             E::Map(all) => self.map(all, want),
             E::Comp(c) => self.comp(c, want),
+            E::Holds(all, c) => self.whether(*all, c),
             E::If(all, no) => {
                 let mut opens = vec![String::new(); all.len()];
                 let values: Vec<_> = all.iter().map(|a| &a.1).chain([&**no]).collect();
@@ -1936,6 +1995,14 @@ impl<'p> Gen<'p> {
             Some((k, _)) => (Ty::Map(Box::new(k), Box::new(t)), format!("rt::map(cx, {all})")),
         };
         (t, format!("{{ let mut {l} = cx.list(); {open}{push} {}{all} }}", "} ".repeat(c.turns.len())))
+    }
+
+    /// `all(x > 0 for x in list)`, or `any(...)`. It stops when it knows.
+    fn whether(&mut self, all: bool, c: &'p Comp) -> Typed {
+        let (open, (cond, is)) = self.nested(&c.turns, |g| (c.cond.as_ref().map(|e| g.want(e, &Ty::Bool)), g.want(&c.value, &Ty::Bool)));
+        let l = self.tmp();
+        let cond = cond.map_or(String::new(), |c| format!("({c}) && "));
+        (Ty::Bool, format!("'{l}: {{ {open}if {cond}({is}) != {all} {{ break '{l} {}; }} {}{all} }}", !all, "} ".repeat(c.turns.len())))
     }
 
     /// A value to sort by, after `order` in a list.
@@ -2353,7 +2420,8 @@ impl<'p> Gen<'p> {
             Ty::List(t) => (&**t, false),
             Ty::Err => (&u, false),
             _ => {
-                self.err("OP105", format!("`in` needs a list or a lookup table on its right, this is {}.", show(&u)), b.s);
+                let text = matches!(bare(&u), Ty::Text | Ty::Email);
+                self.err("OP105", format!("`in` needs a list or a lookup table on its right, this is {}.", show(&u)), b.s).help = text.then(|| "To look for a part of a text, write `text contains part`.".into());
                 return (Ty::Bool, y);
             }
         };
@@ -2505,6 +2573,12 @@ impl<'p> Gen<'p> {
                         bad
                     }
                 };
+            }
+            "all" | "any" | "every" | "some" => {
+                let like = if n == "all" || n == "every" { "all" } else { "any" };
+                self.err("OP101", format!("`{n}` needs to know what has to be true, and for what."), c.s).help = Some(format!("Write `{like}(x > 0 for x in list)`."));
+                self.visit(a);
+                return bad;
             }
             _ => {
                 let known = [self.others(self.p.funcs.iter().map(|f| &f.name)), FUNCTIONS.map(String::from).to_vec()].concat();
@@ -3230,6 +3304,12 @@ impl<'p> Gen<'p> {
                 } else if matches!((&t, m), (List(_), "group" | "group_by")) {
                     self.err("OP101", format!("There is no method on lists `{m}`."), ms).help =
                         Some("Build a lookup table of lists: `[x for x in list group x.kind]`.".into());
+                } else if let (List(_), "all" | "every" | "any" | "some") = (&t, m) {
+                    let like = if m == "all" || m == "every" { "all" } else { "any" };
+                    self.err("OP101", format!("There is no method on lists `{m}`."), ms).help = Some(format!("Write `{like}(x > 0 for x in list)`."));
+                } else if let (List(_), "filter" | "map" | "find" | "each" | "for_each") = (&t, m) {
+                    self.err("OP101", format!("There is no method on lists `{m}`."), ms).help =
+                        Some("Build a new list: `[x.name for x in list if x.ok]`, and then `.first()` for only one.".into());
                 } else if matches!((&t, m), (Float, "money" | "format" | "divide" | "with_commas")) {
                     self.err("OP101", format!("There is no method on Float `{m}`."), ms).help =
                         Some("A Decimal has it: `let price: Decimal<2> = 5.00`, or `x.to_decimal(2)`.".into());
@@ -4236,7 +4316,7 @@ fn settle_all(p: &mut Program, src: &str) {
             name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None,
         };
         let cols = PAGE_INFO.map(col).into();
-        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, nobody: None, cols, indexes: vec![], uniques: vec![], stored: false, end: 0 });
+        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, nobody: None, rules: vec![], cols, indexes: vec![], uniques: vec![], stored: false, end: 0 });
     }
     let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
     fn stmts(b: &mut [Stmt], e: &HashSet<String>) {
@@ -4416,7 +4496,13 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         sending: None,
         names: Names::default(),
         needs: vec![],
+        rights: HashMap::new(),
+        reach: HashMap::new(),
+        place: None,
+        turns: vec![],
+        copied: vec![],
         used: BTreeMap::new(),
+        meant: BTreeSet::new(),
         called: BTreeSet::new(),
         lacks: HashMap::new(),
         calls: HashMap::new(),
@@ -4760,7 +4846,7 @@ impl<'p> Gen<'p> {
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
-            self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None });
+            self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None, made: false, rows: false, at: s.0 });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         if r.uses.names.iter().any(|n| n.0 == "mail") {

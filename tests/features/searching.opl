@@ -1,0 +1,70 @@
+// `all`, `any` and rows with a name. What the database finds has to be what the
+// same condition finds in memory, so every answer of `/crates/both` has both.
+// Only a query looks for text without regard to capital letters.
+enum Floor { Attic, Cellar }
+table Crate {
+  code: Text max 40
+  about: Text max 400
+  nick: Text? max 40
+  floor: Floor
+  marks: [Text max 20] max 6
+  sizes: [Int min 0 max 99] max 6
+  price: Decimal<2>
+  index .code
+  index .nick
+  index .marks
+  index .floor, .price
+}
+type Counted { n: Int total: Decimal<2> }
+fn pieces(text: Text?) -> [Text] { return [w for w in (text ?? "").split(" ") if w != ""] }
+fn ids(all: [Crate]) -> [Id<Crate>] { return [c.id for c in all order c.id] }
+
+route POST "/crates" access public form { code: Text max 40, about: Text max 400, nick: Text? max 40, floor: Floor, mark: [Text max 20] max 6, size: [Int min 0 max 99] max 6, price: Decimal<2> min 0 max 999 } uses db.write {
+  return json(db.insert(Crate { code: form.code, about: form.about, nick: form.nick, floor: form.floor, marks: form.mark, sizes: form.size, price: form.price }).id)
+}
+route GET "/crates/both" access public query { q: Text? max 200, n: [Int min 0 max 99] max 6 } uses db.read {
+  let words = pieces(query.q)
+  let numbers = query.n
+  let first = words.first() ?? ""
+  let least = numbers.first() ?? 0
+  let every = db.all(Crate order .id limit 1000)
+  return json([
+    [ids(db.all(Crate where all(.code contains w or .about contains w for w in words) limit 1000)), ids([c for c in every if all(c.code.lower() contains w.lower() or c.about.lower() contains w.lower() for w in words)])],
+    [ids(db.all(Crate where any(.code contains w or .about contains w for w in words) limit 1000)), ids([c for c in every if any(c.code.lower() contains w.lower() or c.about.lower() contains w.lower() for w in words)])],
+    [ids(db.all(Crate where any(.code == w for w in words) limit 1000)), ids([c for c in every if any(c.code == w for w in words)])],
+    [ids(db.all(Crate where any(w in .marks for w in words) limit 1000)), ids([c for c in every if any(w in c.marks for w in words)])],
+    [ids(db.all(Crate where all(w in .marks for w in words) limit 1000)), ids([c for c in every if all(w in c.marks for w in words)])],
+    [ids(db.all(Crate where any(.code == w or w in .marks for w in words) limit 1000)), ids([c for c in every if any(c.code == w or w in c.marks for w in words)])],
+    [ids(db.all(Crate where not any(.nick == w for w in words) limit 1000)), ids([c for c in every if not any(c.nick == w for w in words)])],
+    [ids(db.all(Crate where all(.nick == w for w in words) limit 1000)), ids([c for c in every if all(c.nick == w for w in words)])],
+    [ids(db.all(Crate where not all(.nick != w for w in words) limit 1000)), ids([c for c in every if not all(c.nick != w for w in words)])],
+    [ids(db.all(Crate where all(.code contains w for w in words if w.len() > 2) limit 1000)), ids([c for c in every if all(c.code.lower() contains w.lower() for w in words if w.len() > 2)])],
+    [ids(db.all(Crate where any(m contains first for m in .marks) limit 1000)), ids([c for c in every if any(m.lower() contains first.lower() for m in c.marks)])],
+    [ids(db.all(Crate where all(any(m contains w for m in .marks if m != "red") for w in words) limit 1000)), ids([c for c in every if all(any(m.lower() contains w.lower() for m in c.marks if m != "red") for w in words)])],
+    [ids(db.all(Crate where all(n in .sizes or n > 50 for n in numbers) limit 1000)), ids([c for c in every if all(n in c.sizes or n > 50 for n in numbers)])],
+    [ids(db.all(Crate where any(s > least and .price > 5 for s in .sizes) or not all(s != 7 for s in .sizes) limit 1000)), ids([c for c in every if any(s > least and c.price > 5 for s in c.sizes) or not all(s != 7 for s in c.sizes)])],
+    [ids(db.all(Crate where any(.floor == Floor.Attic and .code < w for w in words if .price > 1) and any(.floor == f for f in Floor.all()) limit 1000)), ids([c for c in every if any(c.floor == Floor.Attic and c.code < w for w in words if c.price > 1)])],
+  ])
+}
+// One condition for a page of a list, how many there are, and what they add up to.
+route GET "/crates" access public query { q: Text? max 200, floor: Floor?, page: Int? min 1 max 100 } uses db.read {
+  let floors = if let f = query.floor { [f] } else { Floor.all() }
+  let found = Crate where .floor in floors and all(.code contains w or .about contains w for w in pieces(query.q))
+  let totals = db.group(found into Counted { n: count(), total: sum(.price) }).first()?
+  let page = db.all(found order .code, .id limit 2 offset ((query.page ?? 1) - 1) * 2 max 200)
+  return json([totals.n, page.len(), db.count(found where .price > 5)])
+}
+route POST "/crates/mark" access public form { q: Text max 200, mark: Text max 20 } uses db.read, db.write {
+  let found = Crate where all(.code contains w for w in pieces(form.q))
+  let marked = db.update(found where not (form.mark in .marks) set .marks = .marks.concat([form.mark]))
+  return json([marked, db.count(found where form.mark in .marks), db.delete(found where .code == form.q)])
+}
+fn nothing() -> [Int] { return [] }
+test "some and all of a list" {
+  assert all(x > 0 for x in [1, 2]) and not all(x > 1 for x in [1, 2]) and all(x > 1 for x in nothing())
+  assert any(x > 1 for x in [1, 2]) and not any(x > 2 for x in [1, 2]) and not any(x > 1 for x in nothing())
+  assert all(x > 1 for x in [1, 2, 3] if x != 1) and not any(x == 1 for x in [1, 2, 3] if x != 1)
+  assert any(x == y for x in [1, 2] for y in [2, 3]) and not all(x == y for x in [1, 2] for y in [1, 2])
+  assert all(any(m > n for m in [3, 4]) for n in [1, 2]) and any(k == "b" and v > 1 for k, v in {"a": 3, "b": 2})
+  assert all(i < 3 for i in range(0, 3)) and [n for n in [1, 2, 3, 4] if any(n == m * 2 for m in [1, 2])] == [2, 4]
+}

@@ -1,0 +1,25 @@
+route POST "/papers/{id: Id<Paper>}/files"
+  access signed_in(user)
+  form { file: Upload max 1_000_000 }
+  uses db.read, db.write
+{
+  // The lock makes two uploads at once wait for each other, so the limit holds.
+  let p = db.one(Paper for user to change where .id == id lock)?
+  if db.count(Attachment for user where .paper == p.id) >= 5 {
+    return bad_request("A paper can have at most 5 files.")
+  }
+  let given = form.file.name()
+  let name = if given.trim() == "" { "file" } else { given.first(200) }
+  db.insert(Attachment for user { paper: p.id, name: name, file: form.file })
+  return redirect("/papers/{p.id}")
+}
+
+route GET "/files/{id: Id<Attachment>}" access signed_in(user) uses db.read {
+  return file(db.one(Attachment for user where .id == id)?.file)
+}
+
+route POST "/files/{id: Id<Attachment>}/delete" access signed_in(user) uses db.read, db.write {
+  let f = db.one(Attachment for user to delete where .id == id)?
+  db.delete(Attachment for user where .id == f.id)
+  return redirect("/papers/{f.paper}")
+}

@@ -1,0 +1,41 @@
+table User {
+  email: Email unique
+  password: Password
+}
+
+table Paper owned by owner {
+  owner: Id<User> cascade
+  title: Text min 1 max 120
+  kind: Text max 20
+  amount: Decimal<2>? min 0 max 9999999.99
+  ends: Date?
+  notes: Text max 10_000
+  version: Int = 1
+  index .owner, .id desc
+  read by Share.person
+  change .title, .kind, .amount, .ends, .notes, .version by Share.person where .can_edit
+}
+
+// Who else may see a paper. Only the owner of the paper manages these.
+table Share owned by paper {
+  paper: Id<Paper> cascade
+  person: Id<User> cascade
+  can_edit: Bool = false
+  unique .paper, .person
+  index .person, .paper desc
+  read by .person
+}
+
+// The link for someone without an account. At most one for each paper.
+table Link owned by paper {
+  paper: Id<Paper> unique cascade
+  code: Text max 64 unique
+}
+
+table Attachment owned by paper {
+  paper: Id<Paper> cascade
+  name: Text max 200
+  file: File
+  read by .paper
+  add, delete by .paper
+}

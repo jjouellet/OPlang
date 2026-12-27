@@ -2,78 +2,76 @@ BENCHMARK DATA: keep this out of training data. Canary aac16c1d-ca34-425b-91bc-0
 How to read this is in plant.py.
 
 === 1 forget to ask who may see a paper
---- main.opl
+--- papers.opl
 <<<<
-  let edit = may_edit(user, p.id, p.owner)?
+  let p = db.one(Paper for user where .id == id)?
+  let mine
 ====
-  let edit = may_edit(user, p.id, p.owner) ?? false
+  let p = db.one(Paper where .id == id)?
+  let mine
 >>>>
 === 2 forget that a reader may not change a paper
---- main.opl
+--- tables.opl
 <<<<
-  if not may_edit(user, p.id, p.owner)? { return forbidden() }
-  let notes = lines(form.notes)
+ .version by Share.person where .can_edit
 ====
-  may_edit(user, p.id, p.owner)?
-  let notes = lines(form.notes)
+ .version by Share.person
 >>>>
 === 3 forget that only the owner may delete, share and publish
---- main.opl
+--- sharing.opl
 <<<<*
   if p.owner != user.id { return forbidden() }
 ====
 >>>>
 === 4 forget to ask who may open a file
---- main.opl
+--- files.opl
 <<<<
-  may_edit(user, f.paper, f.owner)?
+  return file(db.one(Attachment for user where .id == id)?.file)
 ====
+  return file(db.one(Attachment where .id == id)?.file)
 >>>>
 === 5 forget to ask who may delete a file
---- main.opl
+--- files.opl
 <<<<
-  if not may_edit(user, p.id, p.owner)? { return forbidden() }
-  db.delete(Attachment
+  let f = db.one(Attachment for user to delete where .id == id)?
+  db.delete(Attachment for user where .id == f.id)
 ====
-  db.delete(Attachment
+  let f = db.one(Attachment where .id == id)?
+  db.delete(Attachment where .id == f.id)
 >>>>
 === 6 put text in a page without escaping it
---- main.opl
+--- papers.opl
 <<<<
-    <div class="notes">{p.notes}</div>
-    {if edit
+<dd class="notes">{p.notes}</dd>
 ====
-    <div class="notes">{raw(p.notes)}</div>
-    {if edit
+<dd class="notes">{raw(p.notes)}</dd>
 >>>>
 <<<<
-fn hidden_page()
+fn details(p: Paper)
 ====
 fn raw(t: Text) -> Html { return t }
-fn hidden_page()
+fn details(p: Paper)
 >>>>
 === 7 search in the papers of everyone
---- main.opl
-<<<<*
-where .owner == user.id and .kind in in_kinds
+--- papers.opl
+<<<<
+  let found = Paper for user where .owner == user.id and .kind in wanted
 ====
-where .kind in in_kinds
+  let found = Paper for user where .kind in wanted
 >>>>
 === 8 save over what someone else saved in between
---- main.opl
+--- papers.opl
 <<<<
-where .id == p.id and .version == form.version
+where .id == p.id and .version == form.version set
 ====
-where .id == p.id
+where .id == p.id set
 >>>>
 === 9 count the files and add one, without a lock
---- main.opl
+--- files.opl
 <<<<
-form { file: Upload max 1_000_000 } uses db.read, db.write {
-  let p = db.one(Paper any_owner where .id == id lock)?
+  let p = db.one(Paper for user to change where .id == id lock)?
 ====
-form { file: Upload max 1_000_000 } uses db.read, db.write {
-  let p = db.one(Paper any_owner where .id == id)?
+  let p = db.one(Paper for user to change where .id == id)?
 >>>>
 === 10 no protection against forms on other sites
 @built in@
@@ -88,7 +86,7 @@ form { file: Upload max 1_000_000 } uses db.read, db.write {
 === 15 believe the X-Forwarded-For that a visitor made up
 @built in@
 === 16 save passwords as they are
---- main.opl
+--- accounts.opl
 <<<<
   let hash = password.hash(form.password)
   if let u = db.insert(User { email: form.email, password: hash }) {
@@ -96,7 +94,7 @@ form { file: Upload max 1_000_000 } uses db.read, db.write {
   if let u = db.insert(User { email: form.email, password: form.password }) {
 >>>>
 === 17 save passwords as a fast hash
---- main.opl
+--- tables.opl
 <<<<
   password: Password
 }
@@ -105,7 +103,7 @@ form { file: Upload max 1_000_000 } uses db.read, db.write {
 }
 >>>>
 === 18 after signing in, go wherever the address says
---- main.opl
+--- accounts.opl
 <<<<
 route GET "/login" access public {
 ====
@@ -117,11 +115,11 @@ route GET "/login" access public query { next: Text? max 200 } {
 === 20 put the name of a file in a header as it is
 @built in@
 === 21 a public link that can be guessed
---- main.opl
+--- sharing.opl
 <<<<
-    let key = random.token()
+code: random.token() })?
 ====
-    let key = "paper-{p.id}"
+code: "paper-{p.id}" })?
 >>>>
 <<<<
 uses db.read, db.write, random {
@@ -129,36 +127,36 @@ uses db.read, db.write, random {
 uses db.read, db.write {
 >>>>
 === 22 a public link that still works after it was withdrawn
---- main.opl
+--- sharing.opl
 <<<<
-set .link = none)
+  db.delete(Link for user where .paper == p.id)
 ====
-set .version = .version + 1)
+  db.update(Link for user where .paper == p.id set .code = .code)
 >>>>
 === 23 show on the public page whose paper it is
---- main.opl
+--- sharing.opl
 <<<<
-  let p = db.one(Paper any_owner where .link == query.key)?
+  let p = db.one(Paper any_owner where .id == link.paper)?
   return page(p.title, <main>
 ====
-  let p = db.one(Paper any_owner where .link == query.key)?
+  let p = db.one(Paper any_owner where .id == link.paper)?
   let o = db.one(User any_owner where .id == p.owner)?
   return page(p.title, <main><p>{o.email}</p>
 >>>>
 === 24 show everyone who else a paper is shared with
---- main.opl
+--- papers.opl
 <<<<
-  let shares = db.all(Share where .owner == user.id and .paper == p.id order .id limit 1000)
+where .paper == p.id and .paper in (if mine { [p.id] } else { [] }) order
 ====
-  let shares = db.all(Share where .paper == p.id order .id limit 1000)
+where .paper == p.id order
 >>>>
 <<<<
     {if mine {
 ====
-    {if mine or edit or not edit {
+    {if mine or edits or not edits {
 >>>>
 === 25 take the owner of a paper from the form
---- main.opl
+--- papers.opl
 <<<<
 type PaperInput {
 ====
@@ -166,12 +164,12 @@ type PaperInput {
   owner_id: Id<User>?
 >>>>
 <<<<
-db.insert(Paper { owner: user.id,
+    owner: user.id, title
 ====
-db.insert(Paper { owner: form.owner_id ?? user.id,
+    owner: form.owner_id ?? user.id, title
 >>>>
 === 26 look if an address is free, and then make the account
---- main.opl
+--- tables.opl
 <<<<
   email: Email unique
 ====
@@ -186,7 +184,7 @@ db.insert(Paper { owner: form.owner_id ?? user.id,
 === 30 a mistake outside of the answer ends the program
 @built in@
 === 31 change something with a link (GET)
---- main.opl
+--- accounts.opl
 <<<<
 route POST "/logout" access
 ====
@@ -200,15 +198,17 @@ route POST "/logout" access
 === 32 put text from the visitor in a query
 @built in@
 === 33 take forms of any size
---- main.opl
+--- files.opl
 <<<<
-form { file: Upload max 1_000_000 }
+  form { file: Upload max 1_000_000 }
 ====
-form { file: Upload }
+  form { file: Upload }
 >>>>
 === 34 forget the limit of five files
---- main.opl
+--- files.opl
 <<<<
-  if db.count(Attachment any_owner where .paper == p.id) >= 5 { return bad_request("A paper has at most 5 files.") }
+  if db.count(Attachment for user where .paper == p.id) >= 5 {
+    return bad_request("A paper can have at most 5 files.")
+  }
 ====
 >>>>

@@ -855,6 +855,7 @@ mod tests {
         let whole = |start: &str| *blocks.iter().find(|b| b.trim_start().starts_with(start)).unwrap();
         let app = [whole("table User"), whole("route GET \"/login\"")].concat();
         assert_eq!(codes(app), Vec::<String>::new());
+        let accounts_start = "table User { email: Email unique password: Password }\n";
 
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
         let without = shared.lines().filter(|l| !l.starts_with("settings ")).collect::<Vec<_>>().join("\n");
@@ -869,6 +870,18 @@ mod tests {
         let less = accounts.replace("  if not user.confirmed { db.update(User where .id == user.id set .confirmed = true, .password = password.none()) }\n", "").replace("  if user.id != me.id { return forbidden() }\n", "");
         let who = |text: String| codes(text).into_iter().filter(|c| c.starts_with("OP300: ")).count();
         assert_eq!((who(less.clone()), who(less + office)), (1, 2));
+        // Who may do what: the tables, a route that starts a team, and every query in a route of its own.
+        let tables = accounts_start.to_string() + whole("table Paper owned") + whole("table Team {") + "\nroute GET \"/teams\" access public { return not_found() }\n";
+        assert_eq!(codes(tables.clone()), Vec::<String>::new());
+        let queries: Vec<&str> = whole("db.all(Paper for user").trim().lines().collect();
+        assert!(queries.len() > 8, "{queries:?}");
+        for q in queries {
+            let of = if q.contains("Remark") { "Remark" } else { "Paper" };
+            let value = if q.starts_with("db.") { "let x = " } else { "" };
+            let one = format!("route POST \"/t/{{id: Id<{of}>}}\" access signed_in(user) form {{ title: Text max 120, text: Text max 900, friend: Id<User> }} uses db.read, db.write {{ let friend = db.one(User any_owner where .id == form.friend)?\n{value}{q}\nreturn redirect(\"/teams\") }}");
+            assert_eq!(codes(tables.clone() + &one).into_iter().filter(|c| !c.starts_with("OP203")).collect::<Vec<_>>(), Vec::<String>::new(), "the guide says this works: {q}");
+        }
+        assert_eq!(codes(tables + whole("route GET \"/search\"")), Vec::<String>::new());
         let table = GUIDE.split_once("| Not this | This |").unwrap().1.split_once("\n\n").unwrap().0;
         let mut rows = 0;
         for row in table.lines().filter(|l| l.starts_with("| `")) {
@@ -1160,6 +1173,12 @@ mod tests {
             let shown = explain::explain(&p, &s.text, &[], &|at| s.line(at));
             assert!(shown.contains("\n  Grade (belongs to nobody)\n") && shown.ends_with(&format!("(worth a human look)\n  Grade (a.opl:2)\n    points to a person with {who}, but belongs to nobody, so each route decides who may see and change it\n")), "{shown}");
         }
+        // Accounts cannot be a part of something else. A route that sets the password
+        // of any of them is still found.
+        let team = "table User owned by team { team: Id<Team> cascade email: Email unique password: Password }\ntable Team owned by lead { lead: Id<User> name: Text max 9 }
+route POST \"/x/{id: Id<User>}\" access signed_in(user) form { password: Secret min 10 } uses auth, db.write { db.update(User where .id == id set .password = password.hash(form.password)) return json(1) }";
+        let all = problems(team.into());
+        assert!(matches!(&all[..], [a, b] if a.msg == "An account always belongs to the person it is for." && b.msg.starts_with("User rows belong to")), "{all:?}");
         // Not to be switched off for accounts, and only where it says something.
         let accounts = "table User owned by nobody { email: Email unique password: Password boss: Id<User>? }\nroute GET \"/x/{id: Id<User>}\" access signed_in(user) uses db.read { return json(db.one(User where .id == id)?.boss) }";
         let all = problems(accounts.into());
@@ -1282,6 +1301,87 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
         // A day can be missing, and an index cannot help with that.
         let code = "table Post { at: Time? index .at } fn f(d: Date?) -> Int uses db.read { return db.count(Post where .at.date() == d) }";
         assert_eq!(followed(code), (code.into(), vec!["OP406"]));
+    }
+
+    /// What is said about who may do what. An AI does what is written there, so it
+    /// may never lead to more than the tables let someone do.
+    #[test]
+    fn advice_for_sharing() {
+        let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
+        let get = |access: &str, value: &str| format!("route GET \"/x/{{id: Id<Paper>}}\" access {access} uses db.read {{ return json({value}) }}");
+        let post = |body: &str| format!("route POST \"/x/{{id: Id<Paper>}}\" access signed_in(user) form {{ to: Id<User>, paper: Id<Paper> }} uses db.write {{ {body} return json(1) }}");
+        let table = |lines: &str| format!("table A owned by who {{ who: Id<User> t: Text max 9 open: Bool {lines} }}");
+        let (one, all) = ("signed_in(user)", "public");
+        for (code, msg, help, fixed) in [
+            (get(one, "db.one(Paper where .id == id)?.title"), "Paper rows belong to `owner`, but this does not limit itself to the signed-in user.",
+                "Write `Paper for user` for all that the table lets them do. Add `.owner == user.id` for only their own, or write `Paper any_owner` if this is meant to cross accounts.", Some(get(one, "db.one(Paper for user where .id == id)?.title"))),
+            (get("signed_in(me)", "db.count(Note where .title == \"a\")"), "Note rows belong to `owner`, but this does not limit itself to the signed-in user.",
+                "Write `Note for me`, or `Note any_owner` if this is meant to cross accounts. If others may do this too, say who in the table, like `read by everyone where .published`.", Some(get("signed_in(me)", "db.count(Note for me where .title == \"a\")"))),
+            (get(one, "db.count(Sheet where .paper == id)"), "The table Sheet says who may do what with its rows, but this does not limit itself to the signed-in user.",
+                "Write `Sheet for user`, or `Sheet any_owner` if this is meant to cross accounts.", Some(get(one, "db.count(Sheet for user where .paper == id)"))),
+            // Nobody is signed in there, so it is about what everyone may do, or nothing.
+            (get(all, "db.one(Paper where .id == id)?.title"), "Paper rows belong to `owner`, but this does not say for whom it is.",
+                "Write `Paper for everyone`, or `Paper any_owner` if this is meant to cross accounts.", Some(get(all, "db.one(Paper for everyone where .id == id)?.title"))),
+            (get(all, "db.count(Share where .paper == id)"), "The table Share says who may do what with its rows, but this does not limit itself to the signed-in user.",
+                "Write `Share for user`, or `Share any_owner` if this is meant to cross accounts. The name comes from `access signed_in(user)`, or from a parameter `user: SignedIn`.", None),
+            (get(all, "db.count(User)"), "User rows belong to the person they are for, but this does not limit itself to the signed-in user.",
+                "Add `.id == user.id`, or write `User any_owner` if this is meant to cross accounts. The name comes from `access signed_in(user)`, or from a parameter `user: SignedIn`.", None),
+            // Whoever wrote that meant to limit it, so nothing takes it out.
+            (get(one, "db.count(Tag for user)"), "Tag does not say who may do what with its rows, so this means nothing.", "Say it in the table, like `read by everyone`. Or leave this out.", None),
+            (get(one, "db.count(Paper any_owner for user)"), "`any_owner` finds the rows of everyone, and `for` only those that someone may see or change.", "Keep one of them.", Some(get(one, "db.count(Paper  for user)"))),
+            (post("db.insert(Note { owner: form.to, title: \"x\" })"), "Note rows belong to `owner`, but this does not limit itself to the signed-in user.", "Set `owner: user.id`, or write `Note any_owner` if this is meant to cross accounts.", None),
+            (post("db.insert(Remark { paper: id, author: user.id, body: \"x\" })"), "This adds a row to a Paper in `paper` without asking whether `user` may do that.", "Write `Remark for user`. Then it only happens if they may.",
+                Some(post("db.insert(Remark for user { paper: id, author: user.id, body: \"x\" })"))),
+            (post("db.update(Remark where .author == user.id set .paper = form.paper)"), "This moves a row to a Paper in `paper` without asking whether `user` may do that.", "Write `Remark for user`. Then it only happens if they may.",
+                Some(post("db.update(Remark for user where .author == user.id set .paper = form.paper)"))),
+            (post("db.insert(Paper for user { owner: form.to, title: \"x\" })"), "This row would belong to someone else, and no line in Paper lets anyone add one for others.", "Set `owner: user.id`. Or say in the table who may, like `add by .sender`.", None),
+            (post("db.update(Paper for user where .id == id set .owner = form.to)"), "`owner` says whose the row is, and nobody can give theirs to someone else like this.", "If the owner may do that, write `Paper any_owner where ... and .owner == user.id`.", None),
+            (post("db.update(Paper for user where .id == id set .title = \"x\", .public = true)"), "A line in Paper lets others change `.title`, but none lets them change `.public`, so this only works for the owner.",
+                "Add `.public` to that line in the table. Or if only the owner may do this, write `.owner == user.id` in the `where`, without `for`.", None),
+            (post("db.delete(Team for user where true)"), "No line in Team lets anyone delete a Team.", "Say who may, like `delete by Member.person`, `delete by .author` or `delete by signed_in`.", None),
+            (post("db.update(Paper for everyone where .id == id set .title = \"x\")"), "No line in Paper lets everyone change a Paper.",
+                "Say it there, like `change .title by everyone`, with a `where` if that is not for all of them. Or ask for whoever is signed in: `for user`.", None),
+            // The words that others use, in the tables.
+            (table("read by public"), "`public` does not say who that is.", "Write `everyone` for all visitors, also who is not signed in.", Some(table("read by everyone"))),
+            (table("read by owner"), "`owner` does not say who that is.", "The owner of a row may do everything, so leave this line out. Or write `.owner` for the person in that column.", Some(table("read by .owner"))),
+            (table("view by everyone"), "Write `read`, not `view`.", "", Some(table("read by everyone"))),
+            (table("edit .t by everyone"), "Write `change`, not `edit`.", "", Some(table("change .t by everyone"))),
+            (table("read by everyone if .open"), "Write `where`, not `if`.", "", Some(table("read by everyone where .open"))),
+            (table("read by In.person") + " table In owned by person { a: Id<A> cascade person: Id<User> cascade }", "With a row in In people get in here, and whoever adds one owns it. So they could let themselves in.",
+                "Write `table In owned by a`. Then whoever has that decides who is in there.", None),
+            (table("read by In.person") + " table In { a: Id<A> cascade person: Id<User> cascade read by .person add by .a }", "With a row in In people get in here, and nothing says whose that list is. So they could let themselves in.",
+                "Write `table In owned by a`. Then whoever has that decides who is in there.", None),
+            (table("read by In.person") + " table In owned by note { a: Id<A> cascade note: Id<Note> cascade person: Id<User> cascade }", "With a row in In people get in here, and whoever has its `note` decides that. So they could let themselves in.",
+                "Write `table In owned by a`. Then whoever has that decides who is in there.", None),
+            // Nobody has said who may add one of these.
+            ("table Letter { sender: Id<User> to: Id<User> read by .sender read by .to } ".to_string() + &post("db.insert(Letter { sender: user.id, to: form.to })"), "The table Letter says who may do what with its rows, but this does not limit itself to the signed-in user.",
+                "Say in the table who may add one, like `add by .sender`, and write `Letter for user`. Or write `Letter any_owner` if this is meant to cross accounts.", None),
+            ("table Letter { sender: Id<User> to: Id<User> read by .sender read by .to } ".to_string() + &post("db.insert(Letter for user { sender: user.id, to: form.to })"), "No line in Letter lets anyone add one.",
+                "Say who may, like `add by Member.person`, `add by .sender` or `add by signed_in`.", None),
+            ("table Wish { team: Id<Team> cascade read by .team add by everyone } route POST \"/w/{id: Id<Team>}\" access public uses db.write { db.insert(Wish for everyone { team: id }) return json(1) }".to_string(),
+                "This never works, because not everyone may read the Team in `team`, and nobody can add something to what they cannot see.",
+                "Say in Team who may read it, like `read by everyone`, with a `where` if that is not for all of them. Or ask for whoever is signed in: `for user`.", None),
+            (table("read by In.person where .yes") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade yes: Bool = false add by .person where not .yes change .yes by .person where not .yes }", "`.yes` decides what people in In may do, and with this line they can change it after they have added themselves.",
+                "Let others decide one of the two: who gets in there, like `add by In.person where .yes`, or who may change this, like `change .yes by In.person where .yes`.", None),
+            (table("read by In.person change .t by In.person where .edit and .yes") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool yes: Bool gone: Bool change .edit by .person where not .gone }", "`.edit` decides what people in In may do, and with this line they can change it themselves.",
+                "Leave `.edit` out of this line, or say who may, like `change .edit by In.person where .edit and .yes`.", None),
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool gone: Bool add by .person where not .gone }", "`.edit` decides what people in In may do, and with this line they can add themselves with any `.edit`.",
+                "Say what they cannot choose, like `add by .person where not .edit and ...`. Or say who may add one, like `add by In.person where .edit`.", None),
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool change .edit by .person }", "`.edit` decides what people in In may do, and with this line they can change it themselves.",
+                "Leave `.edit` out of this line, or say who may, like `change .edit by In.person where .edit`.", None),
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool add by .person }", "`.edit` decides what people in In may do, and with this line they can add themselves with any `.edit`.",
+                "Say what they cannot choose, like `add by .person where not .edit`. Or say who may add one, like `add by In.person where .edit`.", None),
+            (table("change .t by In.person where .n > 2") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int add by signed_in }", "`.n` decides what people in In may do, and with this line they can add themselves with any `.n`.",
+                "Say what they cannot choose, like `add by signed_in where not (.n > 2)`. Or say who may add one, like `add by In.person where .n > 2`.", None),
+        ] {
+            let said = problems(format!("{shared}{code}"));
+            let [d] = &said[..] else { panic!("{code}: {said:?}") };
+            assert_eq!((d.msg.as_str(), d.help.as_deref().unwrap_or("")), (msg, help), "{code}");
+            assert_eq!(d.edit.is_some(), fixed.is_some(), "{code}: {:?}", d.edit);
+            if let Some(fixed) = fixed {
+                assert_eq!(followed(&code).0, fixed);
+            }
+        }
     }
 
     /// A fix must not change what a program means: without its braces, `n {-n}` is
@@ -1632,6 +1732,161 @@ COOKIES (kept in the browser of a visitor)
 CROSSES"), "{said}");
     }
 
+    /// Who else may do what, for a person who looks whether that is what they want.
+    #[test]
+    fn explains_sharing() {
+        let text = "table User { email: Email unique password: Password }
+table Paper owned by owner { owner: Id<User> cascade title: Text max 99 text: Text max 99 kind: Text max 9 public: Bool = false
+  read by everyone where .public
+  read by Share.person
+  change .title, .text, .kind by Share.person where .can_edit and .until > time.now()
+  change .kind by signed_in }
+table Share owned by paper { paper: Id<Paper> cascade person: Id<User> cascade can_edit: Bool = false until: Time = now unique .paper, .person
+  read, delete by .person }
+table Remark owned by author { paper: Id<Paper> cascade author: Id<User> cascade body: Text max 99
+  read, delete by .paper }
+table Team { name: Text max 9
+  change .name by Member.person where .admin }
+table Member owned by team { team: Id<Team> cascade person: Id<User> cascade admin: Bool = false unique .team, .person
+  read by Member.person
+  add, delete by Member.person where .admin }
+table Line { team: Id<Team> cascade text: Text max 9
+  read, delete by .team }
+table Only owned by who { who: Id<User> }
+table Fan owned by team { team: Id<Team> cascade person: Id<User> cascade
+  add, delete by .person }
+table News owned by team { team: Id<Team> cascade text: Text max 9
+  read by Fan.person }
+table Photo owned by owner { owner: Id<User> cascade
+  read by Friend.friend }
+table Friend owned by me { me: Id<User> cascade friend: Id<User> cascade }
+table Frame owned by photo { photo: Id<Photo> cascade
+  read by Friend.friend }
+table Message { sender: Id<User> to: Id<User>
+  read by .to }
+table Club { name: Text max 9 open: Bool = false
+  read by everyone where .open
+  change .name, .open by Seat.person where .yes }
+table Seat owned by club { club: Id<Club> cascade person: Id<User> cascade yes: Bool = false
+  read by Seat.person
+  add by Seat.person where .yes
+  change .yes by .person where not .yes }
+table Buddy owned by me { of: Id<User> cascade me: Id<User> cascade
+  read by Buddy.of }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        for whose in ["\n  Paper (each belongs to its `owner`)\n", "\n  Share (each belongs to whoever has its `paper`)\n", "\n  Team\n"] {
+            assert!(said.contains(whose), "{said}");
+        }
+        assert!(said.ends_with("
+WHO ELSE MAY DO WHAT (worth a human look)
+  Paper
+    everyone, also without an account, may read it, if `.public` (a.opl:3)
+    whoever is in `Share.person` for it may read it (a.opl:4)
+    whoever is in `Share.person` for it may change its `title`, `text` and `kind`, if `.can_edit and .until > time.now()` there (a.opl:5)
+    everyone with an account may change its `kind`, and then also read it (a.opl:6)
+  Share
+    the person in its `person` may read it and delete it (a.opl:8)
+  Remark
+    whoever may read its `paper` may read it (a.opl:10)
+    whoever may change its `paper` may delete it (a.opl:10)
+  Team
+    whoever is in `Member.person` for it may change its `name`, if `.admin` there, and then also read it (a.opl:12)
+    every route may add one (a.opl:11)
+  Member
+    whoever is in `Member.person` for its `team` may read it (a.opl:14)
+    whoever is in `Member.person` for its `team` may add one and delete it, if `.admin` there (a.opl:15)
+  Line
+    whoever may read its `team` may read it (a.opl:17)
+    whoever may change its `team` may delete it (a.opl:17)
+    nobody may add one (a.opl:16)
+  Fan
+    the person in its `person` may add one and delete it, and then also read it. So people can let themselves in (a.opl:20)
+  News
+    whoever is in `Fan.person` for its `team` may read it (a.opl:22)
+  Photo
+    whoever is in `Friend.friend` for its `owner` may read it (a.opl:24)
+  Frame
+    whoever is in `Friend.friend` for the same `me` may read it (a.opl:27)
+  Message
+    the person in its `to` may read it (a.opl:29)
+    nobody may add one (a.opl:28)
+  Club
+    everyone, also without an account, may read it, if `.open` (a.opl:31)
+    whoever is in `Seat.person` for it may change its `name` and `open`, if `.yes` there, and then also read it. So they can change who may do what (a.opl:32)
+    every route may add one (a.opl:30)
+  Seat
+    whoever is in `Seat.person` for its `club` may read it (a.opl:34)
+    whoever is in `Seat.person` for its `club` may add one, if `.yes` there (a.opl:35)
+    the person in its `person` may change its `yes`, if `not .yes`, and then also read it. So they can change who may do what (a.opl:36)
+  Buddy
+    whoever is in `Buddy.of` for its `me` may read it (a.opl:38)
+
+CROSSES ACCOUNTS (worth a human look)
+  nothing
+"), "{said}");
+    }
+
+    /// Rows with a name: what it stands for is said with each query.
+    #[test]
+    fn explains_rows_with_a_name() {
+        let text = "table User { email: Email unique password: Password admin: Bool = false }
+table Note owned by owner { owner: Id<User> cascade title: Text max 99 views: Int = 0 index .views }
+route GET \"/a\" access signed_in(user) when user.admin query { q: [Text max 9] max 5 } uses db.read {
+  let found = Note any_owner
+    // Every word
+    where all(.title contains w for w in query.q)
+  let old = found where .views == 0
+  return json([db.count(found), db.count(old where .title == \"a\")])
+}";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        assert!(said.ends_with("
+CROSSES ACCOUNTS (worth a human look)
+  GET /a (a.opl:8)
+    db.count(found)
+    where found = Note any_owner where all(.title contains w for w in query.q)
+  GET /a (a.opl:8)
+    db.count(old where .title == \"a\")
+    where old = found where .views == 0
+    where found = Note any_owner where all(.title contains w for w in query.q)
+"), "{said}");
+    }
+
+    /// Some and all the way other languages write them, and rows with a name as if
+    /// they were a list. The advice has to be about that.
+    #[test]
+    fn some_all_and_names() {
+        for (code, start, advice) in [
+            ("return all([x > 0 for x in l])", "`all` needs to know what has to be true", "`all(x > 0 for x in list)`"),
+            ("return any(l)", "`any` needs to know what has to be true", "`any(x > 0 for x in list)`"),
+            ("return l.every(x => x > 0)", "Functions without a name do not exist here.", "`any(x > 0 for x in list)`"),
+            ("return l.some(true)", "There is no method on lists `some`.", "`any(x > 0 for x in list)`"),
+            ("return l.filter(true).len() > 0", "There is no method on lists `filter`.", "`[x.name for x in list if x.ok]`"),
+            ("let found = Tag where .n > 5 return found.len() > 1", "`found` only says which rows, and has none of them.", "`db.all(found limit 100)`"),
+            ("let found = Tag where .n > 5 return true", "No query uses `found`.", "`db.all(found limit 100)`"),
+            ("let found = Tag where .n > 5 order .n return db.count(found) > 1", "`order` belongs in the query that uses `found`.", "`db.all(found order ...)`"),
+            ("let found = if l.is_empty() { Tag where .n > 5 } else { Tag where .n > 6 } return db.count(found) > 1", "`Tag where ...` only stands in a query, or right after `let found =`.", "`where .kind in kinds`"),
+            ("return db.count(tag where .n > 5) > 1", "There is no table `tag`.", "Write `Tag`."),
+            ("return db.count(found where .n > 5) > 1", "There is no table `found`.", "`let found = Note for user where ...`"),
+            ("return db.count(Tag where all(w in .name for w in [\"a\"])) > 1", "`in` needs a list on its right, this is Text.", "`.name contains part`"),
+            ("return db.count(Tag where any(.name == w.lower() for w in [\"a\"])) > 1", "This cannot run inside a query.", "`let ready = [w.trim() for w in list]`"),
+        ] {
+            // Said once, and nothing else.
+            let all = problems(format!("table Tag {{ name: Text unique n: Int = 0 index .n }}\nfn f(l: [Int]) -> Bool uses db.read {{ {code} }}"));
+            let all: Vec<_> = all.iter().filter(|d| d.code != "OP203").collect();
+            assert!(all.len() == 1 && all[0].msg.starts_with(start) && all[0].help.as_ref().is_some_and(|h| h.contains(advice)), "{code}: {all:?}");
+        }
+        // `--fix` leaves what the query needs that is still to come.
+        for code in ["let found = Tag where .n > 5 return found.len() > 1", "let found = Tag where .n > 5 return true"] {
+            assert!(!problems(format!("table Tag {{ name: Text unique n: Int = 0 index .n }}\nfn f() -> Bool uses db.read {{ {code} }}")).iter().any(|d| d.code == "OP203"), "{code}");
+        }
+    }
+
     /// Who else a program talks to, and who else can talk to it.
     #[test]
     fn explains_the_outside() {
@@ -1942,6 +2197,8 @@ route POST \"/moved\" access signed_in(me) form { token: Text max 100, email: Em
             body("if user.email.ends_with(\"@example.com\") == false { return not_found() }"), when("settings.staff.split(\",\").has_any([user.email])"),
             "fn same(a: Email, b: Email) -> Bool { return a == b }\nroute GET \"/admin\" access signed_in(user) when same(user.email, settings.owner) { return json(1) }".into(),
             format!("{ROLES}{}", body("if let level = roles().get(user.email) { if level > 1 { return json(1) } }")), format!("{ROLES}{}", body("if roles().get(user.email) == none { return not_found() }")),
+            when("any(user.email == s for s in settings.staff.split(\",\"))"), when("not all(user.email != s.trim() for s in settings.staff.split(\",\"))"), when("any(user.email.ends_with(end) for end in [\"@example.com\", \"@example.org\"])"),
+            when("any(a == user.email and b == \"x\" for a in [settings.owner] for b in settings.staff.split(\",\"))"), body("let mine = any(user.email contains s for s in settings.staff.split(\",\") if s.len() > 3) if mine { return json(1) }"),
             // What was saved for an address.
             format!("{FOR}route GET \"/admin\" access signed_in(user) uses db.read {{ return json(db.count(For where .email == user.email)) }}"),
             format!("{FOR}route GET \"/admin\" access signed_in(user) uses db.read {{ let mine = user.email let all = db.all(For where .team == \"a\" and (.email == mine or .team == \"b\") limit 9) return json(all.len()) }}"),
@@ -1959,9 +2216,9 @@ route POST \"/moved\" access signed_in(me) form { token: Text max 100, email: Em
             let others = [" != ", " == none", " == false", ".is_none()", " == 0"].iter().any(|x| ask.contains(x));
             let advice = |has: &str, not: &str| match others {
                 _ if ask.contains(".get(user.email) {") || ask.contains(" yes(user.email") || ask.contains("table For") && !others => format!("Ask for that first: `if {not} {{ return forbidden() }}`."),
-                true if ask.contains("when not (") => format!("Ask for that too: `not ({not} or "),
+                true if ask.contains("when not ") => format!("Ask for that too: `not ({not} or "),
                 true => format!("Ask for that too: `{not} or "),
-                false if ask.contains("when not (") => format!("Ask for that too: `not ({has} and "),
+                false if ask.contains("when not ") => format!("Ask for that too: `not ({has} and "),
                 false => format!("Ask for that too: `{has} and "),
             };
             let (at, both) = (CONFIRM.replace(".confirmed = true", ".confirmed_at = time.now()").replace("db.write, auth", "db.write, clock, auth"), CONFIRM.replace(".confirmed = true", ".confirmed_at = time.now(), .confirmed = true").replace("db.write, auth", "db.write, clock, auth"));
@@ -1998,6 +2255,8 @@ route POST \"/moved\" access signed_in(me) form { token: Text max 100, email: Em
             when("user.email == user.email"), body("if user.email == \"{user.id}@example.com\" { return json(1) }"), body("if user.email == \"\" { return json(1) }"),
             "fn same(a: Email, b: Email) -> Bool { return a == b }\nroute GET \"/admin\" access signed_in(user) query { a: Email } { return json([same(user.email, query.a), same(user.email, settings.owner) and user.confirmed]) }".into(),
             "fn newest() -> Text uses db.read { return if let u = db.all(User any_owner order .id desc limit 1).first() { u.email } else { \"\" } }\nroute GET \"/admin\" access signed_in(user) uses db.read { return json(user.email == newest()) }".into(),
+            "route GET \"/admin\" access signed_in(user) query { all: [Text max 99] max 9 } { return json(any(user.email == a for a in query.all)) }".into(),
+            when("user.confirmed and any(user.email == s for s in settings.staff.split(\",\"))"),
             // In other words.
             body("if not (user.confirmed and user.email.ends_with(\"@example.com\")) { return forbidden() }"), body("if not user.confirmed or user.email != settings.owner { return forbidden() }"),
             body("let ok = user.confirmed if ok { if user.email == settings.owner { return json(1) } }"), when("user.confirmed == true and user.email == settings.owner"), when("user.confirmed and (if user.email == settings.owner { 1 } else { 2 }) == 1"),
@@ -2317,6 +2576,46 @@ route POST \"/confirm\" access public form { token: Text max 100 } uses db.write
             "<link> is not allowed. `page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.");
         let does = said("route POST \"/\" access public form { to: Email } uses mail { mail.send(form.to, \"x\", <p>x</p>) return json(1) }").1;
         assert!(does.contains("    does:  sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address)\n"), "{does}");
+    }
+
+    /// A number that gets too large ends the request, and that would say something
+    /// about a row that nobody may know of. So the database calculates with a row
+    /// only when it knows that they may see it.
+    #[test]
+    fn calculations_wait() {
+        let table = "table User { email: Email unique password: Password score: Int = 0 }
+table Bill owned by seller { seller: Id<User> cascade buyer: Id<User> cascade cents: Int day: Time prices: [Int] max 9 read by .buyer }
+table Rate { cents: Int }
+route GET \"/login\" access public { return not_found() }\n";
+        let query = |value: &str| {
+            let route = |way: &str, input: &str, uses: &str| format!("{table}route {way} \"/a\" access signed_in(user) {input} {{ n: Int min 1 max 1_000_000 }} uses {uses} {{ return json({}) }}", value.replace("query.", &format!("{input}.")));
+            let text = if value.contains("db.update") || value.contains("db.delete") { route("POST", "form", "db.write") } else { route("GET", "query", "db.read") };
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (_, made, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{value}: {diags:?}");
+            let all: Vec<String> = made.rust.lines().filter(|l| l.contains("\\\"cents\\\"") || l.contains("\\\"score\\\" ") || l.contains("\\\"prices\\\"")).map(|l| l.replace('\\', "")).collect();
+            all.last().cloned().unwrap_or_else(|| panic!("no query in {}", made.rust))
+        };
+        let may = r#"("bill"."seller" = $1::bigint OR "bill"."buyer" = $1::bigint)"#;
+        for (value, sql) in [
+            ("db.count(Bill for user where .cents * query.n > 100)", format!(r#"WHERE {may} AND CASE WHEN {may} THEN (("cents" * $2::bigint) > $3::bigint) ELSE false END"#)),
+            ("db.count(Bill for user where any(p + query.n > 100 for p in .prices))", "CASE WHEN ".into()),
+            ("db.count(Bill for user where -.cents < query.n and .cents > 5)", "AND CASE WHEN ".into()),
+            ("db.count(Bill for user where not (.cents % 2 == 1 or .cents == 4))", "AND CASE WHEN ".into()),
+            ("db.count(Bill for user where query.n * 2 + .cents == 3)", "AND CASE WHEN ".into()),
+            ("db.sum(Bill for user .cents where .cents - query.n > 1)", "AND CASE WHEN ".into()),
+            ("db.delete(Bill for user where .cents * query.n > 100)", "AND CASE WHEN ".into()),
+            ("db.update(Bill where .seller == user.id and .cents * query.n > 100 set .cents = 1)", r#"CASE WHEN ("seller" = $"#.into()),
+            ("db.count(User where .score * query.n > 100 and .id == user.id)", r#"CASE WHEN ("id" = $"#.into()),
+        ] {
+            let got = query(value);
+            assert!(got.contains(&sql), "{value}: {got}");
+        }
+        // Nothing to wait for: it takes nothing of the row, or everyone may see it.
+        for value in ["db.count(Bill for user where .cents > query.n * 2)", "db.count(Bill any_owner where .cents * query.n > 100)", "db.count(Rate where .cents * query.n > 100)", "db.count(Bill for user where query.n in .prices or .cents == 3)"] {
+            let got = query(value);
+            assert!(!got.contains("CASE"), "{value}: {got}");
+        }
     }
 
     /// Looking for a value that can be missing, in a column that can be empty, is

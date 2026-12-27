@@ -1,7 +1,8 @@
 //! Database queries. SQL text is assembled here from names the compiler has
 //! checked. Every value becomes a numbered parameter.
 
-use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, result, rust, show, table_name, written, Gen};
+use crate::check::rights::At;
+use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, plain, result, rust, show, table_name, written, Gen};
 use crate::parse;
 use crate::syntax::*;
 use std::collections::HashSet;
@@ -27,7 +28,7 @@ fn pg(t: &Ty) -> String {
 const DIGITS: u32 = 38;
 
 /// The type of a parameter. A Decimal keeps the decimals that it has.
-fn cast(t: &Ty) -> String {
+pub fn cast(t: &Ty) -> String {
     match bare(t) {
         Ty::Decimal(_) => "numeric".into(),
         Ty::List(t) if matches!(**t, Ty::Decimal(_)) => "numeric[]".into(),
@@ -323,15 +324,60 @@ const MAX_OFFSET: i64 = 100_000;
 /// How to get further than that.
 const FURTHER: &str = "To go through all of a long list, start where the last page ended: `where .id < last order .id desc limit 50`.";
 
-/// Parameters collected while a query is built.
+/// Parameters collected while a query is built, and how many tables have a name
+/// of their own in it.
 #[derive(Default)]
-struct Params(Vec<String>);
+pub struct Params(Vec<String>, usize);
 impl Params {
     /// Adds a value, and gives the SQL that stands for it.
-    fn add(&mut self, t: &Ty, code: &str) -> String {
+    pub fn add(&mut self, t: &Ty, code: &str) -> String {
         self.0.push(bind(t, code));
         format!("${}::{}", self.0.len(), cast(t))
     }
+    /// The SQL for a value that the query has already.
+    pub fn find(&self, t: &Ty, code: &str) -> Option<String> {
+        let code = bind(t, code);
+        self.0.iter().position(|p| *p == code).map(|n| format!("${}::{}", n + 1, cast(t)))
+    }
+    /// Adds a value, unless it has that.
+    pub fn again(&mut self, t: &Ty, code: &str) -> String {
+        self.find(t, code).unwrap_or_else(|| self.add(t, code))
+    }
+    /// A name for a table in the query, that no table of a program can have.
+    pub fn alias(&mut self) -> String {
+        self.1 += 1;
+        format!("op_{}", self.1)
+    }
+    /// How many of those there are.
+    pub fn tables(&self) -> usize {
+        self.1
+    }
+}
+
+/// The same SQL with only the parameters that it uses, from `$1` on, and which
+/// ones those are.
+fn on_its_own(sql: &str) -> (String, Vec<usize>) {
+    let (mut out, mut used, mut rest, mut quoted) = (String::new(), vec![], sql, false);
+    while let Some(at) = rest.find(['$', '\'']) {
+        out.push_str(&rest[..at]);
+        let digits = rest[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        let (mark, end) = (&rest[at..=at], at + 1 + digits);
+        match rest[at + 1..end].parse::<usize>() {
+            Ok(n) if mark == "$" && !quoted => {
+                let i = used.iter().position(|u| *u == n).unwrap_or_else(|| {
+                    used.push(n);
+                    used.len() - 1
+                });
+                _ = write!(out, "${}", i + 1);
+            }
+            _ => {
+                quoted ^= mark == "'";
+                out.push_str(&rest[at..end]);
+            }
+        }
+        rest = &rest[end..];
+    }
+    (out + rest, used)
 }
 
 /// Whether a column of type `to` can take what the database has as `from`.
@@ -349,20 +395,61 @@ fn within(n: &str, t: &Ty, limit: Option<String>, v: String) -> String {
     }
 }
 
-pub fn has_col(e: &Expr) -> bool {
+/// Whether one of these is in there: a column, or a name that `is` knows.
+fn has(e: &Expr, cols: bool, is: &dyn Fn(&str) -> bool) -> bool {
     // The end of a long row is near, and its start is not.
     if let E::Bin(_, a, b) = &e.k {
-        return has_col(b) || has_col(a);
+        return has(b, cols, is) || has(a, cols, is);
     }
     let mut found = false;
     crate::walk::expr_if(e, &mut |e| {
-        found |= matches!(e.k, E::Col(_));
+        found |= match &e.k {
+            E::Col(_) => cols,
+            E::Name(n) => is(n),
+            _ => false,
+        };
         !found
     });
     found
 }
+pub fn has_col(e: &Expr) -> bool {
+    has(e, true, &|_| false)
+}
+/// Whether the database has to calculate with a row for this. That can end in an
+/// error, like a number that gets too large.
+fn calculates(e: &Expr) -> bool {
+    let mut names = HashSet::new();
+    crate::walk::expr(e, &mut |e| if let E::Holds(_, c) = &e.k { names.extend(c.turns.iter().flat_map(|l| &l.names).map(|n| n.0.as_str())) });
+    let mut found = false;
+    crate::walk::expr(e, &mut |e| {
+        let does = match &e.k {
+            E::Neg(_) | E::Bin(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem, ..) => true,
+            E::Call(f, _) => !matches!(&f.k, E::Field(_, m, _) if m == "has_any" || m == "has_all"),
+            _ => false,
+        };
+        found |= does && has(e, true, &|n| names.contains(n));
+    });
+    found
+}
+/// `.tag == w` for each `w` in a list is `.tag in words`, and `w in .tags` is
+/// `.tags.has_any(words)`. Gives the column, and whether that is a list.
+fn at_once<'p>(e: &'p Expr, w: &str) -> Option<(&'p Expr, bool)> {
+    let it = |e: &Expr| matches!(&e.k, E::Name(n) if n == w);
+    let other = |e: &Expr| !has(e, false, &|n| n == w);
+    match &e.k {
+        E::Bin(Op::Eq, a, b) if it(b) && other(a) => Some((&**a, false)),
+        E::Bin(Op::Eq, a, b) if it(a) && other(b) => Some((&**b, false)),
+        E::Bin(Op::In, a, b) if it(a) && matches!(b.k, E::Col(_)) => Some((&**b, true)),
+        _ => None,
+    }
+}
 
 impl<'p> Gen<'p> {
+    /// Whether the database has to work this out: it has a column in it, or the
+    /// name of a loop that runs there.
+    fn has_col(&self, e: &Expr) -> bool {
+        has(e, true, &|n| self.turns.iter().any(|t| t.0 == n))
+    }
     pub fn column(&mut self, t: &'p Table, n: &str, s: Span) -> Ty {
         if n == "id" {
             return Ty::Id(t.name.clone());
@@ -412,11 +499,16 @@ impl<'p> Gen<'p> {
     /// parameters. `not` marks that it makes a difference whether the result is
     /// false or unknown, because it will be negated, compared or saved.
     fn sql(&mut self, t: &'p Table, e: &'p Expr, want: Option<&Ty>, ps: &mut Params, not: bool) -> (Ty, String) {
-        if !has_col(e) {
+        if !self.has_col(e) {
             return self.param(e, want, ps);
         }
         match &e.k {
-            E::Col(n) => (self.column(t, n, e.s), format!("\"{n}\"")),
+            E::Name(n) => match self.turns.iter().find(|t| t.0 == n) {
+                Some((_, ty, code)) => (ty.clone(), code.clone()),
+                None => (Ty::Err, String::new()),
+            },
+            E::Holds(all, c) => (Ty::Bool, self.for_each(t, *all, c, ps, not, e.s)),
+            E::Col(n) => (self.column(t, n, e.s), self.place.as_ref().map_or_else(|| format!("\"{n}\""), |p| p.col(n))),
             E::Not(x) => (Ty::Bool, format!("(NOT {})", self.truth(t, x, ps, true))),
             E::Neg(x) => {
                 let (ty, c) = self.sql(t, x, None, ps, false);
@@ -437,13 +529,63 @@ impl<'p> Gen<'p> {
             }
             _ => {
                 let changes = matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "concat" || m == "without"));
-                self.err("OP401", "This cannot run inside a query.", e.s).help = Some(match changes {
-                    true => "In `set`, a list can change itself, with values from outside of the query: `.tags = .tags.concat([tag])` or `.tags = .tags.without(tag)`.".into(),
-                    false => "Compare a column with a value, like `.title == name`.".into(),
+                let w = self.turns.iter().find(|t| has(e, false, &|n| n == t.0)).map(|t| t.0);
+                self.err("OP401", "This cannot run inside a query.", e.s).help = Some(match w {
+                    _ if changes => "In `set`, a list can change itself, with values from outside of the query: `.tags = .tags.concat([tag])` or `.tags = .tags.without(tag)`.".into(),
+                    Some(w) => format!("Make a list of these before the query, like `let ready = [{w}.trim() for {w} in list]`, and go through that."),
+                    None => "Compare a column with a value, like `.title == name`.".into(),
                 });
                 (Ty::Err, String::new())
             }
         }
+    }
+    /// `all(.title contains w for w in words)`: the database goes through the list
+    /// for each row, or finds the rows with an index where that can be.
+    fn for_each(&mut self, t: &'p Table, all: bool, c: &'p Comp, ps: &mut Params, not: bool, s: Span) -> String {
+        let ([l], [(w, ws)]) = (&c.turns[..], &c.turns[0].names[..]) else {
+            self.err("OP401", "In a query, this goes through one list.", s).help = Some("Make that list before the query, with a name of its own.".into());
+            return String::new();
+        };
+        let parts = if all { vec![&c.value] } else { crate::walk::row(Op::Or, &c.value) };
+        let listed = |x: &Expr| matches!(&x.k, E::Col(n) if t.cols.iter().any(|c| c.name == *n && matches!(c.ty, Ty::List(_))));
+        let parts: Option<Vec<_>> = parts.into_iter().map(|e| at_once(e, w).filter(|(x, many)| c.cond.is_none() && if *many { listed(x) } else { !all && self.has_col(x) })).collect();
+        if let Some(parts) = parts {
+            // The names are checked as in any other loop.
+            self.scoped(|g| _ = g.declare(w, *ws, Ty::Err, false));
+            let mut is = vec![];
+            for (x, many) in parts {
+                is.push(if many {
+                    self.computed(t, x, if all { "has_all" } else { "has_any" }, std::slice::from_ref(&l.over), ps, s).1
+                } else {
+                    self.compare(t, Op::In, x, &l.over, ps, not, s).1
+                });
+            }
+            return format!("({})", is.join(" OR "));
+        }
+        let (list, code) = if self.has_col(&l.over) { self.sql(t, &l.over, None, ps, false) } else { self.param(&l.over, None, ps) };
+        let of = match list {
+            Ty::Err => Ty::Err,
+            Ty::List(of) if plain(&of) || *of == Ty::Time => *of,
+            _ => {
+                let help = if is_json(&list) { Some("Make a list of one of their fields before the query, like `[x.name for x in list]`.") } else { None };
+                self.err("OP105", format!("In a query, this goes through a list of plain values, and this is {}.", show(&list)), l.over.s).help = help.map(Into::into);
+                Ty::Err
+            }
+        };
+        if of == Ty::Err {
+            return String::new();
+        }
+        let name = ps.alias();
+        self.scoped(|g| {
+            g.declare(w, *ws, of.clone(), false);
+            // No column of a program starts with an uppercase letter.
+            g.turns.push((w, of, format!("{name}.\"V\"")));
+            let cond = c.cond.as_ref().map_or(String::new(), |e| g.truth(t, e, ps, false) + " AND ");
+            let is = g.truth(t, &c.value, ps, false);
+            g.turns.pop();
+            let from = format!("EXISTS (SELECT FROM unnest({code}) AS {name}(\"V\") WHERE {cond}{is}");
+            if all { format!("(NOT {from} IS NOT TRUE))") } else { format!("({from}))") }
+        })
     }
     /// `.nick ?? .name`: the second one where the first is empty.
     fn instead(&mut self, t: &'p Table, a: &'p Expr, b: &'p Expr, ps: &mut Params) -> (Ty, String) {
@@ -454,7 +596,7 @@ impl<'p> Gen<'p> {
             }
             return (Ty::Err, x);
         };
-        let (tb, y) = match has_col(b) {
+        let (tb, y) = match self.has_col(b) {
             true => self.sql(t, b, None, ps, false),
             false if self.is_optional(b) => self.param(b, Some(&ta), ps),
             false => self.value(b, of, Op::Else, ps),
@@ -465,7 +607,7 @@ impl<'p> Gen<'p> {
             return (Ty::Err, x);
         }
         let both = common(of, other);
-        let order = if has_col(a) && has_col(b) { order(of) } else { "" };
+        let order = if self.has_col(a) && self.has_col(b) { order(of) } else { "" };
         (if let Ty::Opt(_) = tb { opt(both) } else { both }, format!("COALESCE({x}, {y}{order})"))
     }
     /// The methods that the database can run.
@@ -487,7 +629,7 @@ impl<'p> Gen<'p> {
                 if !also(&other, &ty) && other != Ty::Err {
                     self.err("OP105", format!("Expected {}, found {}.", show(&ty), show(&other)), s);
                 }
-                let order = if has_col(&args[0]) { order(&ty) } else { "" };
+                let order = if self.has_col(&args[0]) { order(&ty) } else { "" };
                 (Ty::Bool, format!("({c} {} {l}{order})", if m == "has_any" { "&&" } else { "@>" }))
             }
             _ => {
@@ -505,12 +647,16 @@ impl<'p> Gen<'p> {
             Ty::Err => Ty::Err,
             Ty::List(i) if !is_json(i) => (**i).clone(),
             _ => {
-                let help = if is_json(&list) { "Queries cannot look inside JSON. Give what you search by a column of its own." } else { "" };
+                let help = match bare(&list) {
+                    Ty::Text | Ty::Email => "To look for a part of a text, write `.name contains part`.",
+                    _ if is_json(&list) => "Queries cannot look inside JSON. Give what you search by a column of its own.",
+                    _ => "",
+                };
                 self.err("OP105", format!("`in` needs a list on its right, this is {}.", show(&list)), b.s).help = Some(help.into()).filter(|h: &String| !h.is_empty());
                 Ty::Err
             }
         };
-        let x = if has_col(a) {
+        let x = if self.has_col(a) {
             let (ta, x) = self.sql(t, a, None, ps, true);
             if !also(bare(&ta), &item) && ta != Ty::Err && item != Ty::Err {
                 self.err("OP105", format!("Cannot look for {} in {}.", show(&ta), show(&list)), s);
@@ -521,7 +667,7 @@ impl<'p> Gen<'p> {
         };
         (Ty::Bool, format!("({y} @> ARRAY[{x}])"))
     }
-    fn truth(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params, not: bool) -> String {
+    pub fn truth(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params, not: bool) -> String {
         let (ty, c) = self.sql(t, e, Some(&Ty::Bool), ps, not);
         if !matches!(ty, Ty::Bool | Ty::Err) {
             self.err("OP105", format!("Expected Bool, found {}.", show(&ty)), e.s);
@@ -531,7 +677,8 @@ impl<'p> Gen<'p> {
 
     #[allow(clippy::too_many_arguments)]
     fn compare(&mut self, t: &'p Table, op: Op, a: &'p Expr, b: &'p Expr, ps: &mut Params, not: bool, s: Span) -> (Ty, String) {
-        if op == Op::In && has_col(b) {
+        let (in_a, in_b) = (self.has_col(a), self.has_col(b));
+        if op == Op::In && in_b {
             return self.member(t, a, b, ps, s);
         }
         let sorts = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
@@ -541,7 +688,7 @@ impl<'p> Gen<'p> {
         let (ta, x, tb, y);
         // Either side can be a comparison itself, and then it has to be true or
         // false: `.tag == "x"` is false when there is no tag.
-        if has_col(a) {
+        if in_a {
             (ta, x) = self.sql(t, a, None, ps, true);
             let base = bare(&ta).clone();
             if matches!(b.k, E::None) && matches!(op, Op::Eq | Op::Ne) {
@@ -551,14 +698,14 @@ impl<'p> Gen<'p> {
                 return (Ty::Bool, format!("({x} IS {}NULL)", if op == Op::Ne { "NOT " } else { "" }));
             }
             (tb, y) = match op {
-                _ if has_col(b) => self.sql(t, b, None, ps, true),
+                _ if in_b => self.sql(t, b, None, ps, true),
                 _ if base == Ty::Err => self.param(b, None, ps),
                 Op::In => self.param(b, Some(&list(base.clone())), ps),
                 // A value that may be `none` has to match an empty column.
                 Op::Eq | Op::Ne if matches!(ta, Ty::Opt(_)) && self.is_optional(b) => self.param(b, Some(&ta), ps),
                 _ => self.value(b, &beside(&base), op, ps),
             };
-            if has_col(b) {
+            if in_b {
                 let bb = bare(&tb);
                 let ok = also(bb, &base) || also(&base, bb) || matches!((bb, &base), (Ty::Decimal(_), Ty::Decimal(_))) || result(op, &base, bb).is_some();
                 if !ok && base != Ty::Err && *bb != Ty::Err {
@@ -642,7 +789,7 @@ impl<'p> Gen<'p> {
         } else if sorts && !matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Err) {
             self.err("OP105", format!("{} has no order to compare.", show(&ta)), s);
         }
-        let order = if has_col(a) && has_col(b) { order(base) } else { "" };
+        let order = if in_a && in_b { order(base) } else { "" };
         let mut c = format!("({x} {word} {y}{order})");
         if word == "IS NOT DISTINCT FROM" && !not {
             // That cannot use an index. Where unknown is as good as false, this
@@ -654,7 +801,7 @@ impl<'p> Gen<'p> {
     }
 
     fn is_optional(&mut self, e: &'p Expr) -> bool {
-        !has_col(e) && matches!(self.quiet(|g| g.expr(e, None)).0, Ty::Opt(_))
+        !self.has_col(e) && matches!(self.quiet(|g| g.expr(e, None)).0, Ty::Opt(_))
     }
 
     /// The value for a column with a file. What a visitor sent is saved first.
@@ -672,13 +819,13 @@ impl<'p> Gen<'p> {
     }
 
     /// True if `e` is the id of the person making the request.
-    fn is_me(&mut self, e: &'p Expr) -> bool {
+    pub fn is_me(&mut self, e: &'p Expr) -> bool {
         let E::Field(b, n, _) = &e.k else { return false };
         n == "id" && matches!(b.k, E::Name(_)) && {
             self.quiet(|g| g.expr(b, None)).0 == Ty::SignedIn
         }
     }
-    fn mine(&mut self, owner: &str, e: &'p Expr) -> bool {
+    pub fn mine(&mut self, owner: &str, e: &'p Expr) -> bool {
         match &e.k {
             E::Bin(Op::And, a, b) => self.mine(owner, a) || self.mine(owner, b),
             E::Bin(Op::Eq, a, b) => {
@@ -856,8 +1003,15 @@ impl<'p> Gen<'p> {
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
         let Some(t) = self.table(&q.table).filter(|t| t.stored) else {
             let known = self.others(self.p.tables.iter().filter(|t| t.stored).map(|t| &t.name));
+            let near = known.iter().find(|k| k.eq_ignore_ascii_case(&q.table)).cloned();
+            let small = q.table.starts_with(|c: char| c.is_ascii_lowercase());
             let d = self.err("OP401", format!("There is no table `{}`.", q.table), q.ts);
-            d.help = Some(format!("Tables: {}.", known.join(", ")));
+            d.help = Some(match &near {
+                Some(t) => format!("Write `{t}`."),
+                None if small => format!("Tables: {}. Only rows that got a name before, in this block or around it, have one in small letters: `let found = Note for user where ...`.", known.join(", ")),
+                None => format!("Tables: {}.", known.join(", ")),
+            });
+            d.edit = near.map(|t| (q.ts, t));
             return bad;
         };
         let (one, all, count) = (op == "one", op == "all", op == "count");
@@ -926,33 +1080,8 @@ impl<'p> Gen<'p> {
             }
         }
 
-        // Rows that belong to someone. An account belongs to the person it is
-        // for, and creating one crosses nothing.
-        let account = t.owner.is_none() && t.name == "User";
-        let owner = if account { Some("id") } else { t.owner.as_ref().map(|o| o.0.as_str()) };
-        if let Some(owner) = owner {
-            let own_filter = q.filter.as_ref().is_some_and(|f| self.mine(owner, f));
-            let set = q.fields.iter().find(|f| f.0 == owner);
-            let own_set = set.is_some_and(|f| self.is_me(&f.2));
-            let ok = if insert { own_set || account } else { own_filter && (set.is_none() || own_set) };
-            if !ok && q.any_owner.is_none() {
-                let whose = if account { "User rows belong to the person they are for".to_string() } else { format!("{} rows belong to `{owner}`", t.name) };
-                let d = self.err("OP301", format!("{whose}, but this does not limit itself to the signed-in user."), s);
-                d.help = Some(if insert {
-                    format!("Set `{owner}: user.id`, or write `{} any_owner` if this is meant to cross accounts.", t.name)
-                } else {
-                    format!("Add `.{owner} == user.id`, or write `{} any_owner` if this is meant to cross accounts.", t.name)
-                });
-            } else if ok && q.any_owner.is_some() {
-                let a = q.any_owner.unwrap();
-                let d = self.err("OP301", "`any_owner` is not needed here.", a);
-                d.edit = Some((a, String::new()));
-            }
-        } else if let Some(a) = q.any_owner {
-            let d = self.err("OP301", format!("{} has no owner, so `any_owner` means nothing.", t.name), a);
-            d.edit = Some((a, String::new()));
-        }
-
+        // Rows that belong to someone.
+        let asks = self.asked(op, t, q, s);
         self.searches(op, t, q, s);
         let mut ps = Params::default();
         let name = format!("\"{}\"", table_name(&t.name));
@@ -968,7 +1097,10 @@ impl<'p> Gen<'p> {
             let v = if let Some(v) = changed {
                 v
             } else if update && has_col(e) {
+                // Who may do this can depend on it, inside a query on another table.
+                self.place = asks.as_ref().map(|_| At::table(t));
                 let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, true);
+                self.place = None;
                 if !takes(&c.ty, &ty) {
                     let d = self.err("OP105", format!("`{n}` is {}, this is {}.", show(&c.ty), show(&ty)), *fs);
                     d.help = match (&ty, &c.ty) {
@@ -1017,6 +1149,8 @@ impl<'p> Gen<'p> {
         }
         sets.extend(parts);
         let mut sql;
+        // What has to be true for whoever asks.
+        let mut may = None;
         let (mut result, mut by) = (Ty::Err, String::new());
         let mut sort_by = t;
         if group {
@@ -1042,11 +1176,16 @@ impl<'p> Gen<'p> {
             // The database may still have a default from an older program.
             let rest = t.cols.iter().filter(|c| !q.fields.iter().any(|f| f.0 == c.name));
             sets.extend(rest.filter_map(|c| Some((&c.name, default(self.p, bare(&c.ty), c.default.as_ref()?)?))));
+            may = asks.as_ref().and_then(|a| self.right(t, q, s, a, &sets, &mut ps).test());
+            if let (Some(_), [], Some(c)) = (&may, &sets[..], t.cols.first()) {
+                sets.push((&c.name, format!("NULL::{}", cast(&c.ty))));
+            }
             let names: Vec<_> = sets.iter().map(|s| format!("\"{}\"", s.0)).collect();
-            let values: Vec<_> = sets.iter().map(|s| s.1.clone()).collect();
-            sql = match names.is_empty() {
-                true => format!("INSERT INTO {name} DEFAULT VALUES"),
-                false => format!("INSERT INTO {name} ({}) VALUES ({})", names.join(", "), values.join(", ")),
+            let values = sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>().join(", ");
+            sql = match &may {
+                Some(may) => format!("INSERT INTO {name} ({}) SELECT {values} WHERE {may}", names.join(", ")),
+                None if names.is_empty() => format!("INSERT INTO {name} DEFAULT VALUES"),
+                None => format!("INSERT INTO {name} ({}) VALUES ({values})", names.join(", ")),
             };
             if t.can_clash() {
                 sql.push_str(" ON CONFLICT DO NOTHING");
@@ -1055,15 +1194,30 @@ impl<'p> Gen<'p> {
                 _ = write!(sql, " RETURNING {cols}");
             }
         } else if update {
-            let sets: Vec<_> = sets.iter().map(|(n, v)| format!("\"{n}\" = {v}")).collect();
-            sql = format!("UPDATE {name} SET {}", sets.join(", "));
+            let all: Vec<_> = sets.iter().map(|(n, v)| format!("\"{n}\" = {v}")).collect();
+            sql = format!("UPDATE {name} SET {}", all.join(", "));
         } else if delete {
             sql = format!("DELETE FROM {name}");
         } else {
             sql = format!("SELECT {} FROM {name}", if count { "count(*)" } else { &cols });
         }
-        if let Some(f) = &q.filter {
-            _ = write!(sql, " WHERE {}", self.truth(t, f, &mut ps, false));
+        // A calculation that goes wrong would say something about a row that whoever
+        // asks may not see. So it waits until the database knows that they may.
+        let (late, first): (Vec<&Expr>, Vec<&Expr>) = match &q.filter {
+            Some(f) if calculates(f) => crate::walk::row(Op::And, f).into_iter().partition(|e| calculates(e)),
+            f => (vec![], f.iter().collect()),
+        };
+        let [late, mut tests] = [late, first].map(|l| l.into_iter().map(|e| self.truth(t, e, &mut ps, false)).collect::<Vec<_>>());
+        let test = asks.as_ref().filter(|_| !insert).and_then(|a| self.right(t, q, s, a, &sets, &mut ps).test());
+        // Without `for`, a query on such a table says itself that the rows are theirs.
+        let theirs = test.is_some() || asks.is_none() && q.any_owner.is_none() && (self.guarded(t) || t.name == "User");
+        tests.extend(test);
+        if !late.is_empty() {
+            let late = late.join(" AND ");
+            tests.push(if theirs { format!("CASE WHEN {} THEN {late} ELSE false END", tests.join(" AND ")) } else { late });
+        }
+        if !tests.is_empty() {
+            _ = write!(sql, " WHERE {}", tests.join(" AND "));
         }
         sql.push_str(&by);
         for (n, s, _) in &q.order {
@@ -1111,13 +1265,32 @@ impl<'p> Gen<'p> {
             let gone = [(password, "op_session"), (tokens, "op_token")].map(|(yes, from)| if yes { gone(from) } else { String::new() }).concat();
             sql = format!("WITH changed AS ({sql} RETURNING id){gone} SELECT count(*) FROM changed");
         }
+        let mut used: Vec<usize> = (1..=ps.0.len()).collect();
+        if asks.is_some() {
+            // A right can turn out not to need a value.
+            (sql, used) = on_its_own(&sql);
+        }
         let id = self.query(sql);
         let lets: String = ps.0.iter().enumerate().map(|(i, p)| format!("let p{} = {p}; ", i + 1)).collect();
-        let refs: Vec<_> = (1..=ps.0.len()).map(|i| format!("&p{i}")).collect();
+        let refs: Vec<_> = used.iter().map(|n| format!("&p{n}")).collect();
         let run = |f: &str| format!("cx.{f}(&Q{id}, &[{}]).await?", refs.join(", "));
+        // Nothing was added, because they may not, or because there is one like it.
+        let refused = may.filter(|_| t.can_clash()).map(|may| {
+            let (test, used) = on_its_own(&may);
+            let id = self.query(format!("SELECT count(*) WHERE {test}"));
+            let refs: Vec<_> = used.iter().map(|n| format!("&p{n}")).collect();
+            format!("cx.count(&Q{id}, &[{}]).await? == 0", refs.join(", "))
+        });
+        let asked = insert && asks.is_some();
         let (ty, call) = match op {
             "all" => (list(row), run(&format!("all::<T_{}>", t.name))),
             "one" => (opt(row), run(&format!("one::<T_{}>", t.name))),
+            "insert" if unused && refused.is_some() => (opt(row), format!("if {} == 0 {{ return Err(if {} {{ Stop::NotFound }} else {{ Stop::Conflict }}); }}", run("exec"), refused.unwrap())),
+            "insert" if refused.is_some() => (opt(row), format!("match {} {{ None if {} => return Err(Stop::NotFound), row => row }}", run(&format!("one::<T_{}>", t.name)), refused.unwrap())),
+            "insert" if asked && !t.can_clash() => match unused {
+                true => (row, format!("if {} == 0 {{ return Err(Stop::NotFound); }}", run("exec"))),
+                false => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::NotFound)?"),
+            },
             "insert" if unused => (if t.can_clash() { opt(row) } else { row }, format!("if {} == 0 {{ return Err(Stop::Conflict); }}", run("exec"))),
             "insert" if t.can_clash() => (opt(row), run(&format!("one::<T_{}>", t.name))),
             "insert" => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::Conflict)?"),

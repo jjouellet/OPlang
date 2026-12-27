@@ -1,0 +1,97 @@
+// Who may do what is in the tables, and tests/live.py asks as the owner, an editor, a reader, a
+// stranger and a visitor. `tests/rights.py` tries the lines themselves in many more forms.
+table Paper owned by owner {
+  owner: Id<User> cascade
+  title: Text max 99
+  public: Bool = false
+  edits: Int = 0
+  read by everyone where .public
+  read by Share.person
+  change .title, .edits by Share.person where .can_edit
+}
+table Share owned by paper {
+  paper: Id<Paper> cascade
+  person: Id<User> cascade
+  can_edit: Bool = false
+  unique .paper, .person
+  read, delete by .person
+}
+table Sheet owned by paper {
+  paper: Id<Paper> cascade
+  name: Text max 99
+  size: Int = 1
+  read, change .name, add, delete by .paper
+}
+table Club {
+  name: Text max 99
+  read by Joined.person
+  change .name by Joined.person where .admin
+}
+table Joined owned by club {
+  club: Id<Club> cascade
+  person: Id<User> cascade
+  admin: Bool = false
+  unique .club, .person
+  read by Joined.person
+  add, delete by Joined.person where .admin
+}
+type PerSort { public: Bool, n: Int }
+
+route POST "/papers" access signed_in(user) form { title: Text max 99, public: Bool } uses db.write {
+  let p = db.insert(Paper { owner: user.id, title: form.title, public: form.public })
+  db.insert(Sheet { paper: p.id, name: "first" })
+  return json(p.id)
+}
+route GET "/papers" access public(visitor) uses db.read {
+  return json({
+    "seen": [p.title for p in db.all(Paper for visitor order .id limit 100)],
+    "change": [p.title for p in db.all(Paper for visitor to change order .id limit 100)],
+    "delete": [p.title for p in db.all(Paper for visitor to delete order .id limit 100)],
+    "everyone": [p.title for p in db.all(Paper for everyone order .id limit 100)],
+    "sheets": [s.name for s in db.all(Sheet for visitor order .id limit 100)],
+    "sizes": ["{db.count(Sheet for visitor)} {db.sum(Sheet for visitor .size)} {db.max(Sheet for visitor .name) ?? "-"}"],
+    "kinds": ["{if k.public { "public" } else { "hidden" }} {k.n}" for k in db.group(Paper for visitor into PerSort { public: .public, n: count() } order .public limit 5)]
+  })
+}
+route GET "/papers/{id: Id<Paper>}" access public(visitor) uses db.read {
+  return json(db.one(Paper for visitor where .id == id)?.title)
+}
+route POST "/papers/{id: Id<Paper>}" access signed_in(user) form { title: Text max 99 } uses db.write {
+  return json(db.update(Paper for user where .id == id set .title = form.title, .edits = .edits + 1))
+}
+// Too many `times` end in an error, and only for who may know of a paper that was changed.
+route GET "/edited" access public(visitor) query { times: Int min 1 max 9_000_000_000_000_000_000 } uses db.read {
+  return json(db.count(Paper for visitor where .edits * query.times > 10))
+}
+// Nobody else can change it between looking and saving.
+route POST "/papers/{id: Id<Paper>}/longer" access signed_in(user) uses db.read, db.write {
+  let p = db.one(Paper for user to change where .id == id lock)?
+  db.update(Paper for user where .id == p.id set .title = "{p.title}!")
+  return json(p.title)
+}
+route POST "/papers/{id: Id<Paper>}/delete" access signed_in(user) uses db.write { return json(db.delete(Paper for user where .id == id)) }
+route POST "/papers/{id: Id<Paper>}/share" access signed_in(user) form { with: Email, can_edit: Bool } uses db.read, db.write {
+  let friend = db.one(User any_owner where .email == form.with)?
+  if let r = db.insert(Share for user { paper: id, person: friend.id, can_edit: form.can_edit }) { return json(r.can_edit) }
+  return bad_request("That is shared already.")
+}
+route POST "/papers/{id: Id<Paper>}/leave" access signed_in(user) uses db.write { return json(db.delete(Share where .paper == id and .person == user.id)) }
+route POST "/papers/{id: Id<Paper>}/sheets" access signed_in(user) form { name: Text max 99 } uses db.write {
+  return json(db.insert(Sheet for user { paper: id, name: form.name }).id)
+}
+route POST "/sheets/{id: Id<Sheet>}/move" access signed_in(user) form { paper: Id<Paper> } uses db.write {
+  return json(db.update(Sheet for user where .id == id set .paper = form.paper))
+}
+// A function that asks for whoever it is given.
+fn joined(club: Id<Club>, who: SignedIn?) -> [Text] uses db.read { return ["{m.person} {if m.admin { "admin" } else { "" }}" for m in db.all(Joined for who where .club == club order .id limit 100)] }
+route POST "/clubs" access signed_in(user) form { name: Text max 99 } uses db.write {
+  let c = db.insert(Club { name: form.name })
+  db.insert(Joined { club: c.id, person: user.id, admin: true })?
+  return json(c.id)
+}
+route GET "/clubs/{id: Id<Club>}" access public(visitor) uses db.read { return json([joined(id, visitor), joined(id, none)]) }
+route POST "/clubs/{id: Id<Club>}" access signed_in(user) form { person: Email, admin: Bool, name: Text? max 99 } uses db.read, db.write {
+  if let name = form.name { return json(db.update(Club for user where .id == id set .name = name)) }
+  let friend = db.one(User any_owner where .email == form.person)?
+  return json(db.insert(Joined for user { club: id, person: friend.id, admin: form.admin }) != none)
+}

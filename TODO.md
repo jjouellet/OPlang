@@ -80,11 +80,14 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [ ] Database rules for the limits inside lists and stored types, and for the form of an `Email`. Now only the program checks those, so another program that writes to the same database is not held to them
 - [ ] Databases other than Postgres, and encrypted database connections
 - [ ] Sign-in with Google and others, two-factor codes, API keys
-- [ ] Check ownership through links between tables, like comments on a private note. Now a row of one's own can point to the row of someone else, when the visitor sends that id
-- [ ] Sharing as a part of the table: who may read a row and who may change it, next to who owns it. Now every query on something shared says `any_owner`, and a function that the app writes itself decides. In the test against TypeScript, half of the mistakes that still went online were there
+- [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
+- [ ] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else. A column in a line, like `by .project`, is checked already. First measure how often this would stop a program that is right
+- [ ] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link
+- [ ] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it ask the database again whether this person may see that paper. In the test against TypeScript, these checks took 0.10 of the 0.62 ms for such a page
+- [ ] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
 - [x] The visitor's real address behind a proxy, for the login limit
 - [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of a transaction)
-- [ ] A search for any number of words in the database, and one `where` for a list, its count and its sum. Now each word is written out, or a program loads all rows to look through them
+- [x] A search for any number of words in the database, and one `where` for a list, its count and its sum (`all(.title contains w for w in words)`, `let found = Paper for user where ...`)
 - [ ] A limit of its own for any route, such as how many accounts one address can make in an hour. Now only signing in and sending mail have one
 - [ ] Reading only the columns that a page uses. Now `db.all` and `db.one` always load whole rows
 - [ ] Caching

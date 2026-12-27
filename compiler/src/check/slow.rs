@@ -111,6 +111,13 @@ fn conditions<'p>(e: &'p Expr, need: &mut Need<'p>) {
             (Op::Lt | Op::Le | Op::Gt | Op::Ge, _, Some(c)) if !sql::has_col(a) => need.range.push(c),
             _ => {}
         },
+        // With `any`, this has to be true for one of the values. With `all`, it is
+        // about all of them at once, and no index knows that.
+        E::Holds(false, c) => {
+            let days = need.days.len();
+            c.cond.iter().chain([&c.value]).for_each(|e| conditions(e, need));
+            need.days.truncate(days);
+        }
         // A Bool on its own, and `.tags.has_any(list)`.
         E::Col(c) => need.same.push(c),
         E::Not(x) => need.same.extend(col(x)),
@@ -127,16 +134,24 @@ impl<'p> Gen<'p> {
     /// Remembers what this query looks for. Which index helps is decided when
     /// all of them are known.
     pub fn searches(&mut self, op: &str, t: &'p Table, q: &'p Query, s: Span) {
-        let mut need = Need::new(t, s, false);
-        q.filter.iter().for_each(|e| conditions(e, &mut need));
-        if op == "one" || op == "all" {
-            need.order = q.order.iter().map(|o| (o.0.as_str(), o.2)).collect();
-        }
-        for d in need.days.iter_mut().chain(need.either.iter_mut().flatten().flat_map(|n| &mut n.days)) {
-            d.sure = self.quiet(|g| g.expr(d.day, None)).0 == Ty::Date;
-        }
-        if self.is_right(&need) {
-            self.needs.push(need);
+        // What someone may see is found by their right to it, other than what is
+        // for everyone. That is found by the condition of such a line.
+        let open = match q.whom {
+            Some(_) => self.open_to_all(op, t, q).unwrap_or_default(),
+            None => vec![None],
+        };
+        for when in open {
+            let mut need = Need::new(t, s, false);
+            q.filter.iter().chain(when).for_each(|e| conditions(e, &mut need));
+            if op == "one" || op == "all" {
+                need.order = q.order.iter().map(|o| (o.0.as_str(), o.2)).collect();
+            }
+            for d in need.days.iter_mut().chain(need.either.iter_mut().flatten().flat_map(|n| &mut n.days)) {
+                d.sure = self.quiet(|g| g.expr(d.day, None)).0 == Ty::Date;
+            }
+            if self.is_right(&need) {
+                self.needs.push(need);
+            }
         }
     }
     /// Whether it has all of these columns. If not, that was said already.

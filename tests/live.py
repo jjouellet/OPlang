@@ -1,5 +1,5 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, re, socket, sys, time, urllib.parse as U
+import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, someone, token
 from client import until, waiting
@@ -285,6 +285,68 @@ for item in ("a", "b"): sell(rich, item, "2026-01-31", 9_000_000_000_000_000_000
 s, t, _ = feat("GET", "/sales/all", cookie=rich)
 check("a total that is too large is not the visitor's mistake", s == 500 and "GET /sales/all: database: 22003" in open("/tmp/t19202.log").read(), (s, t))
 check("single totals of nothing", total("secret") == {"sum": 0, "rates": 0, "avg": None, "min": None, "max": None, "last": None, "in_days": 4}, total("secret"))
+# ---- who may do what ----
+own, edi, rea, out = (seller(f"{n}@papers.example") for n in ("own", "edi", "rea", "out"))
+def paper(*path, who=None, **form):
+    s, t, _ = feat("POST", "/papers" + "".join(f"/{p}" for p in path), form, who)
+    return json.loads(t) if s == 200 else s
+def papers(who=None): return {k: " ".join(v) for k, v in json.loads(feat("GET", "/papers", cookie=who)[1]).items()}
+secret, shown = paper(who=own, title="secret"), paper(who=own, title="shown", public="on")
+check("only the owner shares", [paper(secret, "share", who=w, **{"with": "out@papers.example"}) for w in (out, rea, None)] == [404, 404, 401])
+check("sharing", [paper(secret, "share", who=own, **{"with": "edi@papers.example", "can_edit": "on"}), paper(secret, "share", who=own, **{"with": "rea@papers.example"}),
+    paper(secret, "share", who=own, **{"with": "rea@papers.example", "can_edit": "on"})] == [True, False, 400])
+check("a page for each of them", [feat("GET", f"/papers/{secret}", cookie=w)[0] for w in (own, edi, rea, out, None)] == [200, 200, 200, 404, 404])
+check("a page for everyone", [feat("GET", f"/papers/{shown}", cookie=w)[0] for w in (own, edi, out, None)] == [200] * 4)
+lists = [papers(w) for w in (own, edi, rea, out, None)]
+check("lists", [l["seen"] for l in lists] == ["secret shown"] * 3 + ["shown"] * 2, lists)
+check("lists to change", [l["change"] for l in lists] == ["secret shown", "secret", "", "", ""], lists)
+check("lists to delete", [l["delete"] for l in lists] == ["secret shown", "", "", "", ""], lists)
+check("lists for everyone", [l["everyone"] for l in lists] == ["shown"] * 5, lists)
+check("lists of what belongs to them", [l["sheets"] for l in lists] == ["first first"] * 3 + ["first"] * 2, lists)
+check("totals of what they may see", [(l["sizes"], l["kinds"]) for l in lists] == [("2 2 first", "hidden 1 public 1")] * 3 + [("1 1 first", "public 1")] * 2, lists)
+check("changing", [paper(secret, who=w, title="t") for w in (out, rea, edi, None)] == [0, 0, 1, 401] and paper(shown, who=edi, title="t") == 0)
+check("changing what was looked at", [paper(secret, "longer", who=w) for w in (own, edi, rea, out)] == ["t", "t!", 404, 404] and feat("GET", f"/papers/{secret}", cookie=rea)[1] == '"t!!"')
+with concurrent.futures.ThreadPoolExecutor(8) as pool: list(pool.map(lambda i: paper(secret, "longer", who=(own, edi)[i % 2]), range(16)))
+check("many at once who look and change", json.loads(feat("GET", f"/papers/{secret}", cookie=own)[1]) == "t" + "!" * 18)
+for _ in range(2): paper(secret, who=own, title="t")
+edits = [[feat("GET", f"/edited?times={n}", cookie=w)[:2] for n in (1, 9 * 10 ** 18)] for w in (own, out, None)]
+check("a number that gets too large says nothing about what they may not see", [s for s, _ in edits[0]] == [200, 500] and edits[1:] == [[(200, "0")] * 2] * 2, edits)
+check("deleting", [paper(secret, "delete", who=w) for w in (out, rea, edi)] == [0, 0, 0])
+check("adding to it", [type(paper(secret, "sheets", who=w, name="more")) is int and paper(secret, "sheets", who=w, name="more") != 404 for w in (own, edi, rea, out)] == [True, True, False, False])
+check("adding to what is not there", paper(999_999, "sheets", who=own, name="x") == 404)
+theirs, other = paper(who=out, title="theirs"), paper(who=out, title="other")
+sheet = paper(theirs, "sheets", who=out, name="moved")
+paper(secret, "share", who=own, **{"with": "out@papers.example", "can_edit": "on"})
+move = lambda who, to: json.loads(feat("POST", f"/sheets/{sheet}/move", {"paper": to}, who)[1])
+check("moving is for who owns both", [move(edi, secret), move(own, secret), move(out, secret), move(out, shown), move(out, 999_999), move(out, other)] == [0, 0, 0, 0, 0, 1])
+check("who leaves sees nothing any more", (paper(secret, "leave", who=out), paper(secret, "leave", who=out), feat("GET", f"/papers/{secret}", cookie=out)[0]) == (1, 0, 404))
+def club(id, who, **form): s, t, _ = feat("POST", f"/clubs/{id}", form, who); return json.loads(t) if s == 200 else s
+c = json.loads(feat("POST", "/clubs", {"name": "readers"}, own)[1])
+check("a group", [club(c, edi, person="edi@papers.example"), club(c, own, person="edi@papers.example"), club(c, own, person="edi@papers.example"), club(c, edi, person="rea@papers.example")] == [404, True, False, 404])
+check("a name that only admins change", [club(c, w, person="x@x.example", name="new") for w in (own, edi, out)] == [1, 0, 0])
+check("who is in a group", [[len(l) for l in json.loads(feat("GET", f"/clubs/{c}", cookie=w)[1])] for w in (own, edi, rea, None)] == [[2, 0], [2, 0], [0, 0], [0, 0]])
+check("deleting what is theirs", paper(secret, "delete", who=own) == 1 and papers(edi)["seen"] == "shown")
+
+# ---- some and all, and rows with a name ----
+pick = random.Random(7)
+SOME = ["red", "Red", "blue", "re", "e", "a_b", "50%", "%", "_", "\\d", "it's", "Über", "über", "7", 'x"y', "{b}"]
+quoted = lambda v: "NULL" if v is None else "'" + v.replace("'", "''") + "'"
+words = lambda least, most: pick.sample(SOME, pick.randint(least, most))
+crates = [f"({quoted(pick.choice([w := ' '.join(words(1, 3)), w, pick.choice(SOME)])[:40])}, {quoted(' '.join(words(0, 4)))}, {quoted(pick.choice([None] + SOME[:5]))}, '{pick.choice(['Attic', 'Cellar'])}', ARRAY[{', '.join(map(quoted, words(0, 4)))}]::text[], ARRAY[{', '.join(map(str, pick.sample([0, 3, 7, 12, 60], pick.randint(0, 4))))}]::bigint[], {pick.randint(0, 9)})" for _ in range(80)]
+sql("insert into crate (code, about, nick, floor, marks, sizes, price) values " + ", ".join(crates + ["('red', '', NULL, 'Attic', '{}', '{}', 0)"]), FEATURES)
+asked = [{"q": " ".join(words(0, 3) + ["", "nowhere"][:pick.choice([0, 0, 0, 1, 2])]), "n": pick.sample([0, 3, 7, 12, 60, 80], pick.randint(0, 3))} for _ in range(60)]
+with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(lambda q: json.loads(feat("GET", "/crates/both?" + U.urlencode(q, doseq=True))[1]), asked))
+wrong = [(q, i, found, there) for q, a in zip(asked, answers) for i, (found, there) in enumerate(a) if found != there]
+check("some and all, the same in the database as in memory", not wrong and len(answers[0]) == 15, wrong[:2])
+check("and not each time the same", all(len({str(a[i][0]) for a in answers}) > 2 for i in range(15)), [len({str(a[i][0]) for a in answers}) for i in range(15)])
+several = lambda q, **k: json.loads(feat("GET", "/crates?" + U.urlencode({"q": q, **k}))[1])
+count = lambda more, *q: int(sql("select count(*) from crate where " + " and ".join([more] + [f"(position(lower({quoted(w)}) in lower(code)) > 0 or position(lower({quoted(w)}) in lower(about)) > 0)" for w in q]), FEATURES))
+check("a page, how many there are, and part of those", [several(" ".join(q), page=p, floor="Attic") for q in ([], ["re"], ["re", "e"], ["ÜBER", "7"], ["nowhere"]) for p in (1, 2)]
+      == [[n := count("floor = 'Attic'", *q), max(0, min(2, n - 2 * p)), count("floor = 'Attic' and price > 5", *q)] for q in ([], ["re"], ["re", "e"], ["über", "7"], ["nowhere"]) for p in (0, 1)])
+before = count("true"), count("position('red' in lower(code)) > 0"), count("position('red' in lower(code)) > 0 and marks @> array['new']"), count("code = 'red'")
+marking = [json.loads(feat("POST", "/crates/mark", {"q": "red", "mark": "new"})[1]) for _ in range(2)]
+check("changing and deleting them by that name", before[2] == 0 < before[1] < before[0] and marking == [[before[1], before[1], before[3]], [0, before[1] - before[3], 0]] and count("true") == before[0] - before[3], (before, marking))
+
 # ---- lookup tables, nested JSON, lists, exact numbers, time zones ----
 s, t, _ = feat("GET", "/tables")
 check("lookup tables as JSON", json.loads(t) == {"ages": {"ann": 30, "bob": 25, "cy": 41, "di": 19}, "one": {"\"<b>": 1}, "none": {}} and "<" not in t, t)
@@ -680,6 +742,10 @@ check("comment", track("POST", at + "/comments", {"body": "hi " + xss}, olga)[0]
 s, t, _ = track("GET", at)
 check("issue page", s == 200 and "olga" in t and "<script" not in t, t)
 check("only the owner sets status", track("POST", at + "/status", {"status": "Closed"}, sam)[0] == 404)
+sql(f"insert into issue (project, author, title, body) select id, 1, 'Quiet', 'b' from project where slug = 'hidden'", TRACKER)
+quiet = "/issues/" + sql("select id from issue where title = 'Quiet'", TRACKER)
+check("an issue of a private project", [track("GET", quiet)[0], track("GET", quiet, cookie=sam)[0], track("POST", quiet + "/comments", {"body": "x"}, sam)[0], track("GET", "/mine" + quiet, cookie=sam)[0], track("GET", "/mine" + quiet, cookie=olga)[0]] == [404, 404, 404, 404, 200])
+check("no comment was counted there", sql(f"select sum(comment_count) || '/' || (select count(*) from comment) from issue", TRACKER) == "1/1")
 check("owner sets status", track("POST", at + "/status", {"status": "Closed"}, olga)[0] == 303)
 found = lambda q: [w in track("GET", "/p/open?" + q)[1] for w in ("Broken", "Other")]
 check("filter and search", [found("status=Closed"), found("status=Open"), found("q=oTHer"), found("status=&q=")] == [[True, False], [False, True], [False, True], [True, True]])

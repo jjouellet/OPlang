@@ -1,5 +1,5 @@
 route GET "/" access public uses db.read {
-  let projects = db.all(Project any_owner where .is_public == true order .created desc, .id desc limit 200)
+  let projects = db.all(Project for everyone order .created desc, .id desc limit 200)
   return layout("Public projects", <ul class="items">
     {for p in projects {
       <li><a href="/p/{p.slug}">{p.name}</a> <div class="text">{p.description}</div></li>
@@ -10,7 +10,7 @@ route GET "/" access public uses db.read {
 
 fn find_issues(project: Id<Project>, filter: Status?, word: Text) -> [Issue] uses db.read {
   let wanted = if let s = filter { [s] } else { all_statuses() }
-  return db.all(Issue
+  return db.all(Issue for everyone
     where .project == project and .status in wanted and (.title contains word or .body contains word)
     order .created desc, .id desc limit 200)
 }
@@ -62,12 +62,12 @@ route POST "/p/{slug: Text}/issues"
   uses db.read, db.write
 {
   let p = public_project(slug)?
-  let issue = db.insert(Issue { project: p.id, author: user.id, title: form.title, body: form.body })
+  let issue = db.insert(Issue for user { project: p.id, author: user.id, title: form.title, body: form.body })
   return redirect("/issues/{issue.id}")
 }
 
-fn issue_thread(issue: Issue) -> Html uses db.read {
-  let comments = db.all(Comment where .issue == issue.id order .created, .id limit 500)
+fn issue_thread(issue: Issue, reader: SignedIn?) -> Html uses db.read {
+  let comments = db.all(Comment for reader where .issue == issue.id order .created, .id limit 500)
   let users = db.all(User any_owner where .id in [c.author for c in comments] limit 500)
   return <>
     <p class="meta">{status_label(issue.status)} - opened {issue.created.date()}</p>
@@ -86,9 +86,9 @@ fn issue_thread(issue: Issue) -> Html uses db.read {
 }
 
 route GET "/issues/{id: Id<Issue>}" access public uses db.read {
-  let issue = db.one(Issue where .id == id)?
-  let p = public_project_by_id(issue.project)?
-  let thread = issue_thread(issue)
+  let issue = db.one(Issue for everyone where .id == id)?
+  let p = db.one(Project for everyone where .id == issue.project)?
+  let thread = issue_thread(issue, none)
   return layout(issue.title, <>
     <p><a href="/p/{p.slug}">{p.name}</a> - <a href="/mine/issues/{issue.id}">Owner: change status</a></p>
     {thread}
@@ -102,11 +102,10 @@ route GET "/issues/{id: Id<Issue>}" access public uses db.read {
 route POST "/issues/{id: Id<Issue>}/comments"
   access signed_in(user)
   form { body: Text min 1 max 5_000 }
-  uses db.read, db.write
+  uses db.write
 {
-  let issue = db.one(Issue where .id == id)?
-  public_project_by_id(issue.project)?
-  db.insert(Comment { issue: issue.id, author: user.id, body: form.body })
-  db.update(Issue where .id == issue.id set .comment_count = .comment_count + 1)
-  return redirect("/issues/{issue.id}")
+  db.insert(Comment for user { issue: id, author: user.id, body: form.body })
+  // The app keeps the count. Who comments may not change the issue.
+  db.update(Issue any_owner where .id == id set .comment_count = .comment_count + 1)
+  return redirect("/issues/{id}")
 }

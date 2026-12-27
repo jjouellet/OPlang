@@ -14,12 +14,15 @@ table Note owned by owner {
   color: Color = Color.Plain
   created: Time = now
   index .owner, .created desc, .id desc
+  read by Share.with
 }
 
-table Share owned by owner {
-  owner: Id<User> cascade
+// Who else may read a note.
+table Share owned by note {
   note: Id<Note> cascade
   with: Id<User> cascade
+  unique .note, .with
+  read by .with
 }
 
 // What the JSON API sends.

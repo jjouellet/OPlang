@@ -31,7 +31,8 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
 pub fn stmt_if<'p>(s: &'p Stmt, f: &mut dyn FnMut(&'p Expr) -> bool) {
     match s {
         Stmt::Let { e, .. } | Stmt::Set(_, _, e) | Stmt::Ex(e) | Stmt::Return(_, Some(e)) => expr_if(e, f),
-        Stmt::Return(_, None) => {}
+        // The queries that use such rows have the condition in them.
+        Stmt::Return(_, None) | Stmt::Rows(..) => {}
         Stmt::If(all, no) => {
             for (c, yes) in all {
                 expr_if(c.value(), f);
@@ -100,7 +101,7 @@ pub fn expr_if<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr) -> bool) {
         E::Rec(_, v) => v.iter().for_each(|x| expr_if(&x.2, f)),
         E::List(v) => v.iter().for_each(|e| expr_if(e, f)),
         E::Map(v) => v.iter().flat_map(|(k, v)| [k, v]).for_each(|e| expr_if(e, f)),
-        E::Comp(c) => {
+        E::Comp(c) | E::Holds(_, c) => {
             c.turns.iter().for_each(|l| expr_if(&l.over, f));
             c.key.iter().chain([&c.value]).chain(&c.cond).chain(&c.group).for_each(|e| expr_if(e, f));
             c.order.iter().for_each(|k| expr_if(&k.0, f));
@@ -118,7 +119,7 @@ pub fn expr_if<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr) -> bool) {
         }
         E::Html(n) | E::Xml(n) => nodes_if(n, f),
         E::Db(_, q) => {
-            q.of.iter().chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr_if(e, f));
+            q.whom.iter().flat_map(|w| &w.who).chain(&q.of).chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr_if(e, f));
             q.fields.iter().for_each(|x| expr_if(&x.2, f));
             q.paths.iter().for_each(|p| expr_if(&p.value, f));
         }

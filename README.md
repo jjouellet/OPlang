@@ -6,16 +6,28 @@ If AI writes the code and nobody reads it, the compiler has to be the reviewer. 
 
 ```
 route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
-  let note = db.one(Note where .id == id and .owner == user.id)?
+  let note = db.one(Note for user where .id == id)?
   return page(note.title, <article><h1>{note.title}</h1><p>{note.body}</p></article>)
 }
 ```
 
-Take out `.owner == user.id` and it does not compile:
+Take out `for user` and it does not compile:
 
 ```
 notes.opl:2:14: OP301: Note rows belong to `owner`, but this does not limit itself to the signed-in user.
-    help: Add `.owner == user.id`, or write `Note any_owner` if this is meant to cross accounts.
+    help: Write `Note for user`, or `Note any_owner` if this is meant to cross accounts. If others may do this too, say who in the table, like `read by everyone where .published`.
+```
+
+Who else may read or change a row is said once, in the table, and then no page can forget it:
+
+```
+table Note owned by owner {
+  owner: Id<User> cascade
+  title: Text max 200
+  body: Text max 10_000
+  read by Share.person
+  change .title, .body by Share.person where .can_edit
+}
 ```
 
 **Status:** an early version that works. It has not been used in production or reviewed by a security expert. Do not put real people's data in it yet.
@@ -129,7 +141,8 @@ Told to stop, it answers the requests that have arrived and finishes what it is 
 ## What does not compile
 
 - A route that does not say who may use it
-- A query on someone's data, or on accounts, that is not limited to the signed-in user (unless it says `any_owner`)
+- A query on someone's data, or on accounts, that does not ask what the signed-in user may do (unless it says `any_owner`)
+- A change to something shared that its table lets nobody but the owner make
 - A table that points to a person, but does not say whose its rows are
 - Text put into a page, an address or a query without being made safe
 - A password or secret key that is shown, logged or sent, and a key written in the code or in a file that everyone can open

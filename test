@@ -2,7 +2,7 @@
 # Runs every test: the compiler's own, the live attack suite, random programs, and
 # putting a site on two throwaway servers.
 # Usage: ./test                           everything
-#        ./test random [seconds] [seed]   only random programs, new ones each time
+#        ./test random [seconds] [seed]   only random programs and rights, new ones each time
 set -eu
 cd "$(dirname "$0")"
 docker build -q --target dev -t oplang-dev . >/dev/null
@@ -13,8 +13,10 @@ docker rm -f oplang-test-db >/dev/null 2>&1 || true
 docker run -d --name oplang-test-db --network host --cpus 2 -m 1g -e POSTGRES_PASSWORD=test \
   postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
 inside() { docker run --rm --init --network host --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
+# Programs that have to be accepted, and what queries `for` someone find.
+random() { inside bash -c 'python3 tests/random_programs.py "$@" & a=$!; python3 tests/rights.py "$@" & b=$!; wait $a; a=$?; wait $b && exit $a' _ "$@"; }
 if [ "${1:-}" = random ]; then
-  inside python3 tests/random_programs.py "${2:-60}" "${3:-$RANDOM}"
+  random "${2:-60}" "${3:-$RANDOM}"
   exit
 fi
 inside bash -c '
@@ -35,6 +37,6 @@ inside bash -c '
   wait $a && wait $b && wait $c && wait $d && [ $own = 0 ] && [ $live = 0 ]'
 # Unlike some of those before, these do not mind when the computer is busy.
 tests/deploy.sh & deploy=$!
-inside python3 tests/random_programs.py
+random
 wait $deploy
 bench/record.sh check

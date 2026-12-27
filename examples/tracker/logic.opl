@@ -31,9 +31,5 @@ fn name_of(users: [User], id: Id<User>) -> Text {
 }
 
 fn public_project(slug: Text) -> Project? uses db.read {
-  return db.one(Project any_owner where .slug == slug and .is_public == true)
-}
-
-fn public_project_by_id(id: Id<Project>) -> Project? uses db.read {
-  return db.one(Project any_owner where .id == id and .is_public == true)
+  return db.one(Project for everyone where .slug == slug)
 }

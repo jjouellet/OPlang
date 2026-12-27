@@ -1,0 +1,210 @@
+type PaperInput {
+  title: Text min 1 max 120
+  kind: Text max 20
+  amount: Decimal<2>? min 0 max 9999999.99
+  ends: Date?
+  notes: Text? max 20_000
+}
+
+type PaperEdit {
+  title: Text min 1 max 120
+  kind: Text max 20
+  amount: Decimal<2>? min 0 max 9999999.99
+  ends: Date?
+  notes: Text? max 20_000
+  version: Int min 1 max 1_000_000_000
+}
+
+fn kinds() -> [Text] { return ["contract", "receipt", "guarantee", "other"] }
+
+fn words_of(q: Text) -> [Text] { return q.find_all("""\S+""") }
+
+// Browsers send a line break as two characters. It is kept, and counted, as one.
+fn lines(t: Text?) -> Text { return (t ?? "").replace_matches("""\r\n?""", "\n") }
+
+fn paper_fields(title: Text, kind: Text, amount: Decimal<2>?, ends: Date?, notes: Text) -> Html {
+  return <>
+    <label>Title <input name="title" value={title} maxlength="120" required/></label>
+    <label>Kind <select name="kind">
+      {for k in kinds() { <option value={k} selected={k == kind}>{k}</option> }}
+    </select></label>
+    <label>Amount <input name="amount" type="number" step="0.01" min="0" max="9999999.99" value={if let a = amount { "{a}" } else { "" }}/></label>
+    <label>Ends <input name="ends" type="date" value={if let d = ends { "{d}" } else { "" }}/></label>
+    <label>Notes <textarea name="notes" rows="8" cols="60">{if notes.starts_with("\n") { "\n" } else { "" }}{notes}</textarea></label>
+  </>
+}
+
+fn details(p: Paper) -> Html {
+  return <dl>
+    <dt>Kind</dt><dd>{p.kind}</dd>
+    <dt>Amount</dt><dd>{if let a = p.amount { "{a}" } else { "" }}</dd>
+    <dt>Ends</dt><dd>{if let d = p.ends { "{d}" } else { "" }}</dd>
+    <dt>Notes</dt><dd class="notes">{p.notes}</dd>
+  </dl>
+}
+
+route GET "/papers"
+  access signed_in(user)
+  query { q: Text? max 500, kind: Text? max 20, page: Int? min 1 max 5000 }
+  uses db.read
+{
+  let q = query.q ?? ""
+  let kind = query.kind ?? ""
+  if kind != "" and not (kind in kinds()) { return bad_request("There is no such kind.") }
+  let wanted = if kind == "" { kinds() } else { [kind] }
+  let words = words_of(q)
+  let found = Paper for user where .owner == user.id and .kind in wanted
+    and all(.title contains w or .notes contains w for w in words)
+  let number = query.page ?? 1
+  let papers = db.all(found order .id desc limit 20 offset (number - 1) * 20 max 100_000)
+  let count = db.count(found)
+  let total = db.sum(found .amount)
+  return layout("My papers", <>
+    <p>Papers: <span id="count">{count}</span>. Together: <span id="total">{total}</span></p>
+    <form method="get" action="/papers">
+      <label>Search <input name="q" value={q} maxlength="500"/></label>
+      <label>Kind <select name="kind">
+        <option value="">all kinds</option>
+        {for k in kinds() { <option value={k} selected={k == kind}>{k}</option> }}
+      </select></label>
+      <button>Search</button>
+    </form>
+    <ul>
+      {for p in papers { <li><a href="/papers/{p.id}">{p.title}</a></li> }}
+    </ul>
+    {if number * 20 < count { <a rel="next" href="/papers?q={q}&kind={kind}&page={number + 1}">Next page</a> }}
+  </>)
+}
+
+route GET "/papers/new" access signed_in(user) {
+  return layout("New paper", <form method="post" action="/papers">
+    {paper_fields("", "contract", none, none, "")}
+    <button>Save</button>
+  </form>)
+}
+
+route POST "/papers" access signed_in(user) form PaperInput uses db.write {
+  if not (form.kind in kinds()) { return bad_request("There is no such kind.") }
+  let notes = lines(form.notes)
+  if notes.len() > 10_000 { return bad_request("notes must be at most 10000 characters.") }
+  let p = db.insert(Paper {
+    owner: user.id, title: form.title, kind: form.kind,
+    amount: form.amount, ends: form.ends, notes: notes
+  })
+  return redirect("/papers/{p.id}")
+}
+
+route GET "/papers/{id: Id<Paper>}" access signed_in(user) uses db.read {
+  let p = db.one(Paper for user where .id == id)?
+  let mine = p.owner == user.id
+  var edits = mine
+  if not mine {
+    if let s = db.one(Share for user where .paper == p.id and .person == user.id) { edits = s.can_edit }
+  }
+  let files = db.all(Attachment for user where .paper == p.id order .id limit 5)
+  // Who it is shared with, and the link, are loaded for the owner only.
+  let shares = db.all(Share for user where .paper == p.id and .paper in (if mine { [p.id] } else { [] }) order .id limit 1000)
+  let ids = [s.person for s in shares]
+  let people = db.all(User any_owner where .id in ids limit 1000)
+  let emails = {u.id: u.email for u in people}
+  let link = if mine { db.one(Link for user where .paper == p.id) } else { none }
+  return layout(p.title, <>
+    {details(p)}
+    {if edits { <p><a href="/papers/{p.id}/edit">Edit</a></p> }}
+
+    <h2>Files</h2>
+    <ul>
+      {for f in files {
+        <li><a href="/files/{f.id}">{f.name}</a>
+          {if edits { <form method="post" action="/files/{f.id}/delete"><button>Delete file {f.name}</button></form> }}
+        </li>
+      }}
+    </ul>
+    {if edits {
+      <form method="post" action="/papers/{p.id}/files">
+        <label>File, at most 1,000,000 bytes <input name="file" type="file" required/></label>
+        <button>Add file</button>
+      </form>
+    }}
+
+    {if mine {
+      <section>
+        <h2>Sharing</h2>
+        <ul>
+          {for s in shares {
+            <li>{if let e = emails.get(s.person) { "{e}" } else { "" }} ({if s.can_edit { "can edit" } else { "can read" }})
+              <form method="post" action="/papers/{p.id}/unshare">
+                <input type="hidden" name="email" value={if let e = emails.get(s.person) { "{e}" } else { "" }}/>
+                <button>Stop sharing</button>
+              </form>
+            </li>
+          }}
+        </ul>
+        <form method="post" action="/papers/{p.id}/share">
+          <label>Email of the other person <input name="email" type="email" required/></label>
+          <label><input name="can_edit" type="checkbox"/> Can edit</label>
+          <button>Share</button>
+        </form>
+
+        <h2>Link for someone without an account</h2>
+        {if let l = link {
+          <>
+            <p><a id="public-link" href="/read?code={l.code}">{url.to("/read?code={l.code}").full()}</a></p>
+            <form method="post" action="/papers/{p.id}/unlink"><button>Withdraw the link</button></form>
+          </>
+        } else {
+          <form method="post" action="/papers/{p.id}/link"><button>Make a link</button></form>
+        }}
+
+        <h2>Delete</h2>
+        <form method="post" action="/papers/{p.id}/delete"><button>Delete this paper and its files</button></form>
+      </section>
+    }}
+  </>)
+}
+
+route GET "/papers/{id: Id<Paper>}/edit" access signed_in(user) uses db.read {
+  let p = db.one(Paper for user to change where .id == id)?
+  return layout("Edit paper", <>
+    <form method="post" action="/papers/{p.id}">
+      <input type="hidden" name="version" value={p.version}/>
+      {paper_fields(p.title, p.kind, p.amount, p.ends, p.notes)}
+      <button>Save</button>
+    </form>
+    <p><a href="/papers/{p.id}">Back to the paper</a></p>
+  </>)
+}
+
+route POST "/papers/{id: Id<Paper>}" access signed_in(user) form PaperEdit uses db.read, db.write {
+  let p = db.one(Paper for user to change where .id == id)?
+  if not (form.kind in kinds()) { return bad_request("There is no such kind.") }
+  let notes = lines(form.notes)
+  if notes.len() > 10_000 { return bad_request("notes must be at most 10000 characters.") }
+  let changed = db.update(Paper for user where .id == p.id and .version == form.version set
+    .title = form.title, .kind = form.kind, .amount = form.amount, .ends = form.ends,
+    .notes = notes, .version = .version + 1)
+  if changed == 0 {
+    return with_status(409, page("Changed in the meantime", <main>
+      <h1>Changed in the meantime</h1>
+      <p>This paper was changed after you opened the form. Nothing was saved.</p>
+      <p><a href="/papers/{p.id}">See the paper as it is now</a></p>
+    </main>))
+  }
+  return redirect("/papers/{p.id}")
+}
+
+route POST "/papers/{id: Id<Paper>}/delete" access signed_in(user) uses db.write {
+  if db.delete(Paper for user where .id == id) == 0 { return not_found() }
+  return redirect("/papers")
+}
+
+test "kinds and search words" {
+  assert "receipt" in kinds()
+  assert not ("Receipt" in kinds())
+  assert words_of("  two \t words ") == ["two", "words"]
+}
+
+test "line breaks count as one character" {
+  assert lines("a\nb") == "a\nb"
+  assert lines(none) == ""
+}

@@ -1,0 +1,74 @@
+type SharedBy { id: Id<Paper>, title: Text, owner: Id<User> }
+
+route POST "/papers/{id: Id<Paper>}/share"
+  access signed_in(user)
+  form { email: Email, can_edit: Bool }
+  uses db.read, db.write
+{
+  let p = db.one(Paper for user where .id == id lock)?
+  if p.owner != user.id { return forbidden() }
+  if form.email == user.email { return bad_request("This is your own paper.") }
+  if let other = db.one(User any_owner where .email == form.email) {
+    let changed = db.update(Share for user where .paper == p.id and .person == other.id set .can_edit = form.can_edit)
+    if changed == 0 {
+      db.insert(Share for user { paper: p.id, person: other.id, can_edit: form.can_edit })?
+    }
+    return redirect("/papers/{p.id}")
+  }
+  return bad_request("There is no account with that address.")
+}
+
+route POST "/papers/{id: Id<Paper>}/unshare"
+  access signed_in(user)
+  form { email: Email }
+  uses db.read, db.write
+{
+  let p = db.one(Paper for user where .id == id)?
+  if p.owner != user.id { return forbidden() }
+  if let other = db.one(User any_owner where .email == form.email) {
+    db.delete(Share for user where .paper == p.id and .person == other.id)
+  }
+  return redirect("/papers/{p.id}")
+}
+
+route GET "/shared" access signed_in(user) query { page: Int? min 1 max 500 } uses db.read {
+  let number = query.page ?? 1
+  let shares = db.all(Share for user where .person == user.id order .paper desc limit 201 offset (number - 1) * 200 max 100_000)
+  let shown = shares.take(200)
+  let ids = [s.paper for s in shown]
+  let papers = db.all(Paper for user where .id in ids order .id desc limit 200)
+  let owners = [p.owner for p in papers]
+  let people = db.all(User any_owner where .id in owners limit 200)
+  let emails = {u.id: u.email for u in people}
+  return layout("Shared with me", <>
+    <ul>
+      {for p in papers {
+        <li><a href="/papers/{p.id}">{p.title}</a>, from {if let e = emails.get(p.owner) { "{e}" } else { "" }}</li>
+      }}
+    </ul>
+    {if shares.len() > 200 { <a rel="next" href="/shared?page={number + 1}">Next page</a> }}
+  </>)
+}
+
+route POST "/papers/{id: Id<Paper>}/link" access signed_in(user) uses db.read, db.write, random {
+  let p = db.one(Paper for user where .id == id lock)?
+  if p.owner != user.id { return forbidden() }
+  if db.count(Link for user where .paper == p.id) == 0 {
+    db.insert(Link for user { paper: p.id, code: random.token() })?
+  }
+  return redirect("/papers/{p.id}")
+}
+
+route POST "/papers/{id: Id<Paper>}/unlink" access signed_in(user) uses db.read, db.write {
+  let p = db.one(Paper for user where .id == id)?
+  if p.owner != user.id { return forbidden() }
+  db.delete(Link for user where .paper == p.id)
+  return redirect("/papers/{p.id}")
+}
+
+// Anyone who has the code may read these fields, and nothing else.
+route GET "/read" access public query { code: Text max 64 } uses db.read {
+  let link = db.one(Link any_owner where .code == query.code)?
+  let p = db.one(Paper any_owner where .id == link.paper)?
+  return page(p.title, <main><h1>{p.title}</h1>{details(p)}</main>, PageInfo { hidden: true })
+}

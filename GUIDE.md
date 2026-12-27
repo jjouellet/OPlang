@@ -22,7 +22,7 @@ table Task owned by owner {
 }
 
 route GET "/tasks" access signed_in(user) uses db.read {
-  let tasks = db.all(Task where .owner == user.id order .created desc limit 100)
+  let tasks = db.all(Task for user order .created desc limit 100)
   return page("Tasks", <main>
     <h1>Tasks</h1>
     <ul>
@@ -115,6 +115,7 @@ return value
 - `if c { a } else if d { b } else { c }` and `match s { Status.Open => 1, else => 2 }` are values. A match must cover every choice, each of them once, with `else` last.
 - `[f(x) for x in list if cond]` builds a list. `[1, 2]` is a list.
 - `[l.sku for o in orders for l in o.lines]` goes through lists in lists. Build long lists this way, not with `concat` in a loop, because that copies the whole list every time.
+- `all(x > 0 for x in list)` says whether that is true for each of them, and `any(x > 0 for x in list)` whether it is for one at least. Without anything to go through, `all` is true and `any` is false. Both work in queries too, see Searching.
 - `[x for x in list order x.age desc, x.name]` builds a sorted list. Sort by any number, text, date, time or `Bool`. Capital letters sort before small ones, so use `x.name.lower()` for names. `none` comes last, and first with `desc`. Queries sort in the same way.
 - `{"a": 1, "b": 2}` is a lookup table, and `{u.id: u.name for u in users if cond}` builds one. When a key comes twice, the last value counts, but the same key cannot be written out twice. `[x for x in list order x.name group x.kind]` builds one with a list for each kind.
 - `key in table`, `table.get(key)` (optional). A lookup table keeps the order in which its keys were added. A key can be a choice, an id, a text, a date and so on, but not a Float.
@@ -175,7 +176,7 @@ Exact numbers: a number in the code is a Decimal where one is needed (`price * 1
 
 ```
 fn label(t: Task) -> Text { return if t.done { "done" } else { "open" } }
-fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task where .owner == user.id and .done == false) }
+fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task for user where .done == false) }
 ```
 
 `uses` lists exactly the effects used, including those of functions it calls. Too many is also an error.
@@ -202,10 +203,9 @@ table Post owned by author {
   body: Text max 10_000
   status: Status = Status.Open    // default, may be left out of an insert
   parent: Id<Post>?               // optional
+  read by everyone where .status == Status.Open
 }
 ```
-
-A table with an `Id<User>` says whose its rows are, so that no query can forget it (see Database). If they are not for one person alone, like the members of a team, write `owned by nobody`, and let each route decide who may see them. People review every one of those too, so write it only when it is true.
 
 Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
 
@@ -215,18 +215,96 @@ A column can also hold a list, a `type`, or a list of a `type`, which is stored 
 
 `unique .post, .user` on a line of its own allows each combination once, such as one vote per person per post. A row where one of these columns is `none` never counts as taken. The line is also an index for queries on its first columns. `migrate` refuses to add it while the table holds duplicates.
 
+## Who may do what
+
+The table says it, once, and then no page can forget it. `owned by owner` names the column with the person that a row belongs to. The owner may do everything with it. Others may do nothing, unless a line in the table lets them:
+
+```
+table Paper owned by owner {
+  owner: Id<User> cascade
+  title: Text max 120
+  text: Text max 10_000
+  public: Bool = false
+  read by everyone where .public                          // also who has no account
+  read by Share.person                                    // who is in Share for this paper
+  change .title, .text by Share.person where .can_edit    // .can_edit is a column of Share
+}
+table Share owned by paper {                              // whoever has the paper has its shares
+  paper: Id<Paper> cascade
+  person: Id<User> cascade
+  can_edit: Bool = false
+  unique .paper, .person
+  read, delete by .person                                 // the person in that column
+}
+table Remark owned by author {
+  paper: Id<Paper> cascade
+  author: Id<User> cascade
+  body: Text max 500
+  read by .paper                                          // whoever may read the paper
+  delete by .paper                                        // whoever may change the paper
+}
+```
+
+Every query on such a table says for whom it is, right after the name of the table:
+
+```
+db.all(Paper for user order .id desc limit 100)                    // all that this person may read
+db.all(Paper where .owner == user.id order .id desc limit 100)     // only their own
+db.all(Paper for everyone order .id desc limit 50)                 // what anyone may read, also without an account
+db.one(Paper for user where .id == id)?                            // 404 if they may not read it
+db.one(Paper for user to change where .id == id)?                  // 404 if they may not change it, for the page with the form. Also `to delete`
+db.update(Paper for user where .id == id set .text = form.text)    // 0 if they may not
+db.delete(Remark for user where .id == id)                         // 0 if they may not
+db.insert(Paper { owner: user.id, title: form.title, text: "" })   // a new one of their own
+let s = db.insert(Share for user { paper: id, person: friend.id }) // ends in 404 if they may not
+```
+
+- A line has `read`, `change .a, .b`, `add` or `delete`, or several of them, like `read, add, delete by .paper`. After `by` comes who: `everyone`, `signed_in` for everyone with an account, a column, or a column of a table that lists people. Whoever may change or delete a row may read it too.
+- A column after `by` or `owned by` has a person, or a row of another table that says who may do what. In `by .paper`, `read` is for whoever may read that paper, and `change`, `add` and `delete` for whoever may change something in it.
+- `by Share.person` is whoever has a row in `Share` for the same thing. The compiler finds out how the two belong together: here by `Share.paper`, and for a table that has a `paper` itself, by both of those. The list has to be `owned by` the column with the thing that it is for. Otherwise people could let themselves in. And nobody chooses there what they may do themselves: not `add by .person`, but `add by .person where not .can_edit`, or `add by Share.person where .can_edit`. With `change .accepted by .person where not .accepted`, someone accepts an invitation, and then only others may add them, like `add by Share.person where .accepted`.
+- `where` compares columns with fixed values: `where .role == Role.Editor and .until > time.now()`. After `by Share.person` these are columns of `Share`, and otherwise of the table itself.
+- `for` takes the name from `signed_in(user)` or `public(visitor)`, a parameter like `who: SignedIn?`, or `everyone`. A visitor without an account may do what `everyone` may do.
+- A row that someone adds with `for user` has to be theirs, by `owner: user.id` or because they own what it hangs on, or a line with `add` has to let them. And they have to be able to read what it hangs on: nobody adds a remark to a paper that they cannot see. `add by .author` lets everyone add what has them in `author`.
+- A table without an owner needs a line with `add`, like `add by .sender` for a message that has a `sender` and a `to`. Only something without people in it that belongs to nothing else can be added without one, like a new team.
+- A group has no owner, but lines. Whoever starts it gets the first place in its list:
+
+```
+table Team {
+  name: Text max 80
+  read by Member.person
+  change .name by Member.person where .admin
+}
+table Member owned by team {
+  team: Id<Team> cascade
+  person: Id<User> cascade
+  admin: Bool = false
+  unique .team, .person
+  read by Member.person
+  add, delete by Member.person where .admin
+}
+route POST "/teams" access signed_in(user) form { name: Text min 1 max 80 } uses db.write {
+  let team = db.insert(Team { name: form.name })
+  db.insert(Member { team: team.id, person: user.id, admin: true })?
+  return redirect("/teams")
+}
+```
+
+- `any_owner` in the place of `for user` asks nothing. It is for what the app does itself, like `db.update(Paper any_owner where .id == id set .views = .views + 1)`, and for what no line can say, like a link with a secret code. Then the route has to look who may do it. People review every `any_owner`, so do not write it where a line in the table can say the same.
+- A table with an `Id<User>` that has no owner and no lines says `owned by nobody`. Then every route decides who may see its rows, and people review that too.
+- **Accounts:** `User` has no such lines. Use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
+
 ## Database
 
 Columns are written with a leading dot, everything else is an ordinary value:
 
 ```
-db.one(Post where .slug == slug)                                  // Post?
-db.all(Post where .author == user.id and not (.body contains "x")
+db.one(Post for everyone where .slug == slug)                     // Post?
+db.all(Post for user where not (.body contains "x")
        order .created desc, .id limit 50 offset 100)              // [Post]
-db.count(Post where .status == Status.Open)                       // Int
+db.count(Post for user where .status == Status.Open)              // Int
 db.insert(Post { author: user.id, slug: s, body: b })             // Post, or Post? if the table has anything unique
-db.update(Post where .id == id and .author == user.id set .body = b, .views = .views + 1)  // Int, rows changed
-db.delete(Post where .id == id and .author == user.id)            // Int, rows deleted
+db.update(Post for user where .id == id set .body = b, .edits = .edits + 1)  // Int, rows changed
+db.delete(Post for user where .id == id)                          // Int, rows deleted
 ```
 
 - In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. An optional value that is `none` finds the rows where the column is empty, so take a code or key out first: `.code == query.code?`. When a field of a search can stay empty, every row has to fit then: `(term == "" or .title contains term)`, and for a choice `.kind in kinds`, after `let kinds = if let k = query.kind { [k] } else { Kind.all() }`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
@@ -239,31 +317,45 @@ db.delete(Post where .id == id and .author == user.id)            // Int, rows d
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
 - An insert into a table with a `unique` column or line gives `none` if the value or combination is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
 - A value outside the `min` or `max` of its column is not saved, and answered with 400, also when it is one too many for a stored list. Give the form the same limits, so that the message says what is wrong.
-- **Owned tables:** every query on a table `owned by owner` must include `.owner == user.id`, where `user` comes from the route's `access` line (or a `SignedIn` parameter). When crossing accounts is the point, such as public posts or sharing, write `any_owner` after the table name: `db.all(Post any_owner where .status == Status.Open limit 50)`. People review every `any_owner`, so use it only when needed.
-- **Accounts:** `User` works the same way without `owned by`: use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
 - Setting a `Password` with `db.update` signs that person out everywhere. To keep them signed in, call `auth.login` afterwards.
 - Everything a non-GET route does is one transaction. It is undone if the route crashes or answers with an error.
 - **Two people at once:** do not load a value, change it and save it, because what someone else saved in between gets lost. The compiler refuses that where it sees it. Let the update itself do it:
 
 ```
-db.update(Post where .id == id set .views = .views + 1)
-db.update(Post where .id == id set .tags = .tags.concat([tag]))                   // adds to a list
-db.update(Post where .id == id set .tags = .tags.without(tag))                    // takes out every value like this
-db.update(Post where .id == id set .address.city = city, .address.note = none)    // fields inside a stored `type`
+db.update(Post for user where .id == id set .edits = .edits + 1)
+db.update(Post for user where .id == id set .tags = .tags.concat([tag]))                   // adds to a list
+db.update(Post for user where .id == id set .tags = .tags.without(tag))                    // takes out every value like this
+db.update(Post for user where .id == id set .address.city = city, .address.note = none)    // fields inside a stored `type`
 ```
 
   The other fields stay as they are. Where the record around a field is `none`, nothing changes. In a list of records, one record cannot be reached like this.
-- When a new value needs more than that, load the row with `lock`, the last word in the query: `let p = db.one(Post where .id == id lock)?`. Then calculate and save. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value. The compiler asks for it where a row is saved with something that was worked out from what it had, also when functions lie in between, and when it is only the next state: `if task.state == State.Open { State.Busy } else { State.Done }`. When a route locks several rows, load them with one `db.all` that has an `order`. Two requests that wait for each other's rows cannot both go on, and one of them is answered with 409.
+- When a new value needs more than that, load the row with `lock`, the last word in the query: `let p = db.one(Post for user to change where .id == id lock)?`. Then calculate and save. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value. The compiler asks for it where a row is saved with something that was worked out from what it had, also when functions lie in between, and when it is only the next state: `if task.state == State.Open { State.Busy } else { State.Done }`. When a route locks several rows, load them with one `db.all` that has an `order`. Two requests that wait for each other's rows cannot both go on, and one of them is answered with 409.
 - Looking first and then saving has the same problem: two people can both see that there is one place left, and both take it. So load the row that they share with `lock` before you look: `let course = db.one(Course where .id == id lock)?`, then `if db.count(Booking where .course == id) >= course.places { return bad_request("Full.") }`, and then `db.insert(...)`. The same goes for spending what is left, and for a new number, like `db.max(Invoice .number)` plus 1. An update can also ask for it itself: `db.update(Course where .id == id and .taken < .places set .taken = .taken + 1)` gives 0 when it is full. Where there can only be one, `unique` in the table is enough. The compiler asks for one of these.
 - While someone has a form open, nothing can be locked. Give the table `version: Int = 1`, send that along in the form, and count it up: `db.update(Page where .id == id and .version == form.version set .text = form.text, .version = .version + 1)` gives 0 if someone else was faster. A `Bool` or an enum cannot do that, because it can be the same again.
+
+### Searching, and one condition for several queries
+
+```
+route GET "/search" access signed_in(user) query { q: Text? max 100, page: Int? min 1 max 500 } uses db.read {
+  let words = [w for w in (query.q ?? "").split(" ") if w != ""]
+  let found = Paper for user where all(.title contains w or .text contains w for w in words)
+  let papers = db.all(found order .id desc limit 20 offset ((query.page ?? 1) - 1) * 20 max 10_000)
+  return page("{db.count(found)} papers", <main><ul>{for p in papers { <li>{p.title}</li> }}</ul></main>)
+}
+```
+
+- `all(... for w in words)` finds the rows where this is true for every word, and `any(...)` those where it is for one at least. So without words, `all` finds every row. It can end with an `if`: `for w in words if w.len() > 1`.
+- In a query, this goes through a list of plain values, or through a column that is a list: `any(t contains part for t in .tags)`. Nothing can be done with a value there but comparing it, so make the list ready before the query.
+- `let found = Paper for user where ...` loads nothing. It is a name for these rows, and every query that uses it has all of this in it: `db.all(found order .id desc limit 20)`, `db.count(found)`, `db.sum(found .price)`, `db.group(found into ...)`, `db.one(found)`, `db.update(found set ...)` and `db.delete(found)`. A query can ask for more: `db.count(found where .public)`, and so can another name: `let open = found where .public`. So the rows on a page, how many there are and what they add up to always go by the same condition.
+- Search in the database, and not in a list with all rows. That works until there are more rows than fit in it.
 
 ### Totals
 
 ```
-db.sum(Sale .cents where .shop == id)              // the type of the column, 0 if there are no rows
-db.sum(Sale .cents * .amount where .shop == id)    // columns can be calculated with
-db.avg(Sale .cents where .shop == id)              // Float?, none if there are no rows
-db.min(Sale .day)   db.max(Sale .day)              // none if there are no rows
+db.sum(Sale for user .cents where .shop == id)              // the type of the column, 0 if there are no rows
+db.sum(Sale for user .cents * .amount where .shop == id)    // columns can be calculated with
+db.avg(Sale for user .cents where .shop == id)              // Float?, none if there are no rows
+db.min(Sale for user .day)   db.max(Sale for user .day)     // none if there are no rows
 ```
 
 For totals per something, or several at once, declare a `type` and fill it with `db.group`:
@@ -271,15 +363,14 @@ For totals per something, or several at once, declare a `type` and fill it with 
 ```
 type PerDay { day: Date, n: Int, cents: Int }
 
-db.group(Sale into PerDay { day: .created.date(), n: count(), cents: sum(.cents) }
+db.group(Sale for user into PerDay { day: .created.date(), n: count(), cents: sum(.cents) }
          where .shop == id order .day desc limit 31)                      // [PerDay]
 ```
 
 - Each field is a column to group by (`.status`, `.created.date()`, or `.created.date_in(zone)`), or a total: `count()`, `sum(.x)`, `avg(.x)`, `min(.x)`, `max(.x)`. `order` uses the field names of the type.
 - Without a column to group by there is exactly one row, and no `limit` is needed. Then `avg`, `min` and `max` can be `none`, so declare those fields optional.
 - Do not load rows only to count or add them up.
-- `db.all` loads whole rows. For a long list that needs little of them, `db.group` can load just a few columns, when one of them is `unique`: `db.group(Post into Listed { slug: .slug, title: .title } order .slug limit 10_000)`.
-- `any_owner` goes right after the table name, as everywhere: `db.sum(Sale any_owner .cents)`.
+- `db.all` loads whole rows. For a long list that needs little of them, `db.group` can load just a few columns, when one of them is `unique`: `db.group(Post for everyone into Listed { slug: .slug, title: .title } order .slug limit 10_000)`.
 
 ## Routes
 
@@ -382,7 +473,7 @@ Inside `xml(...)`, in a function that returns `Xml` and after `let x: Xml =`, el
 ```
 type Listed { slug: Text }
 route GET "/sitemap.xml" access public uses db.read {
-  let posts = db.group(Post any_owner into Listed { slug: .slug } where .status == Status.Open order .slug limit 10_000)
+  let posts = db.group(Post for everyone into Listed { slug: .slug } order .slug limit 10_000)
   return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     {for p in posts { <url><loc>{url.to("/posts/{p.slug}").full()}</loc></url> }}
   </urlset>)
@@ -419,11 +510,11 @@ route POST "/photos" access signed_in(user) form { title: Text max 80, picture: 
   return redirect("/photos/{p.id}")
 }
 route GET "/photos/{id: Id<Photo>}" access signed_in(user) uses db.read {
-  let p = db.one(Photo where .id == id and .owner == user.id)?
+  let p = db.one(Photo for user where .id == id)?
   return page(p.title, <main><img src="/photos/{p.id}/file" alt={p.title}/></main>)
 }
 route GET "/photos/{id: Id<Photo>}/file" access signed_in(user) uses db.read {
-  return file(db.one(Photo where .id == id and .owner == user.id)?.file)
+  return file(db.one(Photo for user where .id == id)?.file)
 }
 ```
 
@@ -594,7 +685,7 @@ A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its ow
 ```
 // Sign something. Only this program can make this link, and anyone who has it can read one note.
 route GET "/notes/{id: Id<Note>}/share" access signed_in(user) uses db.read, secrets {
-  let note = db.one(Note where .id == id and .owner == user.id)?
+  let note = db.one(Note for user where .id == id)?
   let sig = settings.link_key.sign("read note {note.id}")
   return page("Share", <main><a href="/shared/{note.id}?sig={sig}">The link to give away</a></main>)
 }
@@ -700,6 +791,7 @@ Every line on the left is refused. Write the right side.
 | `let g = notes.group_by(n => n.title)` | `let g = [n for n in notes group n.title]` |
 | `let n = notes.length` | `let n = notes.len()` |
 | `let t = notes.map(n => n.title)` | `let t = [n.title for n in notes]` |
+| `if notes.every(n => n.views > 1) { return not_found() }` | `if all(n.views > 1 for n in notes) { return not_found() }` |
 | `let t: Text? = null` | `let t: Text? = none` |
 | `let s = form.on ? "a" : "b"` | `let s = if form.on { "a" } else { "b" }` |
 | `if form.on && not form.on { return not_found() }` | `if form.on and not form.on { return not_found() }` |
@@ -728,7 +820,9 @@ Every line on the left is refused. Write the right side.
 | `fn twice(n) { return n * 2 }` | `fn twice(n: Int) -> Int { return n * 2 }` |
 | `let l = notes.sort()` | `let l = [n for n in notes order n.title]` |
 | `let l = [1] + [2]` | `let l = [1].concat([2])` |
-| `let n = db.count(Note .views)` | `let n = db.sum(Note .views where .owner == user.id)` |
+| `let n = db.count(Note .views)` | `let n = db.sum(Note for user .views)` |
+| `let n = db.all(Note limit 5)` | `let n = db.all(Note for user limit 5)` |
+| `db.update(Note where .title == "a" set .views = 1)` | `db.update(Note for user where .title == "a" set .views = 1)` |
 | `import "notes"` | `// all files are already one program` |
 | `let name = process.env.SHOP_NAME` | `let name = settings.shop_name` |
 
@@ -750,7 +844,9 @@ A test holds nothing but `assert` lines. They can only call functions without ef
 
 ```ebnf
 program   = { table | type | enum | settings | service | fn | route | style | test } ;
-table     = "table" Name [ "owned" "by" ( name | "nobody" ) ] "{" { field | ( "index" | "unique" ) columns } "}" ;
+table     = "table" Name [ "owned" "by" ( name | "nobody" ) ] "{" { field | ( "index" | "unique" ) columns | line } "}" ;
+line      = may { "," may } "by" ( "everyone" | "signed_in" | "." name | Name "." name ) [ "where" expr ] ;
+may       = "read" | "change" "." name { "," "." name } | "add" | "delete" ;
 type      = "type" Name "{" { field } "}" ;
 enum      = "enum" Name "{" { Name } "}" ;
 settings  = "settings" "{" { field } "}" ;
@@ -770,6 +866,7 @@ test      = "test" string "{" { "assert" expr } "}" ;
 
 block     = "{" { statement } "}" ;
 statement = ( "let" | "var" ) name [ ":" kind ] "=" expr
+          | "let" name "=" ( rows [ "where" expr ] | name "where" expr )  (* a name for rows, which a query then starts with *)
           | name "=" expr
           | "if" cond block { "else" "if" cond block } [ "else" block ]
           | "for" turns block
@@ -790,6 +887,7 @@ value     = int | float | string | "true" | "false" | "none" | name | Name "." N
           | "(" expr ")" | "[" [ expr { "," expr } ] "]"
           | "[" expr "for" turns { "for" turns } [ "if" expr ] [ "order" key { "," key } ] [ "group" expr ] "]"
           | "{" [ expr ":" expr { "," expr ":" expr } ] "}" | "{" expr ":" expr "for" turns { "for" turns } [ "if" expr ] "}"
+          | ( "all" | "any" ) "(" expr "for" turns { "for" turns } [ "if" expr ] ")"
           | Name "{" [ name ":" expr { "," name ":" expr } ] "}"
           | choice
           | "match" expr "{" { ( Name "." Name | "else" ) "=>" expr } "}"
@@ -799,9 +897,11 @@ key       = expr [ "desc" ] ;
 string    = '"' { text | "{" expr "}" } '"' | '"""' text '"""' ;
 
 (* the parts of a query come in this order *)
-query     = "db." name "(" Name [ "any_owner" ] [ expr ] [ [ "into" Name ] "{" name ":" expr { "," name ":" expr } "}" ]
+query     = "db." name "(" ( rows | name ) [ expr ]
+            [ [ "into" Name ] "{" name ":" expr { "," name ":" expr } "}" ]
             [ "where" expr ] [ "set" change { "," change } ]
             [ "order" columns ] [ "limit" expr ] [ "offset" expr [ "max" int ] ] [ "lock" ] ")" ;
+rows      = Name [ "any_owner" | "for" ( name | "everyone" ) [ "to" ( "change" | "delete" ) ] ] ;
 change    = "." name { "." name } "=" expr ;
 (* inside where, set, into and totals, a value can also be a column: "." name. A total starts with a column, a number, `-` or `(` *)
 

@@ -134,7 +134,7 @@ fn signs<'p>(e: &'p Expr, name: &str) -> Option<&'p [Part]> {
 }
 /// Whether a name for this is worth looking through.
 fn telling(e: &Expr) -> bool {
-    let mut found = matches!(e.k, E::Name(_) | E::Not(_) | E::Try(_) | E::Call(..) | E::Field(..) | E::If(..) | E::Bin(Op::And | Op::Or | Op::Else | Op::Eq | Op::Ne | Op::In | Op::Contains, ..));
+    let mut found = matches!(e.k, E::Name(_) | E::Not(_) | E::Try(_) | E::Call(..) | E::Field(..) | E::If(..) | E::Holds(..) | E::Bin(Op::And | Op::Or | Op::Else | Op::Eq | Op::Ne | Op::In | Op::Contains, ..));
     if !found {
         crate::walk::expr(e, &mut |e| found |= called(e, "auth", "token").is_some() || signs(e, "sign").is_some());
     }
@@ -397,8 +397,11 @@ impl<'p> Place<'p> {
     fn returned<X>(mut self, f: &'p Func, look: impl FnOnce(&Self, &'p Expr) -> X) -> Option<X> {
         let (last, first) = f.body.split_last()?;
         for s in first {
-            let Stmt::Let { name, e, var: false, .. } = s else { return None };
-            self.bind(name, e);
+            match s {
+                Stmt::Let { name, e, var: false, .. } => self.bind(name, e),
+                Stmt::Rows(..) => {}
+                _ => return None,
+            }
         }
         if let Stmt::Return(_, Some(e)) = last { Some(look(&self, e)) } else { None }
     }
@@ -437,7 +440,7 @@ impl<'p> Place<'p> {
             E::Map(all) => all.iter().all(|(k, v)| self.fixed_in(k, inner) && self.fixed_in(v, inner)),
             E::Try(x) | E::Neg(x) | E::Not(x) => self.fixed_in(x, inner),
             E::Bin(_, a, b) => self.fixed_in(a, inner) && self.fixed_in(b, inner),
-            E::Comp(c) => {
+            E::Comp(c) | E::Holds(_, c) => {
                 let outside = inner.len();
                 let mut fixed = true;
                 for l in &c.turns {
@@ -589,7 +592,7 @@ impl<'p> Place<'p> {
                 self.back(before);
             }
             E::If(all, no) => self.turns(all.iter().map(|t| (&t.0, &t.1)), &**no, look, |me, e, look| me.value(e, look)),
-            E::Comp(c) => self.turn(&c.turns, look, &mut |me, look| {
+            E::Comp(c) | E::Holds(_, c) => self.turn(&c.turns, look, &mut |me, look| {
                 let before = me.mark();
                 if let Some(e) = &c.cond {
                     me.value(e, look);
@@ -1559,6 +1562,17 @@ fn by_address<'p>(e: &'p Expr, address: &dyn Fn(&'p Expr) -> bool, at: &Place<'p
         E::Db(_, q) if q.table != "User" => q.filter.as_ref().and_then(within),
         E::Bin(Op::In, a, b) => if sets(b) { within(a) } else { None },
         E::Bin(Op::Contains, a, b) => if fixed(b) { within(a) } else if fixed(a) { within(b) } else { None },
+        // `any(user.email == a for a in settings.admins)`
+        E::Holds(_, c) => {
+            let (mut at, mut found) = (at.clone(), None);
+            at.turn(&c.turns, &mut |_, _| false, &mut |at, _| {
+                c.cond.iter().chain([&c.value]).for_each(|e| crate::walk::expr_if(e, &mut |e| {
+                    found = found.or_else(|| by_address(e, address, at, looks));
+                    found.is_none()
+                }));
+            });
+            found
+        }
         E::Call(f, args) => match &f.k {
             E::Field(on, m, _) => match (m.as_str(), &on.k) {
                 ("ends_with" | "starts_with" | "matches", _) if args.first().is_some_and(fixed) => within(on),
@@ -1586,6 +1600,7 @@ fn turned(e: &Expr) -> bool {
             (*op == Op::Ne) != (nothing(a) || nothing(b))
         }
         E::Call(f, _) => matches!(&f.k, E::Field(_, m, _) if m == "is_none"),
+        E::Holds(_, c) => turned(&c.value),
         _ => false,
     }
 }

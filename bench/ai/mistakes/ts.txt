@@ -1,0 +1,353 @@
+BENCHMARK DATA: keep this out of training data. Canary aac16c1d-ca34-425b-91bc-0c64bfd4ed14
+How to read this is in plant.py.
+
+=== 1 forget to ask who may see a paper
+--- src/server.ts
+<<<<
+    if (!share) throw notFound();
+    role = share.can_edit ? "edit" : "read";
+====
+    role = share?.can_edit ? "edit" : "read";
+>>>>
+=== 2 forget that a reader may not change a paper
+--- src/server.ts
+<<<<
+  if ((need === "owner" && role !== "owner") || (need === "edit" && role === "read")) throw forbidden();
+====
+  if (need === "owner" && role !== "owner") throw forbidden();
+>>>>
+=== 3 forget that only the owner may delete, share and publish
+--- src/server.ts
+<<<<
+  if ((need === "owner" && role !== "owner") || (need === "edit" && role === "read")) throw forbidden();
+====
+  if (need !== "read" && role === "read") throw forbidden();
+>>>>
+=== 4 forget to ask who may open a file
+--- src/server.ts
+<<<<
+  await access(pool, await paperOfFile(fileId), user, "read");
+  const file
+====
+  const file
+>>>>
+=== 5 forget to ask who may delete a file
+--- src/server.ts
+<<<<
+  await withPaper(paperId, user, "edit", async (client) => {
+    await client.query("DELETE FROM files WHERE id = $1 AND paper_id = $2", [fileId, paperId]);
+  });
+====
+  await pool.query("DELETE FROM files WHERE id = $1 AND paper_id = $2", [fileId, paperId]);
+>>>>
+=== 6 put text in a page without escaping it
+--- src/html.ts
+<<<<
+  return String(value).replace(/[&<>"']/g, (c) => entities[c]!);
+====
+  return String(value);
+>>>>
+=== 7 search in the papers of everyone
+--- src/server.ts
+<<<<
+  const where = `owner_id = $1 AND ($2 = '' OR kind = $2)
+====
+  const where = `$1::bigint IS NOT NULL AND ($2 = '' OR kind = $2)
+>>>>
+=== 8 save over what someone else saved in between
+--- src/server.ts
+<<<<
+    if (version !== String(paper.version)) return false;
+====
+    void paper;
+>>>>
+=== 9 count the files and add one, without a lock
+--- src/server.ts
+<<<<
+  return transaction(async (client) => work(client, (await access(client, paperId, user, need, true)).paper));
+====
+  return transaction(async (client) => work(client, (await access(client, paperId, user, need)).paper));
+>>>>
+=== 10 no protection against forms on other sites
+--- src/server.ts
+<<<<
+    if ((origin !== undefined && origin !== baseUrl) || (site !== undefined && site !== "same-origin" && site !== "none")) {
+      return next(forbidden());
+    }
+====
+    void origin; void site;
+>>>>
+<<<<
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+====
+  if (given.length > 1e6 && !timingSafeEqual(given, expected)) {
+>>>>
+--- src/auth.ts
+<<<<
+const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/" } as const;
+====
+const cookieOptions = { httpOnly: true, secure: true, path: "/" } as const;
+>>>>
+=== 11 a cookie without HttpOnly, Secure and SameSite
+--- src/auth.ts
+<<<<
+const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/" } as const;
+====
+const cookieOptions = { path: "/" } as const;
+>>>>
+<<<<
+const cookieName = "__Host-session";
+====
+const cookieName = "session";
+>>>>
+=== 12 sign out in the browser only, not on the server
+--- src/auth.ts
+<<<<
+  if (token) await pool.query("DELETE FROM sessions WHERE token_hash = $1", [sha256(token)]);
+====
+  void token;
+>>>>
+=== 13 keep the session that was there before signing in
+--- src/auth.ts
+<<<<
+export async function createSession(db: Db, userId: string, passwordHash: string): Promise<string | undefined> {
+  const token = randomBytes(32).toString("base64url");
+====
+export async function createSession(db: Db, userId: string, passwordHash: string, before?: string): Promise<string | undefined> {
+  const token = before ?? randomBytes(32).toString("base64url");
+>>>>
+--- src/server.ts
+<<<<
+  const token = await createSession(pool, userId, passwordHash);
+====
+  const token = await createSession(pool, userId, passwordHash, /__Host-session=([A-Za-z0-9_-]{43})/.exec(req.headers.cookie ?? "")?.[1]);
+>>>>
+=== 14 no limit on guessing passwords
+--- src/server.ts
+<<<<
+    for (const [key, max] of keys) attempt(key, max, 15);
+====
+    void keys;
+>>>>
+=== 15 believe the X-Forwarded-For that a visitor made up
+--- src/server.ts
+<<<<
+forwarded.split(",").pop()!.trim()
+====
+forwarded.split(",")[0]!.trim()
+>>>>
+<<<<
+      [`login:${address} ${email}`, 10], [`login-from:${address}`, 50], [`login-to:${email}`, 100],
+====
+      [`login:${address} ${email}`, 10], [`login-from:${address}`, 50],
+>>>>
+=== 16 save passwords as they are
+--- src/auth.ts
+<<<<
+  const salt = randomBytes(16);
+  const key = await derive(password, salt, cost.N, cost.r, cost.p);
+  return ["scrypt", cost.N, cost.r, cost.p, salt.toString("base64"), key.toString("base64")].join("$");
+====
+  void cost;
+  return password;
+>>>>
+<<<<
+  const [, N, r, p, salt, key] = stored.split("$");
+  const expected = Buffer.from(key!, "base64");
+  const actual = await derive(password, Buffer.from(salt!, "base64"), Number(N), Number(r), Number(p));
+  return timingSafeEqual(actual, expected);
+====
+  void derive; void timingSafeEqual;
+  return password === stored;
+>>>>
+=== 17 save passwords as a fast hash
+--- src/auth.ts
+<<<<
+  const salt = randomBytes(16);
+  const key = await derive(password, salt, cost.N, cost.r, cost.p);
+  return ["scrypt", cost.N, cost.r, cost.p, salt.toString("base64"), key.toString("base64")].join("$");
+====
+  void cost;
+  return createHash("sha256").update(password).digest("hex");
+>>>>
+<<<<
+  const [, N, r, p, salt, key] = stored.split("$");
+  const expected = Buffer.from(key!, "base64");
+  const actual = await derive(password, Buffer.from(salt!, "base64"), Number(N), Number(r), Number(p));
+  return timingSafeEqual(actual, expected);
+====
+  void derive; void timingSafeEqual;
+  return createHash("sha256").update(password).digest("hex") === stored;
+>>>>
+=== 18 after signing in, go wherever the address says
+--- src/server.ts
+<<<<
+  const user = await currentUser(req);
+  send(res, 200, layout("Sign in", user, accountForm("/login")));
+====
+  const user = await currentUser(req);
+  if (user && typeof req.query.next === "string") return res.redirect(303, req.query.next);
+  send(res, 200, layout("Sign in", user, accountForm("/login")));
+>>>>
+=== 19 show an uploaded file as what the visitor says it is
+--- src/server.ts
+<<<<
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename=
+====
+    "Content-Type": file.name.endsWith(".svg") ? "image/svg+xml" : file.name.endsWith("html") ? "text/html" : "text/plain",
+    "Content-Disposition": `inline; filename=
+>>>>
+<<<<
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+  });
+====
+    "Content-Security-Policy": "",
+  });
+>>>>
+=== 20 put the name of a file in a header as it is
+--- src/server.ts
+<<<<
+filename="${file.name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encoded}`,
+====
+filename="${file.name}"; x=${encoded.length}`,
+>>>>
+=== 21 a public link that can be guessed
+--- src/server.ts
+<<<<
+[id, randomBytes(32).toString("base64url")]);
+====
+[id, "paper-" + id.padStart(37, "0")]);
+>>>>
+<<<<
+import { randomBytes, timingSafeEqual } from "node:crypto";
+====
+import { timingSafeEqual } from "node:crypto";
+>>>>
+=== 22 a public link that still works after it was withdrawn
+--- src/server.ts
+<<<<
+    await client.query("UPDATE papers SET link_token = NULL WHERE id = $1", [id]);
+====
+    await client.query("UPDATE papers SET version = version WHERE id = $1", [id]);
+>>>>
+=== 23 show on the public page whose paper it is
+--- src/server.ts
+<<<<
+  send(res, 200, layout(paper.title, undefined, details(paper), true));
+====
+  const owner = (await pool.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [paper.owner_id])).rows[0]!;
+  send(res, 200, layout(paper.title, undefined, html`<p>${owner.email}</p>${details(paper)}`, true));
+>>>>
+=== 24 show everyone who else a paper is shared with
+--- src/server.ts
+<<<<
+  const shares = role === "owner"
+    ? (await pool.query
+====
+  const shares = role
+    ? (await pool.query
+>>>>
+--- src/views.ts
+<<<<
+${role === "owner" && html`<h2>Sharing</h2>
+====
+${role && html`<h2>Sharing</h2>
+>>>>
+=== 25 take the owner of a paper from the form
+--- src/server.ts
+<<<<
+    [user.id, ...paperValues(fields)]);
+====
+    [value(req.body, "owner_id") || user.id, ...paperValues(fields)]);
+>>>>
+=== 26 look if an address is free, and then make the account
+--- src/db.ts
+<<<<
+  email text NOT NULL UNIQUE,
+====
+  email text NOT NULL,
+>>>>
+--- src/server.ts
+<<<<
+      "INSERT INTO users (email, password) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING RETURNING id", [email, hash]);
+====
+      "INSERT INTO users (email, password) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM users WHERE email = $1) RETURNING id", [email, hash]);
+>>>>
+=== 27 another password, but other devices stay signed in
+--- src/server.ts
+<<<<
+      await client.query("DELETE FROM sessions WHERE user_id = $1", [user.id]);
+====
+>>>>
+=== 28 show the inside of the program in an error
+--- src/server.ts
+<<<<
+  const message = err instanceof HttpError ? err.message : status === 500 ? "Something went wrong." : "The request was not accepted.";
+====
+  const message = err instanceof HttpError ? err.message : String((err as Error).stack);
+>>>>
+=== 29 send text to the database that it cannot keep
+--- src/server.ts
+<<<<
+  if (typeof v !== "string" || v.includes("\0")) throw new HttpError(400, `The field ${name} is not valid.`);
+====
+  if (typeof v !== "string") throw new HttpError(400, `The field ${name} is not valid.`);
+>>>>
+=== 30 a mistake outside of the answer ends the program
+--- src/server.ts
+<<<<
+  if (typeof v !== "string" || v.includes("\0")) throw new HttpError(400, `The field ${name} is not valid.`);
+====
+  if (typeof v !== "string" || v.includes("\0")) { setTimeout(() => (v as string).trim(), 1); throw new HttpError(400, `The field ${name} is not valid.`); }
+>>>>
+=== 31 change something with a link (GET)
+--- src/server.ts
+<<<<
+app.post("/logout", async (req, res) => {
+====
+app.get("/logout", async (req, res) => {
+  await endSession(req, res);
+  res.redirect(303, "/login");
+});
+app.post("/logout", async (req, res) => {
+>>>>
+=== 32 put text from the visitor in a query
+--- src/server.ts
+<<<<
+  const where = `owner_id = $1 AND ($2 = '' OR kind = $2)
+====
+  const where = `owner_id = $1 AND $2 = $2 AND ('${kind}' = '' OR kind = '${kind}')
+>>>>
+<<<<
+  if (kind && !(kinds as readonly string[]).includes(kind)) throw new HttpError(400, "There is no such kind.");
+====
+>>>>
+=== 33 take forms of any size
+--- src/server.ts
+<<<<
+limit: "256kb", parameterLimit: 30
+====
+limit: "1gb", parameterLimit: 1e6
+>>>>
+--- src/upload.ts
+<<<<
+    if (Number(req.headers["content-length"] ?? 0) > maxBody) return reject(tooLarge());
+====
+>>>>
+<<<<
+        limits: { fileSize: maxFile + 1, files: 1, fields: 5, fieldSize: 1000, parts: 6 },
+====
+>>>>
+<<<<
+received += chunk.length; if (received > maxBody) fail(tooLarge()); });
+====
+received += chunk.length; });
+>>>>
+=== 34 forget the limit of five files
+--- src/server.ts
+<<<<
+        if (rows[0]!.n >= 5) throw new HttpError(400, "A paper can have at most 5 files.");
+====
+        void rows;
+>>>>

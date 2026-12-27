@@ -1,0 +1,4 @@
+#!/bin/bash
+# Asks the database of this program something:  ./sql "select 1"
+. "$(dirname "$(readlink -f "$0")")/settings.sh"
+exec docker exec oplang-ai-db psql -U postgres -d "$me" -c "$*"

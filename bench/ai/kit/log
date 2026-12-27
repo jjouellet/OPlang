@@ -1,0 +1,4 @@
+#!/bin/bash
+# The last lines that the program wrote.
+. "$(dirname "$(readlink -f "$0")")/settings.sh"
+docker logs --tail "${1:-40}" "oplang-ai-$me" 2>&1

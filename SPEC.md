@@ -132,7 +132,7 @@ AI builds the same app several times in OPlang, TypeScript and Rust: a multi-use
 
 If it misses on security or speed, the design changes before we add features.
 
-**What was done.** The app was a site where people keep contracts and receipts: accounts, a list with amounts and a search, files, sharing a paper with someone who may read or change it, and a public link that can be withdrawn. Claude wrote it twelve times: three times in each language with Sonnet 5.6, and three times with Haiku 5.5. For OPlang it got `GUIDE.md`, for TypeScript any packages that it wanted. Then came 77 hidden checks: 35 for what was asked, 33 attacks, and 9 for a second line of defense, such as the flags of a cookie. Except for the checks, the numbers below are averages.
+**What was done.** The app was a site where people keep contracts and receipts: accounts, a list with amounts and a search, files, sharing a paper with someone who may read or change it, and a public link that can be withdrawn. Claude wrote it twelve times: three times in each language with Sonnet 5.6, and three times with Haiku 5.5. For OPlang it got `GUIDE.md`, for TypeScript any packages that it wanted. Then came 77 hidden checks: 35 for what was asked, 33 attacks, and 9 for a second line of defense, such as the flags of a cookie. All of it is in [bench/ai/](bench/ai/README.md), to do it again. Except for the checks, the numbers below are averages.
 
 | | OPlang | TypeScript |
 | --- | --- | --- |

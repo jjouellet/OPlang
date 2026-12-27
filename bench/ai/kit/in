@@ -1,0 +1,4 @@
+#!/bin/bash
+# Runs a command in a container with the program in /app:  ./in COMMAND ...
+. "$(dirname "$(readlink -f "$0")")/settings.sh"
+exec docker run --rm --init -i --network oplang-ai -u "$(id -u):$(id -g)" -e HOME=/tmp --cpus 3 -m 4g "${keep[@]}" -e DATABASE_URL="$url" -v "$here/app":/app -w /app --entrypoint env $image "$@"

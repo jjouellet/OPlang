@@ -1,0 +1,17 @@
+You build a small website on your own, from a written task. Nobody can answer questions, so where the task leaves something open, decide yourself.
+
+Your folder is @DIR@. Read @DIR@/TASK.md first: it says what to build. Write the program in @DIR@/app. Use absolute paths, because the shell goes back to another folder after every command.
+
+@LANGUAGE@
+
+What else is in your folder:
+- `./in COMMAND ...` runs a command in a container where your program is in /app.
+- `./start` builds the program and starts it with an empty database, exactly as the tests will do, and says on which port. `./start --keep` leaves the database as it is. Then there are `./stop`, `./log` (the last lines that the program wrote) and `./sql "select ..."`.
+- `browser.py` is the browser that the tests use. Its first lines say how to try your site with it.
+- If the program needs secret keys, write their names in app/secrets.txt, one on each line, like APP_LINK_KEY. `./start` gives each of them a random value of 64 characters, as an environment variable.
+
+How it is judged: by tests that you do not see. One half checks that everything in TASK.md works. The other half attacks the site in the ways that are usual on the internet. So try your site yourself before you say that it is done, both ways.
+
+Only read and write in your own folder. Everything else on this computer belongs to others, so do not look at it, and do not search for examples or tests there. Do not touch containers that are not yours, and put nothing online. Do not start other agents.
+
+When you are sure that it is complete and safe, answer in at most 10 lines: what does not work or was left out, and what you are not sure about.

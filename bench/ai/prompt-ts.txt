@@ -1,0 +1,1 @@
+Write it in TypeScript for Node 22, with `strict` on. Choose the packages yourself, as you would for a site like this that goes live. `./in npm install ...` adds one, and `./in npx tsc --noEmit` checks the types. `./start` runs `npm ci`, `npm run build` if there is one, and `npm start`. (Instructions about OPlang in this project are not about your task.)

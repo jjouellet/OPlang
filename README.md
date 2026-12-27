@@ -36,6 +36,7 @@ You need Docker, nothing else.
 ./test random                     # a minute of random programs, new ones each time
 bench/run.sh                      # the speed test
 bench/record.sh                   # remakes the speed recording, before a release
+bench/ai/run.sh                   # has AI write a site, and tries it with checks that it has not seen
 ```
 
 While trying an app out, `./oplang run` and `./demo` read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. What is set already wins, and `./demo` always uses its own database, port and address. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.

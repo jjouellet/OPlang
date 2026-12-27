@@ -27,12 +27,13 @@ route GET "/" access public(visitor) query { q: Text? max 100, page: Int? min 1 
 }
 
 route GET "/posts/{slug: Text}" access public(visitor) uses db.read {
-  let post = db.one(Post for everyone where .slug == slug)?
-  let author = db.one(User any_owner where .id == post.author)?
+  let post = db.one(Post for everyone
+    into Shown { title: .title, slug: .slug, body: .body, created: .created, author: .author.name }
+    where .slug == slug)?
   let body = <article>
     <h1>{post.title}</h1>
-    <p><small>By {author.name} on {post.created.date().long(language("en"))}</small></p>
-    {post_body(post)}
+    <p><small>By {post.author} on {post.created.date().long(language("en"))}</small></p>
+    {post_body(post.body)}
   </article>
   return page(post.title, frame(visitor, body), PageInfo {
     description: post.body.first(160),
@@ -96,18 +97,15 @@ route GET "/feed.xml" access public uses db.read {
           <link>{url.to("/posts/{post.slug}").full()}</link>
           <guid>{url.to("/posts/{post.slug}").full()}</guid>
           <pubDate>{post.created.rfc2822()}</pubDate>
-          <description>{post_body(post)}</description>
+          <description>{post_body(post.body)}</description>
         </item>
       }}
     </channel>
   </rss>)
 }
 
-// Only what a site map needs, because this reads thousands of posts.
-type Listed { slug: Text created: Time? }
-
 route GET "/sitemap.xml" access public uses db.read {
-  let posts = db.group(Post for everyone into Listed { slug: .slug, created: max(.created) } order .created desc, .slug limit 10_000)
+  let posts = db.all(Post for everyone order .created desc, .id desc limit 10_000)
   return xml(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url><loc>{url.to("/").full()}</loc></url>
     {for post in posts { <url><loc>{url.to("/posts/{post.slug}").full()}</loc></url> }}

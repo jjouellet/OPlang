@@ -5,6 +5,7 @@ use crate::input::{bad, decode};
 use crate::limits::{share, Places, Room};
 use crate::server::{receive, REQUEST_TIME};
 use crate::value::percent;
+use crate::schema::{OURS, PLAIN};
 use crate::{Bad, Bump, Col, Column, Ctx, Fields, Given, Kind, Pool, Query, Reply, Stop, Table, Time};
 use bytes::{BufMut, Bytes, BytesMut};
 use hyper::Method;
@@ -33,19 +34,16 @@ static COMING: Places = LazyLock::new(Default::default);
 /// counted, and could be refused halfway.
 const PIECE: usize = 60 << 10;
 
-const TEXT: Column = Column { name: "name", sql: "text", email: false, null: false, unique: false, default: None, check: None, refs: None };
 /// Where the files are.
 pub const FILES_TABLE: Table = Table {
     name: "op_file",
     columns: &[
-        TEXT,
-        Column { name: "kind", ..TEXT },
-        Column { name: "created", sql: "timestamp with time zone", default: Some("now()"), ..TEXT },
-        Column { name: "data", sql: "bytea", ..TEXT },
+        Column { name: "name", ..PLAIN },
+        Column { name: "kind", ..PLAIN },
+        Column { name: "created", sql: "timestamp with time zone", default: Some("now()"), ..PLAIN },
+        Column { name: "data", sql: "bytea", ..PLAIN },
     ],
-    indexes: &[],
-    uniques: &[],
-    inserts: true,
+    ..OURS
 };
 
 /// A file in a request.
@@ -65,11 +63,14 @@ impl Given for Upload<'_> {
 /// A file that the database has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FileId(i64);
+impl FileId {
+    pub(crate) const NONE: FileId = FileId(0);
+}
 impl<'a> Col<'a> for FileId {
     type Raw<'r> = i64;
     type Out = i64;
-    fn read(_: &'a Bump, raw: i64) -> Self {
-        FileId(raw)
+    fn read(_: &'a Bump, raw: i64) -> Option<Self> {
+        Some(FileId(raw))
     }
     fn write(self, _: &'a Bump) -> i64 {
         self.0

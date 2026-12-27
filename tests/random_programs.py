@@ -9,6 +9,7 @@ mistakes prove that all of this would be noticed. No program is run, tests/live.
 What is new in the language belongs in `Writer` too."""
 import glob, json, os, random, re, shlex, shutil, subprocess, sys, time
 from multiprocessing import Pool
+from client import MYSQLS, SQL_MODE, ready
 
 ENV = {"PGHOST": "127.0.0.1", "PGPORT": "19438", "PGUSER": "postgres", "PGPASSWORD": "test", "CARGO_TARGET_DIR": "/t/random", **os.environ}
 HOME, WORKERS = "/tmp/random", 8
@@ -27,12 +28,43 @@ table Item {
 }
 table Part { name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
 table Kept { title: Text max 900 file: File more: File? index .title }
-table User { email: Email unique password: Password nick: Text max 90 = "" admin: Bool = false }
+table User { email: Email unique password: Password nick: Text max 90 = "" admin: Bool = false points: Int = 0 stage: Stage = Stage.Fresh
+  read .nick, .points by signed_in read .nick by everyone where .points > 9 read by User where .admin change .admin, .nick, .points by User where .admin and .points > 2 delete by User where .stage in [Stage.Old, Stage.Gone] }
 table Mine owned by who { who: Id<User> cascade name: Text max 900 n: Int item: Id<Item>? index .who, .n read by everyone where .n > 5 and .item == none read by Given.person change .name, .n by Given.person where .all or .until > time.now() }
 table Given owned by mine { mine: Id<Mine> cascade person: Id<User> cascade all: Bool = false until: Time = now unique .mine, .person read, delete by .person }
 table Word owned by mine { mine: Id<Mine> cascade by: Id<User>? text: Text max 900 n: Int = 0 read, change .text, .n, add, delete by .mine read by .by read by signed_in where .n in [1, 2] }
 table Team owned by nobody { who: Id<User> cascade boss: Id<User>? n: Int unique .who, .n index .boss }
 table Letter { sender: Id<User> cascade to: Id<User> cascade text: Text max 900 read, add, delete by .sender read by .to }
+enum Stage { Fresh as "fresh", Old as "long ago; it's", Gone }
+table Owner existing "crm.owners" { id: Int as "owner_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" tags: [Text] index .name, .stage }
+table Asset existing "assets" { id: Uuid owner: Id<Owner> as "owner_id" second: Id<Owner>? as "second owner" name: Text n: Int day: Date? item: Id<Item>? index .owner, .n }
+table Land existing "lands" { id: Text max 3 as "code" name: Text max 90 n: Int f: Float }
+table Trip existing "trips" { id: none land: Id<Land> as "land_code" asset: Id<Asset>? n: Int day: Date index .n }
+table Label { id: Text max 20 title: Text max 90 n: Int = 0 }
+table Box as "the boxes" { id: Uuid item: Id<Item> cascade as "item_id" asset: Id<Asset>? land: Id<Land>? upper: Id<Box>? label: Id<Label>? text: Text max 900 as "body" stage: Stage = Stage.Fresh n: Int = 0 price: Decimal<2> = 1 days: [Date] max 9 = [] index .n drop .old, .older as "very old" }
+database far mysql settings.far_db
+table Thing existing "things" in far {
+  id: Int name: Text max 90 note: Text? max 900 n: Int m: Int? f: Float g: Float? price: Decimal<2> rate: Decimal<4>? day: Date due: Date? at: Time seen: Time? as "last seen"
+  open: TimeOfDay shut: TimeOfDay? zone: Zone kind: Color other: Color? flag: Bool mail: Email link: Id<Thing>? as "thing_id"
+  tags: [Text] more: [Text] colors: [Color] nums: [Int] prices: [Decimal<2>] days: [Date] lines: [Saved] one: Saved? lang: Language spoken: Language? langs: [Language] deep: Deep deeper: Deep?
+}
+table Piece existing "pieces" in far { id: Int name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
+table Shop existing "shops" in far { id: Int as "shop_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" town: Id<Town>? as "town_code" index .name, .stage }
+table Town existing "towns" in far { id: Text max 3 as "code" name: Text max 90 n: Int f: Float kind: Color? upper: Id<Town>? }
+table Sale existing "sales" in far { id: Uuid shop: Id<Shop> as "shop_id" second: Id<Shop>? as "second shop" name: Text n: Int = 0 day: Date? item: Id<Item>? box: Id<Box>? index .shop, .n }
+table Visit existing "visits" in far { id: none town: Id<Town> as "town_code" sale: Id<Sale>? n: Int day: Date at: Time = now index .n }
+table Club existing "clubs" in far owned by who { id: Int who: Id<User> title: Text max 90 secret: Text = "" n: Int = 0 town: Id<Town>? see: Text max 60 unique edit: Text? max 60 unique as "edit code"
+  read .title, .n by signed_in where .n > 2 read .title, .secret, .n by .see read, change .title, .n, delete by .edit read, change .title, .secret, .n, delete by User where .admin and not (.points < 3)
+  read .title, .n by Guest.person change .title by Guest.person where .may or .n in [1, 2] }
+table Guest existing "guests" in far owned by club { id: none club: Id<Club> person: Id<User> may: Bool = false n: Int = 0 unique .club, .person read, delete by .person }
+table Talk existing "talks" in far owned by club { id: Int club: Id<Club> who: Id<User>? text: Text n: Int = 0 read by .club to read .title, .n add, change .text by .club to change .title read by .who where .n > 1 }
+table Place { shop: Id<Shop> town: Id<Town>? sale: Id<Sale>? n: Int = 0 unique .shop, .n }
+type Staged { stage: Stage stages: [Stage] }
+table Label2 { staged: Staged stages: [Stage] max 9 = [] stage: Stage = Stage.Old }
+drop table Crate as "the crates"
+table Sheet owned by who { who: Id<User> cascade title: Text max 900 secret: Text max 900 = "" n: Int = 0 box: Id<Box>? see: Text max 60 unique edit: Text max 60 unique as "edit code"
+  read .title, .n by signed_in where .n > 2 read .title, .secret, .n by .see read, change .title, .n, delete by .edit read, change .title, .secret, .n, delete by User where .admin and not (.points < 3) }
+table Row owned by sheet { sheet: Id<Sheet> cascade who: Id<User>? text: Text max 900 n: Int = 0 read by .sheet to read .title, .n add, change .text by .sheet to change .title add by .sheet to read read by .who where .n > 1 }
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
 service near "http://localhost:8080/api/"
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
@@ -41,16 +73,28 @@ type PerWord { text: Text n: Int }
 type PerWho { who: Id<User> n: Int }
 settings {
   size: Int max 9 = 3 share: Float min 0 max 1 = 0.5 shop: Text max 90 = "x" fee: Decimal<2> = -1.5 since: Date = date("2026-01-31") noon: TimeOfDay = time_of_day("12:00")
-  hub_url: Text = "https://example.com/v1" home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32
+  hub_url: Text = "https://example.com/v1" home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32 far_db: SecretKey
 }
 route GET "/find" access public query Find { return json(query.q) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
 route GET "/docs/{n: Int min -5 max 9_999}" access public { return json(n) }
+route POST "/sheets" access signed_in(user) uses db.write, random { return json(db.insert(Sheet { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
+route POST "/clubs" access signed_in(user) uses db.write, random { return json(db.insert(Club { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
 fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{if message.matches("[A-Z].*") { message } else { "x" }}</p>) }"""
 COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float", "g": "Float?", "price": "Decimal<2>", "rate": "Decimal<4>?", "day": "Date", "due": "Date?",
            "at": "Time", "seen": "Time?", "open": "TimeOfDay", "shut": "TimeOfDay?", "zone": "Zone", "kind": "Color", "other": "Color?", "flag": "Bool",
            "tags": "[Text]", "more": "[Text]", "colors": "[Color]", "nums": "[Int]", "prices": "[Decimal<2>]", "days": "[Date]",
            "lang": "Language", "spoken": "Language?", "langs": "[Language]"}
+# Tables that lead to others, those of other programs, and all rows that `for me` is about.
+LINKED = {"Item": {**COLUMNS, "link": "Id<Item>?"}, "Owner": {"name": "Text", "stage": "Stage", "since": "Time?", "score": "Decimal<2>", "on": "Bool", "tags": "[Text]"},
+          "Asset": {"owner": "Id<Owner>", "second": "Id<Owner>?", "name": "Text", "n": "Int", "day": "Date?", "item": "Id<Item>?"}, "Land": {"name": "Text", "n": "Int", "f": "Float"},
+          "Trip": {"land": "Id<Land>", "asset": "Id<Asset>?", "n": "Int", "day": "Date"}, "Label": {"title": "Text", "n": "Int"},
+          "Box": {"item": "Id<Item>", "asset": "Id<Asset>?", "land": "Id<Land>?", "upper": "Id<Box>?", "label": "Id<Label>?", "text": "Text", "stage": "Stage", "n": "Int", "price": "Decimal<2>", "days": "[Date]"},
+          # In the other database, where queries cannot look inside lists.
+          "Thing": {**{n: t for n, t in COLUMNS.items() if t[0] != "["}, "link": "Id<Thing>?"}, "Shop": {"name": "Text", "stage": "Stage", "since": "Time?", "score": "Decimal<2>", "on": "Bool", "town": "Id<Town>?"},
+          "Town": {"name": "Text", "n": "Int", "f": "Float", "kind": "Color?", "upper": "Id<Town>?"}, "Sale": {"shop": "Id<Shop>", "second": "Id<Shop>?", "name": "Text", "n": "Int", "day": "Date?"},
+          "Visit": {"town": "Id<Town>", "sale": "Id<Sale>?", "n": "Int", "day": "Date"}}
+THEIR_TABLES = ["Owner", "Asset", "Land", "Trip", "Thing", "Shop", "Town", "Sale", "Visit"]
 LINE = {"name": "Text", "price": "Decimal<2>", "tags": "[Text]", "note": "Text?", "color": "Color", "day": "Date?", "lang": "Language?"}
 INPUTS = {"a": "Int min 0 max 9_999", "b": "Text max 90", "c": "Decimal<2> min -1.5 max 99", "d": "Date", "e": "Zone", "f": "[Color] max 3", "g": "[Text max 9] max 9", "h": "Text? max 9",
           "i": "Color?", "j": "TimeOfDay", "k": "Decimal<4> min 0 max 1", "l": "Id<Item>", "m": "[Id<Item>] max 9", "o": "Email", "p": "Bool", "q": "[Email] max 9", "r": "Email?",
@@ -77,6 +121,7 @@ class Writer:
     says that its place already tells the type, so that `[]`, `{}` and `none` are fine there."""
     def __init__(s, r):
         s.r, s.names, s.functions = r, 0, []
+        s.table, s.new, s.looping = "Item", "Part", False  # what `where` is about, and where new rows go
         s.scope = [(f"settings.{n}", t) for n, t in SETTINGS.items()] if r.random() < .5 else []  # every name that can be used here, with its type
     def name(s):
         s.names += 1
@@ -260,49 +305,53 @@ class Writer:
         l = r.choice([c for c in COLUMNS if is_list(COLUMNS[c])])
         i, num, same = COLUMNS[l][1:-1], r.choice(["Int", "Float", "Decimal<2>"]), r.choice(["==", "!="])
         sign = r.choice(["==", "!="] + (["<", "<=", ">", ">="] if b in ORDERED else []))
-        ways = [lambda: f"(.{n} {sign} {s.e(b, d)})", lambda: f"({s.e(b, d)} {sign} .{n})", lambda: f"(.{n} {sign} {s.column(b, b + '?')})", lambda: f"(.{n} in {s.e(f'[{b}]', d)})", lambda: f"({s.e(i, d)} in .{l})",
-                lambda: f".{l}.{r.choice(['has_any', 'has_all'])}({s.e(f'[{i}]', d)})", lambda: ".tags.has_any(.more)", lambda: f"({r.choice(['.name', '.note', '.mail'])} contains {s.e('Text', d)})",
-                lambda: f"(.at.date_in({r.choice(['.zone', s.e('Zone', d)])}) {r.choice(['==', '<', '>='])} {r.choice(['.day', '.due', s.e('Date', d)])})", lambda: f"(.at.date() == {s.e('Date', d)})",
+        ways = [lambda: f"(.{n} {sign} {s.e(b, d)})", lambda: f"({s.e(b, d)} {sign} .{n})", lambda: f"(.{n} {sign} {s.column(b, b + '?')})", lambda: f"(.{n} in {s.e(f'[{b}]', d)})", lambda: f"({r.choice(['.name', '.note', '.mail'])} contains {s.e('Text', d)})", lambda: f"(.at.date() == {s.e('Date', d)})",
                 lambda: f"({s.number(num, 2)} {r.choice(['<', '==', '>='])} {s.e(num, d)})", lambda: f"(.price {r.choice(['<', '=='])} {r.choice(['0', '1.555', '-1.5', '.rate', s.e('Decimal<4>', d)])})",
                 lambda: f"(.link {same} {r.choice(['.id', 'none'])})"]
+        if s.table == "Item":
+            ways += [lambda: f"({s.e(i, d)} in .{l})", lambda: f".{l}.{r.choice(['has_any', 'has_all'])}({s.e(f'[{i}]', d)})", lambda: ".tags.has_any(.more)", lambda: "(.mail in .tags)",
+                     lambda: f"(.at.date_in({r.choice(['.zone', s.e('Zone', d)])}) {r.choice(['==', '<', '>='])} {r.choice(['.day', '.due', s.e('Date', d)])})"]
         if is_optional(t): ways += [lambda: f"(.{n} {same} none)", lambda: f"(.{n} {same} {s.e(t, d)})"]
-        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} {r.choice([same, '<', '>='])} {x})" for x in s.having("Id<Item>")]
-        ways.append(lambda: f"(.link == {s.e('Text', d)}.to_id(Item))")
-        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} in {x})" for x in s.having("[Id<Item>]")]
+        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} {r.choice([same, '<', '>='])} {x})" for x in s.having(f"Id<{s.table}>")]
+        ways.append(lambda: f"(.link == {s.e('Text', d)}.to_id({s.table}))")
+        ways += [lambda x=x: f"({r.choice(['.id', '.link'])} in {x})" for x in s.having(f"[Id<{s.table}>]")]
         ways += [lambda x=x: f"({r.choice(['.mail', '.name', '.note'])} {same} {x})" for x in s.having("Email")]
-        ways += [lambda x=x: r.choice([f"({r.choice(['.mail', '.name', '.note'])} in {x})", f".tags.has_any({x})"]) for x in s.having("[Email]")]
-        ways.append(lambda: r.choice([f"(.mail {r.choice(['<', '>='])} {s.e('Text', d)})", f"(.mail {sign if b in ORDERED else same} {r.choice(['.name', '.note'])})", "(.mail in .tags)"]))
-        ways += [s.each] * 3
+        ways += [lambda x=x: r.choice([f"({r.choice(['.mail', '.name', '.note'])} in {x})", f".tags.has_any({x})"][:1 + (s.table == "Item")]) for x in s.having("[Email]")]
+        ways.append(lambda: r.choice([f"(.mail {r.choice(['<', '>='])} {s.e('Text', d)})", f"(.mail {sign if b in ORDERED else same} {r.choice(['.name', '.note'])})"]))
+        if not s.looping: ways += [s.each] * 3
         return s.pick(*ways)
     def each(s):
         """`all` and `any` that the database works out, with a list or a column that has one."""
-        r, v = s.r, s.name()
-        over, t = r.choice([("." + c, u[1:-1]) for c, u in COLUMNS.items() if is_list(u)]) if r.random() < .3 else (None, r.choice(BASE))
-        over = over or s.e(f"[{t}]", 1)
+        r, v, own = s.r, s.name(), s.table == "Item"
+        over, t = r.choice([("." + c, u[1:-1]) for c, u in COLUMNS.items() if is_list(u)]) if own and r.random() < .3 else (None, r.choice(BASE))
+        over, s.looping = over or s.e(f"[{t}]", 1), not own
         def one(d):
             if d and r.random() < .4: return r.choice([lambda: f"({one(d - 1)} {r.choice(['and', 'or'])} {one(d - 1)})", lambda: f"(not {one(d - 1)})"])()
             sign = r.choice(["==", "!="] + (["<", "<=", ">", ">="] if t in ORDERED else []))
             ways = [lambda: f"({v} {sign} {s.e(t, 1)})", lambda: f"({s.e(t, 1)} {sign} {v})", s.test]
             ways += [lambda c=c: r.choice([f"(.{c} {sign} {v})", f"({v} {sign} .{c})"]) for c, u in COLUMNS.items() if u in (t, t + "?") and u != "Email"] * 2
-            ways += [lambda c=c: f"({v} in .{c})" for c, u in COLUMNS.items() if u == f"[{t}]"] * 2
+            if own: ways += [lambda c=c: f"({v} in .{c})" for c, u in COLUMNS.items() if u == f"[{t}]"] * 2
             if t == "Text": ways += [lambda: f"({r.choice(['.name', '.note', '.mail'])} contains {v})", lambda: f"({v} contains {s.e('Text', 1)})"] * 2
             if t in ("Int", "Float"): ways.append(lambda: f"({s.number(t, 1)} {r.choice('+-*')} {v} {r.choice(['<', '==', '>='])} {s.e(t, 1)})")
             return r.choice(ways)()
-        return f"{r.choice(['all', 'any'])}({one(2)} for {v} in {over}{f' if {one(1)}' if r.random() < .3 else ''})"
+        out = f"{r.choice(['all', 'any'])}({one(2)} for {v} in {over}{f' if {one(1)}' if r.random() < .3 else ''})"
+        s.looping = False
+        return out
     def several(s):
         """Rows with a name, and what is asked about them."""
         r, found = s.r, s.name()
-        out = [f"let {found} = Item where {s.where(3)}"]
+        out = [f"let {found} = {s.table} where {s.where(3)}"]
         if r.random() < .3:
             more = s.name()
             out, found = out + [f"let {more} = {found} where {s.where(2)}"], more
         out += [f"let {s.name()} = {s.read(found)}" for _ in range(r.choice([1, 2, 3]))]
         return "\n  ".join(out + ["return json(1)"])
-    def read(s, rows="Item"):
+    def read(s, rows=None):
         r, num = s.r, s.r.choice(["Int", "Float", "Decimal<2>"])
-        where = lambda: f" where {s.where(3)}" if r.random() < (.8 if rows == "Item" else .4) else ""
+        some, rows = .4 if rows else .8, rows or s.table
+        where = lambda: f" where {s.where(3)}" if r.random() < some else ""
         order = lambda: r.choice(["", " order " + ", ".join(r.sample([".n desc", ".name", ".day", ".at desc", ".price", ".kind", ".open", ".id desc"], 2))])
-        day = lambda: r.choice([".day", ".at.date()", f".at.date_in({s.e('Zone', 1)})", ".at.date_in(.zone)"])
+        day = lambda: r.choice([".day", ".at.date()", f".at.date_in({s.e('Zone', 1)})", ".at.date_in(.zone)"][:4 if s.table == "Item" else 2])
         return s.pick(lambda: f"db.count({rows}{where()})", lambda: f"db.all({rows}{where()}{order()} limit {s.e('Int', 1)}{r.choice(['', ' offset 7', ' offset ' + s.unknown('Int', 1) + ' max 5_000'])}).len()", lambda: f"db.one({rows} where {s.where(3)}).is_some()",
             lambda: f"db.sum({rows} {s.number(num, 2)}{where()})", lambda: f"db.avg({rows} {s.column('Int', 'Float', 'Decimal<2>', 'Int?', 'Decimal<4>?')}{where()})",
             lambda: f"db.{r.choice(['min', 'max'])}({rows} {r.choice(['.mail', s.column('Int', 'Date', 'Time', 'Text', 'Decimal<2>', 'TimeOfDay', 'Date?', 'Decimal<4>?')])}{where()})",
@@ -329,17 +378,28 @@ class Writer:
             return [(k, inside[k]()) for k in names if not any(k != o and k.startswith(o + ".") for o in names)]
         fields = {"lang": lambda: s.e("Language", 1, True), "note": lambda: s.e("Text?", 1, True), "kind": lambda: s.e("Color", 1, True), "days": lambda: s.e("[Date]", 1, True), "zone": lambda: s.e("Zone?", 1, True), "at": lambda: s.e("Time", 1, True), "lines": lambda: f"[{saved}]"}
         def some(all, n): return [(k, all[k]()) for k in r.sample(sorted(all), n)]
-        return s.pick(lambda: f"return json(db.update(Item where {s.where(3)} set " + ", ".join(f".{k} = {v}" for k, v in some(sets, r.choice([1, 2, 3]))) + "))",
-            lambda: f"let found = Item where {s.where(3)}\n  return json([db.update(found{r.choice(['', f' where {s.where(2)}'])} set " + ", ".join(f".{k} = {v}" for k, v in some(sets, r.choice([1, 2]))) + f"), db.delete(found{r.choice(['', f' where {s.where(2)}'])})])",
-            lambda: f"return json(db.update(Item where {s.where(2)} set " + ", ".join(f".{k} = {v}" for k, v in apart(r.choice([1, 2, 4, 6]))) + "))", lambda: f"return json(db.delete(Item where {s.where(3)}))",
-            lambda: f"if let made = db.insert(Part {{ name: {s.e('Text', 2)}, price: {s.e('Decimal<2>', 2, True)}" + "".join(f", {k}: {v}" for k, v in some(fields, r.randrange(4))) + " }) { return json(made) }\n  return json(false)")
+        # In the other database, only the program changes what is in a list.
+        whole = {c: lambda c=c: s.e(COLUMNS[c], 1, True) for c in ("tags", "more", "colors", "nums", "prices", "days", "langs")}
+        if s.table != "Item": sets |= whole | {"day": lambda: r.choice([".at.date()", s.e("Date", 1)]), "lines": lambda: f"[{saved}]", "flag": lambda: r.choice([s.where(1), s.e("Bool", 2)])}
+        return s.pick(lambda: f"return json(db.update({s.table} where {s.where(3)} set " + ", ".join(f".{k} = {v}" for k, v in some(sets, r.choice([1, 2, 3]))) + "))",
+            lambda: f"let found = {s.table} where {s.where(3)}\n  return json([db.update(found{r.choice(['', f' where {s.where(2)}'])} set " + ", ".join(f".{k} = {v}" for k, v in some(sets, r.choice([1, 2]))) + f"), db.delete(found{r.choice(['', f' where {s.where(2)}'])})])",
+            lambda: f"return json(db.delete({s.table} where {s.where(3)}))", lambda: f"if let made = db.insert({s.new} {{ name: {s.e('Text', 2)}, price: {s.e('Decimal<2>', 2, True)}" + "".join(f", {k}: {v}" for k, v in some(fields, r.randrange(4))) + " }) { return json(made) }\n  return json(false)",
+            *[lambda: f"return json(db.update(Item where {s.where(2)} set " + ", ".join(f".{k} = {v}" for k, v in apart(r.choice([1, 2, 4, 6]))) + "))"] * (s.table == "Item"))
 
     def locked(s):
         order, a, b = s.r.choice(["", " order .n desc, .id", " order .lang"]), s.e("Int", 1), s.e("Int", 1)
         # Looks what is left, and takes one. The others wait.
-        take = lambda: (f"let item = db.one(Item where {s.where(2)} lock)?\n  if item.n < {a} or db.count(Part) > {b} {{ return json(false) }}\n"
-            f"  if let made = db.insert(Part {{ name: {s.e('Text', 1)}, price: {s.e('Decimal<2>', 1, True)} }}) {{ return json(made) }}\n  return json(db.update(Item where .id == item.id set .n = .n - {a}))")
-        return s.pick(take, lambda: f"return json(db.one(Item where {s.where(2)} lock)?.n)", lambda: f"return json(db.all(Item where {s.where(2)}{order} limit {s.e('Int', 1)}{s.r.choice(['', ' offset 2'])} lock).len())")
+        take = lambda: (f"let item = db.one({s.table} where {s.where(2)} lock)?\n  if item.n < {a} or db.count({s.new}) > {b} {{ return json(false) }}\n"
+            f"  if let made = db.insert({s.new} {{ name: {s.e('Text', 1)}, price: {s.e('Decimal<2>', 1, True)} }}) {{ return json(made) }}\n  return json(db.update({s.table} where .id == item.id set .n = .n - {a}))")
+        return s.pick(take, lambda: f"return json(db.one({s.table} where {s.where(2)} lock)?.n)", lambda: f"return json(db.all({s.table} where {s.where(2)}{order} limit {s.e('Int', 1)}{s.r.choice(['', ' offset 2'])} lock).len())")
+    def there(s, write):
+        """The same with rows in the other database."""
+        def inside():
+            s.table, s.new = "Thing", "Piece"
+            text = write()
+            s.table, s.new = "Item", "Part"
+            return text
+        return inside
     # What a route can answer besides JSON.
     def reply(s):
         t, status = lambda: s.e("Text", 1), s.r.choice([200, 201, 202, 404, 410, 422, 503])
@@ -354,6 +414,129 @@ class Writer:
         def body():
             return f"""<a:list xmlns:a="x" n="{{{s.e("Int", 1)}}}">{{for l in lines {{ <a:item at={{l.name}}>{{l.price}} &amp; {{{s.e("Text", 1)}}}</a:item> }}}} {{if {s.condition(1)} {{ <none/> }} else {{ <b.c>{{{s.e("Language", 1)}}}</b.c> }}}}</a:list>"""
         return f"fn feed({', '.join(f'{n}: {t}' for n, t in takes)}) -> Xml {{\n  return {s.within(takes, body)}\n}}"
+
+    # ---- queries that follow links
+    def way(s, table, ends=None, d=3):
+        """A column of a table, or of a row that it leads to: how to write it, its type, and whether it can be `none`."""
+        r, path, at, empty = s.r, "", table, False
+        while True:
+            links = [(c, t) for c, t in LINKED[at].items() if t.startswith("Id<")]
+            if path.count(".") < d and links and r.random() < .6:
+                c, t = r.choice(links)
+                to = t.rstrip("?")[3:-1]
+                # Another program can have taken away what something points to.
+                empty, path, at = empty or is_optional(t) or at in THEIR_TABLES or to in THEIR_TABLES, f"{path}.{c}", to
+                continue
+            found = [(c, t) for c, t in LINKED[at].items() if not ends or t.rstrip("?") in ends]
+            if found: c, t = r.choice(found); return f"{path}.{c}", t.rstrip("?"), empty or is_optional(t)
+            path, at, empty = "", table, False
+    def far(s, table):
+        """A condition with that."""
+        r, same = s.r, s.r.choice(["==", "!="])
+        path, t, empty = s.way(table)
+        other = lambda: s.way(table, [t])[0]
+        ways = [] if is_list(t) else [lambda: f"({path} {same} {other()})"]
+        if empty and not is_list(t): ways.append(lambda: f"({path} {same} none)")
+        if t == "Bool": ways.append(lambda: f"({path} == true)" if empty else path)
+        if t == "Stage": ways.append(lambda: r.choice([f"({path} {same} Stage.Old)", f"({path} in [Stage.Old, Stage.Fresh])"]))
+        if is_list(t): ways += [lambda: f"({s.e(t[1:-1], 1)} in {path})", lambda: f"{path}.{r.choice(['has_any', 'has_all'])}({s.e(t, 1)})"]
+        if t in BASE:
+            sign = r.choice([same] + (["<", "<=", ">", ">="] if t in ORDERED else []))
+            ways += [lambda: f"({path} {sign} {s.e(t, 1)})", lambda: f"({s.e(t, 1)} {sign} {path})", lambda: f"({path} in {s.e(f'[{t}]', 1)})", lambda: f"({path} {sign} {other()})"]
+        if t == "Text": ways.append(lambda: f"({path} contains {s.e('Text', 1)})")
+        k = r.random()
+        one = r.choice(ways)()
+        return one if k < .6 else f"(not {one})" if k < .7 else f"({one} {r.choice(['and', 'or'])} {s.far(table)})"
+    def linked(s, n, there=False):
+        """Queries on rows and those that they lead to, with a type for what comes out."""
+        r, types = s.r, []
+        some, ones = (["Sale", "Sale", "Visit", "Thing"], dict(Sale="form.sale", Shop="form.shop", Thing="form.thing")) if there else (["Box", "Box", "Asset", "Trip", "Item"], dict(Box="id", Asset="form.asset", Item="form.item"))
+        number = lambda: s.e("Int", 1)
+        def into(table, *more):
+            fields = [(f"a{i}", *s.way(table)) for i in range(r.randrange(1, 6))]
+            fields = [(f, t + "?" * (empty or r.random() < .2), path) for f, path, t, empty in fields] + [*more]
+            types.append(f"type Linked{n}{len(types)} {{ {' '.join(f'{f}: {t}' for f, t, _ in fields)} }}")
+            return f"into Linked{n}{len(types) - 1} {{ {', '.join(f'{f}: {path}' for f, _, path in fields)} }}"
+        where = lambda t: f" where {s.far(t)}" if r.random() < .7 else ""
+        order = lambda t: r.choice(["", " order " + ", ".join({s.way(t, [*ORDERED, "Color", "Stage"])[0]: 1 for _ in range(2)}) + r.choice(["", " desc"])])
+        table = lambda: r.choice(some)
+        def total():
+            t, k = table(), r.choice(["Int", "Decimal<2>", "Float"])
+            path = s.way(t, [k])[0]
+            if t == "Box" and k == "Int": path = r.choice([path, ".n * .item.n", f"(.item.n + {number()}) * .n"])
+            return f"db.{r.choice(['sum', 'avg', 'min', 'max'])}({t} {path}{where(t)})"
+        def rows():
+            t = table()
+            return f"db.all({t} {into(t)}{where(t)}{order(t)} limit {number()}{r.choice(['', ' offset 3'])}).len()"
+        def one():
+            t = r.choice([*ones])
+            return f"db.one({t} {into(t)} where .id == {ones[t]}{f' and {s.far(t)}' if r.random() < .5 else ''}).is_some()"
+        def group():
+            t = table()
+            path, k, empty = s.way(t, ["Text", "Int", "Stage", "Color", "Date"])
+            text = ", ".join(["n: count()", f"most: max({s.way(t, ['Int'])[0]})", f"sum: sum({s.way(t, ['Decimal<2>'])[0]})"][:r.randrange(1, 4)])
+            types.append(f"type Linked{n}{len(types)} {{ key: {k}{'?' * empty} n: Int{' most: Int?' * ('most' in text)}{' sum: Decimal<2>' * ('sum' in text)} }}")
+            return f"db.group({t} into Linked{n}{len(types) - 1} {{ key: {path}, {text} }}{where(t)}{r.choice(['', ' order .n desc'])} limit 9).len()"
+        ids = lambda: r.choice(["db.count(Box where .id == id)", "db.count(Box where .item == form.item and .asset == form.asset)", "db.count(Trip where .land == form.land)", "db.count(Label where .id == form.label)", "db.count(Box where .label in [form.label])",
+                                "db.count(Land where .id in form.lands)", "db.one(Label where .id == form.label)?.id", "db.one(Asset where .id == form.asset)?.owner", "db.all(Owner where .stage == Stage.Old order .id limit 9).len()"])
+        reads = [lambda: f"db.count({(t := table())} where {s.far(t)})", total, rows, one, group, ids]
+        saved = lambda: ", ".join([f"text: {s.e('Text', 1)}", "item: form.item"] + r.sample(["asset: form.asset", "land: form.land", "label: none", "upper: id", "stage: Stage.Gone", f"n: {number()}", f"price: {s.e('Decimal<2>', 1)}"], 3))
+        sets = lambda: ", ".join(r.sample([".text = .item.name", f".n = .item.n * .n + {number()}", ".item = form.item", ".asset = none", ".land = form.land", ".stage = .asset.owner.stage ?? .stage", ".price = .item.price"], 2))
+        writes = [lambda: f"db.insert(Box {{ {saved()} }}).id", lambda: f"db.update(Box where .id == id and {s.far('Box')} set {sets()})", lambda: f"db.update(Box where .n == {number()} set {sets()})", lambda: f"db.delete(Box where .n == {number()} and {s.far('Box')})",
+                  lambda: f"(if let made = db.insert(Label {{ id: {s.e('Text', 1)}, title: {s.e('Text', 1)} }}) {{ made.id }} else {{ form.label }})", lambda: f"db.insert(Asset {{ owner: form.owner, name: {s.e('Text', 1)}, n: 1 }}).id", lambda: f"db.insert(Trip {{ land: form.land, n: {number()}, day: {s.e('Date', 1)} }}).n",
+                  lambda: f"db.update(Asset where .id == form.asset set .n = .n + 1, .second = {r.choice(['none', 'form.owner'])})", lambda: f"db.one(Box {into('Box')} where .id == id lock).is_some()"]
+        if there:
+            ids = lambda: r.choice(["db.count(Sale where .id == form.sale)", "db.count(Sale where .shop == form.shop and .item == form.item)", "db.count(Visit where .town == form.town)", "db.count(Town where .id in form.towns)", "db.one(Sale where .id == form.sale)?.shop",
+                                    "db.one(Town where .id == form.town)?.upper", "db.count(Place where .shop == form.shop and .town == form.town)", "db.count(Shop where .stage in [Stage.Old] and .town != none)", "db.count(Sale where .box == id or .second == form.shop)"])
+            reads[-1] = ids
+            put = lambda: ", ".join(["shop: form.shop", f"name: {s.e('Text', 1)}"] + r.sample(["second: form.shop", "item: form.item", "box: id", f"n: {number()}", f"day: {s.e('Date', 1)}"], 2))
+            sets = lambda: ", ".join(r.sample([".name = .shop.name ?? .name", f".n = .n + {number()}", ".item = form.item", f".second = {r.choice(['none', '.shop', 'form.shop'])}", f".day = {s.e('Date', 1)}"], 2))
+            only = lambda: r.choice([f".n == {number()}", ".id == form.sale", ".shop == form.shop and .shop.score > 1", f".n == {number()} and .shop.town.name contains {s.e('Text', 1)}"])
+            writes = [lambda: f"db.insert(Sale {{ {put()} }}).id", lambda: f"db.update(Sale where {only()} set {sets()})", lambda: f"db.delete(Sale where {only()})", lambda: f"db.insert(Shop {{ name: {s.e('Text', 1)}, stage: Stage.Gone, score: 1.5, on: {s.condition(1)}, town: form.town }}).id",
+                      lambda: f"(if let made = db.insert(Town {{ id: {s.e('Text', 1)}, name: {s.e('Text', 1)}, n: 1, f: 0.5 }}) {{ made.id }} else {{ form.town }})", lambda: f"db.update(Town where .id == form.town set .n = .n * 2, .f = .f + 0.5, .kind = {r.choice(['none', 'Color.Red'])})",
+                      lambda: f"(db.insert(Place {{ shop: form.shop, town: form.town, n: {number()} }}) == none)", lambda: "db.one(Shop where .id == form.shop lock)?.name", lambda: f"db.one(Sale {into('Sale')} where .id == form.sale lock).is_some()"]
+        does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, reads, writes]), 4))) + "\n  return json([v0 == v0])"
+        writing = any(w in does for w in ["db.insert(", "db.update(", "db.delete(", " lock)"])
+        form = "item: Id<Item>, asset: Id<Asset>, land: Id<Land>, label: Id<Label>, owner: Id<Owner>, lands: [Id<Land>] max 9, shop: Id<Shop>, sale: Id<Sale>, town: Id<Town>, thing: Id<Thing>, towns: [Id<Town>] max 9"
+        return "\n".join([*types, f'route POST "/linked/{n}/{{id: Id<Box>}}" access public form {{ {form} }} uses db.read{", db.write" * writing} {{\n  {does}\n}}'])
+    def shown(s, n):
+        """What people see of others, by columns, by what their account is like, and by a code."""
+        r, open = s.r, s.r.random() < .4
+        me = "visitor" if open else "me"
+        number, text = lambda: s.e("Int", 1), lambda: s.e("Text", 1)
+        types = [f"type Shown{n} {{ title: Text n: Int nick: Text? }}", f"type Nick{n} {{ nick: Text n: Int }}"]
+        line, nick = f"into Shown{n} {{ title: .title, n: .n, nick: .who.nick }}", f"into Nick{n} {{ nick: .nick, n: .points }}"
+        code = lambda: r.choice(["", "", " with form.code"])
+        some = lambda: r.choice(["", f" where .n > {number()}", f" where .title contains {text()}", " where .box.item.flag == true", f" where .who.nick == {text()}", f" where .n * {number()} > 3 and .box.land.name != none"])
+        reads = [lambda: f"db.count(Sheet for {me}{code()}{some()})", lambda: f"db.all(Sheet for {me}{code()} {line}{some()} order .title, .n desc limit 9).len()", lambda: f"db.one(Sheet for {me} with form.code {line} where .see == form.code).is_some()",
+                 lambda: f"db.one(Sheet with form.code where .edit == form.code).is_some()", lambda: f"db.count(Row for {me}{code()} where .sheet == id)", lambda: f"db.all(Row for {me} with form.code where .sheet == id order .id limit 9).len()",
+                 lambda: f"db.count(Row for {me} where .who.nick == {text()} and .sheet == id)", lambda: f"db.all(User for {me} {nick}{r.choice(['', f' where .points > {number()}'])} order .nick limit 9).len()", lambda: f"db.one(User for {me} where .id == form.who).is_some()",
+                 lambda: f"db.count(User for everyone where .nick == {text()})", lambda: f"(if let sheet = db.one(Sheet for {me} where .id == id) {{ db.count(Row for {me} where .sheet == sheet.id) }} else {{ 0 }})", lambda: "db.count(Row with form.code where .sheet == id)",
+                 lambda: f"[p.n for p in db.group(Row for {me} into PerWord {{ text: .text, n: count() }} where .sheet == id limit 9)].sum()"]
+        writes = [lambda: f"db.update(Sheet for {me}{code()} where .id == id set .title = {text()})", lambda: "db.update(Sheet with form.code where .edit == form.code set .n = .n + 1, .title = .title)", lambda: "db.delete(Sheet with form.code where .edit == form.code)",
+                  lambda: f"db.update(User for {me} where .id == form.who set .admin = {s.condition(1)}, .nick = .nick)", lambda: f"db.delete(User for {me} where .id == form.who)", lambda: f"db.insert(Row for {me} with form.code {{ sheet: id, text: {text()} }}).n",
+                  lambda: f"db.update(Row for {me} with form.code where .sheet == id and .n > {number()} set .text = {text()})", lambda: f"db.update(Sheet for {me} where .id == id set .title = {text()}, .secret = \"\")"]
+        if not open: writes.append(lambda: f"(db.insert(Sheet for me {{ who: me.id, title: {text()}, see: random.token(), edit: random.token() }}) == none)")
+        does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, writes]), 4))) + "\n  return json(1)"
+        uses = ["db.read", *["db.write"] * any(w in does for w in ["db.insert(", "db.update(", "db.delete("]), *["random"] * ("random." in does)]
+        return "\n".join([*types, f'route POST "/shown/{n}/{{id: Id<Sheet>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60, who: Id<User> }} uses {", ".join(uses)} {{\n  {does}\n}}'])
+
+    def clubs(s, n):
+        """The same with rows in the other database, for people whose accounts are in ours."""
+        r, open = s.r, s.r.random() < .4
+        me = "visitor" if open else "me"
+        number, text = lambda: s.e("Int", 1), lambda: s.e("Text", 1)
+        line, code = f"into Club{n} {{ title: .title, n: .n, town: .town.name }}", lambda: r.choice(["", "", " with form.code"])
+        some = lambda: r.choice(["", f" where .n > {number()}", f" where .title contains {text()}", " where .town.upper.kind == Color.Red", f" where .n * {number()} > 3 and .town.name != none", " where .n == 1 or .title == \"x\""])
+        reads = [lambda: f"db.count(Club for {me}{code()}{some()})", lambda: f"db.all(Club for {me}{code()} {line}{some()} order .title, .n desc limit 9).len()", lambda: f"db.one(Club for {me} with form.code {line} where .see == form.code).is_some()", lambda: "db.one(Club with form.code where .edit == form.code).is_some()",
+                 lambda: f"db.count(Talk for {me}{code()} where .club == id)", lambda: f"db.all(Talk for {me} with form.code where .club == id order .id limit 9).len()", lambda: f"db.count(Talk for {me} where .club.title == {text()} and .club == id)", lambda: f"db.count(Guest for {me} where .club == id and .may)",
+                 lambda: f"(if let club = db.one(Club for {me} {line} where .id == id) {{ club.n }} else {{ 0 }})", lambda: f"db.sum(Talk for {me} .n where .club == id)", lambda: f"[p.n for p in db.group(Talk for {me} into PerWord {{ text: .text, n: count() }} where .club == id limit 9)].sum()"]
+        writes = [lambda: f"db.update(Club for {me}{code()} where .id == id set .title = {text()})", lambda: "db.update(Club with form.code where .edit == form.code set .n = .n + 1, .title = .title)", lambda: "db.delete(Club with form.code where .edit == form.code)", lambda: f"db.delete(Club for {me} where .id == id)",
+                  lambda: f"db.insert(Talk for {me} with form.code {{ club: id, text: {text()} }}).n", lambda: f"db.update(Talk for {me} with form.code where .club == id and .n > {number()} set .text = {text()})", lambda: f"db.update(Club for {me} where .id == id set .title = {text()}, .secret = \"\")", lambda: f"db.delete(Guest for {me} where .club == id)"]
+        if not open: writes += [lambda: f"(db.insert(Club for me {{ who: me.id, title: {text()}, see: random.token(), edit: random.token() }}) == none)", lambda: f"(db.insert(Guest for me {{ club: id, person: me.id, may: {s.condition(1)} }}) == none)", lambda: "db.delete(Guest where .person == me.id)"]
+        does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, writes]), 4))) + "\n  return json(1)"
+        uses = ["db.read", *["db.write"] * any(w in does for w in ["db.insert(", "db.update(", "db.delete("]), *["random"] * ("random." in does)]
+        return f'type Club{n} {{ title: Text n: Int town: Text? }}\nroute POST "/clubs/{n}/{{id: Id<Club>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60 }} uses {", ".join(uses)} {{\n  {does}\n}}'
 
     # ---- whole programs
     # The statements of a function that returns a t.
@@ -494,7 +677,9 @@ class Writer:
         first = "let words = db.all(Word for me where .mine == id order .id limit 9 lock)\n  " if "words" in does and writing else "let words = db.all(Word for me where .mine == id order .id limit 9)\n  " if "words" in does else ""
         return f"fn given{n}(id: Id<Mine>, who: SignedIn?) -> Int uses db.read {{ return db.count(Given for who where .mine == id) }}\nroute POST \"/shared/{n}/{{id: Id<Mine>}}\" {start}{first}{does}\n}}"
     def program(s):
-        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "query", "db.read", s.several) for n in (5, 6)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3)), *map(s.allowed, range(3))]
+        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "query", "db.read", s.several) for n in (5, 6)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3)), *map(s.allowed, range(3)), *map(s.linked, range(3)), *map(s.shown, range(2)),
+            *[s.route(n, "query", "db.read", s.there(lambda: f"return json({s.read()})")) for n in range(10, 14)], s.route(14, "query", "db.read", s.there(s.several)), *[s.route(n, "form", "db.write", s.there(s.write)) for n in (10, 11)],
+            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2))]
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
@@ -506,13 +691,23 @@ def judge(dir, text, public=None, indexes=False):
     shutil.rmtree(dir + "/public", ignore_errors=True)
     if public: shutil.copytree(public, dir + "/public")
     with open(dir + "/main.opl", "w", encoding="utf-8") as f: f.write(text)
-    try:
-        if indexes: run(["oplang", "check", "--fix", dir], timeout=30)
-        r = run(["oplang", "check", "--json", dir], timeout=30)
-    except subprocess.TimeoutExpired: return "The compiler does not come to an end."
-    with open(dir + "/main.opl", encoding="utf-8") as f: text = f.read()
-    if r.returncode not in (0, 1): return "The compiler crashed: " + r.stderr[:900]
-    for p in json.loads(r.stdout)["problems"]:
+    while True:
+        try:
+            if indexes: run(["oplang", "check", "--fix", dir], timeout=30)
+            r = run(["oplang", "check", "--json", dir], timeout=30)
+        except subprocess.TimeoutExpired: return "The compiler does not come to an end."
+        with open(dir + "/main.opl", encoding="utf-8") as f: text = f.read()
+        if r.returncode not in (0, 1): return "The compiler crashed: " + r.stderr[:900]
+        problems = json.loads(r.stdout)["problems"]
+        # No index helps with an `or` over several tables. With `and`, one of them is enough.
+        lines = text.split("\n")
+        for p in problems:
+            # With a text over several lines in it, the `or` is on one of the next.
+            i = next((i for i in range(p["start"]["line"] - 1, len(lines)) if " or " in lines[i]), 0)
+            if indexes and "knows what is in" in p["message"]: lines[i] = lines[i].replace(" or ", " and ")
+        if "\n".join(lines) == text: break
+        with open(dir + "/main.opl", "w", encoding="utf-8") as f: f.write("\n".join(lines))
+    for p in problems:
         # The end of the file can be a line of its own.
         line, at = (text + "\n").split("\n")[p["start"]["line"] - 1], p["start"]["column"]
         return f"Refused, {p['code']}: {p['message']} {p.get('help', '')}\n    {line[max(0, at - 90):at + 150]}"
@@ -532,40 +727,117 @@ def read(t):
     """Text as Rust writes it."""
     return re.sub(r"\\(u\{([0-9a-f]+)\}|.)", lambda m: chr(int(m[2], 16)) if m[2] else {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(m[1], m[1]), t, flags=re.S)
 
+# What another program can have where ours has this.
+THEIRS = {"bigint": ["integer", "bigint", "smallint"], "text": ["varchar(200)", "text", "citext"], "uuid": ["uuid"], "double precision": ["real", "double precision"], "jsonb": ["json", "jsonb"],
+          "timestamp with time zone": ["timestamp", "timestamptz"], "text[]": ["varchar(200)[]", "text[]"], "bigint[]": ["integer[]", "bigint[]"], **{f"numeric(38,{n})": [f"numeric(10,{n})", "numeric"] for n in range(13)}}
+
 def tables(code):
     """The SQL that makes the tables like `migrate` does, and what comes after that."""
-    out, later = [], []
-    for line in code[code.index("const TABLES"):].split("\n];")[0].split("\n"):
-        if t := re.match(f"Table {{ name: {TEXT}", line):
-            table = t[1]
-            out.append(f'CREATE TABLE "{table}" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);')
-        elif c := re.match(fr"Column {{ name: {TEXT}, sql: {TEXT}, email: \w+, null: (\w+), unique: (\w+), default: (?:None|Some\({TEXT}\)), check: (?:None|Some\({TEXT}\)), refs: (?:None|Some\(\({TEXT}, \w+\)\)) }},$", line):
-            name, kind, null, unique, default, rule, to = [x and read(x) for x in c.groups()]
-            if kind == "text": kind = 'text COLLATE "C"'
-            out.append(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {kind}{"" if null == "true" else " NOT NULL"}{f" DEFAULT {default}" if default else ""};')
-            if rule: later.append(f'ALTER TABLE "{table}" ADD CHECK ({rule});')
-            if unique == "true": later.append(f'CREATE UNIQUE INDEX ON "{table}" ("{name}");')
-            if to: later.append(f'ALTER TABLE "{table}" ADD FOREIGN KEY ("{name}") REFERENCES "{to}"(id);')
+    out, later, person = [], [], "bigint"
+    IDS = {"bigint": "bigint GENERATED ALWAYS AS IDENTITY", "uuid": "uuid DEFAULT gen_random_uuid()", "text": 'text COLLATE "C"'}
+    for line in code[code.index("const NEEDS"):].split("\n], gone: ")[0].split("\n"):
+        if t := re.match(rf"Table {{ name: {TEXT}, theirs: (\w+), key: Ids {{ name: {TEXT}, sql: {TEXT}, check: (?:None|Some\({TEXT}\)) }}, columns: &\[$", line):
+            theirs, key, rule = t[2] == "true", t[4], t[5]
+            table = '"' + read(t[1]).replace(".", '"."') + '"'
+            if theirs and "." in t[1]: out.append(f"CREATE SCHEMA IF NOT EXISTS {table.split('.')[0]};")
+            out.append(f'CREATE TABLE {table} (' + (f'"{read(t[3])}" {THEIRS[key][0] if theirs else IDS[key]} PRIMARY KEY' if key else "") + ");")
+            if rule and not theirs: later.append(f"ALTER TABLE {table} ADD CHECK ({read(rule)});")
+        elif c := re.match(rf"Column {{ name: {TEXT}, says: {TEXT}, sql: {TEXT}, email: \w+, null: (\w+), unique: (\w+), default: (?:None|Some\({TEXT}\)), check: (?:None|Some\({TEXT}\)), choices: &\[(.*)\], refs: (?:None|Some\((?:Refs {{ table: {TEXT}, id: {TEXT}, theirs: (\w+), cascade: (\w+) }}|OWN_FILE)\)), writes: \w+ }},$", line):
+            name, says, kind, null, unique, default, rule, choices, to, id, other, cascade = [x and read(x) for x in c.groups()]
+            sql = kind if kind != "text" or other == "true" else 'text COLLATE "C"'
+            if theirs: sql = THEIRS[kind][(len(name) + len(table)) % len(THEIRS[kind])] if kind in THEIRS else kind
+            out.append(f'ALTER TABLE {table} ADD COLUMN "{name}" {sql}{"" if null == "true" else " NOT NULL"}{f" DEFAULT {default}" if default and not theirs else ""};')
+            if unique == "true": later.append(f'CREATE UNIQUE INDEX ON {table} ("{name}");')
+            if theirs:
+                if rule: later.append(f"SELECT count(*) FILTER (WHERE NOT ({rule})) FROM {table} \\g /dev/null")
+                continue
+            if rule: later.append(f'ALTER TABLE {table} ADD CHECK ({rule});')
+            if "OWN_FILE" in line: to, id = "op_file", "id"
+            if to and (other != "true" or cascade == "true"): later.append(f'ALTER TABLE {table} ADD FOREIGN KEY ("{name}") REFERENCES "{to}"("{id}");')
             # A default has to follow the rule of its own column.
-            if rule and default: later.append(f'SELECT 1 / (CASE WHEN {rule} THEN 1 ELSE 0 END) AS "default of {name}" FROM (SELECT ({default})::{c[2]} AS "{name}") x \\g /dev/null')
-        elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], inserts: \w+ },$", line):
-            later += [f'CREATE INDEX ON "{table}" {read(i)};' for i in re.findall(TEXT, x[1])] + [f'CREATE UNIQUE INDEX ON "{table}" ({read(u)});' for u in re.findall(TEXT, x[2])]
-        elif not line.startswith(("const TABLES", "rt::")): return "This test cannot read: " + line
-    # Rules look up names with a function, which tests/live.py tries out.
-    for f in sorted(set(re.findall(r"\bop_(?:zones|languages)_[0-9a-f]{16}\b", code))):
-        out[:0] = [f"CREATE FUNCTION {f}(v {kind}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';" for kind in ("text", "text[]", "jsonb")]
+            if rule and default: later.append(f'SELECT 1 / (CASE WHEN {rule} THEN 1 ELSE 0 END) AS "default of {name}" FROM (SELECT ({default})::{kind} AS "{name}") x \\g /dev/null')
+        elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], gone: &\[.*\], inserts: \w+, user: .* },$", line):
+            later += [f'CREATE INDEX ON {table} {read(i)};' for i in re.findall(TEXT, x[1])] + [f'CREATE UNIQUE INDEX ON {table} ({read(u)});' for u in re.findall(TEXT, x[2])]
+            if "user: None" not in line: person = key
+        elif not line.startswith(("const NEEDS", "rt::")): return "This test cannot read: " + line
+    # Rules look up names and look into lists with functions, which tests/live.py tries out.
+    takes = {f: ("text", "text[]", "jsonb") for f in re.findall(r"\bop_(?:zones|languages)_[0-9a-f]{16}\b", code)}
+    takes |= {"op_lengths_1": ("text[], low bigint, high bigint", "jsonb, low bigint, high bigint"), "op_addresses_1": ("text[]",), "op_amounts_1": ("jsonb, low numeric, high numeric",)}
+    out[:0] = [f"CREATE FUNCTION {f}(v {kind}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';" for f in sorted(takes) if f in code for kind in takes[f]]
     # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
-    out[:0] = ["CREATE TABLE op_session (token bytea, user_id bigint, expires timestamptz, password bytea);", "CREATE TABLE op_token (id bigint, hash bytea, user_id bigint, purpose text, expires timestamptz, account bytea);",
+    out[:0] = [f"CREATE TABLE op_session (token bytea, user_id {person}, expires timestamptz, password bytea);", f"CREATE TABLE op_token (id bigint, hash bytea, user_id {person}, purpose text, expires timestamptz, account bytea);",
                 "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);"]
     return out, later
+
+# What a table in MySQL or MariaDB can have where a program has this.
+FOREIGN = {"bigint": ["int", "bigint", "mediumint unsigned"], "text": ["varchar(90)", "varchar(200) character set latin1", "enum('fresh', 'long ago; it''s', 'Gone')"], "uuid": ["char(36)"], "boolean": ["tinyint(1)", "bit(1)"], "double precision": ["double", "float"],
+           "date": ["date"], "time without time zone": ["time"], "timestamp with time zone": ["datetime", "timestamp(6)"], **{f"numeric(38,{n})": [f"decimal(12,{n})"] for n in range(13)}}
+def abroad(code):
+    """The same for tables in other databases: what makes each, and the parts of every query there, by its number."""
+    out, table, columns = [], "", []
+    if "const AWAY" not in code: return [], {}
+    for line in code[code.index("const AWAY"):].split("\n];")[0].split("\n"):
+        if t := re.match(rf"Table {{ name: {TEXT}, theirs: true, key: Ids {{ name: {TEXT}, sql: {TEXT}, check: ", line):
+            table, columns = '"' + read(t[1]).replace(".", '"."') + '"', [f'"{read(t[2])}" {"bigint auto_increment" if t[3] == "bigint" else FOREIGN[t[3]][0]} primary key'] if t[3] else []
+        elif c := re.match(rf"Column {{ name: {TEXT}, says: {TEXT}, sql: {TEXT}, email: \w+, null: (\w+), unique: (\w+), .*choices: &\[(.*)\], refs: ", line):
+            name, kinds = read(c[1]), FOREIGN.get(c[3], ["json"])
+            kind = kinds[(len(name) + len(table)) % (len(kinds) - (c[3] == "text" and not c[6]))]
+            columns.append(f'"{name}" {kind} {"null" if c[4] == "true" else "not null"}{" unique" * (c[5] == "true")}')
+        elif x := re.match(r"\], indexes: &\[(.*)\], uniques: &\[(.*)\], gone: &\[.*\], inserts: \w+, user: None },$", line):
+            columns += [f"key ({read(i).strip('()')})" for i in re.findall(TEXT, x[1])] + [f"unique key ({read(u)})" for u in re.findall(TEXT, x[2])]
+            out.append(f"create table {table} ({', '.join(columns)})")
+        elif not line.startswith(("const AWAY", "Away {", "], asks:")): return "This test cannot read: " + line, {}
+    return out, {int(q): parts(p) for q, p in re.findall(r"static Q(\d+): Ask = Ask { id: \d+, parts: &\[(.*)\] };", code)}
+def parts(text):
+    """Text, or what is in its place: `("value", 0)`, `("list", 0)`, `("it",)`, or `("each", 0, any, parts)`."""
+    open = [[]]
+    for sql, one, list, it, each, any, end in re.findall(rf"Part::Sql\({TEXT}\), |Part::Value\((\d+)\), |Part::List\((\d+)\), |Part::(It), |Part::Each {{ list: (\d+), any: (\w+), parts: &\[|(\] }}, )", text):
+        if each: open.append([("each", int(each), any == "true")]); open.append([])
+        elif end: inside = open.pop(); open[-2].append((*open.pop()[0], inside))
+        else: open[-1].append(("value", int(one)) if one else ("list", int(list)) if list else ("it",) if it else read(sql))
+    return open[0]
+def written(parts, one, many, it=None):
+    """The text of such a query. `one` writes a value, and `many` each value of a list."""
+    def write(p):
+        if isinstance(p, str): return p
+        if p[0] == "value": return one(p[1])
+        if p[0] == "it": return it
+        if p[0] == "list": return ", ".join(many(p[1])) or "NULL"
+        return "(" + ((" OR " if p[2] else " AND ").join(written(p[3], one, many, v) for v in many(p[1])) or str(not p[2])) + ")"
+    return "".join(map(write, parts))
+def client(which, lines, file):
+    """Runs these there, and gives what the database says, and what is wrong: the number for that, the words, and the line."""
+    (host, port), lines = MYSQLS[which].split(":"), [f"SET sql_mode = '{SQL_MODE}';", *lines]
+    with open(file, "w", encoding="utf-8") as f: f.write("\n".join(lines))
+    with open(file, encoding="utf-8") as f: r = run(["mariadb", "--no-defaults", "-h", host, "-P", port, "-uroot", "-ptest", "-NB", "--force", "--default-character-set=utf8mb4"], stdin=f)
+    wrong = [(int(code), words, lines[int(line) - 1]) for code, line, words in re.findall(r"^ERROR (\d+) (?:\(\w+\) )?at line (\d+)[^:]*: (.*)", r.stderr, re.M)]
+    return r.stdout, wrong or ([(0, r.stderr[:500], "")] if r.returncode else [])
+MADE = {}  # The tables that this process made last in each of those databases.
+def foreign(dir, code):
+    """Has both databases look at every query for tables that another program has in there."""
+    made, asks = abroad(code)
+    if isinstance(made, str): return made
+    if len(asks) != code.count(": Ask = Ask {"): return "This test cannot read every query for another database."
+    for which in MYSQLS if asks else []:
+        name, lines = f"random{os.getpid()}", []
+        # Nearly every program has the same ones.
+        if MADE.get(which) != made: lines = [f"DROP DATABASE IF EXISTS {name};", f"CREATE DATABASE {name};", f"USE {name};", *[m + ";" for m in made]]
+        lines += [f"USE {name};"] + ["PREPARE q FROM '" + written(p, lambda _: "?", lambda _: ["?", "?"], "?").replace("'", "''") + "';" for p in asks.values()]
+        # Some name another one that their table is in.
+        for other in {m.group(1) for m in (re.match(r'create table "(\w+)"\.', m) for m in made) if m}:
+            lines = [f'DROP DATABASE IF EXISTS {name}{other};', f'CREATE DATABASE {name}{other};'] * (len(lines) > 1 + len(asks)) + [l.replace(f'"{other}"."', f'"{name}{other}"."') for l in lines]
+        _, wrong = client(which, lines, dir + "/there.sql")
+        if wrong: MADE.pop(which, 0); return f"Wrong SQL for {which}: {wrong[0][0]} {wrong[0][1]}\n    {wrong[0][2][:900]}"
+        MADE[which] = made
 
 def sql(dir):
     """Makes the tables, and prepares every query."""
     with open(dir + "/.oplang/src/main.rs", encoding="utf-8") as f: code = f.read()
     if isinstance(made := tables(code), str): return made
+    if wrong := foreign(dir, code): return wrong
     queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT} }};", code)
     if len(queries) != code.count("Query = Query {"): return "This test cannot read every query."
-    out = ["BEGIN;", f"CREATE SCHEMA random{os.getpid()}; SET LOCAL search_path = random{os.getpid()};", *made[0], *made[1], *[f"PREPARE q{i} AS {read(q)};" for i, q in enumerate(queries)], "ROLLBACK;"]
+    out = ["BEGIN;", f"CREATE SCHEMA random{os.getpid()}; SET LOCAL search_path = random{os.getpid()}, public;", *made[0], *made[1], *[f"PREPARE q{i} AS {read(q)};" for i, q in enumerate(queries)], "ROLLBACK;"]
     with open(dir + "/all.sql", "w", encoding="utf-8") as f: f.write("\n".join(out))
     r = run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "random", "-f", dir + "/all.sql"], env=ENV)
     line = re.search(r"all\.sql:(\d+):", r.stderr)
@@ -581,7 +853,7 @@ def good():
     shared, *cases = open("tests/cases.opl", encoding="utf-8").read().split("//# ")
     for case in cases:
         name, text = case.split("\n", 1)
-        if name.startswith("ok"): yield name, shared + text, None
+        if name.startswith("ok"): yield name, shared * (not name.endswith(" (alone)")) + text, None
     yield "long rows of `else if`", long_rows(500), None
 
 def long_rows(n):
@@ -598,7 +870,7 @@ def database(name):
     with open(HOME + "/no-cargo/cargo", "w") as f: f.write("#!/bin/sh\nexit 1\n")
     os.chmod(HOME + "/no-cargo/cargo", 0o755)
     for _ in range(100):
-        if run(["psql", "-qd", "postgres", "-c", f"drop database if exists {name}", "-c", f"create database {name}"], env=ENV).returncode == 0: return
+        if run(["psql", "-qd", "postgres", "-c", f"drop database if exists {name}", "-c", f"create database {name}", "-c", f"\\c {name}", "-c", "create extension citext"], env=ENV).returncode == 0: return
         time.sleep(.3)
     sys.exit("Postgres does not answer.")
 
@@ -620,10 +892,15 @@ def plant():
     main = dir + "/.oplang/src/main.rs"
     with open(main, encoding="utf-8") as f: code = f.read()
     missed = []
-    for what, check, a, b in [("column", sql, r'sum(\"total\")', r'sum(\"totall\")'), ("type in a query", sql, r'\"total\" > $1', r'\"code\" > $1'), ("rule", sql, r'(\"code\") <= 20', r'(\"code\") <= '),
+    for what, check, a, b in [("column", sql, r'sum(\"total\")', r'sum(\"totall\")'), ("column of a row", sql, r'SELECT id, \"code\"', r'SELECT id, \"codee\"'), ("type in a query", sql, r'\"total\" > $1', r'\"code\" > $1'), ("rule", sql, r'(\"code\") <= 20', r'(\"code\") <= '),
                               ("default", sql, "Some(\"'Small'\")", "Some(\"'Smalll'\")"), ("type in Rust", rust, "c_total: Decimal<2>", "c_total: Decimal<3>")]:
         with open(main, "w", encoding="utf-8") as f: f.write(code.replace(a, b, 1))
         if a not in code or not (check(dir) or "").startswith("Wrong"): missed.append(f"A planted mistake was not found: a wrong {what}.")
+    # The same with the tables that every random program has.
+    if wrong := judge(HOME + "/first", HEAD + '\nroute GET "/far" access public uses db.read { return json(db.count(Shop where .name contains "x" and any(.name contains w for w in ["y", "z"]))) }'): return missed + [f"HEAD: {wrong}"]
+    with open(HOME + "/first/.oplang/src/main.rs", encoding="utf-8") as f: code = f.read()
+    for a, b in [(r'LOWER(\"full_name\")', r'LOWER(\"full_nam\")'), (r"count(*) FROM \"shops\"", r"count(* FROM \"shops\""), (r'> 0)) IS TRUE)")', r'> 0)) IS TRUE")')]:
+        if a not in code or not (foreign(HOME + "/first", code.replace(a, b, 1)) or "").startswith("Wrong SQL for"): missed.append(f"A planted mistake was not found: {b}")
     return missed
 
 def about(wrong):
@@ -656,6 +933,7 @@ def check_random(job):
 if __name__ == "__main__":
     seconds, seed = float((sys.argv + ["10"])[1]), (sys.argv + ["", "1"])[2]
     rustc = prepare()
+    ready()
     bad = plant()
     with Pool(WORKERS) as pool:
         programs = [] if bad else list(good())

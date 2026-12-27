@@ -111,6 +111,30 @@ mod tests {
         });
     }
 
+    /// The database has to take exactly the mail addresses that we take.
+    #[test]
+    fn addresses_in_the_database() {
+        let [pattern, small] = [parse::ADDRESS.into(), parse::small_address()].map(|p| Regex::new(&p.replace("''", "'")).unwrap());
+        let mut n = 1u64;
+        let mut next = |most: u64| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (n >> 33) % most
+        };
+        let (mut good, mut bad) = (0, 0);
+        for _ in 0..200_000 {
+            // Mostly what makes a difference, and sometimes anything.
+            let text: String = (0..next(9)).map(|_| match next(12) {
+                0 => char::from(next(128) as u8),
+                1 => char::from_u32(next(0x300) as u32).unwrap_or('x'),
+                k => char::from(b"@.@.ab-'A0"[k as usize - 2]),
+            }).collect();
+            assert_eq!(pattern.is_match(&text), parse::email(&text), "{text:?}");
+            assert_eq!(small.is_match(&text), parse::email(&text) && !text.bytes().any(|b| b.is_ascii_uppercase()), "{text:?}");
+            if parse::email(&text) { good += 1 } else { bad += 1 }
+        }
+        assert!(good > 1000 && bad > 1000, "{good} {bad}");
+    }
+
     #[test]
     fn memory_is_divided() {
         assert_eq!([portion(128 << 20, 3 * 8), portion(16 << 20, 5 * 4), portion(1 << 20, 100 * 8), portion(1 << 20, 0)], [2 << 20, (16 << 20) / 40, 128 << 10, 1 << 20]);

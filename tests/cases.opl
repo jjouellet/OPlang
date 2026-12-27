@@ -1,5 +1,6 @@
-// Each case is checked on its own, after the shared part. The compiler must
-// report exactly the codes listed, or nothing for `ok`.
+// Each case is checked on its own, after the shared part, or without that if it
+// says `(alone)`. The compiler must report exactly the codes listed, or nothing
+// for `ok`.
 table User { email: Email unique password: Password name: Text max 80 admin: Bool = false }
 table Note owned by owner { owner: Id<User> title: Text max 200 tag: Text? views: Int = 0 created: Time = now index .title }
 table Tag { name: Text unique }
@@ -256,7 +257,7 @@ type Row { a: Int index .a }
 //# ok a combination that is unique, right after a field, and a field called unique
 table Vote owned by nobody { note: Id<Note> cascade user: Id<User> cascade unique .note, .user unique: Bool = false unique .user, .unique }
 route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.write {
-  if let v = db.insert(Vote { note: id, user: user.id }) { return json(v.id) }
+  if let v = db.insert(Vote for user { note: id, user: user.id }) { return json(v.id) }
   return bad_request("You already voted.")
 }
 //# OP107 an insert that can find the combination taken
@@ -1550,8 +1551,7 @@ route GET "/y" access public query { kind: Text? max 9 as "type" } {
 //# OP506 OP506 the name in the program is not the one in the form
 route POST "/y" access public form { kind: Text max 9 as "type" } { return json(form.kind) }
 fn f() -> Html { return <form method="post" action="/y"><input aria-label="Kind" name="kind"/></form> }
-//# OP103 OP103 where nobody else looks
-table Spot { kind: Text max 9 as "type" }
+//# OP103 where nobody else looks
 settings { place: Text max 9 = "x" as "where" }
 //# OP103 in a column
 type Line { kind: Text max 9 as "type" }
@@ -2746,6 +2746,17 @@ route POST "/join" access public form { email: Email, password: Secret min 10, c
   if invite.email != form.email { return bad_request("This invitation is for another address.") }
   return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: true }) != none)
 }
+//# OP300 an invitation with a code that another program can fill in too
+table Invite existing "invites" { email: Email unique admin: Bool code: Text max 40 unique }
+route POST "/invites" access signed_in(user) when user.admin form { email: Email } uses db.write, mail, random {
+  if let invite = db.insert(Invite { email: form.email, admin: true, code: random.token() }) { mail.send(invite.email, "x", <p>{invite.code}</p>) }
+  return json(1)
+}
+route POST "/join" access public form { email: Email, password: Secret min 10, code: Text max 40 } uses db.read, db.write, auth {
+  let invite = db.one(Invite where .code == form.code)?
+  if invite.email != form.email { return bad_request("This invitation is for another address.") }
+  return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: true }) != none)
+}
 //# ok invitations with a code that nobody can guess, or a link that was signed
 table Invite { email: Email unique admin: Bool code: Text max 40 unique }
 route POST "/invites" access signed_in(user) when user.admin form { email: Email, admin: Bool } uses db.write, mail, random, secrets {
@@ -3056,7 +3067,74 @@ table A owned by who { who: Id<User> t: Text max 9 change .t by In.person where 
 table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool admin: Bool add by .person where not .edit }
 //# ok the same, with conditions about that, like for an invitation
 table A owned by who { who: Id<User> t: Text max 9 change .t by In.person where .edit and .until > time.now() read by In.person where .yes }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool until: Time yes: Bool = false read by .person add by In.person where .edit and .yes and .until > time.now() change .yes by .person where not .yes change .edit by In.person where .edit and .yes and .until > time.now() }
+//# OP301 OP301 the same, for whoever is still in there after their time is over
+table A owned by who { who: Id<User> t: Text max 9 change .t by In.person where .edit and .until > time.now() read by In.person where .yes }
 table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool until: Time yes: Bool = false read by .person add by In.person where .edit and .yes change .yes by .person where not .yes change .edit by In.person where .edit and .yes }
+//# OP301 a list where whoever may only read decides who may do more
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool read by .person change .edit by .a to read }
+//# OP301 a list where everyone may add somebody who may do more than they may
+table A owned by who { who: Id<User> t: Text max 9 open: Bool = false read by everyone where .open read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool add by .a to read }
+//# OP301 a list where whoever is in there adds somebody with a right that they do not have
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where .yes change .t by In.person where .yes and .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool = false yes: Bool = false read, delete by .person change .yes by .person where not .yes add by In.person where .yes }
+//# OP301 the same, where the condition is about whoever adds the row, and not about that row
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool = false add by In.person where not .edit }
+//# OP301 a list where whoever may change one thing gives a right to change something else
+table A owned by who { who: Id<User> t: Text max 9 u: Text max 9 change .t by In.person change .u by Up.person }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade }
+table Up owned by a { a: Id<A> cascade person: Id<User> cascade add by .a to change .t }
+//# ok lists where nobody gives more than they have
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where .yes change .t by In.person where .yes and .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool = false yes: Bool = false
+  read, delete by .person change .yes by .person where not .yes add by .a to read where not .edit and not .yes add, change .edit by In.person where .yes and .edit }
+table B owned by who { who: Id<User> t: Text max 9 u: Text max 9 change .t, .u by On.person change .u by Up.person }
+table On owned by b { b: Id<B> cascade person: Id<User> cascade }
+table Up owned by b { b: Id<B> cascade person: Id<User> cascade add, delete by .b to change .t }
+table C owned by who { who: Id<User> t: Text max 9 read by To.person where .n < 9 change .t by To.person where .n < 3 }
+table To owned by c { c: Id<C> cascade person: Id<User> cascade n: Int add by .c to read where .n >= 3 and .n < 20 change .n by .c to change .t }
+//# OP301 OP301 OP301 a list where a comparison leaves a way to more
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .n != 3 }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int? add by .a to read where .n != 4 }
+table B owned by who { who: Id<User> t: Text max 9 read by On.person change .t by On.person where .n in [1, 2] }
+table On owned by b { b: Id<B> cascade person: Id<User> cascade n: Int add by .b to read where .n > 1 }
+table C owned by who { who: Id<User> t: Text max 9 read by To.person change .t by To.person where .role == "boss" or .n > 2 }
+table To owned by c { c: Id<C> cascade person: Id<User> cascade n: Int role: Text max 9 add by .c to read where .role != "boss" and .n > 1 }
+
+//# OP301 OP301 a kind of account that gives others more than it may do itself (alone)
+table User { email: Email unique password: Password staff: Bool = false boss: Bool = false age: Int? read .email, .age by everyone change .staff by User where .boss change .age by User where .staff }
+table A owned by who { who: Id<User> t: Text max 9 read by User where .staff }
+table B owned by who { who: Id<User> t: Text max 9 delete by User where .age != none }
+route GET "/login" access public { return not_found() }
+//# ok the same, where they may do that too (alone)
+table User { email: Email unique password: Password staff: Bool = false boss: Bool = false read .email by everyone change .staff by User where .boss }
+table A owned by who { who: Id<User> t: Text max 9 read by User where .staff or .boss }
+route GET "/login" access public { return not_found() }
+//# OP301 a right by a link that can be empty, which is no right everywhere
+table A owned by who { who: Id<User> other: Id<User> read by User where .admin add by User where .admin }
+table B owned by who { who: Id<User> a: Id<A>? n: Int change .n by A.other change .n by .a to read }
+//# OP301 a code that whoever may see the title can read, for all the rest
+table A owned by who { who: Id<User> t: Text max 9 secret: Text max 9 code: Text max 60 unique read .t, .code by signed_in read by .code }
+route POST "/a" access signed_in(user) uses db.write, random { return json(db.insert(A { who: user.id, t: "", secret: "", code: random.token() }) != none) }
+//# OP301 OP301 a line for whoever may change something in a row, where that is everyone
+table A owned by who { who: Id<User> t: Text max 9 likes: Int = 0 read by everyone change .likes by signed_in }
+table B owned by who { who: Id<User> a: Id<A> cascade read, delete by .a }
+table C owned by who { who: Id<User> t: Text max 9 likes: Int = 0 read by everyone change .likes by everyone }
+table D { c: Id<C> cascade n: Int read, add, change .n by .c }
+//# ok the same, when it says what it takes
+table A owned by who { who: Id<User> t: Text max 9 likes: Int = 0 read by everyone change .likes by signed_in }
+table B owned by who { who: Id<User> a: Id<A> cascade read by .a delete by .a to change .t }
+table D { a: Id<A> cascade n: Int read by .a add, change .n by .a to change }
+//# ok a link with a code that ends, and one for what a row leads to
+table A owned by who { who: Id<User> t: Text max 9 code: Text? max 60 unique read by .code }
+table B { a: Id<A> cascade t: Text max 9 read by signed_in add by .a }
+type Both { t: Text its: Text? }
+route POST "/a" access signed_in(user) uses db.write, random { return json(db.update(A where .who == user.id set .code = random.token())) }
+route POST "/a/end" access signed_in(user) uses db.write { return json(db.update(A where .who == user.id set .code = none)) }
+route GET "/b" access signed_in(user) query { code: Text max 60 } uses db.read { return json(db.all(B for user with query.code into Both { t: .t, its: .a.t } order .id limit 9)) }
 //# OP301 OP301 OP301 a list where people ask to get in, and then say yes themselves
 table A owned by who { who: Id<User> read by In.person where .yes }
 table In owned by a { a: Id<A> cascade person: Id<User> cascade yes: Bool = false add by .person where not .yes change .yes by .person where not .yes }
@@ -3317,3 +3395,679 @@ route POST "/a/{id: Id<Paper>}" access signed_in(user) uses db.read, db.write { 
 route POST "/b/{id: Id<Remark>}" access signed_in(user) uses db.read, db.write { let one = Remark for user to delete where .id == id db.update(one set .body = "x") return json([db.count(one), db.delete(one)]) }
 //# OP404 every row, by a name
 route POST "/a" access signed_in(user) uses db.write { let found = Paper for user return json(db.delete(found)) }
+//# ok a table of another program, with its own names
+table Customer existing "crm.customers" { id: Int as "customer_no" name: Text max 80 as "full_name" kind: Kind as "Kind Of" since: Time? as "created at" tags: [Text] max 9 as "labels" index .name }
+table Bill existing "bills" { id: Uuid customer: Id<Customer> as "customer_id" amount: Decimal<2> max 9_000_000.00 paid: Bool = false text: Text? index .customer }
+table Country existing "countries" { id: Text max 2 as "code" name: Text max 80 }
+table Visit existing "visits" { id: none country: Id<Country> as "country_code" at: Time index .at }
+enum Kind { Person as "person", Company as "legal entity" }
+type Line { id: Id<Bill> who: Text? amount: Decimal<2> }
+route GET "/customers" access public query { name: Text max 80, kind: Kind } uses db.read {
+  return json([c.name for c in db.all(Customer where .name == query.name and .kind == query.kind order .name limit 20)])
+}
+route GET "/bills/{id: Id<Bill>}" access public uses db.read {
+  let b = db.one(Bill into Line { id: .id, who: .customer.name, amount: .amount } where .id == id)?
+  return json(b.amount)
+}
+route GET "/countries/{id: Id<Country>}" access public uses db.read { return json(db.count(Visit where .country == id)) }
+route POST "/bills" access public form { customer: Id<Customer>, amount: Decimal<2> min 0.00 max 1_000.00 } uses db.write { let b = db.insert(Bill { customer: form.customer, amount: form.amount }) return json(b.id) }
+//# ok other names for a table of its own, and what goes out of it
+table Doc as "documents" owned by owner { id: Uuid owner: Id<User> cascade as "user_id" title: Text max 99 as "name" state: State = State.Draft unique .owner, .title drop .old_text, .rest as "left over" drop .third }
+enum State { Draft as "draft", Done as "done" }
+drop table Old2 as "old docs"
+drop table Older
+route GET "/docs/{id: Id<Doc>}" access signed_in(user) uses db.read { return json(db.one(Doc for user where .id == id)?.title) }
+//# ok numbers, texts and other ids of its own
+table Code2 { id: Text max 12 name: Text max 40 }
+table Event { id: Uuid code: Id<Code2>? n: Int = 0 index .n }
+route POST "/codes" access public form { id: Text max 12, name: Text max 40 } uses db.write { if let c = db.insert(Code2 { id: form.id, name: form.name }) { return json(c.id) } return not_found() }
+route GET "/codes/{id: Id<Code2>}" access public uses db.read { return page("x", <a href="/codes/{id}">{db.one(Code2 where .id == id)?.name}</a>) }
+//# OP102 two tables with one name in the database
+table A as "things" { n: Int }
+table B as "things" { n: Int }
+//# OP102 a table and the usual name of another
+table Thing { n: Int }
+table B as "thing" { n: Int }
+//# OP102 two columns with one name in the database
+table A { n: Int as "x" x: Int }
+//# OP102 a column with the name of the id
+table A existing "a" { id: Int as "no" no: Int }
+//# ok the usual id of a table of another program, written out
+table A existing "a" { id: Int n: Int }
+route GET "/x/{id: Id<A>}" access public uses db.read { return json(db.one(A where .id == id)?.n) }
+//# OP102 the number that every table has anyway
+table A { id: Int n: Int }
+//# OP103 no id in a table of its own
+table A { id: none n: Int }
+//# OP103 an id with another name in a table of its own
+table A { id: Uuid as "uid" n: Int }
+//# OP103 another kind of id
+table A { id: Bool n: Int }
+//# OP103 a schema for a table of its own
+table A as "x.a" { n: Int }
+//# OP103 a name that would end the quotes
+table A existing "a\" x" { n: Int }
+//# OP103 an empty name
+table A existing "" { n: Int }
+//# OP103 a file in a table of another program
+table A existing "a" { doc: File }
+//# OP103 what goes along with a row of another program
+table B { n: Int }
+table A existing "a" { b: Id<B> cascade n: Int }
+//# OP103 a link to rows without an id
+table A existing "a" { id: none n: Int }
+table B { a: Id<A> }
+//# OP401 the id of a row that has none
+table A existing "a" { id: none n: Int }
+route GET "/x" access public uses db.read { return json(db.count(A where .id == 1)) }
+//# OP102 a choice that is called like another one outside
+enum State { Draft as "Done", Done }
+//# OP103 a choice with nothing as its text
+enum State { Draft as "", Done }
+//# OP102 dropping a column that is still there
+table A { n: Int as "x" drop .x }
+//# ok dropping a column whose name another one had
+table A { n: Int as "x" drop .n }
+//# OP102 OP103 dropping a column twice, and one that cannot be
+table A { n: Int drop .m, .k as "m", .o as "o\" x" }
+//# OP103 dropping from a table of another program
+table A existing "a" { n: Int drop .m }
+//# OP103 dropping the id
+table A { n: Int drop .id }
+//# OP102 dropping a table that is still there
+table A as "things" { n: Int }
+drop table Thing as "things"
+//# OP102 dropping a table twice
+table A { n: Int }
+drop table Old
+drop table Older as "old"
+//# OP102 dropping a table of the runtime
+drop table Session as "op_session"
+//# OP001 the name in the database after whose it is
+table A owned by who as "a" { who: Id<User> }
+//# OP103 another name for a setting
+settings { limit: Int = 5 as "MAX" }
+//# OP301 an id from the form, to something of others
+table Reminder owned by who { who: Id<User> cascade paper: Id<Paper> cascade text: Text max 99 }
+route POST "/x" access signed_in(user) form { paper: Id<Paper>, text: Text max 99 } uses db.write { db.insert(Reminder { who: user.id, paper: form.paper, text: form.text }) return redirect("/login") }
+//# ok the same for the person who asks, or with a row that they were given
+table Reminder owned by who { who: Id<User> cascade paper: Id<Paper> cascade text: Text max 99 }
+route POST "/x" access signed_in(user) form { paper: Id<Paper>, text: Text max 99 } uses db.write { db.insert(Reminder for user { who: user.id, paper: form.paper, text: form.text }) return redirect("/login") }
+route POST "/y" access signed_in(user) form { paper: Id<Paper>, text: Text max 99 } uses db.read, db.write {
+  let p = db.one(Paper for user where .id == form.paper)?
+  db.insert(Reminder { who: user.id, paper: p.id, text: form.text })
+  return redirect("/login")
+}
+//# OP301 moving a row to something of others
+table Reminder owned by who { who: Id<User> cascade paper: Id<Paper>? text: Text max 99 }
+route POST "/x/{id: Id<Reminder>}" access signed_in(user) form { paper: Id<Paper>? } uses db.write { db.update(Reminder where .id == id and .who == user.id set .paper = form.paper) return redirect("/login") }
+//# ok an id from the form, to something that is for everyone
+table Shop { name: Text max 9 }
+table Order2 owned by who { who: Id<User> cascade shop: Id<Shop> }
+route POST "/x" access signed_in(user) form { shop: Id<Shop> } uses db.write { db.insert(Order2 { who: user.id, shop: form.shop }) return redirect("/login") }
+//# OP301 an id from the form in a table that nobody owns
+table Mark owned by nobody { who: Id<User> note: Id<Note> }
+route POST "/x" access signed_in(user) form { note: Id<Note> } uses db.write { db.insert(Mark { who: user.id, note: form.note }) return redirect("/login") }
+//# OP301 what nobody but the owner may see, for everyone
+table Mark { note: Id<Note> }
+route POST "/x" access public form { note: Id<Note> } uses db.write { db.insert(Mark for everyone { note: form.note }) return redirect("/login") }
+//# ok columns of the rows that others lead to, in all kinds of queries
+table Shop { name: Text max 40 unique city: Text? max 40 index .city }
+table Item { shop: Id<Shop> cascade name: Text max 40 price: Int = 0 old: Id<Shop>? tags: [Text max 9] max 5 = [] index .shop, .price }
+table Sale { item: Id<Item> cascade n: Int at: Time = now index .at }
+type Line { id: Id<Item> name: Text shop: Text city: Text? was: Text? total: Int }
+type PerShop { shop: Text n: Int most: Int? }
+route GET "/x" access public query { shop: Text max 40, least: Int min 0 max 9 } uses db.read, clock {
+  let lines = db.all(Item into Line { id: .id, name: .name, shop: .shop.name, city: .shop.city, was: .old.name, total: .price * 2 } where .shop.name == query.shop and .price >= query.least order .shop.city, .name desc limit 20)
+  let first = lines.first()?
+  let one = db.one(Item into Line { id: .id, name: .name, shop: .shop.name, total: 1 } where .id == first.id)?
+  let sold = db.sum(Sale.n * .item.price where .item.shop.name == query.shop)
+  let shops = db.group(Sale into PerShop { shop: .item.shop.name, n: sum(.n), most: max(.item.price) } where .at > time.now().plus_days(-9) order .n desc limit 9)
+  return json({ "a": lines.len(), "b": one.total, "c": sold, "d": shops.len(), "e": db.count(Sale where .item.shop.city == none) })
+}
+//# ok a total of a column of another table
+table Shop { name: Text max 40 }
+table Item { shop: Id<Shop> price: Int }
+route GET "/x" access public uses db.read { return json(db.max(Item.shop.name)) }
+//# OP105 the id at the end of a link
+table Shop { name: Text max 40 }
+table Item { shop: Id<Shop> price: Int }
+route GET "/x/{id: Id<Shop>}" access public uses db.read { return json(db.count(Item where .shop.id == id)) }
+//# OP401 a column that the other table does not have
+table Shop { name: Text max 40 }
+table Item { shop: Id<Shop> price: Int }
+route GET "/x" access public uses db.read { return json(db.count(Item where .shop.nam == "x")) }
+//# OP105 a column that leads nowhere
+table Item { name: Text max 9 price: Int }
+route GET "/x" access public uses db.read { return json(db.count(Item where .price.name == "x")) }
+//# OP105 something inside a column with JSON
+type Place { city: Text max 40 }
+table Item { name: Text max 9 place: Place }
+route GET "/x" access public uses db.read { return json(db.count(Item where .place.city == "x")) }
+//# OP301 a table with an owner on the way, and nobody asks
+table Tip { note: Id<Note> cascade text: Text max 99 }
+route GET "/y" access signed_in(user) uses db.read { return json(db.count(Tip where .note.title == "x")) }
+//# ok the same, when it says for whom
+table Tip { note: Id<Note> cascade text: Text max 99 }
+route GET "/y" access signed_in(user) uses db.read { return json([db.count(Tip for user where .note.title == "x"), db.count(Tip any_owner where .note.title == "x")]) }
+//# OP105 what whoever asks may not see is `none`, so the field has to be ready for that
+type Line { text: Text title: Text }
+table Tip { note: Id<Note> cascade text: Text max 99 }
+route GET "/y" access signed_in(user) uses db.read { return json(db.all(Tip for user into Line { text: .text, title: .note.title } order .id limit 9)) }
+//# ok where a right to one row is one to the other
+type Line { name: Text title: Text }
+route GET "/y" access signed_in(user) uses db.read { return json(db.all(Sheet for user into Line { name: .name, title: .paper.title } order .id limit 9)) }
+//# OP301 the name of a person that no line lets them see
+type Line { title: Text by: Text? }
+route GET "/y" access signed_in(user) uses db.read { return json(db.all(Paper for user into Line { title: .title, by: .owner.name } order .id limit 9)) }
+//# OP105 a password at the end of a link
+type Line { title: Text by: Text? }
+route GET "/y" access signed_in(user) uses db.read { return json(db.all(Paper any_owner into Line { title: .title, by: .owner.password } order .id limit 9)) }
+//# OP401 more tables than one query can take
+table A { b: Id<A>? n: Int = 0 index .n }
+route GET "/y" access public uses db.read { return json(db.count(A where .b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.n == 1)) }
+//# OP105 sorting by a list at the end of a link
+table Shop { tags: [Text max 9] max 5 }
+table Item { shop: Id<Shop> price: Int }
+route GET "/x" access public uses db.read { return json(db.all(Item order .shop.tags limit 9)) }
+//# OP401 sorting by a field of the type
+table Item { name: Text max 9 price: Int }
+type Line { name: Text cost: Int }
+route GET "/x" access public uses db.read { return json(db.all(Item into Line { name: .name, cost: .price } order .cost limit 9)) }
+//# OP401 a total among rows
+table Item { name: Text max 9 price: Int }
+type Line { name: Text cost: Int }
+route GET "/x" access public uses db.read { return json(db.all(Item into Line { name: .name, cost: sum(.price) } order .id limit 9)) }
+//# OP109 OP101 fields that are missing, and that there are not
+table Item { name: Text max 9 price: Int }
+type Line { name: Text cost: Int }
+route GET "/x" access public uses db.read { return json(db.all(Item into Line { name: .name, price: .price } order .id limit 9)) }
+//# OP401 `into` where nothing comes back
+table Item { name: Text max 9 price: Int index .price }
+type Line { name: Text }
+route POST "/x" access public uses db.write { db.delete(Item into Line { name: .name } where .price == 0) return redirect("/login") }
+//# OP401 values in braces without `into`
+table Item { name: Text max 9 price: Int }
+route GET "/x" access public uses db.read { return json(db.all(Item { name: .name } order .id limit 9)) }
+//# ok an update that looks at a row that its own leads to
+table Shop { name: Text max 40 city: Text max 40 = "" }
+table Item { shop: Id<Shop> cascade name: Text max 40 city: Text max 40 = "" index .city }
+route POST "/x" access public uses db.write {
+  db.update(Item where .shop.name == "x" and .city == "" set .city = .shop.city)
+  db.delete(Item where .city == "y" and .shop.name == "x")
+  return redirect("/login")
+}
+//# ok a lock on a row with something of another
+table Shop { name: Text max 40 }
+table Item { shop: Id<Shop> cascade n: Int = 0 }
+type Line { id: Id<Item> n: Int shop: Text }
+route POST "/x/{id: Id<Item>}" access public uses db.write, db.read {
+  let i = db.one(Item into Line { id: .id, n: .n, shop: .shop.name } where .id == id lock)?
+  if i.n < 5 { db.update(Item where .id == i.id set .n = i.n + 1) }
+  return json(i.shop)
+}
+//# OP407 the same without a lock
+table Shop { name: Text max 40 }
+table Item { shop: Id<Shop> cascade n: Int = 0 }
+type Line { id: Id<Item> many: Int shop: Text }
+route POST "/x/{id: Id<Item>}" access public uses db.write, db.read {
+  let i = db.one(Item into Line { id: .id, many: .n, shop: .shop.name } where .id == id)?
+  db.update(Item where .id == i.id set .n = i.many + 1)
+  return json(i.shop)
+}
+//# OP407 what others save in a row that the first one leads to, also with a lock on that one
+table Shop { name: Text max 40 sold: Int = 0 }
+table Item { shop: Id<Shop> cascade n: Int = 0 index .n, .id }
+type Line { shop: Id<Shop> sold: Int }
+route POST "/x" access public uses db.write, db.read {
+  for i in db.all(Item into Line { shop: .shop, sold: .shop.sold } where .n == 0 order .id limit 5 lock) { db.update(Shop where .id == i.shop set .sold = i.sold + 1) }
+  return redirect("/login")
+}
+//# ok a field with the same name as a column of something else
+table Shop { name: Text max 40 sold: Int = 0 }
+table Item { shop: Id<Shop> cascade n: Int = 0 }
+type Line { id: Id<Item> n: Int }
+route POST "/x/{id: Id<Item>}" access public uses db.write, db.read {
+  let i = db.one(Item into Line { id: .id, n: .shop.sold } where .id == id)?
+  db.update(Item where .id == i.id set .n = i.n)
+  return redirect("/login")
+}
+//# OP406 an update that has to look at all rows, because only another table says which
+table Shop { name: Text max 40 unique }
+table Item { shop: Id<Shop> cascade n: Int = 0 }
+route POST "/x" access public uses db.write { db.update(Item where .shop.name == "x" set .n = 1) return redirect("/login") }
+//# OP406 what a query looks for in another table, without an index there
+table Shop { name: Text max 40 }
+table Item { shop: Id<Shop> cascade n: Int = 0 }
+route GET "/x" access public query { name: Text max 40 } uses db.read { return json(db.all(Item where .shop.name == query.name order .id limit 9)) }
+//# ok only some columns for some people
+table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" likes: Int = 0 read .title, .likes by everyone change .likes by signed_in }
+type Line { id: Id<Card2> title: Text }
+route GET "/x" access public uses db.read { return json(db.all(Card2 for everyone into Line { id: .id, title: .title } order .id limit 9)) }
+route POST "/x/{id: Id<Card2>}" access signed_in(user) uses db.write { db.update(Card2 for user where .id == id set .likes = .likes + 1) return redirect("/login") }
+//# OP301 the whole row, where a line only lets them read some columns
+table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by everyone }
+route GET "/x" access public uses db.read { return json(db.all(Card2 for everyone order .id limit 9)) }
+//# OP301 a condition on a column that they may not read
+table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by everyone }
+route GET "/x" access public uses db.read { return json(db.count(Card2 for everyone where .secret == "x")) }
+//# OP301 a column that they may not read, at the end of a link
+table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by everyone index .secret }
+table Tip { card: Id<Card2> cascade text: Text max 40 }
+route GET "/x" access public uses db.read { return json(db.count(Tip for everyone where .card.secret == "x")) }
+//# OP301 sorting by a column that they may not read
+table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by everyone }
+type Line { title: Text }
+route GET "/x" access public uses db.read { return json(db.all(Card2 for everyone into Line { title: .title } order .secret limit 9)) }
+//# OP301 changing a column by what is in one that they may not read
+table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by signed_in change .title by signed_in }
+route POST "/x/{id: Id<Card2>}" access signed_in(user) uses db.write { db.update(Card2 for user where .id == id set .title = .secret) return redirect("/login") }
+//# ok a list of people with their names, and an own page with everything
+table Friend owned by nobody { from: Id<User> to: Id<User> }
+type Person { id: Id<User> name: Text }
+route GET "/x" access signed_in(user) uses db.read { return json(db.one(User where .id == user.id)?.name) }
+//# OP301 the name of the owner, in a program where people cannot see others
+table Person2 owned by who { who: Id<User> read by signed_in }
+type Person { id: Id<User> name: Text }
+route GET "/people" access signed_in(user) uses db.read { return json(db.all(Person2 for user into Line { by: .who.name } order .id limit 9)) }
+type Line { by: Text? }
+//# ok lines in the table with the accounts (alone)
+table User { email: Email unique password: Password name: Text max 80 role: Role = Role.Guest blocked: Bool = false read .name, .role by signed_in read by User where .role == Role.Admin change .role, .blocked by User where .role == Role.Admin delete by User where .role == Role.Admin index .name }
+enum Role { Guest, Editor, Admin }
+table Post owned by author { author: Id<User> title: Text max 99 text: Text max 999 public: Bool = false read by everyone where .public read, change .title, .text by User where .role in [Role.Editor, Role.Admin] delete by User where .role == Role.Admin }
+type Person { id: Id<User> name: Text role: Role }
+route GET "/people" access signed_in(user) uses db.read { return json(db.all(User for user into Person { id: .id, name: .name, role: .role } order .name limit 50)) }
+route GET "/people/{id: Id<User>}" access signed_in(user) uses db.read { return json(db.one(User for user where .id == id)?.email) }
+route POST "/people/{id: Id<User>}/role" access signed_in(user) form { role: Role } uses db.write {
+  if db.update(User for user where .id == id set .role = form.role) == 0 { return forbidden() }
+  return json(1)
+}
+route POST "/people/{id: Id<User>}/remove" access signed_in(user) uses db.write { return json(db.delete(User for user where .id == id)) }
+route GET "/posts" access public(user) uses db.read { return json(db.all(Post for user order .id desc limit 20)) }
+route POST "/posts/{id: Id<Post>}" access signed_in(user) form { title: Text max 99 } uses db.write { return json(db.update(Post for user where .id == id set .title = form.title)) }
+route GET "/me" access signed_in(user) uses db.read { return json(db.one(User where .id == user.id)?.email) }
+route GET "/login" access public { return not_found() }
+//# OP301 a line about accounts that lets everyone read all of them (alone)
+table User { email: Email unique password: Password name: Text max 80 read by signed_in }
+//# OP301 a line that lets people add accounts (alone)
+table User { email: Email unique password: Password name: Text max 80 admin: Bool = false add by User where .admin }
+//# OP301 people who change what decides about them (alone)
+table User { email: Email unique password: Password name: Text max 80 admin: Bool = false read .name by signed_in change .admin by signed_in where .name == "x" }
+table Post owned by author { author: Id<User> title: Text max 99 read by User where .admin }
+//# OP301 the address of someone else (alone)
+table User { email: Email unique password: Password name: Text max 80 read .name by signed_in change .email by signed_in }
+//# OP301 a condition on the address (alone)
+table User { email: Email unique password: Password name: Text max 80 read by User where .email == "boss@example.com" }
+//# OP301 a password in a line (alone)
+table User { email: Email unique password: Password name: Text max 80 admin: Bool = false change .password by User where .admin }
+//# OP302 reading a password (alone)
+table User { email: Email unique password: Password name: Text max 80 admin: Bool = false read .password by User where .admin }
+//# ok accounts of another program, and how that one keeps passwords (alone)
+table User existing "auth.users" { id: Uuid email: Email? unique password: Password bcrypt as "encrypted_password" name: Text? as "full_name" }
+route POST "/login" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }
+route POST "/join" access public form { email: Email, password: Secret min 12 } uses auth, db.write { let user = db.insert(User { email: form.email, password: password.hash(form.password) }) return json(user != none) }
+route GET "/me" access signed_in(user) { return json(user.email ?? "") }
+//# ok passwords that another program stored, in a table that is taken over (alone)
+table User as "accounts" { email: Email unique as "mail" password: Password pbkdf2 as "hash" }
+route POST "/login" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }
+//# ok a column that is called like a way to keep passwords (alone)
+table User { email: Email unique password: Password bcrypt: Text max 9 }
+//# OP103 a way to keep passwords, for something that nobody signs in with (alone)
+table Door { code: Password bcrypt }
+//# OP103 the same for another column of the accounts (alone)
+table User { email: Email unique password: Password second: Password pbkdf2 }
+//# OP304 accounts without an address, in a table of its own (alone)
+table User { email: Email? unique password: Password }
+route POST "/login" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }
+//# OP401 a condition with a column that accounts do not have
+table Post2 owned by author { author: Id<User> title: Text max 99 read by User where .boss }
+//# OP001 a role without a condition
+table Post2 owned by author { author: Id<User> title: Text max 99 read by User }
+//# OP301 OP301 `id` in a line
+table Post2 owned by author { author: Id<User> title: Text max 99 read .id by signed_in change .id by signed_in }
+//# ok whoever has a link may see a page, and with another one change it
+table Doc owned by owner { owner: Id<User> title: Text max 99 text: Text max 999 see: Text max 60 unique edit: Text max 60 unique read .title, .text by .see read, change .text by .edit }
+table Part owned by doc { doc: Id<Doc> cascade text: Text max 99 read by .doc to read .title }
+route POST "/docs" access signed_in(user) form { title: Text max 99 } uses db.write, random {
+  let d = db.insert(Doc for user { owner: user.id, title: form.title, text: "", see: random.token(), edit: random.token() })
+  return json(1)
+}
+type Seen { id: Id<Doc> title: Text text: Text }
+route GET "/shared" access public query { code: Text max 60 } uses db.read {
+  let d = db.one(Doc with query.code into Seen { id: .id, title: .title, text: .text } where .see == query.code)?
+  let parts = db.all(Part with query.code where .doc == d.id order .id limit 50)
+  return json(parts.len())
+}
+route POST "/shared" access public form { code: Text max 60, text: Text max 999 } uses db.write { return json(db.update(Doc with form.code where .edit == form.code set .text = form.text)) }
+route GET "/both/{id: Id<Doc>}" access public(user) query { code: Text? max 60 } uses db.read { return json(db.one(Doc for user with query.code where .id == id)?.title) }
+//# OP103 an index with the same column twice
+table Stock { n: Int m: Int index .n, .m, .n desc }
+//# OP301 rows that take a code, for everyone
+table Doc owned by owner { owner: Id<User> title: Text max 99 see: Text max 60 unique read by .see }
+route POST "/docs" access signed_in(user) uses db.write, random { return json(db.insert(Doc for user { owner: user.id, title: "a", see: random.token() }) != none) }
+route GET "/x" access public uses db.read { return json(db.count(Doc for everyone)) }
+//# ok a code that only another program makes
+table Order existing "orders" { number: Text max 40 token: Text? max 100 unique read .number by .token }
+type Seen { number: Text }
+route GET "/track" access public query { code: Text max 100 } uses db.read { return json(db.one(Order with query.code into Seen { number: .number } where .token == query.code)?.number) }
+//# OP301 a code of another program that this one fills with something else
+table Order existing "orders" { number: Text max 40 token: Text? max 100 unique read .number by .token }
+type Seen { number: Text }
+route POST "/orders" access signed_in(user) form { code: Text max 100 } uses db.write { return json(db.insert(Order { number: "1", token: form.code }) != none) }
+route GET "/track" access public query { code: Text max 100 } uses db.read { return json(db.one(Order with query.code into Seen { number: .number } where .token == query.code)?.number) }
+//# OP301 a code of its own that nothing fills
+table Order { number: Text max 40 token: Text? max 100 unique read .number by .token }
+type Seen { number: Text }
+route GET "/track" access public query { code: Text max 100 } uses db.read { return json(db.one(Order with query.code into Seen { number: .number } where .token == query.code)?.number) }
+//# OP301 an id that a visitor sends inside of something else
+type Move { paper: Id<Paper> text: Text max 99 }
+table Mark { paper: Id<Paper> cascade text: Text max 99 }
+route POST "/x" access signed_in(user) body { marks: [Move] max 9 } uses db.write {
+  for m in body.marks { db.insert(Mark { paper: m.paper, text: m.text }) }
+  return json(1)
+}
+//# OP406 OP406 an `or` over two other tables, which no index knows both of
+table Shop { name: Text max 40 unique }
+table Brand { name: Text max 40 unique }
+table Item { shop: Id<Shop> cascade brand: Id<Brand> cascade n: Int = 0 }
+route GET "/x" access public query { q: Text max 40 } uses db.read { return json(db.count(Item where .shop.name == query.q or .brand.name == query.q)) }
+//# OP406 an `or` over a column and another table
+table Shop { name: Text max 40 unique }
+table Item { shop: Id<Shop> cascade code: Text max 9 unique }
+route GET "/x" access public query { q: Text max 40 } uses db.read { return json(db.count(Item where .shop.name == query.q or .code == query.q)) }
+//# OP406 an update with an `or` over a column and another table
+table Shop { name: Text max 40 unique }
+table Item { shop: Id<Shop> cascade code: Text max 9 unique n: Int = 0 }
+route POST "/x" access public form { q: Text max 40 } uses db.write { db.update(Item where .shop.name == form.q or .code == form.q set .n = 1) return redirect("/login") }
+//# OP406 OP406 an `or` inside one other table, without the indexes there
+table Shop { name: Text max 40 town: Text max 40 }
+table Item { shop: Id<Shop> cascade n: Int = 0 }
+route GET "/x" access public query { q: Text max 40 } uses db.read { return json(db.count(Item where .shop.name == query.q or .shop.town == query.q)) }
+//# ok an `or` inside one other table, and one over the ids that were found first
+table Shop { name: Text max 40 unique town: Text max 40 index .town }
+table Item { shop: Id<Shop> cascade code: Text max 9 unique }
+route GET "/x" access public query { q: Text max 40 } uses db.read {
+  let ids = [x.id for x in db.all(Shop where .name == query.q limit 1_000)]
+  return json(db.count(Item where .shop.name == query.q or .shop.town == query.q) + db.count(Item where .shop in ids or .code == query.q))
+}
+//# ok lists at the end of a link that can lead to nothing
+table Shop { tags: [Text max 40] days: [Date] index .tags }
+table Item { shop: Id<Shop>? n: Int = 0 words: [Text max 40] }
+route GET "/x" access public query { q: Text max 40 } uses db.read {
+  let a = db.count(Item where query.q in .shop.tags)
+  let b = db.count(Item where .shop.tags.has_any([query.q]) and not .shop.tags.has_all(.words))
+  return json(a + b + db.count(Item where any(w contains query.q for w in .shop.tags)))
+}
+//# OP105 a Bool at the end of a link that can lead to nothing
+table Shop { open: Bool }
+table Item { shop: Id<Shop>? n: Int = 0 }
+route GET "/x" access public uses db.read { return json(db.count(Item where .shop.open)) }
+//# ok an index of another program on a text of any length
+table Shop existing "shops" { name: Text index .name }
+route GET "/x" access public query { q: Text max 40 } uses db.read { return json(db.count(Shop where .name == query.q)) }
+//# OP301 a line that goes by a row of which others only read some columns
+table Doc owned by owner { owner: Id<User> title: Text max 99 secret: Text max 99 read .title by everyone }
+table Part owned by doc { doc: Id<Doc> cascade text: Text max 99 read by .doc }
+//# OP301 a line that goes by a row where not everyone may change the same columns
+table Doc owned by owner { owner: Id<User> title: Text max 99 likes: Int = 0 change .title by Share2.person change .likes by signed_in }
+table Share2 owned by doc { doc: Id<Doc> cascade person: Id<User> cascade unique .doc, .person }
+table Part owned by doc { doc: Id<Doc> cascade text: Text max 99 change .text, delete by .doc }
+//# ok lines that say what they take in the row above
+table Doc owned by owner { owner: Id<User> title: Text max 99 secret: Text max 99 likes: Int = 0 read .title, .likes by everyone read .secret by Share2.person change .title by Share2.person change .likes by signed_in }
+table Share2 owned by doc { doc: Id<Doc> cascade person: Id<User> cascade unique .doc, .person }
+table Part owned by doc { doc: Id<Doc> cascade to: Text max 9 text: Text max 99
+  read by .doc to read .title, .secret
+  change .text, delete by .doc to change .title
+  add by .doc to read .secret, }
+table Mark owned by doc { doc: Id<Doc> cascade n: Int = 0 read by .doc to read change .n by .doc to change add by .doc to change }
+table Whisper owned by from { from: Id<User> doc: Id<Doc> cascade read by .doc to change .title
+  to: Id<User> cascade read by .to }
+route GET "/x/{id: Id<Doc>}" access signed_in(user) uses db.read { return json(db.count(Part for user where .doc == id) + db.count(Mark for user where .doc == id)) }
+route POST "/x/{id: Id<Doc>}" access signed_in(user) form { text: Text max 99 } uses db.write { db.insert(Part for user { doc: id, to: "a", text: form.text }) return redirect("/login") }
+//# OP301 a line about a person cannot take something of a row
+table Doc owned by owner { owner: Id<User> friend: Id<User> title: Text max 99 read by .friend to read .title }
+//# OP001 a line for everyone cannot take something of a row
+table Doc owned by owner { owner: Id<User> title: Text max 99 read by everyone to read .title }
+//# OP001 a line can take reading and changing in the row above
+table Doc owned by owner { owner: Id<User> title: Text max 99 }
+table Part owned by doc { doc: Id<Doc> cascade text: Text max 99 read by .doc to delete }
+//# OP301 a line that takes the `id` of the row above, which says nothing
+table Doc owned by owner { owner: Id<User> title: Text max 99 read .title by everyone }
+table Part owned by doc { doc: Id<Doc> cascade text: Text max 99 read by .doc to read .id }
+//# OP401 a line that takes a column that is not there
+table Doc owned by owner { owner: Id<User> title: Text max 99 read .title by everyone }
+table Part owned by doc { doc: Id<Doc> cascade text: Text max 99 read by .doc to read .titel }
+//# ok a link that not everyone may see is only empty for them, and the row is still there
+table Desk owned by boss { boss: Id<User> team: Id<Team2>? name: Text max 40 open: Bool = false read .name by everyone where .open read by User where .admin index .open }
+table Team2 { name: Text max 40 }
+type Line { name: Text team: Text? }
+route GET "/x" access public(user) uses db.read { return json(db.all(Desk for user into Line { name: .name, team: .team.name } order .id limit 9)) }
+//# OP301 a link that nobody else may see, in a list for everyone
+table Desk owned by boss { boss: Id<User> team: Id<Team2>? name: Text max 40 open: Bool = false read .name by everyone where .open index .open }
+table Team2 { name: Text max 40 }
+type Line { name: Text team: Text? }
+route GET "/x" access public uses db.read { return json(db.all(Desk for everyone into Line { name: .name, team: .team.name } order .id limit 9)) }
+//# ok a code that lets someone see where a row goes
+table Doc owned by owner { owner: Id<User> title: Text max 99 see: Text max 60 unique read by .see }
+table Note2 owned by author { author: Id<User> doc: Id<Doc> cascade text: Text max 99 read by .doc change .doc by signed_in }
+route POST "/docs" access signed_in(user) uses db.write, random { return json(db.insert(Doc for user { owner: user.id, title: "a", see: random.token() }) != none) }
+route POST "/x/{id: Id<Note2>}" access signed_in(user) form { doc: Id<Doc>, code: Text max 60 } uses db.write { return json(db.update(Note2 for user with form.code where .id == id set .doc = form.doc)) }
+//# ok each side of an `or` for whoever may see what it looks at
+table Doc owned by owner { owner: Id<User> title: Text max 99 see: Text max 60 unique edit: Text max 60 unique read .title by .see read .title by .edit change .title by .edit }
+type Seen { title: Text }
+route POST "/docs" access signed_in(user) uses db.write, random { return json(db.insert(Doc for user { owner: user.id, title: "a", see: random.token(), edit: random.token() }) != none) }
+route GET "/x" access public query { code: Text max 60 } uses db.read { return json(db.one(Doc with query.code into Seen { title: .title } where .see == query.code or .edit == query.code)?.title) }
+route GET "/y" access signed_in(user) query { code: Text max 60 } uses db.read { return json(db.one(Doc for user with query.code into Seen { title: .title } where .see == query.code or .owner == user.id)?.title) }
+//# OP301 a side of an `or` that nobody else may see
+table Desk owned by boss { boss: Id<User> name: Text max 40 pay: Int = 0 open: Bool = false read .name, .open by everyone where .open index .open }
+type Line { name: Text }
+route GET "/x" access public(user) uses db.read { return json(db.all(Desk for user into Line { name: .name } where .open or .pay > 3 order .id limit 9)) }
+//# OP301 without `for`, both sides of an `or` inside an `and` have to be theirs
+table Seat owned by boss { boss: Id<User> person: Id<User> name: Text max 40 pay: Int = 0 read .name by .person index .person }
+type Line { name: Text }
+route GET "/x" access signed_in(user) uses db.read { return json(db.all(Seat into Line { name: .name } where .person == user.id and (.name == "x" or .pay > 3) order .id limit 9)) }
+//# OP301 a code in one half of an `or`, and all of a row for whoever has it
+table Doc owned by owner { owner: Id<User> title: Text max 99 text: Text max 99 see: Text max 60 unique read .title by .see }
+route POST "/docs" access signed_in(user) uses db.write, random { return json(db.insert(Doc for user { owner: user.id, title: "a", text: "b", see: random.token() }) != none) }
+route GET "/x" access public query { code: Text max 60 } uses db.read { return json(db.one(Doc with query.code where .see == query.code or .title == "x")?.title) }
+//# ok tables in the database of another program, and one of its own that points there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop owned by nobody { id: Int name: Text max 80 as "full_name" person: Id<User>? kind: Kind tags: [Text] max 9 index .name }
+table Bill existing "billing.bills" in shop { customer: Id<Customer> as "customer_id" amount: Decimal<2> paid: Bool = false at: Time index .customer }
+table Visit existing "visits" in shop { id: none customer: Id<Customer> at: Time index .at }
+table Pin { customer: Id<Customer> text: Text max 99 index .customer }
+enum Kind { Person as "person", Company as "legal entity" }
+type Line { id: Id<Bill> who: Text? amount: Decimal<2> }
+type Sum { customer: Id<Customer> n: Int total: Decimal<2> }
+route GET "/customers" access public query { name: Text max 80, kind: Kind } uses db.read { return json([c.name for c in db.all(Customer where .name == query.name and .kind == query.kind order .name limit 20)]) }
+route GET "/found" access public query { q: Text max 80 } uses db.read { return json(db.count(Customer where .name contains query.q or any(.name contains w for w in query.q.split(" ").take(9)))) }
+route GET "/bills/{id: Id<Bill>}" access public uses db.read { let b = db.one(Bill into Line { id: .id, who: .customer.name, amount: .amount } where .id == id)? return json(b.amount) }
+route GET "/sums" access public uses db.read { return json([s.total for s in db.group(Bill into Sum { customer: .customer, n: count(), total: sum(.amount) } where not .paid order .n desc limit 9)]) }
+route GET "/customers/{id: Id<Customer>}" access public uses db.read { let c = db.one(Customer where .id == id)? return json("{c.name}: {db.count(Pin where .customer == c.id)}") }
+route POST "/customers/{id: Id<Customer>}" access public form { text: Text max 99 } uses db.read, db.write, clock { let c = db.one(Customer where .id == id lock)? db.update(Customer where .id == c.id set .name = form.text, .tags = c.tags.concat([form.text]).take(9)) db.insert(Visit { customer: c.id, at: time.now() }) db.insert(Pin { customer: c.id, text: form.text }) return json(1) }
+//# ok who may do what there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Project existing "projects" in shop owned by boss { boss: Id<User> name: Text max 80 code: Text max 60 unique open: Bool = false read .name, .open by everyone where .open read by .code read by User where .admin index .boss index .open }
+table Task existing "tasks" in shop owned by project { project: Id<Project> text: Text max 99 done: Bool = false read by .project to read .name index .project }
+route GET "/projects" access signed_in(user) uses db.read { return json([p.name for p in db.all(Project for user order .id limit 9)]) }
+route GET "/open" access public uses db.read { return json(db.count(Project for everyone where .open)) }
+route GET "/tasks/{id: Id<Project>}" access signed_in(user) uses db.read { return json([t.text for t in db.all(Task for user where .project == id order .id limit 9)]) }
+route POST "/tasks/{id: Id<Project>}" access signed_in(user) form { text: Text max 99 } uses db.write { return json(db.insert(Task for user { project: id, text: form.text }).id) }
+route POST "/projects" access signed_in(user) form { name: Text max 80 } uses db.write, random { return json(db.insert(Project { boss: user.id, name: form.name, code: random.token() }) != none) }
+route GET "/with" access public query { code: Text max 60 } uses db.read { return json(db.one(Project with query.code where .code == query.code)?.name) }
+//# OP101 a database that nobody declared
+table Customer existing "customers" in shop { name: Text max 80 }
+//# OP101 the address of a database in a setting that is not there
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 }
+//# OP302 the address of a database in a setting that is not secret
+settings { shop_db: Text }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 }
+//# OP102 two databases with one name, and two with one address
+settings { a_db: SecretKey b_db: SecretKey }
+database shop mysql settings.a_db
+database shop mysql settings.b_db
+//# OP102 one address for two databases
+settings { a_db: SecretKey }
+database shop mysql settings.a_db
+database other mysql settings.a_db
+//# OP001 the other name of that kind of database
+settings { shop_db: SecretKey }
+database shop mariadb settings.shop_db
+//# OP001 a kind of database that does not work
+settings { shop_db: SecretKey }
+database shop oracle settings.shop_db
+//# OP001 the address itself
+database shop mysql "mysql://ann@example.com/shop"
+//# OP001 a table of this program in another database
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer in shop { name: Text max 80 }
+//# OP103 a name that is too long there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in shop { name: Text max 80 }
+//# OP103 accounts in another database (alone)
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table User existing "users" in shop { email: Email unique password: Password name: Text max 80 }
+//# OP103 the password of a customer
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { password: Password name: Text max 80 }
+//# OP103 a person with a text as id, from a database where `Ann` is `ann` (alone)
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table User { id: Text max 40 name: Text max 40 }
+table Customer existing "customers" in shop owned by nobody { person: Id<User> name: Text max 80 }
+//# OP103 a file there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { photo: File name: Text max 80 }
+//# OP103 rows that go along with one in another database
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 }
+table Pin { customer: Id<Customer> cascade text: Text max 99 }
+//# OP301 rows that go by one in another database
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Project existing "projects" in shop owned by boss { boss: Id<User> name: Text max 80 index .boss }
+table Pin owned by project { project: Id<Project> text: Text max 99 }
+//# OP301 whom a row in another database lets read
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Project existing "projects" in shop owned by boss { boss: Id<User> name: Text max 80 index .boss }
+table Pin owned by author { author: Id<User> project: Id<Project> text: Text max 99 read by .project to read }
+//# OP301 rows here with the lines of a table there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Plan owned by boss { boss: Id<User> name: Text max 80 read by Seat .person }
+table Seat existing "seats" in shop owned by nobody { plan: Id<Plan> person: Id<User> unique .plan, .person index .person }
+//# OP301 saving the id of a row in another database that nobody asked about
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Project existing "projects" in shop owned by boss { boss: Id<User> name: Text max 80 index .boss }
+table Pin owned by author { author: Id<User> project: Id<Project> text: Text max 99 }
+route POST "/pins" access signed_in(user) form { project: Id<Project> } uses db.write { return json(db.insert(Pin { author: user.id, project: form.project, text: "a" }).id) }
+//# ok the same, after asking
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Project existing "projects" in shop owned by boss { boss: Id<User> name: Text max 80 index .boss }
+table Pin owned by author { author: Id<User> project: Id<Project> text: Text max 99 }
+route POST "/pins" access signed_in(user) form { project: Id<Project> } uses db.read, db.write { let found = db.one(Project for user where .id == form.project)? return json(db.insert(Pin { author: user.id, project: found.id, text: "a" }).id) }
+//# OP401 a query that goes from one database into another
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 }
+table Pin { customer: Id<Customer> text: Text max 99 }
+type Line { text: Text name: Text? }
+route GET "/x" access public uses db.read { return json(db.all(Pin into Line { text: .text, name: .customer.name } order .id limit 9)) }
+//# OP401 looking inside lists there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 tags: [Text] max 9 }
+route GET "/x" access public query { tag: Text max 20 } uses db.read { return json(db.count(Customer where query.tag in .tags)) }
+//# OP401 looking for one of several values in a list there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 tags: [Text] max 9 }
+route GET "/x" access public query { tags: [Text max 20] max 9 } uses db.read { return json(db.count(Customer where .tags.has_any(query.tags))) }
+//# OP401 going through a list there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 tags: [Text] max 9 }
+route GET "/x" access public query { tag: Text max 20 } uses db.read { return json(db.count(Customer where any(t.starts_with(query.tag) for t in .tags))) }
+//# OP401 a list for each value of another one
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 town: Text max 80 }
+route GET "/x" access public query { a: [Text max 20] max 9, b: [Text max 20] max 9 } uses db.read { return json(db.count(Customer where any(any(.name contains x and .town contains y for y in query.b) for x in query.a))) }
+//# OP401 a day in a time zone, worked out there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Bill existing "bills" in shop { at: Time n: Int index .at }
+route GET "/x" access public uses db.read { return json(db.count(Bill where .at.date_in(zone("Europe/Paris")) == date("2026-01-31"))) }
+//# OP401 changing a list in its place there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 tags: [Text] max 9 }
+route POST "/x/{id: Id<Customer>}" access public form { tag: Text max 20 } uses db.write { return json(db.update(Customer where .id == id set .tags = .tags.concat([form.tag]))) }
+//# OP401 changing a part of a record there
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+type Place { street: Text max 80 town: Text max 80 }
+table Customer existing "customers" in shop { name: Text max 80 home: Place }
+route POST "/x/{id: Id<Customer>}" access public form { town: Text max 80 } uses db.write { return json(db.update(Customer where .id == id set .home.town = form.town)) }
+//# OP401 two columns there that each need the other one
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Match existing "matches" in shop { home: Int away: Int }
+route POST "/x/{id: Id<Match>}" access public uses db.write { return json(db.update(Match where .id == id set .home = .away, .away = .home)) }
+//# ok two columns there of which one needs the other
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Match existing "matches" in shop { home: Int before: Int }
+route POST "/x/{id: Id<Match>}" access public uses db.write { return json(db.update(Match where .id == id set .home = .home + 1, .before = .home)) }
+//# OP401 the new row in a table there without ids
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Visit existing "visits" in shop { id: none at: Time n: Int index .at }
+route POST "/x" access public uses db.write, clock { let v = db.insert(Visit { at: time.now(), n: 1 }) return json(v.n) }
+//# OP401 the new row in a table there without ids, where a number with a point tells them apart
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Visit existing "visits" in shop { id: none at: Float unique n: Int }
+route POST "/x" access public uses db.write { if let v = db.insert(Visit { at: 1.5, n: 1 }) { return json(v.n) } return not_found() }
+//# ok the new row in a table there without ids, where something else tells them apart
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Visit existing "visits" in shop { id: none code: Text max 40 unique n: Int }
+route POST "/x" access public form { code: Text max 40 } uses db.write { if let v = db.insert(Visit { code: form.code, n: 1 }) { return json(v.n) } return not_found() }
+//# OP401 changing rows there while looking at others of the same table
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Folder existing "folders" in shop { parent: Id<Folder>? name: Text max 80 index .name index .parent }
+route POST "/x" access public form { name: Text max 80, id: Id<Folder> } uses db.write { return json(db.update(Folder where .parent == form.id and .parent.name == form.name set .name = "x")) }
+//# OP401 rows there of whoever asks, while looking at others of the same table
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Folder existing "folders" in shop owned by boss { boss: Id<User> parent: Id<Folder>? name: Text max 80 index .boss index .parent }
+route POST "/x/{id: Id<Folder>}" access signed_in(me) uses db.write { return json(db.delete(Folder for me where .parent == id and .parent.name == "old")) }
+//# OP406 a list there without an index
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 }
+route GET "/x" access public query { name: Text max 80 } uses db.read { return json(db.all(Customer where .name == query.name order .id limit 9)) }
+//# ok sixteen rows of other tables, also when each of them is there twice
+table Folder2 { up: Id<Folder2>? name: Text max 40 index .up }
+route POST "/x/{id: Id<Folder2>}" access public uses db.write { return json(db.update(Folder2 where .id == id and .up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.name != "a" and .up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.name != "b" set .name = "x")) }
+//# OP401 seventeen rows of other tables
+table Folder2 { up: Id<Folder2>? name: Text max 40 index .up }
+route POST "/x/{id: Id<Folder2>}" access public uses db.write { return json(db.update(Folder2 where .id == id and .up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.name != "a" set .name = "x")) }
+//# OP401 seventeen rows of other tables in a list
+table Folder2 { up: Id<Folder2>? name: Text max 40 index .up }
+route GET "/x/{id: Id<Folder2>}" access public uses db.read { return json(db.count(Folder2 where .id == id and .up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.name != "a")) }

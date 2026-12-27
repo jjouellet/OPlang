@@ -25,26 +25,32 @@ mod decimal;
 mod file;
 mod input;
 mod json;
+mod key;
 mod language;
 mod limits;
 #[cfg(feature = "outside")]
 mod mail;
 mod map;
+#[cfg(feature = "mysql")]
+mod mysql;
 #[cfg(feature = "outside")]
 mod outside;
 #[cfg_attr(not(feature = "outside"), allow(dead_code))]
 mod parse;
+mod password;
 #[cfg(feature = "patterns")]
 mod pattern;
 mod reply;
+mod schema;
 mod server;
 mod settings;
 mod time;
+#[cfg(feature = "tls")]
+mod tls;
 mod upload;
 mod value;
 mod visit;
 
-pub use auth::TOKENS_TABLE;
 pub use bumpalo::Bump;
 pub use bumpalo::collections::String as Buf;
 pub use bumpalo::collections::Vec as List;
@@ -52,17 +58,22 @@ pub use db::*;
 pub use decimal::*;
 pub use file::File;
 pub use hyper::Method;
+pub use password::Kept;
 pub use input::*;
 pub use json::*;
+pub use key::*;
 pub use language::*;
 #[cfg(feature = "outside")]
 pub use mail::MAIL_TABLE;
 pub use map::*;
+#[cfg(feature = "mysql")]
+pub use mysql::{added, far, far_email, far_json, give, give_saved, new_uuid, Arg, Ask, Away, On, Part, Row as FarRow};
 #[cfg(feature = "outside")]
 pub use outside::{as_form, as_json, basic, put_key, HttpAnswer, Sent, Service};
 #[cfg(feature = "patterns")]
 pub use pattern::*;
 pub use reply::*;
+pub use schema::*;
 pub use server::*;
 pub use settings::*;
 pub use time::*;
@@ -70,6 +81,31 @@ pub use tokio_postgres::Row as DbRow;
 pub use upload::*;
 pub use value::*;
 pub use visit::Signer;
+
+/// A program without tables has no database, and nothing to get to one with.
+#[cfg(not(feature = "tls"))]
+mod tls {
+    use tokio_postgres::{tls::NoTlsStream, Client, Config, Connection, Error, NoTls, Socket};
+
+    #[derive(Clone)]
+    pub struct Database {
+        pub(crate) config: Config,
+    }
+    impl Database {
+        pub(crate) fn none() -> Database {
+            Database { config: Config::new() }
+        }
+        pub(crate) fn new(_: &str) -> Result<Database, String> {
+            Err("this program has no tables, so it has no database".into())
+        }
+        pub(crate) async fn reach(&self) -> Result<(Client, Connection<Socket, NoTlsStream>), Error> {
+            self.config.connect(NoTls).await
+        }
+        pub(crate) fn trouble(&self, e: &Error) -> String {
+            crate::why(e)
+        }
+    }
+}
 
 use hyper::body::Incoming;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -83,6 +119,9 @@ pub struct Ctx<'a> {
     pub(crate) req: &'a Req,
     pub(crate) pool: &'a Rc<Pool>,
     pub(crate) tx: RefCell<Option<Tx>>,
+    /// The same in the databases of other programs, with the number of each.
+    #[cfg(feature = "mysql")]
+    pub(crate) away: RefCell<Vec<(usize, mysql::Tx)>>,
     /// To set, if all goes well.
     pub(crate) cookies: RefCell<Vec<String>>,
     pub(crate) private: Cell<bool>,
@@ -99,7 +138,7 @@ pub struct Ctx<'a> {
     pub(crate) steady: Cell<Option<Instant>>,
     /// Who is signed in, if the route looked, and with which session. Without one,
     /// this request ended it.
-    pub(crate) user: Cell<Option<(i64, Option<[u8; 32]>)>>,
+    pub(crate) user: Cell<Option<(Who, Option<[u8; 32]>)>>,
     /// How many mails this request has saved.
     pub(crate) mails: Cell<u32>,
     /// Whether a service signed this request.
@@ -133,6 +172,8 @@ impl<'a> Ctx<'a> {
             req,
             pool,
             tx: RefCell::new(None),
+            #[cfg(feature = "mysql")]
+            away: RefCell::default(),
             cookies: RefCell::default(),
             private: Cell::new(false),
             incoming: RefCell::default(),
@@ -258,7 +299,7 @@ pub fn done<'a>(mut o: Buf<'a>) -> &'a str {
 pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
     let (parts, _) = hyper::Request::new(()).into_parts();
     let req = Req::new(parts, [127, 0, 0, 1].into(), None);
-    let (arena, pool) = (Bump::new(), Pool::new(tokio_postgres::Config::new(), 1, 0, 1, 0));
+    let (arena, pool) = (Bump::new(), Pool::new(tls::Database::none(), 1, 0, 1, 0));
     f(&Ctx::new(&arena, &req, &pool))
 }
 #[cfg(test)]

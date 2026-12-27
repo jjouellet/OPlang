@@ -67,8 +67,9 @@ route POST "/p/{slug: Text}/issues"
 }
 
 fn issue_thread(issue: Issue, reader: SignedIn?) -> Html uses db.read {
-  let comments = db.all(Comment for reader where .issue == issue.id order .created, .id limit 500)
-  let users = db.all(User any_owner where .id in [c.author for c in comments] limit 500)
+  let comments = db.all(Comment for reader
+    into Said { author: .author.name, body: .body, created: .created }
+    where .issue == issue.id order .created, .id limit 500)
   return <>
     <p class="meta">{status_label(issue.status)} - opened {issue.created.date()}</p>
     <p class="text">{issue.body}</p>
@@ -76,7 +77,7 @@ fn issue_thread(issue: Issue, reader: SignedIn?) -> Html uses db.read {
     <ul class="items">
       {for c in comments {
         <li>
-          <b>{name_of(users, c.author)}</b> <span class="meta">{c.created.date()}</span>
+          <b>{c.author}</b> <span class="meta">{c.created.date()}</span>
           <div class="text">{c.body}</div>
         </li>
       }}

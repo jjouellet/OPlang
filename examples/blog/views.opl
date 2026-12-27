@@ -35,8 +35,8 @@ fn layout(title: Text, who: SignedIn?, body: Html) -> Reply {
 }
 
 // The text of a post, on its page and in the feed
-fn post_body(post: Post) -> Html {
-  return <div class="body">{post.body}</div>
+fn post_body(text: Text) -> Html {
+  return <div class="body">{text}</div>
 }
 
 // What people see when something goes wrong

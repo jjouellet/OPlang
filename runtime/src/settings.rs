@@ -25,6 +25,10 @@ impl<T: Copy> Setting<T> {
     pub fn get(&self) -> T {
         *self.0.get().expect("no test can use a setting that has no value there")
     }
+    /// The same, before it is clear that all of them have a value.
+    pub fn find(&self) -> Option<T> {
+        self.0.get().copied()
+    }
 }
 
 /// Fills the settings, and remembers what is wrong with them. None of it says
@@ -64,13 +68,20 @@ impl Settings {
     }
     /// A key can also be in a file, where fewer programs can see it.
     pub fn key<T>(&self, to: &Setting<T>, name: &str, read: impl FnOnce(&'static str) -> Result<T, Bad>) {
+        self.secret(to, name, "If only this program uses it, `openssl rand -hex 32` makes a good one", read);
+    }
+    /// Where the database of another program is. It has a password in it.
+    pub fn address<T>(&self, to: &Setting<T>, name: &str, read: impl FnOnce(&'static str) -> Result<T, Bad>) {
+        self.secret(to, name, "It says where the database of the other program is: mysql://user:password@host:3306/name", read);
+    }
+    fn secret<T>(&self, to: &Setting<T>, name: &str, help: &str, read: impl FnOnce(&'static str) -> Result<T, Bad>) {
         let file = format!("{name}_FILE");
         let given = (self.text(name), self.text(&file));
         let find = || match (at(name, given.0)?, at(&file, given.1)?) {
             (Some(_), Some(_)) => at(name, Err(bad(format!("and {file} cannot both be set")))),
             (Some(key), None) => at(name, read(key)),
             (None, Some(path)) => at(&format!("The key in {file}"), read(at(&file, self.file(path))?)),
-            (None, None) => at(name, Err(bad("is required. If only this program uses it, `openssl rand -hex 32` makes a good one"))),
+            (None, None) => at(name, Err(bad(format!("is required. {help}")))),
         };
         self.keep(to, find())
     }
@@ -209,6 +220,10 @@ mod tests {
             s.key(&key, "APP_KEY", |t| in_key(t).and_then(|k| check_key(k, 16, 40).map(|_| k)));
             s.done()
         };
+        let far = Setting::<SecretKey>::new();
+        let s = Settings::new([]);
+        s.address(&far, "APP_SHOP_DB", in_key);
+        assert_eq!(s.done().unwrap_err(), "some settings are missing or wrong:\n  APP_SHOP_DB is required. It says where the database of the other program is: mysql://user:password@host:3306/name.");
         // `NAME` belongs to someone else.
         let said = fill(&[("NAME", "laptop"), ("APP_NAME", " "), ("APP_KEY", "a secret of few")]).unwrap_err();
         assert_eq!(said, "some settings are missing or wrong:\n  APP_SIZE is required.\n  APP_KEY must be at least 16 characters.");

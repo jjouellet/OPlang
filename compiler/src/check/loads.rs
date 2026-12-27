@@ -1,0 +1,178 @@
+//! The queries of a program, and which columns each one loads: only those that a
+//! route has a use for that gets to it. What a route uses is read from the Rust that
+//! was made for it, so nothing that it needs can be left out by mistake.
+
+use super::*;
+
+/// Stands in a query for the columns of the rows that it gives.
+pub(crate) const COLUMNS: &str = "\u{1}";
+
+/// A query that a program asks.
+pub(super) struct Asked<'p> {
+    pub sql: String,
+    /// Of which table it gives rows, and what stands before each of their columns.
+    rows: Option<(&'p Table, String)>,
+    /// Which of the other databases it is for, if it is not for ours.
+    pub away: Option<usize>,
+}
+/// What the Rust for a route or a function has in it.
+#[derive(Default)]
+pub(super) struct Body {
+    /// Fields of anything, by their names.
+    fields: BTreeSet<String>,
+    /// Records that go out as they are, or are compared as a whole.
+    whole: BTreeSet<String>,
+    calls: BTreeSet<String>,
+    /// Queries that give rows.
+    loads: BTreeSet<usize>,
+}
+impl Body {
+    fn read(rust: &str) -> Body {
+        let mut body = Body::default();
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut rest = rust;
+        while let Some(at) = rest.find(word) {
+            let end = rest[at..].find(|c| !word(c)).map_or(rest.len(), |n| at + n);
+            let name = &rest[at..end];
+            if let Some(field) = name.strip_prefix("c_").filter(|_| rest[..at].ends_with('.')) {
+                body.fields.insert(field.into());
+            } else if let Some(called) = name.strip_prefix("f_") {
+                body.calls.insert(called.into());
+            } else if let Some(n) = name.strip_prefix('R').and_then(|n| n.parse().ok()) {
+                body.loads.insert(n);
+            }
+            rest = &rest[end..];
+        }
+        body
+    }
+    fn add(&mut self, other: &Body) {
+        self.fields.extend(other.fields.iter().cloned());
+        self.whole.extend(other.whole.iter().cloned());
+        self.loads.extend(&other.loads);
+    }
+}
+/// Where the Rust that comes next belongs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Place {
+    Route(usize),
+    Func(String),
+}
+
+impl<'p> Gen<'p> {
+    /// Adds a query for our database, and gives its number. The same one twice is one.
+    pub fn query(&mut self, sql: String) -> usize {
+        self.query_in(None, sql)
+    }
+    /// The same for one of the other databases.
+    pub fn query_in(&mut self, away: Option<usize>, sql: String) -> usize {
+        self.put_query(sql, None, away)
+    }
+    /// The same for one that gives rows of a table: `COLUMNS` stands for these, and
+    /// `before` for what comes before each of them. In the Rust for it, `R5` reads
+    /// the rows of query 5.
+    pub fn rows_of(&mut self, sql: String, t: &'p Table, before: &str) -> usize {
+        self.put_query(sql, Some((t, before.into())), self.p.away(t))
+    }
+    fn put_query(&mut self, sql: String, rows: Option<(&'p Table, String)>, away: Option<usize>) -> usize {
+        // Two routes can need other columns of the same row.
+        let by = rows.as_ref().and(self.here.clone());
+        *self.numbers.entry((sql.clone(), by, away)).or_insert_with(|| {
+            self.queries.push(Asked { sql, rows, away });
+            self.queries.len() - 1
+        })
+    }
+
+    /// Everything that a record of this type has in it, also deep inside.
+    fn records(&self, t: &Ty) -> HashSet<String> {
+        let mut found = HashSet::new();
+        self.part(t, &mut found, &|_| None);
+        found
+    }
+    /// Values of this type go out as JSON, or are compared, with all that is in them.
+    pub(super) fn as_a_whole(&mut self, t: &Ty, json: bool) {
+        let all = self.records(t);
+        if let Some(body) = self.here.clone().map(|h| self.bodies.entry(h).or_default()) {
+            body.whole.extend(all.iter().cloned());
+        }
+        if json { &mut self.sent } else { &mut self.compared }.extend(all);
+    }
+    /// Whether the Rust for this record says how to compare it, or how to write it as
+    /// JSON. If there is a row of a table in it, only when something needs that:
+    /// without it, Rust itself refuses what `as_a_whole` was not told about.
+    pub(super) fn needs_whole(&self, name: &str, json: bool) -> bool {
+        let rows = |n: &String| self.table(n).is_some_and(|t| t.stored);
+        if json { &self.sent } else { &self.compared }.contains(name) || !self.records(&Ty::Row(name.into())).iter().any(rows)
+    }
+
+    /// Keeps what a route or a function uses, once its Rust is there.
+    pub(super) fn done(&mut self, rust: &str) {
+        let Some(here) = self.here.take() else { return };
+        let body = self.bodies.entry(here).or_default();
+        let whole = std::mem::take(&mut body.whole);
+        *body = Body { whole, ..Body::read(rust) };
+    }
+
+    /// Writes the queries, and what reads their rows.
+    pub(super) fn loads(&mut self, out: &mut String) {
+        let mut bodies = std::mem::take(&mut self.bodies);
+        // What a function uses, with what the ones use that it calls. Those come first.
+        let mut funcs: HashMap<&str, Body> = HashMap::new();
+        let with = |mut body: Body, funcs: &HashMap<&str, Body>| {
+            let calls = std::mem::take(&mut body.calls);
+            calls.iter().filter_map(|c| funcs.get(c.as_str())).for_each(|f| body.add(f));
+            body
+        };
+        for f in &self.ordered {
+            if let Some(body) = bodies.remove(&Place::Func(f.name.clone())) {
+                funcs.insert(&f.name, with(body, &funcs));
+            }
+        }
+        let mut needs: HashMap<usize, (BTreeSet<String>, bool)> = HashMap::new();
+        for body in bodies.into_values().map(|b| with(b, &funcs)) {
+            for n in &body.loads {
+                let Some((t, _)) = &self.queries[*n].rows else { continue };
+                let need = needs.entry(*n).or_default();
+                need.0.extend(t.cols.iter().filter(|c| body.fields.contains(&c.name)).map(|c| c.name.clone()));
+                need.1 |= body.whole.contains(&t.name);
+            }
+        }
+        // Where something has the same text, it is the same query for the database.
+        let (mut first, mut readers) = (HashMap::new(), BTreeMap::new());
+        let none = (BTreeSet::new(), false);
+        for (i, Asked { sql, rows, away }) in self.queries.iter().enumerate() {
+            let mut sql = sql.clone();
+            if let Some((t, before)) = rows {
+                let (some, all) = needs.get(&i).unwrap_or(&none);
+                let used: Vec<bool> = t.cols.iter().map(|c| *all || some.contains(&c.name)).collect();
+                sql = sql.replace(COLUMNS, &sql::columns(self.p, t, before, &used));
+                let made = readers.len();
+                let (reader, _) = readers.entry((t.name.as_str(), used)).or_insert((made, t));
+                _ = writeln!(out, "use self::row_{}_{reader} as R{i};", t.name);
+            }
+            let id = first.entry((*away, sql.clone())).or_insert(i);
+            _ = match away {
+                None => writeln!(out, "static Q{i}: Query = Query {{ id: {id}, sql: {sql:?} }};"),
+                Some(_) => writeln!(out, "static Q{i}: Ask = Ask {{ id: {id}, parts: &[{}] }};", sql::parts(&sql)),
+            };
+        }
+        for ((name, used), (n, t)) in &readers {
+            _ = writeln!(out, "{}", row(&format!("row_{name}_{n}"), name, &sql::reads(t, used), sql::Home::of(t)));
+        }
+        // The same type can get rows from here and from there.
+        for t in &self.p.tables {
+            let near = if self.strange.contains(&t.name) { sql::Home::Theirs } else { sql::Home::Ours };
+            for (all, home) in [(&self.grouped, near), (&self.far, sql::Home::Away)] {
+                if all.contains(&t.name) {
+                    let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read_into(t, c, i, home))).collect();
+                    let name = format!("{}_{}", if home == sql::Home::Away { "far" } else { "row" }, t.name);
+                    _ = writeln!(out, "{}", row(&name, &t.name, &reads, home));
+                }
+            }
+        }
+    }
+}
+/// The function that makes a record of what the database gives.
+fn row(name: &str, of: &str, reads: &str, home: sql::Home) -> String {
+    let from = if home == sql::Home::Away { "FarRow<'_>" } else { "DbRow" };
+    format!("fn {name}<'a>(a: &'a Bump, r: &{from}) -> Result<T_{of}<'a>, Stop> {{ Ok(T_{of} {{ _p: PhantomData, {reads}}}) }}")
+}

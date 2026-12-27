@@ -1,7 +1,9 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
+use crate::key::{each, Unlike, Uuid};
 use crate::limits::{Held, Place, Places};
-use crate::{parse_language, parse_zone, Choice, Ctx, Date, Decimal, Language, List, Stop, Time, TimeOfDay, Zone};
+use crate::tls::Database;
+use crate::{parse, parse_language, parse_zone, Choice, Ctx, Date, Decimal, FileId, Language, List, Password, Stop, Time, TimeOfDay, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, Bytes, BytesMut};
 use std::cell::{Cell, RefCell};
@@ -15,17 +17,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, timeout_at};
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
-use tokio_postgres::{Client, Config, NoTls, Row, SimpleQueryMessage, Statement, Transaction};
+use tokio_postgres::{Client, Config, Row, SimpleQueryMessage, Statement};
 
 pub type Param<'p> = &'p (dyn ToSql + Sync);
 
 pub struct Query {
     pub id: usize,
     pub sql: &'static str,
-}
-
-pub trait FromRow<'a>: Copy {
-    fn from_row(arena: &'a Bump, row: &Row) -> Self;
 }
 
 pub struct Conn {
@@ -143,7 +141,7 @@ impl Conn {
 /// One pool per thread. Reads share a few pipelined connections. Each request
 /// that writes gets a connection to itself, because it runs in a transaction.
 pub struct Pool {
-    config: Config,
+    to: Database,
     readers: RefCell<Vec<Rc<Conn>>>,
     base: usize,
     /// Limit on `EXTRA`.
@@ -155,6 +153,9 @@ pub struct Pool {
     writers: Arc<Semaphore>,
     /// Taken by requests that keep a writer while they wait for something else.
     patience: Arc<Semaphore>,
+    /// Those for the databases of other programs.
+    #[cfg(feature = "mysql")]
+    pub(crate) away: std::cell::OnceCell<Vec<Rc<crate::mysql::Pool>>>,
 }
 
 pub struct Tx {
@@ -172,9 +173,9 @@ pub struct Tx {
 }
 
 impl Pool {
-    pub fn new(config: Config, readers: usize, extra: usize, writers: usize, patient: usize) -> Rc<Pool> {
+    pub fn new(to: Database, readers: usize, extra: usize, writers: usize, patient: usize) -> Rc<Pool> {
         Rc::new(Pool {
-            config,
+            to,
             readers: RefCell::new(Vec::new()),
             base: readers,
             extra,
@@ -183,11 +184,13 @@ impl Pool {
             idle: RefCell::new(Vec::new()),
             writers: Arc::new(Semaphore::new(writers)),
             patience: Arc::new(Semaphore::new(patient)),
+            #[cfg(feature = "mysql")]
+            away: Default::default(),
         })
     }
 
     async fn connect(&self, extra: bool) -> Result<Rc<Conn>, Stop> {
-        let (client, connection) = self.config.connect(NoTls).await?;
+        let (client, connection) = self.to.reach().await?;
         tokio::task::spawn_local(async move {
             let _ = connection.await;
         });
@@ -246,9 +249,19 @@ impl Pool {
             None => self.connect(false).await?,
         };
         let mut tx = Tx { conn, pool: self.clone(), permit: Some(permit), aside: None, open: true, number: None, before: Instant::now() };
-        let said = tx.conn.client.simple_query("BEGIN; SELECT txid_current()").await?;
+        // The database can have another level for everyone. With that, whoever got a
+        // `lock` would go on with what was there before they had to wait for it.
+        let said = tx.conn.client.simple_query("BEGIN ISOLATION LEVEL READ COMMITTED; SELECT txid_current()").await?;
         tx.number = said.iter().find_map(|m| if let SimpleQueryMessage::Row(r) = m { r.get(0)?.parse().ok() } else { None });
         Ok(tx)
+    }
+
+    /// Whether there are connections to databases of other programs.
+    pub(crate) fn elsewhere(&self) -> bool {
+        #[cfg(feature = "mysql")]
+        return self.away.get().is_some_and(|all| !all.is_empty());
+        #[cfg(not(feature = "mysql"))]
+        false
     }
 
     /// Whether the database has saved a transaction, asked with a connection of
@@ -297,6 +310,8 @@ impl Pool {
                 readers.clear();
             }
             self.idle.borrow_mut().retain(|c| !unused(c));
+            #[cfg(feature = "mysql")]
+            self.away.get().into_iter().flatten().for_each(|p| p.rest());
         }
     }
     /// Keeps a connection for the next one who saves something. Without the
@@ -351,6 +366,14 @@ pub(crate) const ASK_TIME: Duration = Duration::from_secs(10);
 pub(crate) const UNSURE: &str = "The server does not know whether this was saved. Look before you try again.";
 
 impl Tx {
+    /// Has the database look at everything now that it would only look at in the end:
+    /// other programs make rules like that. After this, nothing in here is in the way
+    /// of saving.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn ready(&self, limit: Duration) -> Result<(), Stop> {
+        let look = self.conn.client.batch_execute("SET CONSTRAINTS ALL IMMEDIATE");
+        Ok(timeout(limit, look).await.map_err(|_| Stop::Busy)??)
+    }
     /// Postgres only waits for the disk when there is something to keep. How long
     /// that takes would tell that something was saved, so for a `steady` answer
     /// there always is. After `limit`, it is asked again in another way.
@@ -416,6 +439,9 @@ fn column_of(e: &tokio_postgres::Error) -> Option<&str> {
 
 impl From<tokio_postgres::Error> for Stop {
     fn from(e: tokio_postgres::Error) -> Stop {
+        if e.source().is_some_and(|e| e.is::<Unlike>()) {
+            return Stop::Invalid("A value is not allowed.".into());
+        }
         match e.code().map(|c| c.code()) {
             Some("23505" | "40001" | "40P01") => Stop::Conflict,
             Some("23514" | "22003") => Stop::Invalid(match column_of(&e) {
@@ -423,8 +449,15 @@ impl From<tokio_postgres::Error> for Stop {
                 None => "A value is too large or not allowed.".into(),
             }),
             Some("23503") => Stop::Invalid("This refers to something that does not exist or is still in use.".into()),
-            // An index has little room for a text.
-            Some("54000") => Stop::Invalid("A value is too long.".into()),
+            // An index has little room for a text, and a column of another program
+            // can have its own limit.
+            Some("54000" | "22001") => Stop::Invalid("A value is too long.".into()),
+            // In such a table, this looks after the limits. `kept` in the compiler
+            // makes it. Or the text is not one that the type there knows.
+            Some("22P02") => Stop::Invalid(match e.as_db_error().and_then(|d| d.message().split_once("\"op_limit ")) {
+                Some((_, rest)) => format!("The value for {} is too large or not allowed.", rest.split(' ').next().unwrap_or("")),
+                None => "A value is not allowed.".into(),
+            }),
             // Too many connections, or it is just starting. Or it ended a wait for
             // what someone else holds, or a query that took too long.
             Some("53300" | "57P03" | "57014" | "55P03") => {
@@ -497,6 +530,8 @@ impl<'a> Ctx<'a> {
     /// on it counts as one of the spare ones, or it may be one of the few that
     /// keep theirs. It cannot wait for that, because it would keep it meanwhile.
     pub(crate) fn step_aside(&self) -> Result<(), Stop> {
+        #[cfg(feature = "mysql")]
+        self.step_aside_there()?;
         let mut tx = self.tx.borrow_mut();
         let Some(tx) = tx.as_mut().filter(|t| t.aside.is_none()) else { return Ok(()) };
         let place = Place::take(&WAITING, self.req.visitor(), 1, MAY_WAIT.load(Relaxed)).ok_or(Stop::Busy)?;
@@ -515,8 +550,32 @@ impl<'a> Ctx<'a> {
     /// in which nothing happens for a while. A request that has to go on gets more
     /// time than it can use, so only its own limit counts.
     pub(crate) async fn insist(&self) -> Result<(), Stop> {
+        #[cfg(feature = "mysql")]
+        self.insist_there().await?;
         let Some(conn) = self.tx.borrow().as_ref().map(|t| t.conn.clone()) else { return Ok(()) };
         Ok(conn.client.batch_execute("SET LOCAL statement_timeout TO '90s'; SET LOCAL idle_in_transaction_session_timeout TO '90s'").await?)
+    }
+
+    /// Ends what this request did, and saves it if all went `well`. The databases of
+    /// other programs come first, because only ours can say afterwards what became
+    /// of it.
+    pub(crate) async fn end(&self, well: bool, limit: Duration) -> Result<(), Stop> {
+        let tx = self.tx.borrow_mut().take();
+        #[cfg(feature = "mysql")]
+        let there = if well { self.save_there(tx.as_ref(), limit).await? } else { vec![] };
+        let done = match tx {
+            Some(tx) if well => tx.commit(self.steady.get().is_some(), limit).await,
+            _ => Ok(()),
+        };
+        // Whoever only looked there kept others from changing that until now.
+        #[cfg(feature = "mysql")]
+        self.away.take();
+        #[cfg(feature = "mysql")]
+        if done.is_err() && !there.is_empty() {
+            log!("[error] {} has its part of this request, but nobody knows whether the rest is saved here: {done:?}", there.join(" and "));
+            return Err(Stop::Refused(500, UNSURE));
+        }
+        done
     }
 
     /// Sends something large piece by piece, among the rest that this request
@@ -552,15 +611,17 @@ impl<'a> Ctx<'a> {
         let c = if open { self.conn().await? } else { self.pool.reader().await? };
         fetch(c, q, p, self.sure()).await
     }
-    pub async fn all<T: FromRow<'a> + 'a>(&self, q: &Query, p: &[Param<'_>]) -> Result<&'a [T], Stop> {
+    /// `read` makes a value of the program from a row.
+    pub async fn all<T: Copy + 'a>(&self, q: &Query, p: &[Param<'_>], read: impl FromRow<'a, T>) -> Result<&'a [T], Stop> {
         let rows = self.rows(q, p).await?;
         let mut out = List::with_capacity_in(rows.len(), self.arena);
-        out.extend(rows.iter().map(|r| T::from_row(self.arena, r)));
+        for r in &rows {
+            out.push(read(self.arena, r)?);
+        }
         Ok(out.into_bump_slice())
     }
-    pub async fn one<T: FromRow<'a>>(&self, q: &Query, p: &[Param<'_>]) -> Result<Option<T>, Stop> {
-        let rows = self.rows(q, p).await?;
-        Ok(rows.first().map(|r| T::from_row(self.arena, r)))
+    pub async fn one<T>(&self, q: &Query, p: &[Param<'_>], read: impl FromRow<'a, T>) -> Result<Option<T>, Stop> {
+        self.rows(q, p).await?.first().map(|r| read(self.arena, r)).transpose()
     }
     pub async fn count(&self, q: &Query, p: &[Param<'_>]) -> Result<i64, Stop> {
         Ok(self.rows(q, p).await?.first().map_or(0, |r| r.get(0)))
@@ -602,35 +663,90 @@ async fn fetch(mut c: Lease, q: &Query, p: &[Param<'_>], sure: bool) -> Result<V
     Ok(out)
 }
 
+/// Makes a value of the program from a row. That only fails for a table of
+/// another program, because the database looks after what is in ours.
+pub trait FromRow<'a, T>: Fn(&'a Bump, &Row) -> Result<T, Stop> {}
+impl<'a, T, F: Fn(&'a Bump, &Row) -> Result<T, Stop>> FromRow<'a, T> for F {}
+
+/// What stands in a row for a column that nothing on the page uses, so the query left
+/// it out. The compiler sees to it that nobody looks at that.
+pub trait Blank {
+    const BLANK: Self;
+}
+macro_rules! blank {
+    ($([$($n:tt)*] $t:ty = $v:expr;)*) => { $(impl<$($n)*> Blank for $t { const BLANK: Self = $v; })* };
+}
+blank! {
+    [] i64 = 0;
+    [] f64 = 0.0;
+    [] bool = false;
+    [] Time = Time(0);
+    [] Date = Date(0);
+    [] TimeOfDay = TimeOfDay(0);
+    [] Zone = Zone::known("UTC");
+    [] Language = Language(0);
+    [] Uuid = Uuid([0; 16]);
+    [] FileId = FileId::NONE;
+    [] Password<'_> = Password("");
+    [const N: u32] Decimal<N> = Decimal(0);
+    ['a] &'a str = "";
+    ['a, T] &'a [T] = &[];
+    [T] Option<T> = None;
+}
+
 /// A value that a column can hold. `Raw` and `Out` are what the driver reads
 /// and writes.
 pub trait Col<'a>: Copy {
     type Raw<'r>: FromSql<'r>;
     type Out: ToSql + Sync + 'a;
-    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Self;
+    /// `None` for what a column of its type can hold, and the program cannot.
+    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Option<Self>;
     fn write(self, arena: &'a Bump) -> Self::Out;
 }
 pub fn col<'a, T: Col<'a>>(arena: &'a Bump, r: &Row, i: usize) -> T {
-    T::read(arena, r.get(i))
+    match r.try_get(i) {
+        Ok(raw) => T::read(arena, raw).expect("the database has a value that the program does not know"),
+        Err(e) => unreadable(r, i, &e),
+    }
+}
+#[cold]
+fn unreadable(r: &Row, i: usize, e: &tokio_postgres::Error) -> ! {
+    let why = std::error::Error::source(e).map_or(e.to_string(), |e| e.to_string());
+    panic!("the program cannot read what a row has in the column {:?}: {why}. `migrate` says more", r.columns()[i].name())
 }
 pub fn bind<'a, T: Col<'a>>(cx: &Ctx<'a>, v: T) -> T::Out {
     v.write(cx.arena)
 }
 
 macro_rules! as_it_is {
-    ($([$($n:tt)*] $t:ty),*) => { $(impl<'a, $($n)*> Col<'a> for $t {
+    ($([$($n:tt)*] $t:ty, $fine:expr;)*) => { $(impl<'a, $($n)*> Col<'a> for $t {
         type Raw<'r> = Self;
         type Out = Self;
-        fn read(_: &'a Bump, raw: Self) -> Self { raw }
+        fn read(_: &'a Bump, raw: Self) -> Option<Self> {
+            let fine: fn(&Self) -> bool = $fine;
+            Some(raw).filter(fine)
+        }
         fn write(self, _: &'a Bump) -> Self { self }
     })* };
 }
-as_it_is!([] i64, [] f64, [] bool, [] Time, [] Date, [] TimeOfDay, [const N: u32] Decimal<N>);
+/// A day in the years 1 to 9999.
+const DAYS: std::ops::Range<i64> = parse::days(1, 1, 1)..parse::days(10_000, 1, 1);
+const DAY: i64 = 86_400_000_000;
+as_it_is! {
+    [] i64, |_| true;
+    [] bool, |_| true;
+    [] Uuid, |_| true;
+    [const N: u32] Decimal<N>, |_| true;
+    [] f64, |n| n.is_finite();
+    [] Time, |t| DAYS.contains(&t.0.div_euclid(DAY));
+    [] Date, |d| DAYS.contains(&d.0);
+    [] TimeOfDay, |t| t.0 < DAY;
+}
 impl<'a> Col<'a> for &'a str {
     type Raw<'r> = &'r str;
     type Out = &'a str;
-    fn read(arena: &'a Bump, raw: &str) -> Self {
-        arena.alloc_str(raw)
+    fn read(arena: &'a Bump, raw: &str) -> Option<Self> {
+        Some(arena.alloc_str(raw))
     }
     fn write(self, _: &'a Bump) -> &'a str {
         self
@@ -639,8 +755,8 @@ impl<'a> Col<'a> for &'a str {
 impl<'a> Col<'a> for Zone {
     type Raw<'r> = &'r str;
     type Out = &'static str;
-    fn read(_: &'a Bump, raw: &str) -> Self {
-        parse_zone(raw).expect("unknown time zone in the database")
+    fn read(_: &'a Bump, raw: &str) -> Option<Self> {
+        parse_zone(raw)
     }
     fn write(self, _: &'a Bump) -> &'static str {
         self.name()
@@ -649,8 +765,8 @@ impl<'a> Col<'a> for Zone {
 impl<'a> Col<'a> for Language {
     type Raw<'r> = &'r str;
     type Out = &'static str;
-    fn read(_: &'a Bump, raw: &str) -> Self {
-        parse_language(raw).expect("unknown language in the database")
+    fn read(_: &'a Bump, raw: &str) -> Option<Self> {
+        parse_language(raw)
     }
     fn write(self, _: &'a Bump) -> &'static str {
         self.tag()
@@ -659,8 +775,8 @@ impl<'a> Col<'a> for Language {
 impl<'a, T: Choice> Col<'a> for T {
     type Raw<'r> = &'r str;
     type Out = &'static str;
-    fn read(_: &'a Bump, raw: &str) -> Self {
-        T::parse(raw).expect("unknown choice in the database")
+    fn read(_: &'a Bump, raw: &str) -> Option<Self> {
+        T::parse(raw)
     }
     fn write(self, _: &'a Bump) -> &'static str {
         self.name()
@@ -669,8 +785,11 @@ impl<'a, T: Choice> Col<'a> for T {
 impl<'a, T: Col<'a>> Col<'a> for Option<T> {
     type Raw<'r> = Option<T::Raw<'r>>;
     type Out = Option<T::Out>;
-    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Self {
-        raw.map(|r| T::read(arena, r))
+    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Option<Self> {
+        match raw {
+            Some(r) => T::read(arena, r).map(Some),
+            None => Some(None),
+        }
     }
     fn write(self, arena: &'a Bump) -> Self::Out {
         self.map(|v| v.write(arena))
@@ -679,8 +798,8 @@ impl<'a, T: Col<'a>> Col<'a> for Option<T> {
 impl<'a, T: Col<'a>> Col<'a> for &'a [T] {
     type Raw<'r> = Vec<T::Raw<'r>>;
     type Out = &'a [T::Out];
-    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Self {
-        arena.alloc_slice_fill_iter(raw.into_iter().map(|r| T::read(arena, r)))
+    fn read(arena: &'a Bump, raw: Self::Raw<'_>) -> Option<Self> {
+        each(arena, raw)
     }
     fn write(self, arena: &'a Bump) -> Self::Out {
         arena.alloc_slice_fill_iter(self.iter().map(|v| v.write(arena)))
@@ -715,117 +834,7 @@ counted!(Time, i64, 946_684_800_000_000, TIMESTAMPTZ);
 counted!(Date, i32, 10_957, DATE);
 counted!(TimeOfDay, i64, 0, TIME);
 
-// ---- schema -----------------------------------------------------------------
-
-pub struct Column {
-    pub name: &'static str,
-    /// Its type, written the way Postgres does.
-    pub sql: &'static str,
-    /// Whether that is a mail address, or a list of them.
-    pub email: bool,
-    pub null: bool,
-    pub unique: bool,
-    pub default: Option<&'static str>,
-    pub check: Option<&'static str>,
-    /// Referenced table, and whether deleting it deletes this row.
-    pub refs: Option<(&'static str, bool)>,
-}
-pub struct Table {
-    pub name: &'static str,
-    pub columns: &'static [Column],
-    /// What comes after the table's name, as SQL.
-    pub indexes: &'static [&'static str],
-    /// Column lists, as SQL.
-    pub uniques: &'static [&'static str],
-    /// Whether the program adds rows.
-    pub inserts: bool,
-}
-
-/// An index or constraint the program needs. The name contains a hash of the
-/// definition, so names cannot clash and a change gets a new name.
-struct Rule {
-    table: &'static str,
-    name: String,
-    /// What adds it, without the semicolon.
-    sql: String,
-    /// For a rule about what is in a column: which one, the table it refers to,
-    /// and a query that tells whether some row breaks the rule.
-    about: Option<(&'static str, Option<&'static str>, String)>,
-}
-
-fn rules(tables: &[Table]) -> Vec<Rule> {
-    let mut out = Vec::new();
-    for t in tables {
-        let table = t.name;
-        // The columns that a definition names.
-        let named = |sql: &str| sql.split('"').skip(1).step_by(2).collect::<Vec<_>>().join("_");
-        let mut add = |kind: &str, on: &str, about: Option<(&'static str, Option<&'static str>, String)>, make: &dyn Fn(&str) -> String| {
-            let id = format!("{table}\n{on}\n{};", make(""));
-            let h = id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-            let mut name = format!("op_{kind}_{h:016x}_{table}_{on}");
-            // Postgres would cut it here anyway.
-            name.truncate(63);
-            // `index .owner` asks for what every Id column gets anyway.
-            if !out.iter().any(|r: &Rule| r.name == name) {
-                out.push(Rule { table, sql: make(&name), name, about });
-            }
-        };
-        for c in t.columns {
-            let n = c.name;
-            if let Some(check) = c.check {
-                let wrong = format!("SELECT EXISTS (SELECT FROM \"{table}\" WHERE NOT ({check}))");
-                add("ck", n, Some((n, None, wrong)), &|name| format!("ALTER TABLE \"{table}\" ADD CONSTRAINT \"{name}\" CHECK ({check})"));
-            }
-            if c.unique {
-                add("uq", n, None, &|name| format!("CREATE UNIQUE INDEX \"{name}\" ON \"{table}\" (\"{n}\")"));
-            }
-            if let Some((to, cascade)) = c.refs {
-                let del = if cascade { " ON DELETE CASCADE" } else { "" };
-                let wrong = format!("SELECT EXISTS (SELECT FROM \"{table}\" t WHERE t.\"{n}\" IS NOT NULL AND NOT EXISTS (SELECT FROM \"{to}\" o WHERE o.id = t.\"{n}\"))");
-                add("fk", n, Some((n, Some(to), wrong)), &|name| {
-                    format!("ALTER TABLE \"{table}\" ADD CONSTRAINT \"{name}\" FOREIGN KEY (\"{n}\") REFERENCES \"{to}\"(id){del}")
-                });
-                add("ix", n, None, &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" (\"{n}\")"));
-            }
-        }
-        for on in t.indexes {
-            add("ix", &named(on), None, &|name| format!("CREATE INDEX \"{name}\" ON \"{table}\" {on}"));
-        }
-        for cols in t.uniques {
-            add("uq", &named(cols), None, &|name| format!("CREATE UNIQUE INDEX \"{name}\" ON \"{table}\" ({cols})"));
-        }
-    }
-    out
-}
-
-/// Our indexes and constraints that exist: (table, name, is a constraint, holds
-/// for every row). The whole pattern has to fit, because other people's names can
-/// start with `op_`.
-const EXISTING: &str = "SELECT t.relname::text, k.conname::text, true, k.convalidated FROM pg_constraint k \
-     JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
-     WHERE n.nspname = current_schema() AND k.contype IN ('c', 'f') AND k.conname ~ '^op_(ck|fk)_[0-9a-f]{16}_' \
-     UNION ALL SELECT t.relname::text, i.relname::text, false, true FROM pg_index x \
-     JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid \
-     JOIN pg_namespace n ON n.oid = t.relnamespace \
-     WHERE n.nspname = current_schema() AND NOT x.indisprimary AND i.relname ~ '^op_(uq|ix)_[0-9a-f]{16}_'";
-
-/// Every column we may use: (table, column, type, can be empty, is in a plain
-/// table). For a domain, the type that it is made of. Only for exact numbers does
-/// the size matter.
-const COLUMNS: &str = "SELECT t.relname::text, a.attname::text, format_type(b.oid, CASE WHEN b.oid IN ('numeric'::regtype, 'numeric[]'::regtype) \
-     THEN CASE y.typtype WHEN 'd' THEN y.typtypmod ELSE a.atttypmod END END), NOT (a.attnotnull OR y.typtype = 'd' AND y.typnotnull), t.relkind = 'r' \
-     FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
-     JOIN pg_type y ON y.oid = a.atttypid JOIN pg_type b ON b.oid = CASE y.typtype WHEN 'd' THEN y.typbasetype ELSE y.oid END \
-     WHERE n.nspname = current_schema() AND t.relkind IN ('r', 'p', 'v', 'f') AND a.attnum > 0 AND NOT a.attisdropped \
-     AND has_column_privilege(t.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')";
-
-/// Columns that whoever adds a row has to fill in: (table, column). A trigger
-/// may do that, so tables with one that runs before inserts are left out.
-const REQUIRED: &str = "SELECT t.relname::text, a.attname::text FROM pg_attribute a \
-     JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_type y ON y.oid = a.atttypid \
-     WHERE n.nspname = current_schema() AND t.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped \
-     AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND y.typdefault IS NULL \
-     AND NOT EXISTS (SELECT FROM pg_trigger g WHERE g.tgrelid = t.oid AND NOT g.tgisinternal AND (g.tgtype & 7) = 7)";
+// ---- outside of requests ------------------------------------------------------
 
 /// How long the database gets to let us in. One that accepts a connection and
 /// then says nothing would keep us waiting forever.
@@ -849,6 +858,15 @@ pub(crate) fn notice_silence(config: &mut Config) {
     }
 }
 
+/// The same for a connection that we make ourselves.
+#[cfg(feature = "mysql")]
+pub(crate) fn notice_silence_of(line: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let line = socket2::SockRef::from(line);
+    let ask = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10)).with_retries(3);
+    line.set_tcp_keepalive(&ask)?;
+    line.set_tcp_user_timeout(Some(Duration::from_secs(30)))
+}
+
 /// How often `migrate` looks whether the database is still there, and how long
 /// that gets to say something.
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
@@ -856,12 +874,12 @@ const SILENCE: Duration = Duration::from_secs(30);
 
 /// Waits for `work`, which can take hours in a large table. But not for a database
 /// that has stopped answering anyone: that would be forever.
-pub(crate) async fn while_there<T>(config: &Config, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+pub(crate) async fn while_there<T>(to: &Database, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     let gone = async {
         loop {
             sleep(LOOK_AGAIN).await;
             // Whatever it says is an answer, also that it has no room for more.
-            if timeout(SILENCE, config.connect(NoTls)).await.is_err() {
+            if timeout(SILENCE, to.reach()).await.is_err() {
                 return;
             }
         }
@@ -872,9 +890,9 @@ pub(crate) async fn while_there<T>(config: &Config, work: impl Future<Output = R
     }
 }
 
-pub async fn connect(config: &Config) -> Result<Client, String> {
+pub(crate) async fn connect(to: &Database) -> Result<Client, String> {
     let silent = |_| format!("cannot reach the database: it did not answer within {} seconds", CONNECT_TIME.as_secs());
-    let (client, connection) = timeout(CONNECT_TIME, config.connect(NoTls)).await.map_err(silent)?.map_err(|e| format!("cannot reach the database: {}", why(&e)))?;
+    let (client, connection) = timeout(CONNECT_TIME, to.reach()).await.map_err(silent)?.map_err(|e| format!("cannot reach the database: {}", to.trouble(&e)))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -895,356 +913,6 @@ pub(crate) async fn unknown_zones(client: &Client) -> Vec<String> {
     let ours: Vec<&str> = crate::parse::zones().map(|z| z.1).collect();
     let sql = "SELECT DISTINCT z FROM unnest($1::text[]) z WHERE z NOT IN (SELECT name FROM pg_timezone_names) ORDER BY z";
     client.query(sql, &[&ours]).await.map_or(vec![], |all| all.iter().map(|r| r.get(0)).collect())
-}
-
-/// What `migrate` says when it did not get to a table in time.
-const BUSY: &str = "migration refused: other programs kept a table busy. Try again.";
-
-fn refused(e: tokio_postgres::Error) -> String {
-    match e.as_db_error() {
-        Some(d) if d.code().code() == "55P03" => BUSY.into(),
-        Some(d) => format!("migration refused: {}", d.message()),
-        None => why(&e),
-    }
-}
-
-/// Two servers starting at once take turns. After that, do not wait long for a
-/// table: everyone else who wants to use it has to wait behind us.
-async fn turn(client: &mut Client) -> Result<Transaction<'_>, String> {
-    let tx = client.transaction().await.map_err(refused)?;
-    tx.batch_execute("SELECT pg_advisory_xact_lock(7310577101); SET LOCAL lock_timeout = '5s'").await.map_err(refused)?;
-    Ok(tx)
-}
-
-/// Makes the functions that rules look up names with. Only names from our list
-/// pass: alone, all of a list, or all of a list in JSON.
-async fn add_functions(client: &mut Client, tables: &[Table]) -> Result<(), String> {
-    let used = |name: &str| tables.iter().flat_map(|t| t.columns).any(|c| c.check.is_some_and(|c| c.contains(name)));
-    for (name, keys) in [crate::parse::known(true), crate::parse::known(false)].into_iter().filter(|(name, _)| used(name)) {
-        let tx = turn(client).await?;
-        let there = "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND p.proname = $1";
-        let kinds = [("text", "? v"), ("text[]", "?& v"), ("jsonb", "?& ARRAY(SELECT jsonb_array_elements_text(v))")];
-        if tx.query_one(there, &[&name]).await.map_err(refused)?.get::<_, i64>(0) < kinds.len() as i64 {
-            // Postgres keeps the list ready for as long as a connection lasts,
-            // which it only does in this language.
-            let all = kinds.map(|(of, test)| format!(
-                "CREATE OR REPLACE FUNCTION {name}(v {of}) RETURNS boolean LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$ BEGIN RETURN '{keys}'::jsonb {test}; END $$;\n\
-                 GRANT EXECUTE ON FUNCTION {name}({of}) TO PUBLIC;\n"
-            ));
-            tx.batch_execute(&all.concat()).await.map_err(refused)?;
-        }
-        tx.commit().await.map_err(refused)?;
-    }
-    Ok(())
-}
-
-/// Adds what is missing, and replaces our own indexes and constraints that
-/// changed. Never drops a table or a column. `migrate add` only adds: during an
-/// update, the version that still has the visitors needs its own rules until the
-/// new one has shown that it works. A plain `migrate` after that takes them out.
-pub async fn migrate(client: &mut Client, tables: &[Table], how: Option<&str>) -> Result<(), String> {
-    let only_add = match how {
-        None => false,
-        Some("add") => true,
-        Some(other) => return Err(format!("there is no `migrate {other}`. Use `migrate`, or `migrate add`, which leaves what an older version of the program needs.")),
-    };
-    let rules = rules(tables);
-    let (columns, found) = (client.query(COLUMNS, &[]).await.map_err(refused)?, client.query(EXISTING, &[]).await.map_err(refused)?);
-    let unfit = unfit(&columns, tables);
-    if !unfit.is_empty() {
-        return Err(mismatch(&unfit, true));
-    }
-    add_functions(client, tables).await?;
-    // Adding a rule keeps everyone out of the table while Postgres looks at all
-    // of its rows. So look for one that breaks it first, which bothers nobody.
-    let there = |table: &str, column: &str| columns.iter().any(|r| r.get::<_, &str>(0) == table && r.get::<_, &str>(1) == column);
-    for r in rules.iter().filter(|r| !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name)) {
-        let Some((column, to, wrong)) = &r.about else { continue };
-        if !there(r.table, column) || to.is_some_and(|to| !there(to, "id")) {
-            continue;
-        }
-        if client.query_one(wrong, &[]).await.map_err(refused)?.get(0) {
-            return Err(format!("migration refused: what the program needs in {}.{column} is violated by some row. Nothing was changed. Correct those rows, or change the program.", r.table));
-        }
-    }
-
-    // An index on columns that are there comes first, in a step of its own. On a
-    // large table that takes long, and meanwhile others can still read it. In
-    // one step with a new column they could not: that keeps everyone out.
-    let tx = turn(client).await?;
-    let (columns, found) = (tx.query(COLUMNS, &[]).await.map_err(refused)?, tx.query(EXISTING, &[]).await.map_err(refused)?);
-    let ready = |r: &&Rule| {
-        // The names in quotes after the table.
-        let mut on = r.sql.split('"').skip(5).step_by(2).peekable();
-        r.about.is_none() && on.peek().is_some() && on.all(|c| columns.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == c))
-    };
-    let early: Vec<&Rule> = rules.iter().filter(|r| !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name)).filter(ready).collect();
-    if !early.is_empty() {
-        tx.batch_execute(&early.iter().map(|r| format!("{};\n", r.sql)).collect::<String>()).await.map_err(refused)?;
-        tx.commit().await.map_err(refused)?;
-    } else {
-        drop(tx);
-    }
-
-    let files = tables.iter().any(|t| t.name == crate::FILES_TABLE.name);
-    if let Err(e) = change(client, tables, &rules, only_add, files).await {
-        // After a busy table, whoever tries again finds these indexes made. After
-        // anything else, the version of the program that runs goes on as it is,
-        // and a new `unique` would refuse what it saves. So they go again.
-        if e != BUSY && !early.is_empty() {
-            let undo: String = early.iter().map(|r| format!("DROP INDEX IF EXISTS \"{}\";\n", r.name)).collect();
-            // In a turn of its own, which does not wait long for a table either.
-            let undone = async {
-                let tx = turn(client).await?;
-                tx.batch_execute(&undo).await.map_err(refused)?;
-                tx.commit().await.map_err(refused)
-            };
-            if undone.await.is_err() {
-                return Err(format!("{}. The indexes that were made before it are still there. `migrate` of the version that runs now takes them out.", e.trim_end_matches('.')));
-            }
-        }
-        return Err(e);
-    }
-    // Every time, because an earlier run may have been interrupted.
-    if signing_in(tables) {
-        client.batch_execute("UPDATE op_session s SET password = sha256(convert_to(u.\"password\", 'UTF8')) FROM \"user\" u WHERE u.id = s.user_id AND s.password = '\\x00'").await.map_err(refused)?;
-    }
-    // Files from before still are.
-    if files {
-        client.batch_execute("UPDATE op_file SET data = data || '' WHERE pg_column_size(data) < octet_length(data)").await.map_err(refused)?;
-    }
-    for t in tables {
-        for c in t.columns.iter().filter(|c| c.email) {
-            // Without this, only the few who have such an address notice.
-            if let Err(e) = known_addresses(client, t.name, c).await {
-                log!("[note] Mail addresses in {}.{} with letters outside of English after the `@` stay as they are: {}", t.name, c.name, why(&e));
-            }
-        }
-    }
-
-    // Others can read and save while this looks at all rows. It also finishes
-    // what an earlier run did not get to.
-    loop {
-        let tx = turn(client).await?;
-        let found = tx.query(EXISTING, &[]).await.map_err(refused)?;
-        let unsure = |r: &&Rule| found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name && !f.get::<_, bool>(3));
-        let Some(r) = rules.iter().find(unsure) else { break };
-        tx.batch_execute(&format!("ALTER TABLE \"{}\" VALIDATE CONSTRAINT \"{}\"", r.table, r.name)).await.map_err(refused)?;
-        tx.commit().await.map_err(refused)?;
-    }
-    verify(client, tables).await
-}
-
-/// Earlier versions kept `ann@bücher.example` as it was typed. A form gives the
-/// name that mail servers know now, and with that Ann would not be found.
-async fn known_addresses(client: &Client, table: &str, c: &Column) -> Result<(), tokio_postgres::Error> {
-    let (n, many) = (c.name, c.sql.ends_with("[]"));
-    let (all, text) = if many { (format!("\"{n}\""), format!("array_to_string(\"{n}\", ' ')")) } else { (format!("ARRAY[\"{n}\"]"), format!("\"{n}\"")) };
-    // Only what is not English takes more than one byte for a letter.
-    let find = format!("SELECT id::bigint, {all}::text[] FROM \"{table}\" WHERE id > $1 AND octet_length({text}) <> char_length({text}) ORDER BY id LIMIT 1000");
-    let change = format!("UPDATE \"{table}\" SET \"{n}\" = {} WHERE id = $1 AND {all}::text[] = $3::text[]", if many { "$2::text[]" } else { "($2::text[])[1]" });
-    let mut last = 0i64;
-    loop {
-        let rows = client.query(&find, &[&last]).await?;
-        for r in &rows {
-            let old: Vec<&str> = r.get(1);
-            last = r.get(0);
-            let new: Vec<String> = old.iter().map(|a| crate::address::known(a).unwrap_or(a.to_string())).collect();
-            if new == old {
-                continue;
-            }
-            match client.execute(&change, &[&last, &new, &old]).await {
-                Err(e) if e.code().is_some_and(|c| c.code() == "23505") => log!("[note] {table}.{n} of row {last} stays as it is, because another row has the same mail address, written the way mail servers do."),
-                done => _ = done?,
-            }
-        }
-        if rows.len() < 1000 {
-            return Ok(());
-        }
-    }
-}
-
-/// The step of `migrate` that changes tables: new ones, new columns, and the
-/// rules. All of it happens, or none.
-async fn change(client: &mut Client, tables: &[Table], rules: &[Rule], only_add: bool, files: bool) -> Result<(), String> {
-    use std::fmt::Write;
-    let tx = turn(client).await?;
-    let found = tx.query(COLUMNS, &[]).await.map_err(refused)?;
-    let exists = |t: &Table, c: &Column| found.iter().any(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name);
-    let mut sql = String::new();
-    for t in tables {
-        let _ = writeln!(sql, "CREATE TABLE IF NOT EXISTS \"{}\" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);", t.name);
-    }
-    for t in tables {
-        // Even asking for a column that exists would lock the table.
-        for c in t.columns.iter().filter(|c| !exists(t, c)) {
-            let null = if c.null { "" } else { " NOT NULL" };
-            // Without this, text sorts differently on every server. The program
-            // itself compares it like this too.
-            let order = if c.sql == "text" { " COLLATE \"C\"" } else { "" };
-            // For the rows that are there, and for others who add some. The
-            // program writes its defaults itself, because they can change.
-            let default = c.default.map(|d| format!(" DEFAULT {d}")).unwrap_or_default();
-            let _ = writeln!(sql, "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}{order}{null}{default};", t.name, c.name, c.sql);
-            // An insert leaves this column out once the program has no default
-            // for it, and then it has to stay empty.
-            if c.null && c.default.is_some() {
-                let _ = writeln!(sql, "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT;", t.name, c.name);
-            }
-        }
-    }
-    let has = |table: &str, column: &str| found.iter().any(|r| r.get::<_, &str>(0) == table && r.get::<_, &str>(1) == column);
-    let sessions = has("op_session", "token");
-    if tables.iter().any(|t| t.name == "user") && !sessions {
-        sql.push_str(
-            "CREATE TABLE op_session (token bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES \"user\"(id) ON DELETE CASCADE, expires timestamptz NOT NULL, password bytea);\n\
-             CREATE INDEX op_session_user_ix ON op_session (user_id);\n\
-             CREATE INDEX op_session_expires_ix ON op_session (expires);\n",
-        );
-    }
-    let old_sessions = sessions && signing_in(tables) && !has("op_session", "password");
-    let old_tokens = tables.iter().any(|t| t.name == "op_token") && has("op_token", "hash") && !has("op_token", "account");
-    // Whoever is signed in can stay, and links in mail still work. There can be
-    // many sessions, and every signed-in page needs one. So here they only get a
-    // mark that says that they are from before, which Postgres does all at once.
-    if old_sessions {
-        sql.push_str("ALTER TABLE op_session ADD COLUMN password bytea DEFAULT '\\x00';\nALTER TABLE op_session ALTER COLUMN password DROP DEFAULT;\n");
-    }
-    if old_tokens {
-        sql.push_str("UPDATE op_token t SET account = sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8')) FROM \"user\" u WHERE u.id = t.user_id;\n");
-    }
-    // Compressed, Postgres would have to unpack a file from its start for every
-    // piece that someone asks for.
-    if files {
-        let packed = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('op_file') AND attname = 'data' AND attstorage = 'e')";
-        if !tx.query_one(packed, &[]).await.map_err(refused)?.get::<_, bool>(0) {
-            sql.push_str("ALTER TABLE op_file ALTER COLUMN data SET STORAGE EXTERNAL;\n");
-        }
-    }
-    tx.batch_execute(&sql).await.map_err(refused)?;
-
-    let filled = |table: &str| found.iter().any(|r| r.get::<_, &str>(0) == table && r.get(4));
-    let found = tx.query(EXISTING, &[]).await.map_err(refused)?;
-    let found: Vec<(&str, &str, bool)> = found.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
-    // Indexes come first. While one is made, others can still read the table.
-    let missing = rules.iter().filter(|r| !found.iter().any(|f| f.0 == r.table && f.1 == r.name));
-    let (rest, indexes): (Vec<_>, Vec<_>) = missing.partition(|r| r.about.is_some());
-    let mut sql: String = indexes.iter().map(|r| format!("{};\n", r.sql)).collect();
-    for r in rest {
-        // From here on it holds for what is saved. The rows that are there follow
-        // below.
-        let _ = writeln!(sql, "{}{};", r.sql, if filled(r.table) { " NOT VALID" } else { "" });
-    }
-    for (table, name, constraint) in &found {
-        if !only_add && tables.iter().any(|t| t.name == *table) && !rules.iter().any(|r| r.name == *name) {
-            let _ = match constraint {
-                true => writeln!(sql, "ALTER TABLE \"{table}\" DROP CONSTRAINT \"{name}\";"),
-                false => writeln!(sql, "DROP INDEX \"{name}\";"),
-            };
-        }
-    }
-    tx.batch_execute(&sql).await.map_err(refused)?;
-    tx.commit().await.map_err(refused)
-}
-
-/// Whether people can sign in to this program.
-pub(crate) fn signing_in(tables: &[Table]) -> bool {
-    tables.iter().any(|t| t.name == "user" && t.columns.iter().any(|c| c.name == "password"))
-}
-
-/// Whether the program can use a column of the type `found`. Exact numbers may
-/// have fewer digits than it asks for, like the `numeric(10,2)` of many existing
-/// tables, because the database refuses what does not fit. The decimals have to
-/// be the same: it would round silently.
-fn usable(found: &str, wanted: &str) -> bool {
-    let parts = |t: &str| {
-        let (digits, rest) = t.strip_prefix("numeric(")?.split_once(',')?;
-        Some((digits.parse::<u32>().ok()?, rest.to_string()))
-    };
-    found == wanted || matches!((parts(found), parts(wanted)), (Some((n, a)), Some((most, b))) if a == b && n <= most)
-}
-
-/// What is wrong with columns that are there, which `migrate` cannot change.
-fn unfit(rows: &[Row], tables: &[Table]) -> Vec<String> {
-    let mut problems = Vec::new();
-    for t in tables {
-        let of: Vec<&Row> = rows.iter().filter(|r| r.get::<_, &str>(0) == t.name).collect();
-        let find = |name: &str| of.iter().find(|r| r.get::<_, &str>(1) == name);
-        // Every table has one. Those of other programs are often a `serial`, which
-        // is an integer.
-        let table = t.name;
-        match find("id").map(|r| (r.get::<_, &str>(2), r.get(4))) {
-            Some(("bigint", _)) => {}
-            Some((sql @ ("integer" | "smallint"), true)) => problems.push(format!("{table}.id is {sql}, but the program needs bigint: ALTER TABLE \"{table}\" ALTER COLUMN \"id\" TYPE bigint")),
-            Some((sql, _)) => problems.push(format!("{table}.id is {sql}, but the program needs bigint")),
-            None if of.is_empty() => continue,
-            None if of[0].get(4) => problems.push(format!("{table} has no id, which every table needs: ALTER TABLE \"{table}\" ADD COLUMN \"id\" bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE")),
-            None => problems.push(format!("{table} has no id, which every table needs")),
-        }
-        for c in t.columns {
-            let Some(r) = find(c.name) else { continue };
-            let (sql, null): (&str, bool) = (r.get(2), r.get(3));
-            let why = match (usable(sql, c.sql), null, c.null) {
-                (false, ..) => format!("is {sql}, but the program needs {}", c.sql),
-                (_, true, false) => "can be empty in the database, but not in the program".into(),
-                (_, false, true) => "can be empty in the program, but not in the database".into(),
-                _ => continue,
-            };
-            problems.push(format!("{table}.{} {why}", c.name));
-        }
-    }
-    problems
-}
-fn mismatch(problems: &[String], other: bool) -> String {
-    let what = match other {
-        true => "`migrate` never changes a column that is there, so change it yourself, or change the program",
-        false => "Run the `migrate` command",
-    };
-    format!("the database does not match the program: {}. {what}.", problems.join(", "))
-}
-
-/// Compares the real database with the program, so a mismatch stops the server
-/// at startup instead of failing on someone's request.
-pub async fn verify(client: &Client, tables: &[Table]) -> Result<(), String> {
-    let rows = client.query(COLUMNS, &[]).await.map_err(|e| why(&e))?;
-    let mut problems = unfit(&rows, tables);
-    let other = !problems.is_empty();
-    for t in tables {
-        let missing = t.columns.iter().filter(|c| !rows.iter().any(|r| r.get::<_, &str>(0) == t.name && r.get::<_, &str>(1) == c.name));
-        problems.extend(missing.map(|c| format!("{}.{} is missing", t.name, c.name)));
-    }
-    if signing_in(tables) {
-        let there = rows.iter().any(|r| r.get::<_, &str>(0) == "op_session" && r.get::<_, &str>(1) == "password");
-        // Or `migrate` was interrupted, and nobody would be signed in any more.
-        let unfilled = "SELECT EXISTS (SELECT FROM op_session WHERE password = '\\x00')";
-        if !there || client.query_one(unfilled, &[]).await.map_err(|e| why(&e))?.get(0) {
-            problems.push("op_session.password is missing".into());
-        }
-    }
-    let found = client.query(EXISTING, &[]).await.map_err(|e| why(&e))?;
-    for r in rules(tables) {
-        if !found.iter().any(|f| f.get::<_, &str>(0) == r.table && f.get::<_, &str>(1) == r.name && f.get(3)) {
-            problems.push(format!("{} on {} is missing", r.name, r.table));
-        }
-    }
-    if !problems.is_empty() {
-        return Err(mismatch(&problems, other));
-    }
-    // For example a column that an older version of the program had.
-    for r in client.query(REQUIRED, &[]).await.map_err(|e| why(&e))? {
-        let (table, column): (&str, &str) = (r.get(0), r.get(1));
-        if tables.iter().any(|t| t.inserts && t.name == table && t.columns.iter().all(|c| c.name != column)) {
-            if column == "id" {
-                return Err(format!(
-                    "the program adds rows to \"{table}\", but the database does not number them. Let it do that: ALTER TABLE \"{table}\" ALTER COLUMN \"id\" ADD GENERATED BY DEFAULT AS IDENTITY; SELECT setval(pg_get_serial_sequence('\"{table}\"', 'id'), (SELECT coalesce(max(id), 0) + 1 FROM \"{table}\"), false)"
-                ));
-            }
-            return Err(format!(
-                "the program adds rows to \"{table}\" without \"{column}\", but the database requires it. Give that column a default, drop it, or let it be empty: ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" DROP NOT NULL"
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1270,42 +938,5 @@ mod tests {
         ] {
             assert_eq!(Fate::of(status, crashed, Duration::from_secs(5)), fate, "{status:?} {crashed:?}");
         }
-    }
-
-    #[test]
-    fn smaller_numbers_are_usable() {
-        for (found, wanted, ok) in [
-            ("numeric(38,2)", "numeric(38,2)", true),
-            ("numeric(10,2)", "numeric(38,2)", true),
-            ("numeric(10,2)[]", "numeric(38,2)[]", true),
-            ("numeric(10,2)", "numeric(38,2)[]", false),
-            ("numeric(10,4)", "numeric(38,2)", false),
-            ("numeric(10,1)", "numeric(38,2)", false),
-            ("numeric(50,2)", "numeric(38,2)", false),
-            ("numeric", "numeric(38,2)", false),
-            ("text", "text", true),
-            ("bigint", "integer", false),
-        ] {
-            assert_eq!(usable(found, wanted), ok, "{found} for {wanted}");
-        }
-    }
-
-    /// `migrate` builds an index again when its name changes, so moving a line
-    /// must not do that.
-    #[test]
-    fn names_of_indexes() {
-        const fn column(name: &'static str, refs: Option<(&'static str, bool)>) -> Column {
-            Column { name, sql: "bigint", email: false, null: false, unique: false, default: None, check: None, refs }
-        }
-        static COLUMNS: [Column; 2] = [column("owner", Some(("user", true))), column("at", None)];
-        let names = |indexes, uniques| {
-            let all = rules(&[Table { name: "note", columns: &COLUMNS, indexes, uniques, inserts: true }]);
-            all.into_iter().map(|r| r.name).collect::<std::collections::BTreeSet<_>>()
-        };
-        let one = names(&["(\"owner\", \"at\" DESC)", "(\"at\")"], &[]);
-        assert_eq!(one, names(&["(\"at\")", "(\"owner\", \"at\" DESC)", "(\"at\")", "(\"owner\")"], &[]));
-        assert_eq!(one.len(), 4);
-        assert_ne!(one, names(&["(\"owner\", \"at\")", "(\"at\")"], &[]));
-        assert_eq!(names(&[], &["\"owner\", \"at\"", "\"owner\", \"at\"", "\"at\", \"owner\""]).len(), 4);
     }
 }

@@ -26,9 +26,18 @@ fn name(n: &str) -> String {
     let plain = !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-.[]".contains(c));
     if plain { n.into() } else { format!("\"{}\"", n.escape_default()) }
 }
+/// The same, always in quotes.
+fn quoted(n: &str) -> String {
+    format!("\"{}\"", n.escape_default())
+}
 /// What a field holds, with its limits.
-fn field(c: &Column) -> String {
-    format!("    {}: {}\n", c.name, notes(c).join(", "))
+fn field(c: &Column, stored: bool) -> String {
+    let mut all = notes(c);
+    all.extend(c.other.as_ref().map(|o| match stored {
+        true => format!("called {} in the database", quoted(&o.0)),
+        false => format!("sent as {}", if name(&o.0) == o.0 { format!("`{}`", o.0) } else { name(&o.0) }),
+    }));
+    format!("    {}: {}\n", c.name, all.join(", "))
 }
 fn notes(c: &Column) -> Vec<String> {
     let mut notes = vec![show(&c.ty)];
@@ -41,9 +50,6 @@ fn notes(c: &Column) -> Vec<String> {
     }
     if c.cascade {
         notes.push("deleted together".into());
-    }
-    if c.other.is_some() {
-        notes.push(format!("sent as {}", if name(c.sent()) == c.sent() { format!("`{}`", c.sent()) } else { name(c.sent()) }));
     }
     notes
 }
@@ -82,10 +88,33 @@ fn listed(all: &[String]) -> String {
         all => all.concat(),
     }
 }
+/// The columns of `t` that lead to what a list is for, straight or over other rows.
+fn roads<'p>(p: &'p Program, t: &'p Table, list: &str) -> Vec<&'p str> {
+    let find = |n: &str| p.tables.iter().find(|t| t.stored && t.name == n);
+    let to = |c: &'p Column| if let Ty::Id(to) = bare(&c.ty) { Some(to.as_str()).filter(|to| *to != "User") } else { None };
+    let end = find(list).and_then(|l| l.cols.iter().find(|c| l.owner.as_ref().is_some_and(|o| o.0 == c.name))).and_then(to);
+    let Some(end) = end.filter(|end| *end != t.name) else { return vec![] };
+    let leads = |from: &'p str| {
+        let mut seen = vec![from];
+        let mut i = 0;
+        while let Some(at) = seen.get(i).copied() {
+            let more: Vec<&str> = find(at).into_iter().flat_map(|t| &t.cols).filter_map(to).filter(|n| !seen.contains(n)).collect();
+            seen.extend(more);
+            i += 1;
+        }
+        seen.contains(&end)
+    };
+    t.cols.iter().filter(|c| to(c).is_some_and(leads)).map(|c| c.name.as_str()).collect()
+}
+
 /// What the lines in a table say about others than the owner of a row, each with
 /// where it is.
 fn others(p: &Program, t: &Table, code: &dyn Fn(&Expr) -> String) -> Vec<(String, usize)> {
-    let thing = |c: &str| t.cols.iter().any(|x| x.name == c && !matches!(&x.ty, Ty::Id(to) if to == "User") && !matches!(&x.ty, Ty::Opt(of) if matches!(&**of, Ty::Id(to) if to == "User")));
+    // What a column points to, when that is no person.
+    let thing = |c: &str| t.cols.iter().find(|x| x.name == c).and_then(|x| match bare(&x.ty) {
+        Ty::Id(to) if to != "User" => p.tables.iter().find(|t| t.name == *to),
+        _ => None,
+    });
     let mut out = vec![];
     // Whether people get rights by being in this table.
     let list = p.tables.iter().flat_map(|o| &o.rules).any(|r| matches!(&r.by, By::Table { name, .. } if *name == t.name));
@@ -94,10 +123,15 @@ fn others(p: &Program, t: &Table, code: &dyn Fn(&Expr) -> String) -> Vec<(String
     for (o, r) in p.tables.iter().flat_map(|o| o.rules.iter().map(move |r| (o, r))) {
         let about = match &r.by {
             By::Table { name, .. } => *name == t.name,
+            By::Account(_) => t.name == "User",
             _ => o.name == t.name,
         };
         if let (true, By::Table { person: c, .. } | By::Column(c, _)) = (about, &r.by) {
             decides.push(c);
+        }
+        // A row goes by the list for what one of its columns leads to.
+        if let (true, By::Table { name, .. }) = (o.name == t.name, &r.by) {
+            decides.extend(roads(p, t, name));
         }
         if let (true, Some(e)) = (about, &r.when) {
             crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k { decides.push(c) });
@@ -105,10 +139,11 @@ fn others(p: &Program, t: &Table, code: &dyn Fn(&Expr) -> String) -> Vec<(String
     }
     for r in &t.rules {
         let does = |all: &[May]| {
-            let cols: Vec<_> = r.cols.iter().map(|c| format!("`{}`", c.0)).collect();
+            let [cols, reads] = [&r.cols, &r.reads].map(|all| listed(&all.iter().map(|c| format!("`{}`", c.0)).collect::<Vec<_>>()));
             listed(&all.iter().map(|m| match m {
-                May::Read => "read it".into(),
-                May::Change => format!("change its {}", listed(&cols)),
+                May::Read if r.reads.is_empty() => "read it".into(),
+                May::Read => format!("read only its {reads}"),
+                May::Change => format!("change its {cols}"),
                 May::Add => "add one".into(),
                 May::Delete => "delete it".into(),
             }).collect::<Vec<_>>())
@@ -132,23 +167,47 @@ fn others(p: &Program, t: &Table, code: &dyn Fn(&Expr) -> String) -> Vec<(String
                 };
                 vec![(format!("whoever is in `{name}.{person}` for {what}"), r.may.clone())]
             }
-            By::Column(c, _) if thing(c) => vec![(format!("whoever may read its `{c}`"), reads), (format!("whoever may change its `{c}`"), rest)],
-            By::Column(c, _) => vec![(format!("the person in its `{c}`"), r.may.clone())],
+            By::Account(_) => vec![(format!("whoever has an account with `{}`", r.when.as_ref().map_or(String::new(), code)), r.may.clone())],
+            By::Column(c, _) if t.cols.iter().any(|x| x.name == *c && *bare(&x.ty) == Ty::Text) => {
+                // Nobody here knows how that one makes them.
+                let made = if t.theirs { ", which the other program may fill in" } else { "" };
+                vec![(format!("whoever was given its `{c}`{made}, also without an account,"), r.may.clone())]
+            }
+            By::Column(c, _) => match (thing(c), &r.takes) {
+                (Some(_), Some(x)) => {
+                    let cols = listed(&x.cols.iter().map(|c| format!("`{}`", c.0)).collect::<Vec<_>>());
+                    let what = match (&x.may, x.cols.is_empty()) {
+                        (May::Read, true) => format!("read all of its `{c}`"),
+                        (_, true) => format!("change something in its `{c}`"),
+                        (m, false) => format!("{} the {cols} of its `{c}`", m.word()),
+                    };
+                    vec![(format!("whoever may {what}"), r.may.clone())]
+                }
+                (Some(to), None) => {
+                    let all = if to.rules.iter().any(|r| !r.reads.is_empty()) { "all of " } else { "" };
+                    vec![(format!("whoever may read {all}its `{c}`"), reads), (format!("whoever may change its `{c}`"), rest)]
+                }
+                (None, _) => vec![(format!("the person in its `{c}`"), r.may.clone())],
+            },
         };
         let same = |o: &Rule| match (&r.by, &o.by) {
             (By::Everyone, By::Everyone) | (By::SignedIn, By::SignedIn) => true,
-            (By::Column(a, _), By::Column(b, _)) => a == b,
+            (By::Account(_), By::Account(_)) => r.when.as_ref().map(code) == o.when.as_ref().map(code),
+            (By::Column(a, _), By::Column(b, _)) => a == b && r.takes.is_none() && o.takes.is_none(),
             (By::Table { name: a, person: x, .. }, By::Table { name: b, person: y, .. }) => a == b && x == y,
             _ => false,
         };
         for (who, may) in who.into_iter().filter(|w| !w.1.is_empty()) {
             let there = if matches!(r.by, By::Table { .. }) { " there" } else { "" };
-            let when = r.when.as_ref().map_or(String::new(), |e| format!(", if `{}`{there}", code(e)));
+            let when = r.when.as_ref().filter(|_| !matches!(r.by, By::Account(_)));
+            let when = when.map_or(String::new(), |e| format!(", if `{}`{there}", code(e)));
             // That is a part of it, and not said by another line.
             let sees = may.iter().any(|m| matches!(m, May::Change | May::Delete)) && !may.contains(&May::Read);
-            let sees = sees && !t.rules.iter().any(|o| o.may.contains(&May::Read) && same(o) && o.when.is_none());
+            let all = |o: &Rule| o.may.contains(&May::Read) && o.reads.is_empty() && (o.when.is_none() || matches!(o.by, By::Account(_)));
+            let parted = t.name == "User" || t.rules.iter().any(|r| !r.reads.is_empty());
+            let sees = sees && !parted && !t.rules.iter().any(|o| all(o) && same(o));
             let sees = if sees { ", and then also read it" } else { "" };
-            let joins = list && may.contains(&May::Add) && !matches!(r.by, By::Table { .. }) && !matches!(&r.by, By::Column(c, _) if thing(c));
+            let joins = list && may.contains(&May::Add) && !matches!(r.by, By::Table { .. } | By::Account(_)) && !matches!(&r.by, By::Column(c, _) if thing(c).is_some());
             let so = if joins {
                 ". So people can let themselves in"
             } else if may.contains(&May::Change) && r.cols.iter().any(|c| decides.contains(&c.0.as_str())) {
@@ -159,9 +218,9 @@ fn others(p: &Program, t: &Table, code: &dyn Fn(&Expr) -> String) -> Vec<(String
             out.push((format!("{who} may {}{when}{sees}{so}", does(&may)), r.s.0));
         }
     }
-    if t.owner.is_none() && t.rules.iter().all(|r| !r.may.contains(&May::Add)) {
+    if t.owner.is_none() && t.name != "User" && t.rules.iter().all(|r| !r.may.contains(&May::Add)) {
         let hangs = t.rules.iter().any(|r| match &r.by {
-            By::Column(c, _) => thing(c),
+            By::Column(c, _) => thing(c).is_some(),
             By::Table { name, person, .. } => !p.tables.iter().any(|l| l.name == *name && l.cols.iter().any(|c| c.name != *person && matches!(&c.ty, Ty::Id(to) if *to == t.name))),
             _ => false,
         });
@@ -246,19 +305,43 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             Some(Column { ty: Ty::Id(to), .. }) if to != "User" => format!(" (each belongs to whoever has its `{o}`)"),
             _ => format!(" (each belongs to its `{o}`)"),
         });
-        _ = writeln!(out, "  {}{who}", t.name);
-        t.cols.iter().for_each(|c| out.push_str(&field(c)));
+        let called = match (&t.other, t.theirs) {
+            (_, true) => {
+                let of = t.place.as_ref().map_or(String::new(), |(db, _)| format!(" in the database {db}"));
+                format!(", the table {}{of} that another program takes care of", quoted(&t.called()))
+            }
+            (Some(o), _) => format!(", called {} in the database", quoted(&o.0)),
+            _ => String::new(),
+        };
+        _ = writeln!(out, "  {}{called}{who}", t.name);
+        let key = match t.key.kind {
+            Kind::Number if t.key.name == "id" => None,
+            Kind::Number => Some("a number that the database gives"),
+            Kind::Uuid => Some("one that nobody can guess"),
+            Kind::Text => Some("a text that whoever adds one gives"),
+            Kind::None => None,
+        };
+        if let Some(key) = key {
+            _ = writeln!(out, "    id: {key}{}", if t.key.name == "id" { String::new() } else { format!(", called {} in the database", quoted(&t.key.name)) });
+        }
+        t.cols.iter().for_each(|c| out.push_str(&field(c, true)));
         for u in &t.uniques {
             let names: Vec<_> = u.iter().map(|c| c.0.as_str()).collect();
             _ = writeln!(out, "    no two with the same {}", names.join(" and "));
         }
+        for (c, _) in &t.gone {
+            _ = writeln!(out, "    {} goes, with all that is in it, once the new version runs", quoted(c));
+        }
+    }
+    for (t, _) in &p.gone {
+        _ = writeln!(out, "  the table {} goes, with all that is in it, once the new version runs", quoted(t));
     }
     let mut parts = vec![];
     p.tables.iter().filter(|t| t.stored).for_each(|t| inside(p, &t.cols, &mut parts));
     p.routes.iter().filter_map(|r| r.input.as_ref()).for_each(|i| inside(p, &i.cols, &mut parts));
     for t in parts {
         _ = writeln!(out, "  {} (inside a column or a request)", t.name);
-        t.cols.iter().for_each(|c| out.push_str(&field(c)));
+        t.cols.iter().for_each(|c| out.push_str(&field(c, false)));
     }
     out.push_str("\nPAGES AND ACTIONS\n");
     for r in &p.routes {
@@ -290,7 +373,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         }).collect();
         _ = writeln!(out, "    does:  {}", if does.is_empty() { "only shows a page".into() } else { does.join(", ") });
         if let Some(takes) = &r.input {
-            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.sent()), show(&c.ty))).collect();
+            let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.called()), show(&c.ty))).collect();
             _ = writeln!(out, "    takes: {}", f.join(", "));
         }
     }
@@ -317,6 +400,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
                     users.push(format!("service {}, which it is sent to", v.name));
                 }
             }
+            users.extend(p.databases.iter().filter(|d| d.setting.0 == c.name).map(|d| format!("database {}, as its address", d.name)));
             users.dedup();
             _ = writeln!(out, "    used by {}", if users.is_empty() { "nothing".into() } else { users.join(", ") });
         }

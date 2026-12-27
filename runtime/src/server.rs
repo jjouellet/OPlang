@@ -1,8 +1,9 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
 use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
+use crate::tls::Database;
 use crate::upload::{Rest, Sending};
-use crate::{Buf, Ctx, Kind, Pool, Reply, Settings, Stop, Table, ToJson};
+use crate::{Buf, Ctx, Kind, Needs, Pool, Reply, Settings, Stop, ToJson};
 use bumpalo::Bump;
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -65,7 +66,8 @@ pub type Test = (&'static str, fn(&Ctx) -> Result<(), String>);
 
 /// What the compiler generates for a program.
 pub trait App: 'static {
-    const TABLES: &'static [Table];
+    /// Its tables.
+    const NEEDS: &'static Needs;
     /// Whether a query works out the day in a time zone.
     const ZONES: bool;
     /// All its styles, as one file.
@@ -90,6 +92,13 @@ pub trait App: 'static {
     fn services(_: &Ctx) -> Result<(), String> {
         Ok(())
     }
+    /// The databases of other programs that it uses, and the address of each.
+    #[cfg(feature = "mysql")]
+    const AWAY: &'static [crate::Away] = &[];
+    #[cfg(feature = "mysql")]
+    fn addresses() -> Vec<Option<crate::SecretKey<'static>>> {
+        vec![]
+    }
     fn handle<'a>(cx: &'a Ctx<'a>) -> impl Future<Output = Result<Reply<'a>, Stop>>;
     /// The program's own page for errors, if it has one.
     fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
@@ -103,7 +112,7 @@ pub struct Req {
     pub(crate) parts: Parts,
     pub(crate) body: Bytes,
     pub(crate) ip: IpAddr,
-    /// Only for requests that could tell a service to do something.
+    /// Only for requests that could do something that cannot be undone.
     pub(crate) sure: Option<Rc<Sure>>,
 }
 impl Req {
@@ -208,11 +217,13 @@ impl Body for Answer {
     }
 }
 
-/// Whether a request has told a service to do something, such as taking money.
+/// Whether a request has told a service to do something, such as taking money, and
+/// whether it goes on without its visitor.
 #[derive(Default)]
 pub(crate) struct Sure {
     told: Cell<bool>,
-    /// How many of this thread have.
+    stays: Cell<bool>,
+    /// How many of this thread do.
     all: Rc<Cell<usize>>,
 }
 impl Sure {
@@ -221,21 +232,27 @@ impl Sure {
     }
     #[cfg_attr(not(feature = "outside"), allow(dead_code))]
     pub(crate) fn set(&self) {
-        if !self.told.replace(true) {
+        self.told.set(true);
+        self.stay();
+    }
+    /// From here on, a part of what it does cannot be undone.
+    #[cfg_attr(not(any(feature = "outside", feature = "mysql")), allow(dead_code))]
+    pub(crate) fn stay(&self) {
+        if !self.stays.replace(true) {
             self.all.set(self.all.get() + 1);
         }
     }
 }
 impl Drop for Sure {
     fn drop(&mut self) {
-        self.all.set(self.all.get() - usize::from(self.told.get()));
+        self.all.set(self.all.get() - usize::from(self.stays.get()));
     }
 }
 
 /// A request that changes something. When the visitor hangs up, it ends, and
 /// everything it did is undone. But what it told a service to do cannot be
-/// undone. So then it goes on to its end, and the program can save what came out
-/// of that, such as a payment.
+/// undone, and neither can what one of two databases has saved. So then it goes
+/// on to its end, and the program can save the rest, such as a payment.
 struct Lasting<F: Future + 'static> {
     work: Option<Pin<Box<F>>>,
     sure: Rc<Sure>,
@@ -251,7 +268,7 @@ impl<F: Future> Future for Lasting<F> {
 }
 impl<F: Future + 'static> Drop for Lasting<F> {
     fn drop(&mut self) {
-        if let Some(work) = self.work.take().filter(|_| self.sure.get()) {
+        if let Some(work) = self.work.take().filter(|_| self.sure.stays.get()) {
             tokio::task::spawn_local(async move { drop(work.await) });
         }
     }
@@ -543,23 +560,17 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         }
         result = Err(if ok { UNSEEN } else { why });
     }
-    let tx = cx.tx.borrow_mut().take();
-    if let Some(tx) = tx {
-        // Commit before answering, so success is never reported for lost work.
-        if ok {
-            // Whoever told a service to do something gets as long as anything of theirs can.
-            let limit = if cx.sure() { LAST_COMMIT_TIME } else { COMMIT_TIME };
-            match tx.commit(cx.steady.get().is_some(), limit).await {
-                Ok(()) if cx.mails.get() > 0 => MAILED.notify_one(),
-                Ok(()) => {}
-                Err(e) => {
-                    if matches!(e, Stop::Refused(_, m) if m == crate::db::UNSURE) {
-                        log!("[error] {} {}: nobody knows whether this is saved", cx.method(), cx.req.parts.uri.path().escape_debug());
-                    }
-                    result = Err(e);
-                    ok = false;
-                }
+    // Commit before answering, so success is never reported for lost work. Whoever
+    // told a service to do something gets as long as anything of theirs can.
+    match cx.end(ok, if cx.sure() { LAST_COMMIT_TIME } else { COMMIT_TIME }).await {
+        Ok(()) if ok && cx.mails.get() > 0 => MAILED.notify_one(),
+        Ok(()) => {}
+        Err(e) => {
+            if matches!(e, Stop::Refused(_, m) if m == crate::db::UNSURE) {
+                log!("[error] {} {}: nobody knows whether this is saved", cx.method(), cx.req.parts.uri.path().escape_debug());
             }
+            result = Err(e);
+            ok = false;
         }
     }
     // Someone has to look at what the service did, and nobody else knows of it.
@@ -744,7 +755,7 @@ impl Door {
 /// Serves connections, at most `places` at a time, until `stop` says so.
 async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration, mut stop: watch::Receiver<bool>) {
     let slots = Arc::new(Semaphore::new(places));
-    if !A::TABLES.is_empty() {
+    if !A::NEEDS.tables.is_empty() || w.pool.elsewhere() {
         let (pool, needed) = (w.pool.clone(), Needed(stop.clone()));
         tokio::task::spawn_local(async move {
             let _needed = needed;
@@ -814,11 +825,11 @@ async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration,
             let asked = Rc::new(Cell::new(0));
             let service = hyper::service::service_fn(|r: Request<Incoming>| {
                 asked.set(asked.get() + 1);
-                let lasting = A::CALLS && !matches!(*r.method(), Method::GET | Method::HEAD);
+                let lasting = (A::CALLS || w.pool.elsewhere()) && !matches!(*r.method(), Method::GET | Method::HEAD);
                 let (w, seat) = (w.clone(), lasting.then(|| seat.clone()));
                 async move {
                     let Some(seat) = seat else { return Ok::<_, Infallible>(answer::<A>(&w, r, from, None).await) };
-                    let sure = Rc::new(Sure { told: Cell::new(false), all: w.sure.clone() });
+                    let sure = Rc::new(Sure { told: Cell::new(false), stays: Cell::new(false), all: w.sure.clone() });
                     let told = sure.clone();
                     let work = async move {
                         let _seat = seat;
@@ -870,16 +881,17 @@ async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration,
     drop(door);
     let _ = timeout(STOP_TIME, slots.acquire_many(places as u32)).await;
     // What a service did cannot be undone. So whoever told one to do something
-    // also gets to save that, unless the system ends us first.
+    // also gets to save that, unless the system ends us first. The same goes for
+    // whoever has saved a part in another database.
     if w.sure.get() > 0 {
-        log!("[note] The server stops when {} more requests are done, because they told a service to do something.", w.sure.get());
+        log!("[note] The server stops when {} more requests are done, because what they have begun cannot be undone.", w.sure.get());
         let done = async {
             while w.sure.get() > 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         if timeout(LAST_TIME, done).await.is_err() {
-            log!("[error] The server stops before {} requests are done that told a service to do something. What they did may not be saved.", w.sure.get());
+            log!("[error] The server stops before {} requests are done, although what they have begun cannot be undone. The rest of that may not be saved.", w.sure.get());
         }
     }
 }
@@ -934,20 +946,42 @@ const NUMBERS: [(&str, usize, usize); 9] = [
     ("OP_PROXIES", 0, 16),
 ];
 
+/// What `migrate` has to say about the tables in other databases. Of all settings,
+/// this only needs where those are.
+#[cfg(feature = "mysql")]
+fn there<A: App>() -> Result<Vec<String>, String> {
+    let all = Settings::new(std::env::vars_os());
+    A::settings(&all);
+    if A::addresses().iter().any(Option::is_none) {
+        all.done()?;
+    }
+    one_thread()?.block_on(crate::mysql::visit(A::AWAY, A::addresses()))
+}
+fn one_thread() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
+}
+
 fn run<A: App>() -> Result<(), String> {
-    let rt = || tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string());
     let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     if command == "test" {
         return test::<A>();
     }
-    if command == "migrate" && A::TABLES.is_empty() {
-        say!("This program has no tables, so there is nothing to do.");
+    let tables = A::NEEDS.tables;
+    #[cfg(feature = "mysql")]
+    let more = if command == "migrate" && !A::AWAY.is_empty() { Some(there::<A>()?) } else { None };
+    #[cfg(not(feature = "mysql"))]
+    let more: Option<Vec<String>> = None;
+    if command == "migrate" && tables.is_empty() {
+        more.iter().flatten().for_each(|n| log!("[note] {n}."));
+        say!("{}", if more.is_some() { "The tables of other programs fit." } else { "This program has no tables, so there is nothing to do." });
         return Ok(());
     }
     if command == "serve" || command == "check" {
         let all = Settings::new(std::env::vars_os());
         A::settings(&all);
         all.done()?;
+        #[cfg(feature = "mysql")]
+        crate::mysql::readable(A::AWAY, A::addresses())?;
         #[cfg(feature = "outside")]
         {
             crate::outside::trust()?;
@@ -962,43 +996,52 @@ fn run<A: App>() -> Result<(), String> {
         say!("The settings are right.");
         return Ok(());
     }
-    let main = rt()?;
+    let main = one_thread()?;
     // Database connections. Without a database there is nothing to divide.
     let mut allowed = usize::MAX;
-    let mut config = tokio_postgres::Config::new();
-    if !A::TABLES.is_empty() {
-        let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
-        config = url.parse().map_err(|_| "DATABASE_URL is not a valid Postgres address")?;
-        crate::db::notice_silence(&mut config);
-        let mut client = main.block_on(crate::connect(&config))?;
+    let mut database = Database::none();
+    if !tables.is_empty() {
+        database = Database::new(&std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?)?;
+        crate::db::notice_silence(&mut database.config);
+        let mut client = main.block_on(crate::connect(&database))?;
         if command == "migrate" {
             let how = std::env::args().nth(2);
-            main.block_on(crate::db::while_there(&config, crate::migrate(&mut client, A::TABLES, how.as_deref())))?;
+            main.block_on(crate::db::while_there(&database, crate::migrate(&mut client, A::NEEDS, how.as_deref())))?;
+            more.iter().flatten().for_each(|n| log!("[note] {n}."));
             say!("The database is up to date.");
             return Ok(());
         }
         // It gets as long for these as for a request.
         let first = async {
-            crate::verify(&client, A::TABLES).await?;
-            Ok::<_, String>((crate::db::allowed(&client).await, if A::ZONES { crate::db::unknown_zones(&client).await } else { vec![] }))
+            crate::verify(&client, tables).await?;
+            let elsewhere = crate::schema::elsewhere(&client, A::NEEDS).await?;
+            Ok::<_, String>((crate::db::allowed(&client).await, if A::ZONES { crate::db::unknown_zones(&client).await } else { vec![] }, elsewhere))
         };
         let silent = |_| format!("the database stopped answering: it said nothing for {} seconds", REQUEST_TIME.as_secs());
-        let (most, unknown) = main.block_on(async { timeout(REQUEST_TIME, first).await.map_err(silent)? })?;
+        let (most, unknown, (elsewhere, passwords)) = main.block_on(async { timeout(REQUEST_TIME, first).await.map_err(silent)? })?;
         allowed = most.unwrap_or(100);
         if let Some(first) = unknown.first() {
             log!("[note] The database does not know {} of the time zones, like {first}. A query with `.date_in(zone)` fails for them. Update Postgres.", unknown.len());
         }
+        // Someone else changed them, and most pages may still work.
+        elsewhere.iter().for_each(|e| log!("[note] The program does not match a table that another program takes care of: {e}."));
+        let config = &mut database.config;
         config.connect_timeout(Duration::from_secs(5));
         // Ours first, so options in DATABASE_URL are kept and win.
         let theirs = config.get_options().unwrap_or("").to_string();
-        config.options(format!("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=30000 {theirs}").trim());
-        if A::TABLES.iter().any(|t| t.name == "user") {
-            crate::auth::prepare();
+        config.options(format!("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=30000 -c timezone=UTC -c standard_conforming_strings=on {theirs}").trim());
+        if let Some(new) = tables.iter().find_map(|t| t.user) {
+            crate::password::prepare(new, &passwords);
         }
     }
     if command != "serve" {
         return Err(format!("unknown command `{command}`. Use serve, migrate, check or test."));
     }
+    // Most threads that the databases of other programs have connections for.
+    #[cfg(feature = "mysql")]
+    let (mut away, there) = main.block_on(crate::mysql::reach(A::AWAY, A::addresses()))?;
+    #[cfg(not(feature = "mysql"))]
+    let there = usize::MAX;
     let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, number("PORT", 8080)? as u16);
     let site = match site()? {
         Some(site) => site,
@@ -1018,8 +1061,12 @@ fn run<A: App>() -> Result<(), String> {
     // to hash a password, keeps a connection. So there are some just for that.
     let least = if A::CALLS { 3 } else { 2 };
     // Each works on one request at a time, which may fill a whole arena.
-    let threads = number("OP_THREADS", cores.min(room / least).min(share(4) / MAX_ARENA))?.max(1);
-    let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS, crate::db::signing_in(A::TABLES));
+    let threads = number("OP_THREADS", cores.min(room / least).min(there).min(share(4) / MAX_ARENA))?.max(1);
+    #[cfg(feature = "mysql")]
+    crate::mysql::divide(&mut away, threads);
+    #[cfg(feature = "mysql")]
+    let away = Arc::new(away);
+    let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS, crate::schema::signing_in(tables));
     let readers = number("OP_READERS", readers)?.max(1);
     let writers = number("OP_WRITERS", writers)?.max(1);
     let extra = number("OP_EXTRA_READERS", extra)?;
@@ -1035,6 +1082,9 @@ fn run<A: App>() -> Result<(), String> {
     }
     if threads == room / least && threads < cores {
         log!("[note] The database allows {allowed} connections, enough for {threads} of the {cores} threads that this machine could run. Raise that limit to use them all.");
+    }
+    if threads == there && threads < cores {
+        log!("[note] The database of another program allows few connections, and this one takes at most a quarter of them. That is enough for {threads} of the {cores} threads that this machine could run.");
     }
     // A connection can take about 230 kB before anything of it is counted.
     let wanted = (share(4) / (240 << 10) / threads).clamp(16, CONNECTIONS);
@@ -1069,7 +1119,9 @@ fn run<A: App>() -> Result<(), String> {
     }
     let (stop, stopping) = watch::channel(false);
     for _ in 0..threads {
-        let (rt, config, stop) = (rt()?, config.clone(), stopping.clone());
+        let (rt, database, stop) = (one_thread()?, database.clone(), stopping.clone());
+        #[cfg(feature = "mysql")]
+        let away = away.clone();
         let inside = rt.enter();
         let door = match &socket {
             Some(s) => s.try_clone().and_then(UnixListener::from_std).map(Door::Socket),
@@ -1079,8 +1131,11 @@ fn run<A: App>() -> Result<(), String> {
         drop(inside);
         std::thread::spawn(move || {
             let _needed = Needed(stop.clone());
+            let pool = Pool::new(database, readers, extra, writers, patient);
+            #[cfg(feature = "mysql")]
+            let _ = pool.away.set(crate::mysql::Pool::all(&away));
             let w = Rc::new(Worker {
-                pool: Pool::new(config, readers, extra, writers, patient),
+                pool,
                 arenas: Default::default(),
                 keep: (share(4) / threads / KEEP_ARENAS).min(KEEP_ARENA),
                 guests: Default::default(),
@@ -1097,7 +1152,7 @@ fn run<A: App>() -> Result<(), String> {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
         let mut told = async || tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} };
-        let mut chores = Box::pin(chores::<A>(&config, stopping));
+        let mut chores = Box::pin(chores::<A>(&database, stopping));
         let broken = tokio::select! { _ = told() => false, _ = &mut chores => false, _ = BROKEN.notified() => true };
         stop.send_replace(true);
         // Until every thread is done, or someone insists. `chores` moves in here,
@@ -1137,27 +1192,27 @@ pub(crate) async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
 
 /// The work besides answering, until the server stops: sending mail, and
 /// removing what nobody needs any more. Neither waits for the other.
-async fn chores<A: App>(config: &tokio_postgres::Config, mut stop: watch::Receiver<bool>) {
-    let files = A::TABLES.iter().any(|t| t.name == crate::FILES_TABLE.name);
+async fn chores<A: App>(database: &Database, mut stop: watch::Receiver<bool>) {
+    let files = A::NEEDS.tables.iter().any(|t| t.name == crate::FILES_TABLE.name);
     let (one, two) = (stop.clone(), stop.clone());
     let mail = async {
         #[cfg(feature = "outside")]
         if A::MAIL {
-            crate::mail::work(config, one).await;
+            crate::mail::work(database, one).await;
         }
         #[cfg(not(feature = "outside"))]
         drop(one);
     };
-    let _ = tokio::join!(mail, tidying(config, files, A::MAIL, two), stop.wait_for(|s| *s));
+    let _ = tokio::join!(mail, tidying(database, files, A::MAIL, two), stop.wait_for(|s| *s));
 }
-async fn tidying(config: &tokio_postgres::Config, files: bool, mail: bool, mut stop: watch::Receiver<bool>) {
+async fn tidying(database: &Database, files: bool, mail: bool, mut stop: watch::Receiver<bool>) {
     if !files && !mail {
         return;
     }
     loop {
         let work = async {
             // Only for this, because it is done long before the next time.
-            let db = crate::connect(config).await?;
+            let db = crate::connect(database).await?;
             #[cfg(feature = "outside")]
             if mail {
                 crate::mail::tidy(&db).await.map_err(|e| format!("old mail stays for now: {}", crate::why(&e)))?;

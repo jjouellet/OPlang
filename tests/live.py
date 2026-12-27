@@ -327,6 +327,56 @@ check("a name that only admins change", [club(c, w, person="x@x.example", name="
 check("who is in a group", [[len(l) for l in json.loads(feat("GET", f"/clubs/{c}", cookie=w)[1])] for w in (own, edi, rea, None)] == [[2, 0], [2, 0], [0, 0], [0, 0]])
 check("deleting what is theirs", paper(secret, "delete", who=own) == 1 and papers(edi)["seen"] == "shown")
 
+# ---- what a query takes from other tables, kinds of accounts, and links with a code ----
+def post(path, who=None, **form): s, t, _ = feat("POST", path, form, who); return json.loads(t) if s == 200 else s
+def get(path, who=None): s, t, _ = feat("GET", path, cookie=who); return json.loads(t) if s == 200 else s
+bea, stan, otto = (seller(f"{n}@desks.example") for n in ("bea", "stan", "otto"))
+number = {n: int(sql(f"select id from \"user\" where email = '{n}@desks.example'", FEATURES)) for n in ("bea", "stan", "otto")}
+for who, name in ((bea, "Bea"), (stan, "Stan")): post("/people/me", who, name=name)
+sql(f"update \"user\" set staff = true where id = {number['stan']}", FEATURES)
+red, blue = post("/teams", name="red", city="Rome", tag=["a", "b"]), post("/teams", name="blue")
+front = post("/desks", bea, name="front", team=red, open="on", pay=5)
+back = post("/desks", bea, name="back", team=blue, next=front, pay=7)
+side = post("/desks", otto, name="side", next=front, open="on", pay=1)
+desks = lambda who=None: {d["name"]: d for d in get("/desks", who)}
+check("columns of other tables", desks()["front"] == {"id": front, "name": "front", "team": "red", "city": "Rome", "since": "2026-01-31", "fee": "1.25", "tags": ["a", "b"], "boss": None, "next": None, "its_team": None}, desks())
+check("nothing where a link leads to nothing", desks()["side"] == {"id": side, "name": "side", **dict.fromkeys(["team", "city", "since", "fee", "tags", "boss"]), "next": "front", "its_team": "red"}, desks())
+seen = [[(n, d["boss"], d["next"]) for n, d in desks(w).items()] for w in (None, bea, otto, stan)]
+check("only what whoever asks may see", seen == [
+    [("side", None, "front"), ("front", None, None)], [("side", None, "front"), ("front", "Bea", None), ("back", "Bea", "front")],
+    [("side", "", "front"), ("front", None, None)], [("side", "", "front"), ("front", "Bea", None), ("back", "Bea", "front")]], seen)
+found = [get(f"/desks/of/{t}", w) for t, w in (("red", None), ("red", stan), ("blue", None), ("blue", bea), ("x", bea))]
+check("found by a column of another table", found == [[["front"], []], [["front"], ["front"]], [[], []], [["back"], ["back"]], [[], []]], found)
+found = [get("/desks/either", w) for w in (None, bea, otto, stan)]
+check("each side of an `or` for whoever may see it", found == [["side"], ["front", "back", "side"], ["side"], ["front", "back", "side"]], found)
+teams = [[(p["team"], p["n"], p["pay"], p["fee"]) for p in get("/desks/per-team", w)] for w in (None, bea, otto, stan)]
+check("grouped by it, with what they may add up", teams == [[], [("blue", 1, 7, "1.25"), ("red", 1, 5, "1.25")], [(None, 1, 1, None)], [("blue", 1, 7, "1.25"), ("red", 1, 5, "1.25"), (None, 1, 1, None)]], teams)
+check("compared with it", [get("/desks/beside", w) for w in (None, bea)] == [[1, 0, 1], [2, 0, 1]], [get("/desks/beside", w) for w in (None, bea)])
+# An id that a visitor makes up is no way to find out what is there.
+away = [post("/desks", otto, name="x", pay=1, next=n) for n in (back, 999_999)] + [post(f"/desks/{side}/next", otto, next=n) for n in (back, 999_999)]
+check("nobody points to what they may not see", away == [404, 404, 0, 0] and [post(f"/desks/{side}/next", otto, **f) for f in ({"next": front}, {}, {"next": side})] == [1, 1, 1], away)
+check("a kind of account may do more", [post(f"/desks/{back}", w, open="on") for w in (None, otto, bea, stan)] == [401, 0, 1, 1])
+check("and only what a line says", [post(f"/desks/{side}/next", w, next=front) for w in (stan, bea, otto)] == [0, 0, 1])
+check("nobody makes themselves such an account", [post(f"/people/{number['otto']}/staff", w, staff="on") for w in (otto, bea)] == [0, 0] and len(get("/desks/per-team", otto)) == 1)
+check("others do, and that counts from then on", post(f"/people/{number['otto']}/staff", stan, staff="on") == 1 and len(get("/desks/per-team", otto)) == 3
+    and post(f"/people/{number['otto']}/staff", stan) == 1 and len(get("/desks/per-team", otto)) == 1)
+people = [get("/people", w) for w in (None, otto, stan)]
+check("only the names of others", people == [{"names": [], "mails": m} if not n else {"names": ["Bea", "Stan"], "mails": m} for n, m in ((0, []), (1, []), (1, ["bea@desks.example", "stan@desks.example"]))], people)
+post(f"/desks/{front}", bea)
+check("saved from another table, as far as they may see it", [post(f"/desks/{d}/same", w) for d, w in ((back, bea), (side, otto), (back, otto))] == [1, 1, 0] and [*desks(bea)] == ["nothing", "front"], desks(bea))
+see, edit = post("/docs", bea, title="Plan")
+plan = get("/docs/mine", bea)[0]
+found = [get(f"/docs?code={c}") for c in (see, edit, see[:-1], "", see + edit)]
+check("whoever has the link", found == [["Plan", ""]] * 2 + [404, 404, 400], found)
+check("changes it only with the one for that", [post("/docs/text", code=c, text="new") for c in (see, "", edit)] == [0, 0, 1] and get(f"/docs?code={see}") == ["Plan", "new"])
+check("with a link or as the owner", [get(f"/docs/{plan}" + f"?code={c}" * bool(c), w) for c, w in ((see, None), (edit, None), ("", None), ("wrong", None), ("", bea), ("", otto), (see, otto))] == ["Plan", "Plan", 404, 404, "Plan", 404, "Plan"])
+# One from before the program made them. Somebody can guess that.
+sql(f"update doc set see = 'fifteen_letters' where id = {plan}", FEATURES)
+check("but no code that is too short", [get("/docs?code=fifteen_letters"), get(f"/docs/{plan}?code=fifteen_letters"), post(f"/docs/{plan}/parts", code="fifteen_letters", text="x")] == [404] * 3)
+sql(f"update doc set see = '{see}' where id = {plan}", FEATURES)
+check("what belongs to it", [post(f"/docs/{plan}/parts", w, text=t, **c) for t, c, w in (("a", {}, None), ("b", {"code": see}, None), ("c", {"code": edit}, None), ("d", {}, bea), ("e", {}, otto))] == [404, 404, "added", "added", 404]
+    and get(f"/docs?code={see}") == ["Plan", "new", "c", "d"])
+
 # ---- some and all, and rows with a name ----
 pick = random.Random(7)
 SOME = ["red", "Red", "blue", "re", "e", "a_b", "50%", "%", "_", "\\d", "it's", "Über", "über", "7", 'x"y', "{b}"]
@@ -369,7 +419,10 @@ check("the same from the database", stored() == saved, stored())
 from client import until
 def room(): return int(next(l for l in open(f"/proc/{open(f'/tmp/t{FEATURES}.pid').read().strip()}/status") if l.startswith("VmRSS")).split()[1]) // 1024
 def street(text): sql(f"update \"order\" set address = address || jsonb_build_object('street', {text}) where id = {saved['id']}", FEATURES)
+rule = sql("select conname from pg_constraint where conname like 'op_ck%order_address'", FEATURES); says = sql(f"select pg_get_constraintdef(oid) from pg_constraint where conname = '{rule}'", FEATURES)
+sql(f'alter table "order" drop constraint {rule}', FEATURES)
 small = room(); street("repeat('x', 40000000)"); big = feat("GET", at)[0]; street("'Main 1'")
+sql(f'alter table "order" add constraint {rule} {says}', FEATURES)
 check("the room for a very large row is given back", big != 200 and until(lambda: stored() == saved and room() - small < 30), (big, small, room()))
 def order_with(**k): return feat("POST", "/orders", js={n: v for n, v in {**order, "code": "B", **k}.items() if v != "GONE"})
 def line_with(**k): return order_with(lines=[line, {n: v for n, v in {**line, **k}.items() if v != "GONE"}])

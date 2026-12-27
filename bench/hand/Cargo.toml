@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 [dependencies]
-rt = { package = "oplang-rt", path = "../../runtime" }
+rt = { package = "oplang-rt", path = "../../runtime", features = ["tls"] }
 [profile.release]
 opt-level = 3
 lto = "fat"

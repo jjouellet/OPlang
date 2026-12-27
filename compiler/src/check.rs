@@ -10,10 +10,12 @@ use std::rc::Rc;
 
 mod address;
 mod flow;
+mod loads;
 mod picked;
 pub(crate) mod rights;
 mod slow;
 mod spoken;
+pub(crate) use loads::COLUMNS;
 pub(crate) use picked::Picks;
 
 pub(crate) const EFFECTS: [&str; 12] =
@@ -50,6 +52,10 @@ pub struct Made {
     pub outside: bool,
     /// Whether it needs a database.
     pub stores: bool,
+    /// How another program keeps the passwords that this one has to check.
+    pub kept: Option<Kept>,
+    /// Whether some tables are in another database.
+    pub away: bool,
 }
 
 #[derive(Clone)]
@@ -63,6 +69,11 @@ struct Var {
     number: Option<Number>,
     /// Whether it is a row that this has just added.
     made: bool,
+    /// Whether it is an id that comes from a row in the database, or something that
+    /// a query filled with such ids.
+    known: bool,
+    /// For whom this row was loaded, with which code, if it was for someone.
+    seen: Option<rights::Seen>,
     /// Whether it only says which rows: `let found = Note for user where ...`.
     rows: bool,
     /// Where it was declared.
@@ -175,14 +186,26 @@ pub(crate) struct Gen<'p> {
     by_setting: HashMap<&'p str, usize>,
     by_service: HashMap<&'p str, usize>,
     by_path: HashMap<&'p str, Paths<'p>>,
-    src: &'p str,
+    pub src: &'p str,
     files: &'p [Public],
     pub diags: Vec<Diag>,
-    pub queries: Vec<String>,
+    queries: Vec<loads::Asked<'p>>,
+    /// Which number each of them has.
+    numbers: HashMap<(String, Option<loads::Place>, Option<usize>), usize>,
+    /// Where the Rust belongs that is being made, and what each place uses.
+    here: Option<loads::Place>,
+    bodies: BTreeMap<loads::Place, loads::Body>,
+    /// Records that go out as JSON, and those that are compared.
+    sent: HashSet<String>,
+    compared: HashSet<String>,
     /// Patterns in text, and whether each has to fit the whole text.
     patterns: Vec<(String, bool, u64)>,
-    /// Types that `db.group` fills from the database.
+    /// Types that a query fills from the database, and those of them that get
+    /// something from a table of another program.
     pub grouped: HashSet<String>,
+    pub strange: HashSet<String>,
+    /// Those that one fills from another database.
+    pub far: HashSet<String>,
     /// Types that are read from JSON, and whether that is for a column.
     readable: BTreeSet<(String, From)>,
     /// Types that a route takes, and as what.
@@ -215,9 +238,14 @@ pub(crate) struct Gen<'p> {
     /// Who may do what with the rows of each table.
     rights: HashMap<&'p str, Rc<rights::Rights<'p>>>,
     /// And for how many people that is.
-    reach: HashMap<&'p str, rights::Reach>,
+    reach: HashMap<&'p str, rights::Reach<'p>>,
     /// What SQL calls the columns, where that is not just their names.
     pub place: Option<rights::At>,
+    /// The Rust for an account, while checking what one has to be like.
+    account: Option<String>,
+    /// Whether the route or function that is being checked may change something. Then
+    /// what someone was allowed to do a moment ago can be over.
+    writes: bool,
     /// The names of the loops that the database runs here, with their SQL.
     pub turns: Vec<(&'p str, Ty, String)>,
     /// Where the conditions of rows with a name are, in what is being checked.
@@ -283,7 +311,9 @@ pub fn show(t: &Ty) -> String {
 
 pub(crate) fn rust(t: &Ty) -> String {
     match t {
-        Ty::Int | Ty::Id(_) => "i64".into(),
+        Ty::Int => "i64".into(),
+        // What that is, `keys` says for each table.
+        Ty::Id(n) => format!("K_{n}<'a>"),
         Ty::Float => "f64".into(),
         Ty::Decimal(n) => format!("Decimal<{n}>"),
         Ty::Bool => "bool".into(),
@@ -412,10 +442,27 @@ pub(crate) fn common(a: &Ty, b: &Ty) -> Ty {
 }
 /// What to say about a token in any other place.
 const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be written inside `mail.send(...)`, like `<a href=\"/reset?token={token}\">`, or inside a call to a `service`.";
-/// What a session and a token belong to, as Postgres works it out: the password
-/// that someone has now, and for a token also the address.
-const PASSWORD: &str = "sha256(convert_to(u.\"password\", 'UTF8'))";
-const ACCOUNT: &str = "sha256(convert_to(u.\"password\" || ' ' || u.\"email\", 'UTF8'))";
+/// How queries get to the people who can sign in, in a table that they call `u`.
+struct People {
+    table: String,
+    /// Their ids, and the type of those.
+    id: String,
+    key: &'static str,
+    /// The password that someone has now, and the address.
+    password: String,
+    email: String,
+    /// What each address is compared with.
+    typed: &'static str,
+}
+impl People {
+    /// What a session and a token belong to, as Postgres works it out.
+    fn now(&self) -> String {
+        format!("sha256(convert_to({}, 'UTF8'))", self.password)
+    }
+    fn account(&self) -> String {
+        format!("sha256(convert_to({} || ' ' || {}, 'UTF8'))", self.password, self.email)
+    }
+}
 /// Removes expired sessions, and the oldest of this account beyond 100. Those
 /// that end soon are counted apart from those that are kept for a month, because
 /// next to these they would always be the first to go. A new one of the first
@@ -425,6 +472,8 @@ const OLD_SESSIONS: &str = "old AS (DELETE FROM op_session WHERE token IN (SELEC
      AND (expires > now() + interval '17 hours') = ($3::timestamptz > now() + interval '17 hours') ORDER BY expires DESC OFFSET 99 FOR UPDATE SKIP LOCKED))";
 /// Most letters in one row of an index. Postgres stops at 2,704 bytes.
 const MOST_INDEXED: u64 = 2600;
+/// Stands for the password of an account that has none. The runtime has it too.
+pub(crate) const NO_PASSWORD: char = '!';
 /// Fewest characters in a key.
 const SHORTEST_KEY: i64 = 16;
 /// Most characters in a key, or in what a visitor types as a secret, when the
@@ -606,6 +655,15 @@ impl<'p> Gen<'p> {
     pub fn table(&self, n: &str) -> Option<&'p Table> {
         self.by_table.get(n).copied()
     }
+    /// The type of a value as far as an address is concerned. A text that somebody
+    /// chose can have a `/` in it, or be a `..`.
+    fn in_address<'t>(&self, t: &'t Ty) -> &'t Ty {
+        match t {
+            Ty::Id(n) if self.p.key(n) == Kind::Text => &Ty::Text,
+            Ty::Enum(n) if self.p.choices(n).unwrap_or_default().iter().any(|c| c.other.is_some()) => &Ty::Text,
+            t => t,
+        }
+    }
     /// A column of a table or type, except for `id`.
     pub fn col(&self, t: &Table, n: &str) -> Option<&'p Column> {
         self.by_column.get(&(t.name.as_str(), n)).copied()
@@ -635,7 +693,8 @@ impl<'p> Gen<'p> {
     pub fn needs_user(&mut self, s: Span) {
         let ok = self.table("User").is_some_and(|t| {
             t.stored
-                && t.cols.iter().any(|c| c.name == "email" && c.ty == Ty::Email && c.unique)
+                // In a table of another program, some accounts can be without.
+                && t.cols.iter().any(|c| c.name == "email" && (c.ty == Ty::Email || t.theirs && *bare(&c.ty) == Ty::Email) && c.unique)
                 && t.cols.iter().any(|c| c.name == "password" && c.ty == Ty::Password)
         });
         if !ok {
@@ -662,6 +721,10 @@ impl<'p> Gen<'p> {
             Ty::Id(n) if !self.is_table(n) => {
                 let known = self.others(self.p.tables.iter().filter(|t| t.stored).map(|t| &t.name));
                 self.unknown("OP101", "table", n, self.word(n, s), &known)
+            }
+            Ty::Id(n) if self.p.key(n) == Kind::None => {
+                self.err("OP103", format!("The rows of {n} have no id, so nothing can point to one of them."), self.word(n, s)).help =
+                    Some("Point to the things that such a row is about.".into());
             }
             Ty::Row(n) if self.table(n).is_none() => {
                 let ours = self.others(self.p.tables.iter().map(|t| &t.name).chain(self.p.enums.iter().map(|e| &e.0)));
@@ -696,17 +759,20 @@ impl<'p> Gen<'p> {
     }
 
     fn columns(&mut self, cols: &'p [Column], kind: &str, signed: bool) {
-        let (table, setting) = (kind == "table", kind == "setting");
+        let (table, setting) = (kind.starts_with("table"), kind == "setting");
         let (mut seen, mut sent) = (HashSet::new(), HashSet::new());
         for c in cols {
             if !seen.insert(&c.name) {
                 self.err("OP102", format!("`{}` is declared twice.", c.name), c.s);
-            } else if !sent.insert(c.sent()) {
-                self.err("OP102", format!("Two fields are both sent as `{}`.", c.sent()), c.s);
+            } else if !sent.insert(c.called()) {
+                let what = if table { "columns are both called" } else { "fields are both sent as" };
+                self.err("OP102", format!("Two {what} `{}`{}.", c.called(), if table { " in the database" } else { "" }), c.s);
             }
             if let Some((n, s)) = &c.other {
-                if table || setting {
-                    self.err("OP103", format!("A {kind} has no other names."), *s).help = Some("`as` says what a field is called in JSON or in a form. Use it in a `type`, `form`, `query` or `body`.".into());
+                if setting {
+                    self.err("OP103", "A setting has no other names.", *s).help = Some("`as` says what others call something: a field in JSON or in a form, or a column in the database. On the server, a setting has the same name in capitals.".into());
+                } else if table {
+                    self.stored_name(n, *s, kind == "table there");
                 } else if n.is_empty() || n.len() > 100 || n.chars().any(char::is_control) {
                     self.err("OP103", "This cannot be the name of a field.", *s);
                 }
@@ -760,19 +826,18 @@ impl<'p> Gen<'p> {
                     Ty::Opt(_) => "Leave out the values that are missing.",
                     _ => "",
                 };
-                let what = if setting { "setting".into() } else { format!("{kind} field") };
+                let what = if setting { "setting" } else if table { "table field" } else { &format!("{kind} field") };
                 let d = self.err("OP103", format!("A {what} cannot be {}.", show(&c.ty)), c.s);
                 d.help = Some(help.into()).filter(|h: &String| !h.is_empty());
             } else if list && c.ty != *base && (table || single) {
                 self.err("OP103", "A list here cannot be optional.", c.s).help = Some("Leave out the `?`. An empty list means that there is nothing.".into());
             }
-            let why = match c.name.as_str() {
-                "id" => "Every table already has `id`.",
+            let why = match c.called() {
                 "xmin" | "xmax" | "cmin" | "cmax" | "ctid" | "tableoid" => "Postgres has a column with this name itself.",
                 n if n.starts_with("op_") => "Names starting with `op_` are reserved.",
                 _ => "",
             };
-            if table && !why.is_empty() {
+            if kind == "table" && !why.is_empty() {
                 self.err("OP102", why, c.s);
             }
             if setting {
@@ -801,10 +866,10 @@ impl<'p> Gen<'p> {
                 }),
                 _ => {}
             }
-            if !["table", "type", "setting"].contains(&kind) {
+            if !table && !["type", "setting"].contains(&kind) {
                 self.sized(c, signed);
             }
-            if table && ok && sql::check(self.p, c).is_none() {
+            if table && ok && sql::check(self.p, false, c).is_none() {
                 self.err("OP103", format!("{} is too large for a column.", show(&c.ty)), c.s).help = Some("Put part of it in a table of its own.".into());
             }
             if let Some(e) = c.default.as_ref().filter(|_| !unknown) {
@@ -831,6 +896,20 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// Looks at what the program says that the database calls something. It ends up
+    /// between quotes in SQL. `away` is for a database that is not Postgres.
+    fn stored_name(&mut self, n: &str, s: Span, away: bool) -> bool {
+        let why = match n {
+            "" => "This name is empty.",
+            n if away && n.chars().count() > 64 => "Names there have at most 64 characters.",
+            n if !away && n.len() > 63 => "Postgres names have at most 63 characters.",
+            n if n.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | '$')) => "This cannot be a name in the database here.",
+            _ => return true,
+        };
+        self.err("OP103", why, s).help = why.ends_with("here.").then(|| "It has no line breaks, quotes, `\\` or `$`.".into());
+        false
+    }
+
     /// What a default for this type looks like, if there can be one.
     fn example(&self, t: &Ty, setting: bool) -> Option<String> {
         Some(match t {
@@ -847,7 +926,7 @@ impl<'p> Gen<'p> {
             Ty::Zone => "`zone(\"Europe/Paris\")`".into(),
             Ty::Language => "`language(\"nl\")`".into(),
             Ty::List(_) => "`[]`".into(),
-            Ty::Enum(n) => format!("one of its choices, like `{n}.{}`", self.p.choices(n)?.first()?.0),
+            Ty::Enum(n) => format!("one of its choices, like `{n}.{}`", self.p.choices(n)?.first()?.name),
             _ => return None,
         })
     }
@@ -870,6 +949,10 @@ impl<'p> Gen<'p> {
 
     /// The database keeps all of a text in an index, and has little room there.
     fn indexed(&mut self, cols: &[&Column], s: Span) {
+        // What another program has in its indexes fits already.
+        if self.p.tables.iter().any(|t| t.theirs && cols.iter().any(|c| t.cols.iter().any(|x| std::ptr::eq(x, *c)))) {
+            return;
+        }
         let longest = |c: &&Column| match &c.ty {
             Ty::List(t) if **t == Ty::Text => c.items.max.as_ref().and_then(|n| n.parse().ok()),
             t if *bare(t) == Ty::Text => c.limits.max.as_ref().and_then(|n| n.parse().ok()),
@@ -1063,9 +1146,59 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// Checks where the databases of other programs are.
+    fn databases(&mut self) {
+        let p = self.p;
+        for (i, d) in p.databases.iter().enumerate() {
+            let (n, s) = &d.setting;
+            if p.databases[..i].iter().any(|b| b.name == d.name) {
+                self.err("OP102", format!("`{}` is declared twice.", d.name), d.s);
+            } else if p.databases[..i].iter().any(|b| b.setting.0 == *n) {
+                self.err("OP102", format!("Two databases have the address in `settings.{n}`."), *s).help = Some("One of them is enough, for any number of tables. Another database has another address.".into());
+            }
+            match self.by_setting.get(n.as_str()).map(|i| &p.settings[*i].ty) {
+                Some(Ty::SecretKey) => {}
+                Some(_) => self.err("OP302", "There is a password in the address of a database, and only a `SecretKey` stays secret.", *s).help = Some(format!("Write `settings {{ {n}: SecretKey }}`.")),
+                None => {
+                    let known = self.others(p.settings.iter().filter(|c| c.ty == Ty::SecretKey).map(|c| &c.name));
+                    self.unknown("OP101", "setting", n, *s, &known);
+                    if let Some(d) = self.diags.last_mut().filter(|d| d.edit.is_none()) {
+                        d.help = Some(format!("Declare it at the top level, like `settings {{ {n}: SecretKey }}`. On the server, `{}` is then its address, like `mysql://user:password@host:3306/name`.", env_name(n)));
+                    }
+                }
+            }
+        }
+        for t in &p.tables {
+            let Some((n, s)) = t.place.as_ref().filter(|_| p.away(t).is_none()) else { continue };
+            let known = self.others(p.databases.iter().map(|d| &d.name));
+            self.unknown("OP101", "database", n, *s, &known);
+            if let Some(d) = self.diags.last_mut().filter(|d| d.edit.is_none()) {
+                d.help = Some(format!("Declare it at the top level, like `database {n} mysql settings.{n}_db`, with `settings {{ {n}_db: SecretKey }}`. Without `in {n}`, the table is in the database of this program."));
+            }
+        }
+    }
+    /// Checks what only a table in our own database can have.
+    fn away(&mut self, t: &'p Table) {
+        let Some((db, at)) = &t.place else { return };
+        if t.name == "User" {
+            self.err("OP103", "The accounts of a program are in its own database.", *at).help =
+                Some(format!("Make `User` a table of this program. If the people in {db} are to have accounts here, that table can point to them, like `customer: Id<Customer>?`."));
+            return;
+        }
+        for c in &t.cols {
+            let person = matches!(bare(&c.ty), Ty::Id(to) if to == "User" && self.p.key(to) == Kind::Text);
+            if *bare(&c.ty) == Ty::Password {
+                self.err("OP103", "Passwords are only kept in the database of this program.", c.s).help = Some("Leave this column out. A program does not have to name all columns of such a table.".into());
+            } else if person {
+                self.err("OP103", "There, `Ann` and `ann` are the same text, but here they can be two people.", c.s).help = Some("Only point to a person from there if `User` has numbers as ids, or `id: Uuid`.".into());
+            }
+        }
+    }
+
     fn declarations(&mut self) {
         let p = self.p;
         self.columns(&p.settings, "setting", false);
+        self.databases();
         let (mut names, mut tables) = (HashSet::new(), HashSet::new());
         let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.0, e.1)));
         for (n, s) in types {
@@ -1078,15 +1211,21 @@ impl<'p> Gen<'p> {
             }
         }
         for (_, _, vs) in &p.enums {
-            let mut seen = HashSet::new();
-            for (v, s) in vs {
-                if !seen.insert(v) {
-                    self.err("OP102", format!("`{v}` is listed twice."), *s);
+            let (mut seen, mut texts) = (HashSet::new(), HashSet::new());
+            for v in vs {
+                if !seen.insert(&v.name) {
+                    self.err("OP102", format!("`{}` is listed twice.", v.name), v.s);
+                } else if !texts.insert(v.text()) {
+                    self.err("OP102", format!("Two choices are both called \"{}\" outside of the program.", v.text()), v.other.as_ref().map_or(v.s, |o| o.1));
+                }
+                if let Some((n, s)) = v.other.as_ref().filter(|o| o.0.is_empty() || o.0.len() > 100 || o.0.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '$'))) {
+                    self.err("OP103", if n.is_empty() { "This text is empty." } else { "This cannot be the text of a choice." }, *s).help =
+                        Some("It has at most 100 bytes, and no line breaks, `\"`, `\\` or `$`.".into());
                 }
             }
         }
         for t in &p.tables {
-            self.columns(&t.cols, if t.stored { "table" } else { "type" }, false);
+            self.columns(&t.cols, if t.place.is_some() { "table there" } else if t.stored { "table" } else { "type" }, false);
             self.belongs(t);
             for c in &t.cols {
                 if self.holds(&c.ty, &t.name, &mut HashSet::new()) {
@@ -1094,9 +1233,11 @@ impl<'p> Gen<'p> {
                 }
             }
             for line in &t.indexes {
-                for (n, s, desc) in line {
+                for (i, (n, s, desc)) in line.iter().enumerate() {
                     let ty = self.column(t, n, *s);
-                    if sql::is_json(&ty) {
+                    if line[..i].iter().any(|c| c.0 == *n) {
+                        self.err("OP103", format!("`.{n}` is in this index already."), *s).help = Some("Leave it out.".into());
+                    } else if sql::is_json(&ty) || t.place.is_some() && matches!(ty, Ty::List(_)) {
                         self.err("OP103", format!("Queries cannot look inside `.{n}`, so an index on it has no use."), *s);
                     } else if matches!(ty, Ty::List(_)) && (line.len() > 1 || *desc) {
                         self.err("OP103", format!("`.{n}` is a list, which needs an index of its own."), *s).help = Some(format!("Write `index .{n}` on a line of its own."));
@@ -1129,19 +1270,26 @@ impl<'p> Gen<'p> {
                     self.err("OP103", "A `unique` line needs two or more columns.", c.1).help = Some(format!("For one column, write `unique` after its type: `{}: ... unique`.", c.0));
                 }
             }
-            let sql = table_name(&t.name);
-            if t.stored && !tables.insert(sql.clone()) {
-                self.err("OP102", format!("Another table is also called `{sql}` in the database."), t.s);
+            if t.stored {
+                self.stored(t, &mut tables);
             }
-            if t.stored && (sql.len() > 63 || t.cols.iter().any(|c| c.name.len() > 63)) {
-                self.err("OP102", "Postgres names have at most 63 characters.", t.s);
-            }
-            if t.stored && sql.starts_with("op_") {
-                self.err("OP102", "Table names starting with `Op` are reserved.", t.s);
-            }
-            if t.stored && sql.starts_with("pg_") {
-                self.err("OP102", format!("Postgres keeps names that start with `pg_` for itself, and this table is `{sql}` there."), t.s).help = Some("Pick a name that does not start with `Pg`.".into());
-            }
+        }
+        for (n, s) in &p.gone {
+            let ours = |t: &&Table| t.stored && t.place.is_none();
+            let (msg, help) = if !self.stored_name(n, *s, false) {
+                continue;
+            } else if let Some(t) = p.tables.iter().filter(ours).find(|t| t.called() == *n) {
+                (format!("The program still has the table {}.", t.name), "Take out one of the two.")
+            } else if n.starts_with("op_") || n.contains('.') {
+                ("This is not a table of the program.".into(), "Only a table that the program itself had can go like this.")
+            } else if !tables.insert(n.clone()) {
+                ("This goes twice.".into(), "Leave out one of the two.")
+            } else if !p.tables.iter().any(|t| ours(&t)) {
+                ("Without any table, the program has no database to take this out of.".into(), "Remove the database itself.")
+            } else {
+                continue;
+            };
+            self.err("OP102", msg, *s).help = Some(help.into());
         }
         self.who_may();
         let mut fns = HashSet::new();
@@ -1163,6 +1311,79 @@ impl<'p> Gen<'p> {
             self.check_type(&f.ret, f.s);
         }
         self.recursion();
+    }
+
+    /// Checks what a table and its columns are called in the database, and what
+    /// only one of ours or only one of another program can have.
+    fn stored(&mut self, t: &'p Table, tables: &mut HashSet<String>) {
+        let (sql, at) = (t.called(), t.other.as_ref().map_or(t.s, |o| o.1));
+        let there = t.place.is_some();
+        // What a name in another database is, no table of ours can be called.
+        if !tables.insert(t.place.as_ref().map_or(sql.clone(), |(db, _)| format!("{db}/{sql}"))) {
+            self.err("OP102", format!("Another table is also called `{sql}` in the database."), at);
+        }
+        self.away(t);
+        if sql.len() > 63 && t.other.is_none() || t.cols.iter().any(|c| c.other.is_none() && c.name.len() > 63) {
+            self.err("OP102", if there { "Names there have at most 64 characters." } else { "Postgres names have at most 63 characters." }, t.s);
+        }
+        if sql.starts_with("op_") && !there {
+            self.err("OP102", "Table names starting with `Op` are reserved.", at);
+        }
+        if sql.starts_with("pg_") && !there {
+            self.err("OP102", format!("Postgres keeps names that start with `pg_` for itself, and this table is `{sql}` there."), at).help = Some("Pick a name that does not start with `Pg`.".into());
+        }
+        // A name of another program can have a schema before it.
+        let parts: Vec<&str> = if t.theirs { sql.splitn(2, '.').collect() } else { vec![&sql] };
+        if let Some((_, s)) = &t.other {
+            if !t.theirs && sql.contains('.') {
+                self.err("OP103", "The tables of a program are all in one schema, so this is only a name.", *s).help = Some("Only an `existing` table can be somewhere else, like `table Bill existing \"billing.bills\"`.".into());
+            } else {
+                _ = parts.iter().all(|n| self.stored_name(n, *s, there));
+            }
+        }
+        let key = &t.key;
+        if let Some(s) = key.s {
+            self.limits(&key.limits, if key.kind == Kind::Text { &Ty::Text } else { &Ty::Bool }, s);
+            self.stored_name(&key.name, s, there);
+            // For another program's it is one of the things to say about it.
+            if key.kind == Kind::Number && key.name == "id" && !t.theirs {
+                self.err("OP102", "Every table already has `id`.", s);
+            } else if key.kind == Kind::None && !t.theirs {
+                self.err("OP103", "Every row of a table has an `id`, so that others can point to it.", s).help = Some("Leave this line out. Only an `existing` table can be without.".into());
+            } else if !t.theirs && key.name != "id" {
+                self.err("OP103", "In a table of this program, the database calls it `id` too.", s).help = Some("Leave out the `as`.".into());
+            }
+        }
+        if let Some(c) = t.cols.iter().find(|c| key.kind != Kind::None && c.called() == key.name) {
+            self.err("OP102", format!("`{}` is what the database calls the `id` of {}.", key.name, t.name), c.s).help =
+                t.theirs.then(|| format!("If another column says which row it is, say so: `id: Int as \"...\"`. If none does, write `id: none`, and `{}: Int`.", c.name));
+        }
+        for c in &t.cols {
+            if let Some((k, s)) = c.kept.filter(|_| t.name != "User" || c.name != "password") {
+                self.err("OP103", format!("Only the `password` of `User` can be kept with `{}`.", k.word()), s).help = Some("Nothing else is checked when someone signs in. Leave this word out.".into());
+            }
+            if t.theirs && *bare(&c.ty) == Ty::File {
+                self.err("OP103", "A file is kept in a table of this program.", c.s).help =
+                    Some(format!("Make one for it, like `table {0}File {{ of: Id<{0}>{1} file: File }}`.", t.name, if there { "" } else { " cascade" }));
+            }
+            if t.theirs && c.cascade {
+                self.err("OP103", "What happens to the rows of another program is up to that program.", c.s).help = Some("Leave out `cascade`.".into());
+            } else if c.cascade && self.leads(t, &c.name).is_some_and(|to| to.place.is_some()) {
+                self.err("OP103", "What that points to is in another database, and this one does not hear when it goes.", c.s).help =
+                    Some("Leave out `cascade`. These rows stay, so a page that shows one has to do without what it points to.".into());
+            }
+        }
+        for (i, (n, s)) in t.gone.iter().enumerate() {
+            if !self.stored_name(n, *s, there) {
+                continue;
+            } else if t.gone[..i].iter().any(|g| g.0 == *n) {
+                self.err("OP102", "This goes twice.", *s).help = Some("Leave out one of the two.".into());
+            } else if let Some(c) = t.cols.iter().find(|c| c.called() == n) {
+                self.err("OP102", format!("`.{}` is still a column of {}.", c.name, t.name), *s).help = Some("Take out one of the two lines.".into());
+            } else if t.theirs || n == "id" {
+                self.err("OP103", if t.theirs { "Another program takes care of this table, so nothing goes out of it." } else { "A table always has `id`." }, *s);
+            }
+        }
     }
 
     /// Recursion is refused, so together with the loop budget every request ends.
@@ -1205,7 +1426,7 @@ impl<'p> Gen<'p> {
             self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
-        self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None, made: false, rows: false, at: s.0 });
+        self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None, made: false, known: false, seen: None, rows: false, at: s.0 });
         code
     }
     /// The whole number that `e` always is.
@@ -1344,10 +1565,11 @@ impl<'p> Gen<'p> {
                         Ty::Err
                     }
                 };
+                let (known, seen) = (self.known_id(e), self.given(e));
                 self.scoped(|g| {
                     let v = g.declare(n, *s, inner, false);
-                    g.names.newest().token = token;
-                    g.names.newest().made = adds(e);
+                    let new = g.names.newest();
+                    (new.token, new.made, new.known, new.seen) = (token, adds(e), known, seen);
                     let y = yes(g);
                     (format!("if let Some({v}) = {c}"), y)
                 })
@@ -1399,10 +1621,11 @@ impl<'p> Gen<'p> {
     /// for them.
     fn looped<X>(&mut self, l: &'p Loop, (each, token): (Vec<Ty>, bool), f: impl FnOnce(&mut Self) -> X) -> (String, X) {
         self.loops += 1;
+        let known = self.known_id(&l.over);
         let r = self.scoped(|g| {
             let names: Vec<_> = l.names.iter().zip(each).map(|((n, s), t)| {
                 let v = g.declare(n, *s, t, false);
-                g.names.newest().token = token;
+                (g.names.newest().token, g.names.newest().known) = (token, known);
                 v
             }).collect();
             let names = if let [n] = &names[..] { n.clone() } else { format!("({})", names.join(", ")) };
@@ -1450,9 +1673,12 @@ impl<'p> Gen<'p> {
                     t = Ty::Err;
                 }
                 let number = if *var { None } else { self.number_of(e) };
+                let known = !*var && self.known_id(e);
+                let seen = if *var { None } else { self.given(e) };
                 let (r, v) = (rust(&t), self.declare(name, *s, t, *var));
-                self.names.newest().number = number;
-                self.names.newest().made = !*var && adds(e);
+                let new = self.names.newest();
+                (new.number, new.known, new.seen) = (number, known, seen);
+                new.made = !*var && adds(e);
                 format!("let {}{v}: {r} = {c};\n", if *var { "mut " } else { "" })
             }
             Stmt::Rows(name, s, when, idle) => {
@@ -1566,7 +1792,7 @@ impl<'p> Gen<'p> {
             return;
         }
         let kind = if let Some(all) = self.p.choices(n) {
-            Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", all.first().map_or("Name", |v| &v.0))))
+            Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", all.first().map_or("Name", |v| &v.name))))
         } else if func {
             Some(("a function", format!("Call it: `{n}(...)`.")))
         } else {
@@ -1718,7 +1944,6 @@ impl<'p> Gen<'p> {
                     Ty::Text => Some("\"\"".to_string()),
                     Ty::Int | Ty::Decimal(_) => Some("0".into()),
                     Ty::Float => Some("0.0".into()),
-                    Ty::Enum(n) => self.p.choices(n).and_then(|all| Some(format!("{n}.{}", all.first()?.0))),
                     _ => None,
                 };
                 let help = match (other, &**of) {
@@ -1790,10 +2015,13 @@ impl<'p> Gen<'p> {
                     none(self)
                 }
             },
-            E::Col(n) => {
-                self.err("OP401", format!("`.{n}` only means something inside a database query."), e.s);
-                none(self)
-            }
+            E::Col(n) => match (self.account.clone(), self.table("User")) {
+                (Some(account), Some(t)) => (self.column(t, n, e.s), format!("{account}.c_{n}")),
+                _ => {
+                    self.err("OP401", format!("`.{n}` only means something inside a database query."), e.s);
+                    none(self)
+                }
+            },
             E::Field(b, n, s) => self.field(b, n, *s),
             E::Call(c, a) => self.call(c, a, e.s),
             E::Try(x) => {
@@ -2039,7 +2267,7 @@ impl<'p> Gen<'p> {
             return (Ty::Err, String::new());
         };
         let all = self.p.choices(name).unwrap_or_default();
-        let mut left: HashSet<&str> = all.iter().map(|v| v.0.as_str()).collect();
+        let mut left: HashSet<&str> = all.iter().map(|v| v.name.as_str()).collect();
         let (out, codes) = self.alike(&arms.iter().map(|a| &a.2).collect::<Vec<_>>(), want, |g, e, _, t| g.expr(e, t));
         let mut code = format!("(match {c} {{ ");
         let mut rest = false;
@@ -2053,7 +2281,7 @@ impl<'p> Gen<'p> {
                 }
                 Some((en, v)) => {
                     if en != name || !self.p.has_choice(name, v) {
-                        let known: Vec<_> = self.others(all.iter().map(|a| &a.0)).iter().map(|a| format!("{name}.{a}")).collect();
+                        let known: Vec<_> = self.others(all.iter().map(|a| &a.name)).iter().map(|a| format!("{name}.{a}")).collect();
                         self.unknown("OP101", "choice", &format!("{en}.{v}"), *ps, &known);
                     } else {
                         late |= !left.contains(v.as_str());
@@ -2068,7 +2296,7 @@ impl<'p> Gen<'p> {
             }
         }
         if !left.is_empty() {
-            let left: Vec<_> = all.iter().map(|v| v.0.as_str()).filter(|v| left.contains(v)).collect();
+            let left: Vec<_> = all.iter().map(|v| v.name.as_str()).filter(|v| left.contains(v)).collect();
             self.err("OP108", format!("This `match` does not cover {}.", left.join(", ")), s);
         }
         (out, code + "})")
@@ -2101,10 +2329,13 @@ impl<'p> Gen<'p> {
     pub fn known_fields(&mut self, t: &'p Table, fields: &'p [(String, Span, Expr)]) {
         let mut seen = HashSet::new();
         for (n, s, e) in fields {
-            if self.col(t, n).is_none() {
+            if self.col(t, n).is_none() && !(n == "id" && t.stored && t.key.kind == Kind::Text) {
                 let known = self.others(t.cols.iter().map(|c| &c.name));
                 self.unknown("OP101", &format!("field on {}", t.name), n, *s, &known);
-                self.expr(e, None);
+                // One with a column only means something in the query.
+                if !sql::has_col(e) {
+                    self.expr(e, None);
+                }
             } else if !seen.insert(n) {
                 self.err("OP102", format!("`{n}` is set twice."), *s);
             }
@@ -2137,14 +2368,14 @@ impl<'p> Gen<'p> {
             }
             if let Some(all) = self.p.choices(en) {
                 if !self.p.has_choice(en, n) {
-                    let known = self.others(all.iter().map(|v| &v.0));
+                    let known = self.others(all.iter().map(|v| &v.name));
                     self.unknown("OP101", &format!("choice in {en}"), n, s, &known);
                 }
                 return (Ty::Enum(en.clone()), format!("E_{en}::V_{n}"));
             }
         }
         let (t, c) = self.expr(b, None);
-        let row = |n: &str| self.table(n).map(|t| (t.stored, &t.cols[..], t.name.clone()));
+        let row = |n: &str| self.table(n).map(|t| (t.stored && t.key.kind != Kind::None, &t.cols[..], t.name.clone()));
         let (id, cols, name) = match &t {
             Ty::Row(_) | Ty::SignedIn => match row(if let Ty::Row(r) = &t { r } else { "User" }) {
                 Some(r) => r,
@@ -2379,7 +2610,10 @@ impl<'p> Gen<'p> {
         })
     }
     fn comparable(&mut self, t: &Ty, s: Span) -> bool {
-        let Some(why) = self.no_equal(t) else { return true };
+        let Some(why) = self.no_equal(t) else {
+            self.as_a_whole(t, false);
+            return true;
+        };
         let secret = hidden(&why);
         let (msg, help) = if why != *bare(t) {
             (format!("{} cannot be compared, because it contains {}.", show(t), show(&why)), "Compare one of its fields, like `a.id == b.id`.")
@@ -2453,7 +2687,7 @@ impl<'p> Gen<'p> {
                             self.err("OP101", format!("The only function of an enum is `{ns}.all()`."), s).help = Some("It gives a list of all choices.".into());
                             self.visit(a);
                         }
-                        let all: String = all.iter().map(|v| format!("E_{ns}::V_{}, ", v.0)).collect();
+                        let all: String = all.iter().map(|v| format!("E_{ns}::V_{}, ", v.name)).collect();
                         return (list(Ty::Enum(ns.clone())), format!("(&[{all}] as &'a [E_{ns}])"));
                     }
                 }
@@ -2661,7 +2895,7 @@ impl<'p> Gen<'p> {
                 Part::Ex(e) => {
                     let (t, v) = self.expr(e, None);
                     if self.printable(&t, e.s, "an address") {
-                        path.value(&t, o, c, lit);
+                        path.value(self.in_address(&t), o, c, lit);
                         _ = writeln!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}");
                     }
                 }
@@ -2693,6 +2927,7 @@ impl<'p> Gen<'p> {
     fn as_json(&mut self, x: &'p Expr) -> String {
         let (t, v) = self.expr(x, None);
         self.clear(&t, x.s);
+        self.as_a_whole(&t, true);
         if let Some(why) = self.no_json(&t) {
             let code = if hidden(&why) { "OP302" } else { "OP105" };
             let part = if why == t { String::new() } else { format!(" because it contains {}", show(&why)) };
@@ -2729,7 +2964,7 @@ impl<'p> Gen<'p> {
             ("time", "zones") => (&[], None, list(Ty::Zone), "rt::zones(cx)"),
             ("random", "token") => (&[], Some("random"), Ty::Text, "cx.random_token()"),
             ("log", "info") => (&[Ty::Text], Some("log"), Ty::Unit, "cx.log({0})"),
-            ("password", "hash") => (&[Ty::Secret], Some("auth"), Ty::Password, "cx.hash_password({0}).await?"),
+            ("password", "hash") => (&[Ty::Secret], Some("auth"), Ty::Password, "hash"),
             ("password", "none") => (&[], Some("auth"), Ty::Password, "cx.no_password()"),
             // The last one is whether to stay signed in, and can be left out.
             ("auth", "login") => (if a.len() == 3 { &[Ty::Email, Ty::Secret, Ty::Bool] } else { &[Ty::Email, Ty::Secret] }, Some("auth"), Ty::Bool, "login"),
@@ -2764,22 +2999,26 @@ impl<'p> Gen<'p> {
             }
             "login" => {
                 self.needs_user(s);
-                let find = self.query("SELECT id, \"password\" FROM \"user\" WHERE \"email\" = $1::text".into());
+                let People { table, id, key, password, email, typed } = self.people();
+                let find = self.query(format!("SELECT {id}::{key}, {password} FROM {table} u WHERE {email} = {typed}"));
                 // It ends with the password that it was started with, also if that
                 // changes at this moment.
                 let start = self.query(format!("WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) VALUES ($1, $2, $3, $4)"));
-                format!("cx.login(&Q{find}, &Q{start}, {}, {}, {}).await?", a[0], a[1], a.get(2).map_or("false", |a| a))
+                format!("cx.login::<K_User>(&Q{find}, &Q{start}, {}, {}, {}).await?", a[0], a[1], a.get(2).map_or("false", |a| a))
             }
             "sign_in" => {
                 self.needs_user(s);
                 // Only with the password that they had when the token was taken, or
                 // with one that this request has made.
+                let u = self.people();
                 let start = self.query(format!(
-                    "WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) SELECT $1::bytea, u.id, $3::timestamptz, {PASSWORD} FROM \"user\" u \
-                     WHERE u.id = $2::bigint AND (u.\"password\" = $4::text OR u.\"password\" = $5::text)"
+                    "WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) SELECT $1::bytea, {0}, $3::timestamptz, {1} FROM {2} u \
+                     WHERE {0} = $2::{3} AND ({4} = $4::text OR {4} = $5::text)",
+                    u.id, u.now(), u.table, u.key, u.password
                 ));
                 format!("{{ let u = {}; cx.sign_in(&Q{start}, u.c_id, u.c_password, {}).await? }}", a[0], a.get(1).map_or("false", |a| a))
             }
+            "hash" => format!("cx.hash_password({}, Kept::{}).await?", a[0], self.table("User").map_or("Argon2", sql::new_passwords)),
             "logout" => {
                 self.needs_user(s);
                 format!("cx.logout(&Q{}).await?", self.query("DELETE FROM op_session WHERE token = $1".into()))
@@ -2860,20 +3099,23 @@ impl<'p> Gen<'p> {
                 // a stranger can ask for as many as it takes. The last lines are for
                 // someone who is signed in: they have to be so until the token is
                 // there, or it could outlive a password that changes right now.
+                let u = self.people();
                 let add = self.query(format!(
                     "WITH old AS (DELETE FROM op_token WHERE id IN (SELECT id FROM op_token WHERE expires < now() LIMIT 100 FOR UPDATE SKIP LOCKED)) \
-                     INSERT INTO op_token (hash, user_id, purpose, expires, account) SELECT $1::bytea, u.id, $3::text, $4::timestamptz, {ACCOUNT} FROM \"user\" u WHERE u.id = $2::bigint \
-                     AND ($5::bytea IS NULL OR u.\"password\" = $6::text OR EXISTS (SELECT FROM op_session s WHERE s.token = $5 AND s.expires > now() AND s.password = {PASSWORD}))"
+                     INSERT INTO op_token (hash, user_id, purpose, expires, account) SELECT $1::bytea, {0}, $3::text, $4::timestamptz, {1} FROM {2} u WHERE {0} = $2::{3} \
+                     AND ($5::bytea IS NULL OR {4} = $6::text OR EXISTS (SELECT FROM op_session s WHERE s.token = $5 AND s.expires > now() AND s.password = {5}))",
+                    u.id, u.account(), u.table, u.key, u.password, u.now()
                 ));
                 format!("cx.one_time(&Q{add}, {}, {}, {}).await?", code[0], code[1], code[2])
             }
             _ => {
-                let cols = self.user_columns();
-                let take = self.query(format!(
+                let u = self.people();
+                let take = self.user(format!(
                     "WITH gone AS (DELETE FROM op_token WHERE hash = $1 AND purpose = $2 AND expires > now() RETURNING user_id, account) \
-                     SELECT u.id{cols} FROM gone g JOIN \"user\" u ON u.id = g.user_id WHERE g.account = {ACCOUNT}"
+                     SELECT {COLUMNS} FROM gone g JOIN {} u ON {} = g.user_id WHERE g.account = {}",
+                    u.table, u.id, u.account()
                 ));
-                format!("cx.redeem::<T_User>(&Q{take}, {}, {}).await?", code[0], code[1])
+                format!("cx.redeem(&Q{take}, {}, {}, R{take}).await?", code[0], code[1])
             }
         }))
     }
@@ -3093,13 +3335,6 @@ impl<'p> Gen<'p> {
             }
         }
         c + "o.to_string() }"
-    }
-
-    pub fn query(&mut self, sql: String) -> usize {
-        self.queries.iter().position(|q| *q == sql).unwrap_or_else(|| {
-            self.queries.push(sql);
-            self.queries.len() - 1
-        })
     }
 
     fn method(&mut self, b: &'p Expr, m: &str, ms: Span, a: &'p [Expr], s: Span) -> Typed {
@@ -3360,7 +3595,9 @@ impl<'p> Gen<'p> {
             self.err("OP105", "`to_id` works on Text.", s).help = Some(format!("Write the number into one: `\"{{n}}\".to_id({n})`."));
             return bad;
         }
-        Some((opt(Ty::Id(n.clone())), format!("rt::in_id({c}).ok()")))
+        let id = Ty::Id(n.clone());
+        self.check_type(&id, *at);
+        Some((opt(id.clone()), format!("rt::in_id::<{}>({c}).ok()", rust(&id))))
     }
 
     /// The methods that need to know how many decimals to give, because that is
@@ -3860,7 +4097,7 @@ impl<'p> Gen<'p> {
                         continue;
                     }
                     if self.printable(&t, e.s, "an address") {
-                        whole.value(&t, o, c, lit);
+                        whole.value(self.in_address(&t), o, c, lit);
                         _ = writeln!(c, "{{ let t = {v}; Put::url(&t, &mut {o}); }}");
                     }
                 }
@@ -3900,8 +4137,8 @@ impl<'p> Gen<'p> {
         let fields = r.input.as_ref().filter(|i| i.kind == "query").map_or(&[][..], |i| &i.cols);
         let route = format!("`{} {}`", r.method, r.path);
         for (i, n) in names.iter().enumerate().filter(|(_, n)| !n.contains('\0')) {
-            let Some(f) = fields.iter().find(|f| f.sent() == *n) else {
-                let known: Vec<_> = fields.iter().map(|f| f.sent().to_string()).collect();
+            let Some(f) = fields.iter().find(|f| f.called() == *n) else {
+                let known: Vec<_> = fields.iter().map(|f| f.called().to_string()).collect();
                 self.unknown("OP506", &format!("query field on {route}"), n, s, &known);
                 // The place is that of the whole address.
                 self.diags.last_mut().unwrap().edit = None;
@@ -3912,8 +4149,8 @@ impl<'p> Gen<'p> {
             }
         }
         // A form with this address adds its inputs to it.
-        for f in fields.iter().filter(|f| place != "action" && needed(f) && !names.iter().any(|n| *n == f.sent() || n.contains('\0'))) {
-            self.err("OP506", format!("This address has no `{}`, which {route} requires.", f.sent()), s);
+        for f in fields.iter().filter(|f| place != "action" && needed(f) && !names.iter().any(|n| *n == f.called() || n.contains('\0'))) {
+            self.err("OP506", format!("This address has no `{}`, which {route} requires.", f.called()), s);
         }
     }
 
@@ -3940,8 +4177,8 @@ impl<'p> Gen<'p> {
         let (open, off) = (form.open, form.off);
         for i in &found {
             let n = i.name;
-            let Some(f) = fields.iter().find(|f| f.sent() == n) else {
-                let known: Vec<_> = fields.iter().map(|f| f.sent().to_string()).collect();
+            let Some(f) = fields.iter().find(|f| f.called() == n) else {
+                let known: Vec<_> = fields.iter().map(|f| f.called().to_string()).collect();
                 self.unknown("OP506", &format!("field on `{method} {}`", route.path), n, i.s, &known);
                 continue;
             };
@@ -3988,9 +4225,9 @@ impl<'p> Gen<'p> {
             }
         }
         for f in fields {
-            if !open && needed(f) && !found.iter().any(|i| i.name == f.sent()) {
-                let d = self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.sent(), route.path), s);
-                if off.contains(f.sent()) {
+            if !open && needed(f) && !found.iter().any(|i| i.name == f.called()) {
+                let d = self.err("OP506", format!("This form has no input named `{}`, which `{method} {}` requires.", f.called(), route.path), s);
+                if off.contains(f.called()) {
                     d.help = Some("Browsers leave out an input that is `disabled`. Use `readonly`, or add a hidden input.".into());
                 }
             }
@@ -4313,10 +4550,13 @@ fn settle(t: &mut Ty, enums: &HashSet<String>) {
 fn settle_all(p: &mut Program, src: &str) {
     if src.contains("PageInfo") {
         let col = |(name, ty): (&str, Ty)| Column {
-            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None,
+            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None, kept: None,
         };
         let cols = PAGE_INFO.map(col).into();
-        p.tables.push(Table { name: "PageInfo".into(), s: (0, 0), owner: None, nobody: None, rules: vec![], cols, indexes: vec![], uniques: vec![], stored: false, end: 0 });
+        p.tables.push(Table {
+            name: "PageInfo".into(), s: (0, 0), other: None, theirs: false, place: None, key: Key::default(), owner: None, nobody: None, rules: vec![], cols,
+            indexes: vec![], uniques: vec![], gone: vec![], stored: false, end: 0,
+        });
     }
     let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
     fn stmts(b: &mut [Stmt], e: &HashSet<String>) {
@@ -4370,7 +4610,7 @@ fn from_text(t: &Ty) -> String {
 }
 /// Rust that reads one field of a form or an address.
 fn from_form(c: &Column) -> String {
-    let (n, input) = (c.sent(), if is_file(c) { "files" } else { "input" });
+    let (n, input) = (c.called(), if is_file(c) { "files" } else { "input" });
     match &c.ty {
         Ty::Bool => format!("rt::ticked(input, {n:?})?"),
         Ty::List(t) => format!("rt::several(cx.arena, {input}, {n:?}, {}, {})?", c.limits.max.as_deref().unwrap_or("i64::MAX"), from_text(t)),
@@ -4398,10 +4638,10 @@ pub(crate) fn from_json(t: &Ty, l: &Limits) -> String {
 /// Rust that reads a whole record from JSON.
 fn reader(name: &str, cols: &[Column]) -> String {
     let places: String = cols.iter().map(|c| format!("let mut c_{} = None; ", c.name)).collect();
-    let arms: String = cols.iter().map(|c| format!("{1:?} => j.member(&mut c_{0}, {1:?}, {2}), ", c.name, c.sent(), from_json(&c.ty, &c.limits))).collect();
+    let arms: String = cols.iter().map(|c| format!("{1:?} => j.member(&mut c_{0}, {1:?}, {2}), ", c.name, c.called(), from_json(&c.ty, &c.limits))).collect();
     let fields: String = cols.iter().map(|c| match c.ty {
         Ty::Opt(_) => format!("c_{0}: c_{0}.flatten(), ", c.name),
-        _ => format!("c_{0}: rt::given({1:?}, c_{0})?, ", c.name, c.sent()),
+        _ => format!("c_{0}: rt::given({1:?}, c_{0})?, ", c.name, c.called()),
     }).collect();
     format!("impl<'a> {name}<'a> {{\nfn read(j: &mut Json<'a>) -> Result<Self, Bad> {{ {places}j.object(|j, n| match n {{ {arms}_ => j.skip() }})?; Ok(Self {{ _p: PhantomData, {fields}}}) }}\n}}\n")
 }
@@ -4440,17 +4680,18 @@ pub(crate) fn limit(t: &Ty, l: &Limits, items: &Limits, v: &str) -> Option<Strin
 fn checker(name: &str, cols: &[Column]) -> String {
     let all: String = cols.iter().filter_map(|c| {
         let l = limit(&c.ty, &c.limits, &c.items, &format!("self.c_{}", c.name))?;
-        Some(format!("rt::at({:?}, {l})?; ", c.sent()))
+        Some(format!("rt::at({:?}, {l})?; ", c.called()))
     }).collect();
     format!("impl {name}<'_> {{ fn check(&self) -> Result<(), Bad> {{ {all}Ok(()) }} }}\n")
 }
 
-/// `id` adds one, and `equal` says whether two of these can be compared.
-fn structure(name: &str, cols: &[Column], id: bool, equal: bool) -> String {
+/// `id` is the type of one, for the row of a table. `equal` says whether two of
+/// these can be compared.
+fn structure(name: &str, cols: &[Column], id: Option<Ty>, equal: bool) -> String {
     let derive = if equal { ", PartialEq" } else { "" };
     let mut s = format!("#[derive(Clone, Copy{derive})]\npub struct {name}<'a> {{ _p: PhantomData<&'a ()>, ");
-    if id {
-        s.push_str("c_id: i64, ");
+    if let Some(t) = id {
+        _ = write!(s, "c_id: {}, ", rust(&t));
     }
     for c in cols {
         _ = write!(s, "c_{}: {}, ", c.name, rust(&c.ty));
@@ -4479,8 +4720,15 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         files,
         diags: vec![],
         queries: vec![],
+        numbers: HashMap::new(),
+        here: None,
+        bodies: BTreeMap::new(),
+        sent: HashSet::new(),
+        compared: HashSet::new(),
         patterns: vec![],
         grouped: HashSet::new(),
+        strange: HashSet::new(),
+        far: HashSet::new(),
         readable: BTreeSet::new(),
         taken: BTreeSet::new(),
         leaves: BTreeSet::new(),
@@ -4499,6 +4747,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         rights: HashMap::new(),
         reach: HashMap::new(),
         place: None,
+        account: None,
+        writes: false,
         turns: vec![],
         copied: vec![],
         used: BTreeMap::new(),
@@ -4517,33 +4767,18 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     );
 
     for (n, _, vs) in &p.enums {
-        let names: Vec<_> = vs.iter().map(|v| v.0.as_str()).collect();
-        let arms: String = names.iter().map(|v| format!("E_{n}::V_{v} => {v:?}, ")).collect();
-        let back: String = names.iter().map(|v| format!("{v:?} => Some(E_{n}::V_{v}), ")).collect();
-        let all: String = names.iter().map(|v| format!("V_{v}, ")).collect();
+        let arms: String = vs.iter().map(|v| format!("E_{n}::V_{} => {:?}, ", v.name, v.text())).collect();
+        let back: String = vs.iter().map(|v| format!("{:?} => Some(E_{n}::V_{}), ", v.text(), v.name)).collect();
+        let all: String = vs.iter().map(|v| format!("V_{}, ", v.name)).collect();
         _ = write!(out, "#[derive(Clone, Copy, PartialEq)]\npub enum E_{n} {{ {all}}}\nimpl Choice for E_{n} {{\nfn name(self) -> &'static str {{ match self {{ {arms}}} }}\nfn parse(s: &str) -> Option<Self> {{ match s {{ {back}_ => None }} }}\n}}\n");
-    }
-    for t in &p.tables {
-        let equal = g.no_equal(&Ty::Row(t.name.clone())).is_none();
-        out.push_str(&structure(&format!("T_{}", t.name), &t.cols, t.stored, equal));
-        if t.stored {
-            let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(c, i + 1))).collect();
-            _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, c_id: r.get(0), {reads}}} }}\n}}\n", t.name);
-        }
-        if g.no_json(&Ty::Row(t.name.clone())).is_none() {
-            let id = if t.stored { vec![("id", "id")] } else { vec![] };
-            let mut body = String::new();
-            for (i, (n, sent)) in id.into_iter().chain(t.cols.iter().map(|c| (c.name.as_str(), c.sent()))).enumerate() {
-                let lead = if i == 0 { "{" } else { "," };
-                let sent = sent.replace('\\', "\\\\").replace('"', "\\\"");
-                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o, exact); ", format!("{lead}\"{sent}\":"));
-            }
-            let open = if body.is_empty() { "o.push('{'); " } else { "" };
-            _ = writeln!(out, "impl ToJson for T_{}<'_> {{ fn json(&self, o: &mut Buf, exact: bool) {{ {open}{body}o.push('}}'); }} }}", t.name);
+        if let Some(v) = vs.first() {
+            _ = writeln!(out, "impl Blank for E_{n} {{ const BLANK: Self = E_{n}::V_{}; }}", v.name);
         }
     }
 
     for f in &p.funcs {
+        g.here = Some(loads::Place::Func(f.name.clone()));
+        g.writes = f.uses.names.iter().any(|u| u.0 == "db.write");
         g.ret = Ret::Func { ty: f.ret.clone(), awaits: awaits(&f.uses) };
         g.names = Names::default();
         let mut params = String::new();
@@ -4561,6 +4796,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
             false => ("fn", rust(&f.ret), ""),
         };
         let tail = if f.ret == Ty::Unit { tail } else { "" };
+        g.done(&body);
         _ = write!(out, "{kw} f_{}<'a>(cx: &'a Ctx<'a>{params}) -> {ret} {{\n{body}{tail}}}\n", f.name);
     }
 
@@ -4603,13 +4839,39 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     for (i, v) in p.services.iter().enumerate() {
         _ = writeln!(out, "static V{i}: Service = Service::new({:?});", v.name);
     }
-    for (i, q) in g.queries.iter().enumerate() {
-        _ = writeln!(out, "static Q{i}: Query = Query {{ id: {i}, sql: {q:?} }};");
+    for t in &p.tables {
+        let (name, of) = (&t.name, Ty::Row(t.name.clone()));
+        let id = (t.stored && t.key.kind != Kind::None).then(|| Ty::Id(t.name.clone()));
+        let equal = g.no_equal(&of).is_none() && g.needs_whole(name, false);
+        out.push_str(&structure(&format!("T_{name}"), &t.cols, id.clone(), equal));
+        if t.stored {
+            let key = match t.key.kind {
+                Kind::Uuid => "Uuid",
+                Kind::Text => "&'a str",
+                _ => "i64",
+            };
+            _ = writeln!(out, "pub type K_{name}<'a> = {key};");
+            if name == "User" && id.is_some() {
+                out.push_str("impl Someone for T_User<'_> { fn who(&self) -> Who { rt::who(self.c_id) } }\n");
+            }
+        } else if g.readable.contains(&(name.clone(), From::Column)) {
+            let blank: String = t.cols.iter().map(|c| format!("c_{}: Blank::BLANK, ", c.name)).collect();
+            _ = writeln!(out, "impl Blank for T_{name}<'_> {{ const BLANK: Self = Self {{ _p: PhantomData, {blank}}}; }}");
+        }
+        if g.no_json(&of).is_none() && g.needs_whole(name, true) {
+            let id = if id.is_some() { vec![("id", "id")] } else { vec![] };
+            let mut body = String::new();
+            // What the database calls a column is nobody else's business.
+            for (i, (n, sent)) in id.into_iter().chain(t.cols.iter().map(|c| (c.name.as_str(), if t.stored { &c.name } else { c.called() }))).enumerate() {
+                let lead = if i == 0 { "{" } else { "," };
+                let sent = sent.replace('\\', "\\\\").replace('"', "\\\"");
+                _ = write!(body, "o.push_str({:?}); self.c_{n}.json(o, exact); ", format!("{lead}\"{sent}\":"));
+            }
+            let open = if body.is_empty() { "o.push('{'); " } else { "" };
+            _ = writeln!(out, "impl ToJson for T_{name}<'_> {{ fn json(&self, o: &mut Buf, exact: bool) {{ {open}{body}o.push('}}'); }} }}");
+        }
     }
-    for t in p.tables.iter().filter(|t| g.grouped.contains(&t.name)) {
-        let reads: String = t.cols.iter().enumerate().map(|(i, c)| format!("c_{}: {}, ", c.name, sql::read(c, i))).collect();
-        _ = write!(out, "impl<'a> FromRow<'a> for T_{}<'a> {{\nfn from_row(a: &'a Bump, r: &DbRow) -> Self {{ Self {{ _p: PhantomData, {reads}}} }}\n}}\n", t.name);
-    }
+    g.loads(&mut out);
     // A form can have files in it, and they never come from JSON.
     let json: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).chain(g.taken.iter().filter(|t| t.1 == "body").map(|t| &t.0)).collect();
     for t in &p.tables {
@@ -4625,7 +4887,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.unneeded();
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
-    (Made { rust: out, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: g.mails || p.tables.iter().any(|t| t.stored) }, g.diags)
+    (Made { rust: out, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Whether the program calls `auth.token(...)`, for example.
 fn calls(p: &Program, ns: &str, name: &str) -> bool {
@@ -4658,9 +4920,17 @@ impl<'p> Gen<'p> {
                 // Whatever is wrong with it, `columns` has said.
                 Some(e) => format!("Some({})", self.quiet(|g| g.want(e, base))),
             };
-            let check = limit(base, &c.limits, &Limits::default(), "v").map_or(String::new(), |l| format!(" {l}?;"));
+            // Where a database is can be long, and nobody has to guess it.
+            let far = self.p.databases.iter().any(|d| d.setting.0 == c.name);
+            let limits = if far { Limits { min: Some("1".into()), max: c.limits.max.clone().or_else(|| Some("2000".into())) } } else { c.limits.clone() };
+            let check = limit(base, &limits, &Limits::default(), "v").map_or(String::new(), |l| format!(" {l}?;"));
             let v = if c.ty == *base { "v" } else { "Some(v)" };
-            let call = if *base == Ty::SecretKey { format!("key(&S{i}, {:?}", env_name(&c.name)) } else { format!("read(&S{i}, {:?}, {default}", env_name(&c.name)) };
+            let name = env_name(&c.name);
+            let call = match base {
+                Ty::SecretKey if far => format!("address(&S{i}, {name:?}"),
+                Ty::SecretKey => format!("key(&S{i}, {name:?}"),
+                _ => format!("read(&S{i}, {name:?}, {default}"),
+            };
             _ = writeln!(out, "cx.{call}, |s| {{ let v = ({})(s)?;{check} Ok({v}) }});", from_text(base));
         }
         out.push_str("}\n");
@@ -4700,18 +4970,38 @@ impl<'p> Gen<'p> {
         }
     }
 
-    fn user_columns(&self) -> String {
-        let cols = self.table("User").map_or(&[][..], |t| &t.cols);
-        cols.iter().map(|c| format!(", u.\"{}\"", c.name)).collect()
+    fn people(&self) -> People {
+        let Some(t) = self.table("User") else {
+            // That there is none has been said.
+            return People { table: String::new(), id: String::new(), key: "", password: String::new(), email: String::new(), typed: "" };
+        };
+        let of = |c: &str| format!("u.\"{}\"", t.column(c));
+        let key = sql::pg_key(t.key.kind);
+        match t.theirs {
+            // There, both can be missing. Then nothing fits the password.
+            true => People {
+                table: t.sql(), id: of("id"), key, password: format!("coalesce({}::text, '{NO_PASSWORD}')", of("password")), email: format!("coalesce({}::text, '')", of("email")), typed: "$1",
+            },
+            false => People { table: t.sql(), id: "u.id".into(), key, password: of("password"), email: of("email"), typed: "$1::text" },
+        }
+    }
+    /// Adds a query that gives someone from there.
+    fn user(&mut self, sql: String) -> usize {
+        match self.table("User") {
+            Some(t) => self.rows_of(sql, t, "u."),
+            None => self.query(sql),
+        }
     }
     /// The query that finds the user behind a session.
     fn session(&mut self) -> usize {
-        let cols = self.user_columns();
-        self.query(format!("SELECT u.id{cols} FROM op_session s JOIN \"user\" u ON u.id = s.user_id WHERE s.token = $1 AND s.expires > now() AND s.password = {PASSWORD}"))
+        let u = self.people();
+        self.user(format!("SELECT {COLUMNS} FROM op_session s JOIN {} u ON {} = s.user_id WHERE s.token = $1 AND s.expires > now() AND s.password = {}", u.table, u.id, u.now()))
     }
 
     fn route(&mut self, i: usize, r: &'p Route, out: &mut String) {
         self.ret = Ret::Route;
+        self.writes = r.uses.names.iter().any(|u| u.0 == "db.write");
+        self.here = Some(loads::Place::Route(i));
         self.names = Names::default();
         let mut params = String::new();
         for (i, seg) in r.segs.iter().enumerate() {
@@ -4747,13 +5037,13 @@ impl<'p> Gen<'p> {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, opt(Ty::SignedIn), false);
                 let q = self.session();
-                _ = writeln!(body, "let {v}: Option<T_User<'a>> = cx.session(&Q{q}).await?;");
+                _ = writeln!(body, "let {v}: Option<T_User<'a>> = cx.session(&Q{q}, R{q}).await?;");
             }
             Some(Access::SignedIn(n, s, when)) => {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, Ty::SignedIn, false);
                 let q = self.session();
-                _ = writeln!(body, "let {v}: T_User<'a> = cx.session(&Q{q}).await?.ok_or(Stop::SignIn)?;");
+                _ = writeln!(body, "let {v}: T_User<'a> = cx.session(&Q{q}, R{q}).await?.ok_or(Stop::SignIn)?;");
                 if let Some(e) = when {
                     let c = self.want(e, &Ty::Bool);
                     for (e, s) in std::mem::take(&mut self.used) {
@@ -4822,7 +5112,7 @@ impl<'p> Gen<'p> {
                     Some("GET routes take `query`, others take `form` or `body`.".into());
             }
             if of.is_none() {
-                out.push_str(&(structure(&name, cols, false, false) + &checker(&name, cols)));
+                out.push_str(&(structure(&name, cols, None, false) + &checker(&name, cols)));
                 if kind == "body" {
                     out.push_str(&reader(&name, cols));
                 }
@@ -4846,7 +5136,7 @@ impl<'p> Gen<'p> {
             if self.find(kind).is_some() {
                 self.err("OP102", format!("`{kind}` already exists here."), *s);
             }
-            self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None, made: false, rows: false, at: s.0 });
+            self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None, made: false, known: false, seen: None, rows: false, at: s.0 });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
         if r.uses.names.iter().any(|n| n.0 == "mail") {
@@ -4868,6 +5158,7 @@ impl<'p> Gen<'p> {
             }
         }
         self.check_effects(&r.uses, &what, None);
+        self.done(&body);
         _ = write!(out, "async fn r_{i}<'a>(cx: &'a Ctx<'a>{params}) -> Result<Reply<'a>, Stop> {{\n{body}}}\n");
     }
 
@@ -4911,11 +5202,30 @@ impl<'p> Gen<'p> {
         let policy = format!("default-src 'none'; style-src 'self'; img-src 'self' https:; media-src 'self' https:; font-src 'self'; form-action 'self'{form}; base-uri 'none'; frame-ancestors 'none'");
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
-        let zones = self.queries.iter().any(|q| q.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
-        let mut tables = sql::schema(p);
-        let more = [(tables.contains("Some((\"op_file\""), "FILES"), (self.tokens, "TOKENS"), (self.mails, "MAIL")];
-        more.iter().filter(|m| m.0).for_each(|m| _ = writeln!(tables, "rt::{}_TABLE,", m.1));
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst TABLES: &'static [Table] = &[\n{tables}];\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails, !p.services.is_empty());
+        let zones = self.queries.iter().any(|q| q.sql.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
+        let mut tables = sql::schema(p, None);
+        if p.tables.iter().any(|t| t.stored && t.cols.iter().any(|c| *bare(&c.ty) == Ty::File)) {
+            tables.push_str("rt::FILES_TABLE,\n");
+        }
+        if let Some(t) = self.table("User").filter(|_| self.tokens) {
+            _ = writeln!(tables, "rt::tokens_table!({:?}, {}),", sql::pg_key(t.key.kind), sql::refs(t, !t.theirs));
+        }
+        if self.mails {
+            tables.push_str("rt::MAIL_TABLE,\n");
+        }
+        // Only the database can say whether these go with a table of someone else.
+        let theirs = p.tables.iter().any(|t| t.theirs && t.place.is_none());
+        let of = |away: Option<usize>| self.queries.iter().enumerate().filter(|q| q.1.away == away).map(|(i, _)| format!("&Q{i}, ")).collect::<String>();
+        let queries = if theirs { of(None) } else { String::new() };
+        let gone: Vec<&String> = p.gone.iter().map(|g| &g.0).collect();
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails, !p.services.is_empty());
+        if !p.databases.is_empty() {
+            let all: String = p.databases.iter().enumerate().map(|(n, d)| {
+                format!("Away {{ name: {:?}, setting: {:?}, tables: &[\n{}], asks: &[{}] }},\n", d.name, env_name(&d.setting.0), sql::schema(p, Some(n)), of(Some(n)))
+            }).collect();
+            let keys: String = p.databases.iter().filter_map(|d| self.by_setting.get(d.setting.0.as_str())).map(|i| format!("S{i}.find(), ")).collect();
+            _ = write!(out, "const AWAY: &'static [Away] = &[\n{all}];\nfn addresses() -> Vec<Option<SecretKey<'static>>> {{ vec![{keys}] }}\n");
+        }
         if p.funcs.iter().any(|f| f.name == "error_page") {
             out.push_str("fn error_page<'a>(cx: &'a Ctx<'a>, status: i64, message: &'a str) -> Option<Reply<'a>> { Some(f_error_page(cx, status, message)) }\n");
         }
@@ -4940,14 +5250,21 @@ impl<'p> Gen<'p> {
                     }
                     Seg::Param(Param { ty, limits, .. }) => {
                         // What does not fit can still belong to another route.
-                        let (is, fits) = (if *ty == Ty::Text { format!("!p{n}.is_empty()") } else { format!("p{n}.parse::<i64>().is_ok()") }, limit(ty, limits, &Limits::default(), "v"));
-                        when.push(match fits {
+                        let other = matches!(ty, Ty::Id(t) if p.key(t) != Kind::Number);
+                        let is = match ty {
+                            Ty::Text => format!("!p{n}.is_empty()"),
+                            _ if other => format!("rt::in_id::<{}>(p{n}).is_ok()", rust(ty)),
+                            _ => format!("p{n}.parse::<i64>().is_ok()"),
+                        };
+                        when.push(match limit(ty, limits, &Limits::default(), "v") {
                             None => is,
                             Some(fits) if *ty == Ty::Text => format!("{is} && {{ let v: &str = p{n}; {fits}.is_ok() }}"),
                             Some(fits) => format!("p{n}.parse::<i64>().is_ok_and(|v| {fits}.is_ok())"),
                         });
                         pat.push(format!("p{n}"));
-                        if *ty != Ty::Text {
+                        if other {
+                            _ = write!(parse, "let p{n} = rt::in_id::<{}>(p{n}).map_err(|_| Stop::NotFound)?; ", rust(ty));
+                        } else if *ty != Ty::Text {
                             _ = write!(parse, "let p{n}: i64 = p{n}.parse().map_err(|_| Stop::NotFound)?; ");
                         }
                         _ = write!(args, ", p{n}");

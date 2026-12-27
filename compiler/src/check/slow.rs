@@ -4,6 +4,7 @@
 use super::*;
 
 /// What a query looks for.
+#[derive(Clone)]
 pub(super) struct Need<'p> {
     table: &'p Table,
     s: Span,
@@ -17,13 +18,15 @@ pub(super) struct Need<'p> {
     days: Vec<Day<'p>>,
     /// Where one of several things has to be true: `.from == me or .to == me`.
     either: Vec<Vec<Need<'p>>>,
+    /// What it looks for in the rows that these columns lead to.
+    beyond: Vec<(&'p str, Need<'p>)>,
     order: Vec<(&'p str, bool)>,
     /// Whether this is one of those, and not a whole query.
     side: bool,
 }
 impl<'p> Need<'p> {
     fn new(table: &'p Table, s: Span, side: bool) -> Self {
-        Need { table, s, same: vec![], range: vec![], lists: vec![], days: vec![], either: vec![], order: vec![], side }
+        Need { table, s, same: vec![], range: vec![], lists: vec![], days: vec![], either: vec![], beyond: vec![], order: vec![], side }
     }
     /// What `range` would be with the times in the place of their days. A column
     /// that has a value on both sides is there twice.
@@ -74,17 +77,42 @@ fn day_of(e: &Expr) -> Option<(&str, Option<&Expr>)> {
         _ => None,
     }
 }
-fn conditions<'p>(e: &'p Expr, need: &mut Need<'p>) {
+/// Finds the table that a column leads to.
+type Leads<'a, 'p> = &'a dyn Fn(&Table, &str) -> Option<&'p Table>;
+fn conditions<'p>(e: &'p Expr, need: &mut Need<'p>, leads: Leads<'_, 'p>) {
     let col = |e: &'p Expr| if let E::Col(n) = &e.k { Some(n.as_str()) } else { None };
+    // `.author.name == name` says something about a row of the other table.
+    let far = |e: &'p Expr| sql::steps(e).filter(|s| s.len() > 1);
+    if let E::Bin(op, a, b) = &e.k {
+        let found = match op {
+            Op::Eq | Op::In | Op::Lt | Op::Le | Op::Gt | Op::Ge if !sql::has_col(b) => far(a).map(|s| (s, *op != Op::Eq && *op != Op::In)),
+            Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge if !sql::has_col(a) => far(b).map(|s| (s, *op != Op::Eq)),
+            _ => None,
+        };
+        if let Some((steps, range)) = found {
+            let (end, links) = steps.split_last().unwrap();
+            let mut at = need;
+            for (link, _) in links {
+                let Some(to) = leads(at.table, link) else { return };
+                let i = at.beyond.iter().position(|b| b.0 == *link).unwrap_or_else(|| {
+                    at.beyond.push((link, Need::new(to, e.s, true)));
+                    at.beyond.len() - 1
+                });
+                at = &mut at.beyond[i].1;
+            }
+            if range { &mut at.range } else { &mut at.same }.push(end.0);
+            return;
+        }
+    }
     match &e.k {
         E::Bin(Op::And, a, b) => {
-            conditions(a, need);
-            conditions(b, need);
+            conditions(a, need, leads);
+            conditions(b, need, leads);
         }
         E::Bin(Op::Or, ..) => {
             need.either.push(crate::walk::row(Op::Or, e).into_iter().map(|e| {
                 let mut side = Need::new(need.table, e.s, true);
-                conditions(e, &mut side);
+                conditions(e, &mut side, leads);
                 side
             }).collect());
         }
@@ -115,7 +143,7 @@ fn conditions<'p>(e: &'p Expr, need: &mut Need<'p>) {
         // about all of them at once, and no index knows that.
         E::Holds(false, c) => {
             let days = need.days.len();
-            c.cond.iter().chain([&c.value]).for_each(|e| conditions(e, need));
+            c.cond.iter().chain([&c.value]).for_each(|e| conditions(e, need, leads));
             need.days.truncate(days);
         }
         // A Bool on its own, and `.tags.has_any(list)`.
@@ -140,18 +168,53 @@ impl<'p> Gen<'p> {
             Some(_) => self.open_to_all(op, t, q).unwrap_or_default(),
             None => vec![None],
         };
+        let limits = open.iter().all(Option::is_some) || q.whom.is_some() && open.is_empty();
         for when in open {
             let mut need = Need::new(t, s, false);
-            q.filter.iter().chain(when).for_each(|e| conditions(e, &mut need));
+            q.filter.iter().chain(when).for_each(|e| conditions(e, &mut need, &|t, c| self.leads(t, c)));
             if op == "one" || op == "all" {
-                need.order = q.order.iter().map(|o| (o.0.as_str(), o.2)).collect();
+                // No index of this table has the columns of another one.
+                need.order = q.order.iter().map_while(|o| if let E::Col(c) = &o.0.k { Some((c.as_str(), o.1)) } else { None }).collect();
             }
             for d in need.days.iter_mut().chain(need.either.iter_mut().flatten().flat_map(|n| &mut n.days)) {
                 d.sure = self.quiet(|g| g.expr(d.day, None)).0 == Ty::Date;
             }
-            if self.is_right(&need) {
-                self.needs.push(need);
+            if !self.is_right(&need) {
+                continue;
             }
+            // An update looks at each of its own rows, and then at where that leads.
+            if op == "update" || op == "delete" {
+                let sides = std::mem::take(&mut need.either);
+                let (own, other): (Vec<_>, Vec<_>) = sides.into_iter().partition(|sides| sides.iter().all(|s| self.here(&need, s).is_some()));
+                need.either = own;
+                let mut beyond = std::mem::take(&mut need.beyond);
+                if beyond.is_empty() && !limits && !self.looks_up(&need) {
+                    if let Some(sides) = other.first() {
+                        self.over_several(&need, sides);
+                        continue;
+                    }
+                }
+                if !beyond.is_empty() && !limits && !self.looks_up(&need) {
+                    let (link, there) = beyond.swap_remove(0);
+                    let col = there.same.iter().chain(&there.range).next().copied().unwrap_or("id");
+                    let name = table_name(&there.table.name);
+                    self.err("OP406", format!("This reads all of {}, because no index of it knows what is in {}.", t.name, there.table.name), there.s).help =
+                        Some(format!("Load that row first, like `let {name} = db.one({} where .{col} == ...)?`, and compare with its id: `.{link} == {name}.id`.", there.table.name));
+                    continue;
+                }
+            }
+            self.needs.push(need);
+        }
+    }
+    /// Says that the sides of an `or` look for something in other tables. An
+    /// index knows one of them, so all rows are gone through.
+    fn over_several(&mut self, n: &Need<'p>, sides: &[Need<'p>]) {
+        for s in sides.iter().filter(|s| self.here(n, s).is_none()).collect::<Vec<_>>() {
+            let Some((link, there)) = s.beyond.iter().find(|b| self.by_value(&b.1)) else { continue };
+            let is = one_line(self.src, &self.p.comments, there.s).replace(&format!(".{link}."), ".");
+            let is = is.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(&is);
+            self.err("OP406", format!("This reads all of {}, because no index of it knows what is in {}.", n.table.name, there.table.name), there.s).help =
+                Some(format!("With `or`, find the ids there first, like `let ids = [x.id for x in db.all({} where {is} limit 1_000)]`, and write `.{link} in ids`.", there.table.name));
         }
     }
     /// Whether it has all of these columns. If not, that was said already.
@@ -159,7 +222,7 @@ impl<'p> Gen<'p> {
         let known = |c: &str| c == "id" || self.col(n.table, c).is_some_and(|c| *bare(&c.ty) != Ty::Password);
         let list = |c: &str| self.col(n.table, c).is_some_and(|c| matches!(&c.ty, Ty::List(t) if !sql::is_json(t)));
         let one = n.same.iter().chain(&n.range).copied().chain(n.order.iter().map(|o| o.0)).chain(n.days.iter().map(|d| d.col));
-        one.into_iter().all(known) && n.lists.iter().all(|c| list(c)) && n.either.iter().flatten().all(|n| self.is_right(n))
+        one.into_iter().all(known) && n.lists.iter().all(|c| list(c)) && n.either.iter().flatten().chain(n.beyond.iter().map(|b| &b.1)).all(|n| self.is_right(n))
     }
 
     /// Whether many rows can have the same in this column.
@@ -202,7 +265,7 @@ impl<'p> Gen<'p> {
     }
     /// The same, for what has to be true in any case, and that an index helps with.
     fn by_value(&self, n: &Need<'p>) -> bool {
-        n.same.iter().any(|c| !self.vague(n.table, c)) || !n.lists.is_empty() || between(&n.range).is_some()
+        n.same.iter().any(|c| !self.vague(n.table, c)) || !n.lists.is_empty() || between(&n.range).is_some() || n.beyond.iter().any(|b| self.by_value(&b.1))
     }
     /// Whether one of these indexes finds the rows of a query.
     fn found(&self, all: &Indexes<'p>, n: &Need<'p>) -> bool {
@@ -210,8 +273,26 @@ impl<'p> Gen<'p> {
         let begins = n.same.iter().chain(&n.range).copied().chain(n.order.iter().map(|o| o.0));
         n.lists.iter().any(|c| all.lists.contains(&(t, *c)))
             || begins.filter_map(|c| all.lines.get(&(t, c))).flatten().any(|l| self.helps(l, n))
-            // With `or`, each side needs one.
-            || n.either.iter().any(|sides| sides.iter().all(|s| self.found(all, &self.with(n, s))))
+            // Where it leads there is one, and a column with an id always has one.
+            || n.beyond.iter().any(|(_, n)| self.by_value(n) && self.found(all, n))
+            // With `or`, each side needs one, and all of them in the same table.
+            || n.either.iter().any(|sides| {
+                sides.iter().all(|s| self.here(n, s).is_some_and(|s| self.found(all, &s))) || self.all_there(sides).is_some_and(|n| self.found(all, &n))
+            })
+    }
+    /// One side of an `or`, if an index of this table can find its rows, and not
+    /// only one of a table that it leads to.
+    fn here(&self, n: &Need<'p>, side: &Need<'p>) -> Option<Need<'p>> {
+        let all = self.with(n, side);
+        let here = Need { beyond: vec![], ..all.clone() };
+        (self.looks_up(&here) || !self.looks_up(&all)).then_some(here)
+    }
+    /// What all sides of an `or` look for in one other table.
+    fn all_there(&self, sides: &[Need<'p>]) -> Option<Need<'p>> {
+        sides.first()?.beyond.iter().find_map(|(link, first)| {
+            let there: Option<Vec<_>> = sides.iter().map(|s| Some(s.beyond.iter().find(|b| b.0 == *link)?.1.clone())).collect();
+            Some(Need { either: vec![there?], ..Need::new(first.table, first.s, true) })
+        })
     }
     /// One side of an `or`, with all that has to be true as well.
     fn with(&self, n: &Need<'p>, side: &Need<'p>) -> Need<'p> {
@@ -221,6 +302,7 @@ impl<'p> Gen<'p> {
             range: both(&n.range, &side.range),
             lists: both(&n.lists, &side.lists),
             days: [&n.days[..], &side.days].concat(),
+            beyond: n.beyond.iter().chain(&side.beyond).cloned().collect(),
             ..Need::new(n.table, side.s, true)
         }
     }
@@ -256,11 +338,13 @@ impl<'p> Gen<'p> {
             return None;
         }
         let by = self.sorted_by(n);
-        let between = between(&n.range).filter(|c| by.first().is_none_or(|b| b.0 != *c));
+        // With one value for a column, more about it says nothing new.
+        let range: Vec<&str> = n.range.iter().copied().filter(|c| !n.same.contains(c)).collect();
+        let between = between(&range).filter(|c| by.first().is_none_or(|b| b.0 != *c));
         if let Some(c) = between {
             line.extend(fits(c).then_some((c, false)));
         } else if by.is_empty() {
-            line.extend(n.range.iter().filter(|c| fits(c)).take(1).map(|c| (*c, false)));
+            line.extend(range.iter().filter(|c| fits(c)).take(1).map(|c| (*c, false)));
         } else {
             // All that it is sorted by, as far as that fits.
             line.extend(n.order.iter().copied().filter(|o| !n.same.contains(&o.0)).take_while(|o| fits(o.0)));
@@ -271,6 +355,8 @@ impl<'p> Gen<'p> {
     /// Asks for an index for every query that has none, one for all that it helps.
     pub(super) fn indexes(&mut self) {
         let mut all = std::mem::take(&mut self.needs);
+        // In another database, a query cannot do these at all, and that was said.
+        all.retain(|n| self.p.away(n.table).is_none() || n.lists.is_empty() && n.days.iter().all(|d| d.zone.is_none()));
         let mut ready = Indexes::default();
         for t in &self.p.tables {
             let own = t.cols.iter().filter(|c| c.unique || matches!(bare(&c.ty), Ty::Id(_))).map(|c| vec![(c.name.as_str(), false)]);
@@ -284,6 +370,9 @@ impl<'p> Gen<'p> {
         // Those with the most columns first, because they can also help others.
         let mut lines: Vec<(Need, Line)> = vec![];
         let mut by_day: Vec<Need> = vec![];
+        // What it looks for in another table alone is found by an index there.
+        let mut all: Vec<Need> = all.into_iter().map(|n| self.where_it_looks(n)).collect();
+        all.retain(|n| !self.found(&ready, n));
         for n in all {
             // What has to be true in any case is the best to go by.
             let plain = n.either.is_empty() && n.days.is_empty();
@@ -292,8 +381,10 @@ impl<'p> Gen<'p> {
                 continue;
             }
             let sides = n.either.iter().find_map(|sides| {
-                let all = sides.iter().map(|s| self.with(&n, s)).filter(|n| !self.found(&ready, n)).map(|n| {
-                    let line = if n.days.is_empty() || self.by_value(&n) { Some(self.best(&n)?) } else { None };
+                let all = sides.iter().map(|s| self.here(&n, s)).filter(|n| !n.as_ref().is_some_and(|n| self.found(&ready, n))).map(|n| {
+                    let n = n?;
+                    let good = |l: &Line| !n.lists.is_empty() || self.helps(l, &n);
+                    let line = if n.days.is_empty() || self.by_value(&n) { Some(self.best(&n).filter(good)?) } else { None };
                     Some((n, line))
                 });
                 all.collect::<Option<Vec<_>>>()
@@ -304,7 +395,10 @@ impl<'p> Gen<'p> {
                     None => by_day.push(n),
                 }),
                 None if !n.days.is_empty() => by_day.push(n),
-                None => lines.extend(self.best(&n).filter(|l| self.helps(l, &n)).map(|line| (n, line))),
+                None => match n.either.iter().find(|sides| sides.iter().all(|s| self.looks_up(s))) {
+                    Some(sides) if sides.iter().any(|s| self.here(&n, s).is_none()) => self.over_several(&n, sides),
+                    _ => lines.extend(self.best(&n).filter(|l| self.helps(l, &n)).map(|line| (n, line))),
+                },
             }
         }
         lines.sort_by_key(|(n, line)| (std::cmp::Reverse(line.len()), n.s));
@@ -316,9 +410,11 @@ impl<'p> Gen<'p> {
             }
             let cols: Vec<_> = line.iter().map(|c| format!(".{}{}", c.0, if c.1 { " desc" } else { "" })).collect();
             let text = format!("index {}", cols.join(", "));
-            let open = line.iter().filter_map(|l| self.col(t, l.0)).find(|c| matches!(bare(&c.ty), Ty::Text) && c.limits.max.is_none());
+            let open = line.iter().filter_map(|l| self.col(t, l.0)).find(|c| matches!(bare(&c.ty), Ty::Text) && c.limits.max.is_none() && !t.theirs);
             let mut help = format!("Add `{text}` to the table.");
-            if let Some(c) = open {
+            if t.theirs {
+                help += " That only says that the database has it. If it does not, `migrate` tells how to make it.";
+            } else if let Some(c) = open {
                 help += &format!(" `.{}` also needs a `max` then, because a long text does not fit in an index.", c.name);
             } else if let ([(c, _)], false) = (&line[..], list) {
                 if n.same.contains(c) {
@@ -350,6 +446,23 @@ impl<'p> Gen<'p> {
             let edit = first.sure.then(|| (first.s, self.by_time(first)));
             let d = self.err("OP406", format!("This reads all of {}, because an index does not help with `.{}.{part}`.", n.table.name, first.col), first.s);
             (d.help, d.edit) = (Some(help), edit);
+        }
+    }
+    /// What such a query looks for in another table, if only that finds its rows.
+    fn where_it_looks(&self, mut n: Need<'p>) -> Need<'p> {
+        while let Some(i) = n.beyond.iter().position(|b| self.by_value(&b.1)) {
+            let there = n.beyond.swap_remove(i).1;
+            n.beyond.clear();
+            if self.looks_up(&n) {
+                break;
+            }
+            n = there;
+        }
+        // All sides of an `or` can look in the same one.
+        let own = Need { either: vec![], ..n.clone() };
+        match n.either.iter().filter_map(|sides| self.all_there(sides)).find(|there| self.looks_up(there)) {
+            Some(there) if !self.looks_up(&own) => self.where_it_looks(there),
+            _ => n,
         }
     }
     /// The same condition on the time itself.

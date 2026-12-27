@@ -153,9 +153,6 @@ pub fn in_secret(s: &str) -> Result<Secret<'_>, Bad> {
 pub fn in_int(s: &str) -> Result<i64, Bad> {
     s.trim().parse().map_err(|_| bad("must be a whole number"))
 }
-pub fn in_id(s: &str) -> Result<i64, Bad> {
-    in_int(s).and_then(positive)
-}
 pub(crate) fn positive(id: i64) -> Result<i64, Bad> {
     if id > 0 { Ok(id) } else { Err(bad("must be an id")) }
 }

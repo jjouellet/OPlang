@@ -15,8 +15,8 @@ if [ "${1:-}" = check ]; then
 fi
 docker build -q --target dev -t oplang-dev . >/dev/null
 out=$(mktemp -d)
-trap 'docker rm -f oplang-record-db >/dev/null 2>&1; rm -rf "$out"' EXIT
-docker rm -f oplang-record-db >/dev/null 2>&1 || true
+trap 'docker rm -fv oplang-record-db >/dev/null 2>&1; rm -rf "$out"' EXIT
+docker rm -fv oplang-record-db >/dev/null 2>&1 || true
 docker run -d --name oplang-record-db --network host --cpus 4 -m 1g -e POSTGRES_PASSWORD=record \
   postgres:17-alpine -p 19440 -c listen_addresses=127.0.0.1 >/dev/null
 docker run --rm --init --network host --cpus 8 -m 8g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev bash bench/record-inside.sh >"$out/new"

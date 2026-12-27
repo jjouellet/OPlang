@@ -4,6 +4,7 @@ table User {
   name: Text min 1 max 80
   email: Email unique
   password: Password
+  read .name by everyone    // it is above each post
 }
 
 enum Status { Draft, Published }
@@ -17,6 +18,15 @@ table Post owned by author {
   created: Time = now
   index .status, .created desc
   read by everyone where .status == Status.Published
+}
+
+// What the page of a post shows
+type Shown {
+  title: Text
+  slug: Text
+  body: Text
+  created: Time
+  author: Text
 }
 
 // What a writer fills in for a new post, and to change one

@@ -300,12 +300,14 @@ while (my $from = $s->recv(my $q, 999)) {
     # ---- versions that do not work, while a call to another service takes its time ----
     began, now = time.time(), current(); spare = "ab"[now == "a"]
     near = ThreadPoolExecutor().submit(lambda: (ask("/near")[:2], time.time() - began))
-    def broken(app):
+    def broken(app, has="stores"):
         """The server's half, with a program that is not one of ours."""
-        said = half("put", SHOP, "1", files={"app": app, "settings": "", "stores": ""})
+        said = half("put", SHOP, "1", files={"app": app, "settings": "", has: ""})
         return said, current() == now and motto() == "Two" and "The old version goes on." in said and said.endswith("code 1") and there(f"systemctl is-active oplang-{SHOP}@{spare}") != "active"
     said, kept = broken("#!/bin/sh\n[ $1 != migrate ] || { echo no such luck >&2; exit 1; }\n")
     check("the database refuses", kept and "no such luck" in said and "could not be updated" in said, said)
+    said, kept = broken("#!/bin/sh\n[ \"$*\" != migrate ] || { echo no such table >&2; exit 1; }\n", "elsewhere")
+    check("the database of another program does not fit", kept and "no such table" in said and "it cannot work with the database of the other program" in said, said)
     said, kept = broken("#!/bin/sh\n[ $1 != serve ] || { echo out of order >&2; exit 1; }\n")
     check("it stops right away", kept and "out of order" in said and "does not start" in said, said)
     page = lambda does: broken("""#!/usr/bin/perl
@@ -391,10 +393,11 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     check("Cloudflare says who a visitor is", said.endswith("code 0") and seen == ([400] * 12, [400] * 10 + [429] * 2), (said, seen))
     # Version 1 comes back below, and has no room for a note like that.
     sql("delete from note where length(body) > 200"); now = current()
-    hold = subprocess.Popen(["ssh", f"root@{SERVER}", "flock /run/oplang-deploy.lock sleep 4"])
+    hold = subprocess.Popen(["ssh", f"root@{SERVER}", "flock /run/oplang-deploy.lock cat"], stdin=subprocess.PIPE)
     until(lambda: there("flock -n /run/oplang-deploy.lock true || echo held") == "held")
     p = subprocess.Popen([*COMMAND, f"root@{SERVER}", SHOP, "site"], cwd=W, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL, env=ENV)
     while "Waiting for that" not in (told := p.stdout.readline()) and told: pass
+    hold.stdin.close()
     check("one at a time", "Waiting for that" in told)
     for f in glob.glob("/proc/[0-9]*/comm"):
         if open(f).read() == "ssh\n" and int(f.split("/")[2]) != hold.pid: os.kill(int(f.split("/")[2]), signal.SIGKILL)

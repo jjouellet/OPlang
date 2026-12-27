@@ -7,11 +7,18 @@ set -eu
 cd "$(dirname "$0")"
 docker build -q --target dev -t oplang-dev . >/dev/null
 deploy=
+# With -v, what they saved goes too.
+gone() { docker rm -fv oplang-test-db oplang-test-mariadb oplang-test-mysql >/dev/null 2>&1 || true; }
+trap '{ kill $deploy; gone; } 2>/dev/null || true' EXIT
+gone
 # These ports are below the ones that Linux gives to outgoing connections.
-trap '{ kill $deploy; docker rm -f oplang-test-db; } >/dev/null 2>&1 || true' EXIT
-docker rm -f oplang-test-db >/dev/null 2>&1 || true
 docker run -d --name oplang-test-db --network host --cpus 2 -m 1g -e POSTGRES_PASSWORD=test \
   postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
+# Two more, with tables that another program takes care of.
+docker run -d --name oplang-test-mariadb --network host --cpus 2 -m 1g -e MARIADB_ROOT_PASSWORD=test \
+  mariadb:11 --port=19441 --bind-address=127.0.0.1 >/dev/null
+docker run -d --name oplang-test-mysql --network host --cpus 2 -m 1500m -e MYSQL_ROOT_PASSWORD=test \
+  mysql:8 --port=19442 --bind-address=127.0.0.1 --mysqlx=OFF >/dev/null
 inside() { docker run --rm --init --network host --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
 # Programs that have to be accepted, and what queries `for` someone find.
 random() { inside bash -c 'python3 tests/random_programs.py "$@" & a=$!; python3 tests/rights.py "$@" & b=$!; wait $a; a=$?; wait $b && exit $a' _ "$@"; }

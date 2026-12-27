@@ -15,12 +15,21 @@ autobenches = false
 [features]
 # Only for programs that use them, because these libraries are large ones.
 patterns = ["dep:regex"]
+# Encrypted connections, for programs that have a database.
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+# Passwords of another program, for programs with the same accounts.
+bcrypt = ["dep:bcrypt"]
+pbkdf2 = ["dep:aws-lc-rs"]
 # Calls to other services, and mail.
-outside = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "hyper/client"]
+outside = ["tls", "hyper/client"]
+# Tables that another program has in MySQL or MariaDB.
+mysql = ["tls", "dep:aws-lc-rs"]
 
 [dependencies]
 argon2 = "0.5"
+aws-lc-rs = { version = "1", optional = true, default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
+bcrypt = { version = "0.19", optional = true, default-features = false }
 bumpalo = { version = "3.20", features = ["collections"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
@@ -35,7 +44,7 @@ regex = { version = "1", optional = true, default-features = false, features = [
 rlimit = "0.12"
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.11"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "signal", "macros"] }
 tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", optional = true, default-features = false }

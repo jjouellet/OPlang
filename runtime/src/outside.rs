@@ -9,8 +9,7 @@ use hyper::client::conn::http1::{handshake, SendRequest};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -71,19 +70,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
 
 static TLS: OnceLock<TlsConnector> = OnceLock::new();
 
-/// Whom to believe about who a server is: the same ones that browsers do, and
-/// the file `OP_CA`, for servers inside a company.
+/// Gets ready to look whether a server is the one it says.
 pub(crate) fn trust() -> Result<(), String> {
-    let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    if let Some(path) = std::env::var("OP_CA").ok().filter(|p| !p.is_empty()) {
-        let wrong = |e: &dyn std::fmt::Display| format!("OP_CA has to be a file with certificates: {e}");
-        for c in CertificateDer::pem_file_iter(&path).map_err(|e| wrong(&e))? {
-            roots.add(c.map_err(|e| wrong(&e))?).map_err(|e| wrong(&e))?;
-        }
-    }
-    let how = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    let how = how.with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
-    let _ = TLS.set(Arc::new(how.with_root_certificates(roots).with_no_client_auth()).into());
+    let _ = TLS.set(crate::tls::services()?.into());
     Ok(())
 }
 
@@ -463,7 +452,7 @@ mod tests {
         let (parts, _) = Request::new(()).into_parts();
         let sure = std::rc::Rc::new(crate::server::Sure::default());
         let req = crate::server::Req::new(parts, [127, 0, 0, 1].into(), Some(sure.clone()));
-        let (arena, pool) = (bumpalo::Bump::new(), crate::db::Pool::new(tokio_postgres::Config::new(), 1, 0, 1, 0));
+        let (arena, pool) = (bumpalo::Bump::new(), crate::db::Pool::new(crate::tls::Database::none(), 1, 0, 1, 0));
         let cx = Ctx::new(&arena, &req, &pool);
         let may = |seconds: u64| {
             cx.until.set(tokio::time::Instant::now() + Duration::from_secs(seconds));

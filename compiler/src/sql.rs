@@ -1,26 +1,42 @@
 //! Database queries. SQL text is assembled here from names the compiler has
 //! checked. Every value becomes a numbered parameter.
+//!
+//! For tables in another database, that is the SQL of MySQL and MariaDB. Values have
+//! no numbers there, and a list cannot be one of them. So a query for that is made
+//! with marks in it, and `parts` turns those into what the runtime takes.
 
-use crate::check::rights::At;
-use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, plain, result, rust, show, table_name, written, Gen};
+use crate::check::rights::{worked, Asks, At, Beyond, Right, Role, MOST_ASKED, MOST_ROLES};
+use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, plain, result, rust, show, written, Gen, COLUMNS, NO_PASSWORD};
 use crate::parse;
 use crate::syntax::*;
 use std::collections::HashSet;
 use std::fmt::Write;
+use std::rc::Rc;
+use std::sync::LazyLock;
 
-/// The type of a column, written the way Postgres does.
-fn pg(t: &Ty) -> String {
+/// The type of an id, written the way Postgres does.
+pub fn pg_key(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Number => "bigint",
+        Kind::Uuid => "uuid",
+        Kind::Text => "text",
+        Kind::None => "",
+    }
+}
+/// The type of a column.
+pub fn pg(p: &Program, t: &Ty) -> String {
     match t {
-        Ty::Int | Ty::Id(_) | Ty::File => "bigint".into(),
+        Ty::Id(n) => pg_key(p.key(n)).into(),
+        Ty::Int | Ty::File => "bigint".into(),
         Ty::Float => "double precision".into(),
         Ty::Decimal(n) => format!("numeric({DIGITS},{n})"),
         Ty::Bool => "boolean".into(),
         Ty::Time => "timestamp with time zone".into(),
         Ty::Date => "date".into(),
         Ty::TimeOfDay => "time without time zone".into(),
-        Ty::Opt(t) => pg(t),
+        Ty::Opt(t) => pg(p, t),
         t if is_json(t) => "jsonb".into(),
-        Ty::List(t) => pg(t) + "[]",
+        Ty::List(t) => pg(p, t) + "[]",
         _ => "text".into(),
     }
 }
@@ -28,18 +44,23 @@ fn pg(t: &Ty) -> String {
 const DIGITS: u32 = 38;
 
 /// The type of a parameter. A Decimal keeps the decimals that it has.
-pub fn cast(t: &Ty) -> String {
+pub fn cast(p: &Program, t: &Ty) -> String {
     match bare(t) {
         Ty::Decimal(_) => "numeric".into(),
         Ty::List(t) if matches!(**t, Ty::Decimal(_)) => "numeric[]".into(),
-        t => pg(t),
+        t => pg(p, t),
     }
+}
+/// Whether a column keeps this as text, or a list of it. Other programs have more
+/// than one type for that.
+fn texty(p: &Program, t: &Ty) -> bool {
+    pg(p, t).starts_with("text")
 }
 
 /// Follows the second of two columns that are compared. Each can sort text in
 /// its own way, and then Postgres does not know which one to use.
-fn order(t: &Ty) -> &'static str {
-    if pg(t).starts_with("text") { " COLLATE \"C\"" } else { "" }
+fn order(p: &Program, t: &Ty) -> &'static str {
+    if texty(p, t) { " COLLATE \"C\"" } else { "" }
 }
 
 /// Whether a column keeps this as JSON.
@@ -51,16 +72,122 @@ pub fn is_json(t: &Ty) -> bool {
     }
 }
 
+/// Where rows come from, because each of these has its own way to give them.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Home {
+    /// A table of this program.
+    Ours,
+    /// One that another program has in the same database.
+    Theirs,
+    /// One in another database.
+    Away,
+}
+impl Home {
+    pub fn of(t: &Table) -> Home {
+        match t.place {
+            Some(_) => Home::Away,
+            None if t.theirs => Home::Theirs,
+            None => Home::Ours,
+        }
+    }
+}
+
 /// Rust that reads column `i` of a row.
 fn value(t: &Ty, i: usize) -> String {
     format!("rt::col::<{}>(a, r, {i})", rust(t))
 }
-pub fn read(c: &Column, i: usize) -> String {
-    if !is_json(&c.ty) {
-        return value(&c.ty, i);
+fn read(ty: &Ty, l: &Limits, i: usize) -> String {
+    if !is_json(ty) {
+        return value(ty, i);
     }
-    let all = format!("rt::col_json(a, r, {i}, {})", from_json(&c.ty, &c.limits));
-    if let Ty::Opt(_) = c.ty { all } else { all + ".unwrap()" }
+    let all = format!("rt::col_json(a, r, {i}, {})", from_json(ty, l));
+    if let Ty::Opt(_) = ty { all } else { all + ".unwrap()" }
+}
+/// The same for a table of another program. Nothing of ours looks after what is in
+/// there, so it can be something that the program has no value for.
+fn strange(ty: &Ty, l: &Limits, i: usize, at: &str, home: Home) -> String {
+    let every = |of: &Ty| matches!(bare(of), Ty::Email) || matches!(bare(of), Ty::List(t) if **t == Ty::Email);
+    let way = if home == Home::Away { "far" } else { "strange" };
+    match ty {
+        t if is_json(t) || home == Home::Away && is_list(t) => {
+            let all = format!("rt::{way}_json(a, r, {i}, {at:?}, {})?", from_json(t, l));
+            if let Ty::Opt(_) = t { all } else { format!("rt::there({all}, {at:?})?") }
+        }
+        t => format!("rt::{way}{}::<{}>(a, r, {i}, {at:?})?", if every(t) { "_email" } else { "" }, rust(t)),
+    }
+}
+fn is_list(t: &Ty) -> bool {
+    matches!(bare(t), Ty::List(_))
+}
+/// Rust for a field of a type that a query fills. The column that it comes from has
+/// limits of its own.
+pub fn read_into(t: &Table, c: &Column, i: usize, home: Home) -> String {
+    let l = Limits::default();
+    if home == Home::Ours { read(&c.ty, &l, i) } else { strange(&c.ty, &l, i, &format!("{}.{}", t.name, c.name), home) }
+}
+/// Rust for everything in a row of a table, in the order of `columns`. `used` says
+/// which of them the query gives. The others stay blank, and nothing looks at them.
+pub fn reads(t: &Table, used: &[bool]) -> String {
+    let (at, home) = (|c: &str| format!("{}.{c}", t.called()), Home::of(t));
+    let (mut out, mut n, id) = (String::new(), 0, Ty::Id(t.name.clone()));
+    if t.key.kind != Kind::None {
+        _ = write!(out, "c_id: {}, ", if t.theirs { strange(&id, &t.key.limits, 0, &at(&t.key.name), home) } else { value(&id, 0) });
+        n = 1;
+    }
+    for (c, used) in t.cols.iter().zip(used) {
+        _ = match used {
+            false => write!(out, "c_{}: Blank::BLANK, ", c.name),
+            true if t.theirs => write!(out, "c_{}: {}, ", c.name, strange(&c.ty, &c.limits, n, &at(c.called()), home)),
+            true => write!(out, "c_{}: {}, ", c.name, read(&c.ty, &c.limits, n)),
+        };
+        n += usize::from(*used);
+    }
+    out
+}
+/// Those as SQL, with `of` before each. Always the id, if there is one.
+pub fn columns(p: &Program, t: &Table, of: &str, used: &[bool]) -> String {
+    let id = (t.key.kind != Kind::None).then(|| match Home::of(t) {
+        Home::Ours => format!("{of}id"),
+        Home::Theirs => format!("{of}\"{}\"::{}", t.key.name, pg_key(t.key.kind)),
+        Home::Away => format!("{of}\"{}\"", t.key.name),
+    });
+    let rest = t.cols.iter().zip(used).filter(|c| *c.1).map(|(c, _)| ours(p, t, &c.ty, format!("{of}\"{}\"", c.called())));
+    let all: Vec<_> = id.into_iter().chain(rest).collect();
+    // A query has to give something.
+    if all.is_empty() { "true".into() } else { all.join(", ") }
+}
+/// A column with the type that the program knows it by. In a table of another
+/// program that can be another one there, like `integer` or `varchar`. From another
+/// database, the runtime takes each of them as it comes.
+fn ours(p: &Program, t: &Table, ty: &Ty, sql: String) -> String {
+    match bare(ty) {
+        Ty::Err => sql,
+        _ if t.place.is_some() => sql,
+        // There, someone can have none. Then nothing fits it.
+        Ty::Password if t.theirs => format!("coalesce({sql}::text, '{NO_PASSWORD}')"),
+        _ if t.theirs => format!("{sql}::{}", cast(p, ty)),
+        _ => sql,
+    }
+}
+
+/// How many programs with MySQL write that there is no day. A `Time?` and a `Date?`
+/// read that as `none`, so a query has to see it in the same way.
+fn zeros(t: &Ty) -> Option<&'static str> {
+    match t {
+        Ty::Opt(t) if **t == Ty::Date => Some("'0000-00-00'"),
+        Ty::Opt(t) if **t == Ty::Time => Some("'0000-00-00 00:00:00'"),
+        _ => None,
+    }
+}
+/// A column of another database without those.
+fn no_zeros(t: &Ty, sql: String) -> String {
+    zeros(t).map(|z| format!("CASE WHEN {sql} > {z} THEN {sql} END")).unwrap_or(sql)
+}
+/// The column in that, and its zeros. No index helps with more than the column.
+fn with_zeros<'s>(t: &Ty, sql: &'s str) -> Option<(&'s str, &'static str)> {
+    let z = zeros(t)?;
+    let column = sql.strip_prefix("CASE WHEN ")?.split(&format!(" > {z} THEN ")).next()?;
+    (no_zeros(t, column.into()) == sql).then_some((column, z))
 }
 
 /// Turns a value into something the driver can send.
@@ -71,7 +198,26 @@ fn bind(t: &Ty, c: &str) -> String {
         t => format!("rt::save::<{}>(cx, {c})", rust(t)),
     }
 }
+/// The same for another database, where a list in a column is JSON too.
+fn give(t: &Ty, c: &str) -> String {
+    match t {
+        t if !is_json(t) && !is_list(t) => format!("rt::give::<{}>(cx, {c})", rust(t)),
+        Ty::Opt(t) => format!("rt::give_saved(cx, rt::save_opt::<{}>(cx, {c}))", rust(t)),
+        t => format!("rt::give_saved(cx, rt::save::<{}>(cx, {c}))", rust(t)),
+    }
+}
 
+/// The default of a column for a new row, in the SQL of the database that it is in.
+fn filled(p: &Program, table: &Table, t: &Ty, e: &Expr) -> Option<String> {
+    let sql = default(p, t, e)?;
+    Some(match (&e.k, t) {
+        _ if table.place.is_none() => sql,
+        (E::Name(_), Ty::Time) => "UTC_TIMESTAMP(6)".into(),
+        (E::Name(_), Ty::Date) => "UTC_DATE()".into(),
+        (E::List(_), _) => "'[]'".into(),
+        _ => sql,
+    })
+}
 pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
     Some(match (&e.k, t) {
         (E::Name(n), Ty::Time) if n == "now" => "now()".into(),
@@ -92,7 +238,7 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
             _ => return None,
         },
         (E::Str(parts), Ty::Email) => match parts.as_slice() {
-            [Part::Lit(s)] => Some(parse::small(s).collect::<String>()).filter(|s| parse::email(s)).map(|s| format!("'{}'", s.replace('\'', "''")))?,
+            [Part::Lit(s)] => Some(parse::small(s).collect::<String>()).filter(|s| parse::email(s)).map(|s| text(&s))?,
             _ => return None,
         },
         (E::Call(f, args), Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language) => match &f.k {
@@ -100,16 +246,20 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
             _ => return None,
         },
         (E::Field(b, v, _), Ty::Enum(n)) => match &b.k {
-            E::Name(m) if m == n && p.has_choice(n, v) => format!("'{v}'"),
+            E::Name(m) if m == n => text(p.choices(n)?.iter().find(|c| c.name == *v)?.text()),
             _ => return None,
         },
         _ => return None,
     })
 }
+/// A text in SQL. Without a backslash in it, that is all it takes.
+fn text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
 
 /// The names of an enum's choices, as SQL.
-fn choices(p: &Program, name: &str) -> String {
-    let all: Vec<_> = p.choices(name).unwrap_or_default().iter().map(|v| format!("'{}'", v.0)).collect();
+pub(crate) fn choices(p: &Program, name: &str) -> String {
+    let all: Vec<_> = p.choices(name).unwrap_or_default().iter().map(|v| text(v.text())).collect();
     all.join(", ")
 }
 
@@ -127,39 +277,78 @@ fn unusual(t: &Ty) -> &'static [&'static str] {
     }
 }
 
-/// What the database checks for a column, also when others write to it.
-/// `None` if that is too much, `Some(None)` if there is nothing.
-pub fn check(p: &Program, c: &Column) -> Option<Option<String>> {
-    let (base, q) = (bare(&c.ty), format!("\"{}\"", c.name));
-    let (min, max) = (c.limits.min.iter(), c.limits.max.iter());
-    if is_json(base) {
-        let (mut path, mut names) = (String::new(), vec![]);
-        shape(p, base, "@", "$", &mut path, &mut names)?;
-        min.for_each(|n| _ = write!(path, " && @.size() >= {n}"));
-        max.for_each(|n| _ = write!(path, " && @.size() <= {n}"));
-        let empty = if let Ty::Opt(_) = c.ty { format!("{q} IS NULL OR ") } else { String::new() };
-        let names: String = names.iter().map(|(zones, at)| format!(" AND {}(jsonb_path_query_array({q}, 'lax {at}'))", parse::known(*zones).0)).collect();
-        return Some(Some(format!("{empty}({q} @? 'strict $ ? ({path})') IS TRUE{names}")));
-    }
-    let size = match base {
+/// What `min` and `max` of a column say about `q`.
+fn limits(c: &Column, q: &str) -> Vec<String> {
+    let size = match bare(&c.ty) {
         Ty::Text => format!("char_length({q})"),
+        t if is_json(t) => format!("jsonb_array_length({q})"),
         Ty::List(_) => format!("cardinality({q})"),
-        _ => q.clone(),
+        _ => q.to_string(),
     };
-    let mut checks: Vec<String> = min.map(|n| format!("{size} >= {n}")).chain(max.map(|n| format!("{size} <= {n}"))).collect();
-    checks.extend(unusual(base).iter().map(|test| format!("{test} {q}")));
+    let (min, max) = (c.limits.min.iter(), c.limits.max.iter());
+    min.map(|n| format!("{size} >= {n}")).chain(max.map(|n| format!("{size} <= {n}"))).collect()
+}
+/// That, and what no value may be.
+fn ranges(c: &Column, q: &str) -> Vec<String> {
+    limits(c, q).into_iter().chain(unusual(bare(&c.ty)).iter().map(|test| format!("{test} {q}"))).collect()
+}
+/// A new value that the database works out for a column of another program. No rule
+/// looks after the limits there, so this does: what is outside of them ends in an
+/// error with the name of the column in it, which the runtime knows.
+fn kept(p: &Program, t: &Table, c: &Column, v: String) -> String {
+    let tests = if t.place.is_some() { limits(c, &v) } else { ranges(c, "x") };
+    if tests.is_empty() {
+        return v;
+    }
+    let (tests, ty) = (tests.join(" AND "), cast(p, &c.ty));
+    if t.place.is_some() {
+        return format!("CASE WHEN ({tests}) IS NOT FALSE THEN {v} ELSE CAST('op_limit {} ' AS SIGNED) END", c.name);
+    }
+    format!("(SELECT CASE WHEN ({tests}) IS NOT FALSE THEN x ELSE ('op_limit {} ' || x::text)::bigint::text::{ty} END FROM (SELECT {v}) AS op_new(x))", c.name)
+}
+
+/// How long texts can be, for a function that looks into a list of them.
+fn lengths(l: &Limits) -> Option<String> {
+    let some = l.min.is_some() || l.max.is_some();
+    some.then(|| format!("{}, {}", l.min.as_deref().unwrap_or("0"), l.max.as_deref().unwrap_or("2147483647")))
+}
+
+/// What the database checks for a column, also when others write to it.
+/// `None` if that is too much, `Some(None)` if there is nothing. For a table of
+/// another program, this is what the program can read: nobody checks more there.
+pub fn check(p: &Program, theirs: bool, c: &Column) -> Option<Option<String>> {
+    let (base, none) = (bare(&c.ty), Limits::default());
+    let q = if theirs { format!("\"{}\"::{}", c.called(), cast(p, &c.ty)) } else { format!("\"{}\"", c.called()) };
+    let (limits, items) = if theirs { (&none, &none) } else { (&c.limits, &c.items) };
+    if is_json(base) {
+        let mut shape = Shape { p, theirs, path: String::new(), more: vec![] };
+        shape.add(base, limits, items, "@", "$")?;
+        let empty = if let Ty::Opt(_) = c.ty { format!("{q} IS NULL OR ") } else { String::new() };
+        let more: String = shape.more.iter().map(|(name, at, limits)| format!(" AND {name}(jsonb_path_query_array({q}, 'lax {at}'){limits})")).collect();
+        return Some(Some(format!("{empty}({q} @? 'strict $ ? ({})') IS TRUE{more}", shape.path)));
+    }
+    let mut checks = if theirs { unusual(base).iter().map(|test| format!("{test} {q}")).collect() } else { ranges(c, &q) };
+    let form = if theirs { parse::ADDRESS.into() } else { parse::small_address() };
+    let address = |x: &str| format!("{x} ~ '{form}' AND char_length({x}) <= {}", parse::LONGEST_ADDRESS);
     match base {
         Ty::Enum(n) => checks.push(format!("{q} IN ({})", choices(p, n))),
-        Ty::Zone | Ty::Language => checks.push(format!("{}({q})", parse::known(*base == Ty::Zone).0)),
+        Ty::Email => checks.push(address(&q)),
+        // A column there can have more decimals than the program knows.
+        Ty::Decimal(places) if theirs => checks.push(format!("{q} = round({q}, {places}) AND abs({q}) < 1e{}", DIGITS - places)),
+        Ty::Zone | Ty::Language if !theirs => checks.push(format!("{}({q})", parse::known(*base == Ty::Zone).0)),
         Ty::List(t) => {
             checks.push(format!("array_position({q}, NULL) IS NULL"));
             checks.extend(unusual(t).iter().map(|test| format!("{test} ALL({q})")));
             match &**t {
                 Ty::Enum(n) => checks.push(format!("{q} <@ ARRAY[{}]::text[]", choices(p, n))),
-                Ty::Zone | Ty::Language => checks.push(format!("{}({q})", parse::known(**t == Ty::Zone).0)),
+                Ty::Email if theirs => checks.push(format!("NOT EXISTS (SELECT FROM unnest({q}) AS x WHERE NOT ({}))", address("x"))),
+                Ty::Email => checks.push(format!("{}({q})", parse::ADDRESSES)),
+                Ty::Decimal(places) if theirs => checks.push(format!("NOT EXISTS (SELECT FROM unnest({q}) AS x WHERE x <> round(x, {places}) OR abs(x) >= 1e{})", DIGITS - places)),
+                Ty::Text => checks.extend(lengths(items).map(|l| format!("{}({q}, {l})", parse::LENGTHS))),
+                Ty::Zone | Ty::Language if !theirs => checks.push(format!("{}({q})", parse::known(**t == Ty::Zone).0)),
                 Ty::Int | Ty::Float | Ty::Decimal(_) => {
-                    checks.extend(c.items.min.iter().map(|n| format!("{n} <= ALL({q})")));
-                    checks.extend(c.items.max.iter().map(|n| format!("{n} >= ALL({q})")));
+                    checks.extend(items.min.iter().map(|n| format!("{n} <= ALL({q})")));
+                    checks.extend(items.max.iter().map(|n| format!("{n} >= ALL({q})")));
                 }
                 _ => {}
             }
@@ -176,75 +365,113 @@ const MAX_SHAPE: usize = 30_000;
 const DEEPEST: usize = 64;
 
 /// A condition, as a Postgres JSON path, that only JSON meets that `from_json`
-/// can read. `at` is the value it is about. Every part is true or false, never
-/// unknown, because the kind of a value is tested before what is in it. `names`
-/// gets the places of time zones and languages, which are looked up apart from
-/// this, and `whole` is where `at` is in all of the column.
+/// can read. Every part is true or false, never unknown, because the kind of a
+/// value is tested before what is in it.
 ///
 /// No method follows parentheses, as in `(@ * 100).floor()`. Postgres leaves them
 /// out when it writes the rule into a backup, which then cannot be read again.
-fn shape(p: &Program, t: &Ty, at: &str, whole: &str, out: &mut String, names: &mut Vec<(bool, String)>) -> Option<()> {
-    if out.len() > MAX_SHAPE {
-        return None;
-    }
-    let kind = match t {
-        Ty::Row(_) => "object",
-        Ty::List(_) => "array",
-        Ty::Int | Ty::Float | Ty::Time => "number",
-        Ty::Bool => "boolean",
-        Ty::Decimal(n) => {
-            // Our own are text, but others may have written a number.
-            let (unit, part) = (format!("1{}", "0".repeat(*n as usize)), if *n > 0 { format!("([.][0-9]{{1,{n}}})?") } else { String::new() });
-            let number = format!("{at}.type() == \"number\" && {at} * {unit} % 1 == 0 && {at}.abs() < 1{}", "0".repeat((DIGITS - n) as usize));
-            _ = write!(out, "({number} || {at}.type() == \"string\" && {at} like_regex \"^-?[0-9]{{1,{}}}{part}$\")", DIGITS - n);
-            return Some(());
+struct Shape<'p> {
+    p: &'p Program,
+    /// Whether it is for a table of another program.
+    theirs: bool,
+    path: String,
+    /// What a path cannot say: a function that says it, where the values are in all
+    /// of the column, and what else the function takes.
+    more: Vec<(String, String, String)>,
+}
+impl Shape<'_> {
+    /// `at` is the value it is about, and `whole` is where that is in the column.
+    fn add(&mut self, t: &Ty, l: &Limits, items: &Limits, at: &str, whole: &str) -> Option<()> {
+        if self.path.len() > MAX_SHAPE {
+            return None;
         }
-        _ => "string",
-    };
-    _ = write!(out, "{at}.type() == \"{kind}\"");
-    match t {
-        Ty::Row(n) => {
-            let mut others = String::new();
-            for c in p.tables.iter().filter(|t| t.name == *n).flat_map(|t| &t.cols) {
-                let field = format!("{at}.\"{}\"", c.name);
-                let missing = format!("({field}.type() == \"\") is unknown");
-                match &c.ty {
-                    Ty::Opt(_) => _ = write!(out, " && ({missing} || {field}.type() == \"null\" || "),
-                    _ => _ = write!(out, " && !({missing}) && ("),
+        let none = Limits::default();
+        let (l, items) = if self.theirs { (&none, &none) } else { (l, items) };
+        let kind = match t {
+            Ty::Row(_) => "object",
+            Ty::List(_) => "array",
+            Ty::Int | Ty::Float | Ty::Time => "number",
+            Ty::Bool => "boolean",
+            Ty::Decimal(n) => {
+                // Our own are text, but others may have written a number.
+                let (unit, part) = (format!("1{}", "0".repeat(*n as usize)), if *n > 0 { format!("([.][0-9]{{1,{n}}})?") } else { String::new() });
+                let number = format!("{at}.type() == \"number\" && {at} * {unit} % 1 == 0 && {at}.abs() < 1{}", "0".repeat((DIGITS - n) as usize));
+                _ = write!(self.path, "({number} || {at}.type() == \"string\" && {at} like_regex \"^-?[0-9]{{1,{}}}{part}$\")", DIGITS - n);
+                // In a path, a text only becomes a number that is not exact.
+                if l.min.is_some() || l.max.is_some() {
+                    let [low, high] = [(&l.min, "-1e39"), (&l.max, "1e39")].map(|(n, all)| n.as_deref().unwrap_or(all));
+                    self.more(parse::AMOUNTS, whole, format!(", {low}, {high}"));
                 }
-                shape(p, bare(&c.ty), &field, &format!("{whole}.\"{}\"", c.name), out, names)?;
-                out.push(')');
-                _ = write!(others, "{}@.key != \"{}\"", if others.is_empty() { " ? (" } else { " && " }, c.name);
+                return Some(());
             }
-            if !others.is_empty() {
-                others.push(')');
+            _ => "string",
+        };
+        _ = write!(self.path, "{at}.type() == \"{kind}\"");
+        match t {
+            Ty::Row(n) => {
+                let (p, mut others) = (self.p, String::new());
+                for c in p.tables.iter().filter(|t| t.name == *n).flat_map(|t| &t.cols) {
+                    let field = format!("{at}.\"{}\"", c.name);
+                    let missing = format!("({field}.type() == \"\") is unknown");
+                    match &c.ty {
+                        Ty::Opt(_) => _ = write!(self.path, " && ({missing} || {field}.type() == \"null\" || "),
+                        _ => _ = write!(self.path, " && !({missing}) && ("),
+                    }
+                    self.add(bare(&c.ty), &c.limits, &c.items, &field, &format!("{whole}.\"{}\"", c.name))?;
+                    self.path.push(')');
+                    _ = write!(others, "{}@.key != \"{}\"", if others.is_empty() { " ? (" } else { " && " }, c.name);
+                }
+                if !others.is_empty() {
+                    others.push(')');
+                }
+                // A field that the program does not know is passed over when a row is
+                // read, but only this many levels deep. Level 0 is the field itself.
+                // Looking at the names of all fields takes long, so that only happens
+                // when something in the record is that deep at all.
+                let deep = format!(".**{{{DEEPEST} to last}}");
+                _ = write!(self.path, " && !(exists({at}.*{deep}) && exists({at}.keyvalue(){others}.value{deep}))");
             }
-            // A field that the program does not know is passed over when a row is
-            // read, but only this many levels deep. Level 0 is the field itself.
-            // Looking at the names of all fields takes long, so that only happens
-            // when something in the record is that deep at all.
-            let deep = format!(".**{{{DEEPEST} to last}}");
-            _ = write!(out, " && !(exists({at}.*{deep}) && exists({at}.keyvalue(){others}.value{deep}))");
+            Ty::List(t) => {
+                _ = write!(self.path, " && !exists({at}[*] ? (!(");
+                self.add(t, items, &none, "@", &format!("{whole}[*]"))?;
+                self.path.push_str(")))");
+                l.min.iter().for_each(|n| _ = write!(self.path, " && {at}.size() >= {n}"));
+                l.max.iter().for_each(|n| _ = write!(self.path, " && {at}.size() <= {n}"));
+            }
+            Ty::Int => _ = write!(self.path, " && {at}.floor() == {at} && {at} >= {} && {at} <= {}", l.min.clone().unwrap_or(i64::MIN.to_string()), l.max.clone().unwrap_or(i64::MAX.to_string())),
+            // The years 1 to 9999, in microseconds.
+            Ty::Time => _ = write!(self.path, " && {at} * 1000000 % 1 == 0 && {at} >= -62135596800 && {at} < 253402300800"),
+            Ty::Float => {
+                _ = write!(self.path, " && {at}.abs() <= {:e}", f64::MAX);
+                l.min.iter().for_each(|n| _ = write!(self.path, " && {at} >= {n}"));
+                l.max.iter().for_each(|n| _ = write!(self.path, " && {at} <= {n}"));
+            }
+            Ty::Date => _ = write!(self.path, " && {at} like_regex \"^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$\" && !({at} starts with \"0000\") && exists({at} ? (@.datetime().type() == \"date\"))"),
+            Ty::TimeOfDay => _ = write!(self.path, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{{1,6}})?)?$\""),
+            Ty::Zone | Ty::Language => self.more(&parse::known(*t == Ty::Zone).0, whole, String::new()),
+            Ty::Enum(n) => {
+                let all: Vec<_> = self.p.choices(n).unwrap_or_default().iter().map(|v| format!("{at} == \"{}\"", v.text().replace('\'', "''"))).collect();
+                _ = write!(self.path, " && ({})", all.join(" || "));
+            }
+            Ty::Email => {
+                _ = write!(self.path, " && {at} like_regex \"{}\"", parse::ADDRESS);
+                self.more(parse::LENGTHS, whole, format!(", 0, {}", parse::LONGEST_ADDRESS));
+            }
+            Ty::Text => {
+                if let Some(l) = lengths(l) {
+                    self.more(parse::LENGTHS, whole, format!(", {l}"));
+                }
+            }
+            _ => {}
         }
-        Ty::List(t) => {
-            _ = write!(out, " && !exists({at}[*] ? (!(");
-            shape(p, t, "@", &format!("{whole}[*]"), out, names)?;
-            out.push_str(")))");
-        }
-        Ty::Int => _ = write!(out, " && {at}.floor() == {at} && {at} >= {} && {at} <= {}", i64::MIN, i64::MAX),
-        // The years 1 to 9999, in microseconds.
-        Ty::Time => _ = write!(out, " && {at} * 1000000 % 1 == 0 && {at} >= -62135596800 && {at} < 253402300800"),
-        Ty::Float => _ = write!(out, " && {at}.abs() <= {:e}", f64::MAX),
-        Ty::Date => _ = write!(out, " && {at} like_regex \"^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$\" && !({at} starts with \"0000\") && exists({at} ? (@.datetime().type() == \"date\"))"),
-        Ty::TimeOfDay => _ = write!(out, " && {at} like_regex \"^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]{{1,6}})?)?$\""),
-        Ty::Zone | Ty::Language => names.push((*t == Ty::Zone, whole.into())),
-        Ty::Enum(n) => {
-            let all: Vec<_> = p.choices(n).unwrap_or_default().iter().map(|v| format!("{at} == \"{}\"", v.0)).collect();
-            _ = write!(out, " && ({})", all.join(" || "));
-        }
-        _ => {}
+        Some(())
     }
-    Some(())
+    fn more(&mut self, function: &str, whole: &str, limits: String) {
+        // Another program's database does not have our functions.
+        if !self.theirs {
+            self.more.push((function.into(), whole.into(), limits));
+        }
+    }
 }
 
 /// SQL for the JSON `x`, written in one way for everything that the program
@@ -278,66 +505,207 @@ fn plainly(p: &Program, t: &Ty, x: &str, depth: usize) -> String {
     }
 }
 
-pub fn schema(p: &Program) -> String {
+/// The tables that are in our database, or in one of the others, for the runtime.
+pub fn schema(p: &Program, place: Option<usize>) -> String {
     let mut out = String::new();
-    // The tables that the program adds rows to.
-    let mut added = HashSet::new();
+    // The tables that the program adds rows to, and the columns that it writes to.
+    let (mut added, mut written) = (HashSet::new(), HashSet::new());
     for s in p.routes.iter().flat_map(|r| &r.body).chain(p.funcs.iter().flat_map(|f| &f.body)) {
         crate::walk::stmt(s, &mut |e| if let E::Db(op, q) = &e.k {
             if op == "insert" {
                 added.insert(q.table.as_str());
             }
+            if op == "insert" || op == "update" {
+                written.extend(q.fields.iter().map(|f| (q.table.as_str(), f.0.as_str())));
+            }
         });
     }
-    for t in p.tables.iter().filter(|t| t.stored) {
-        _ = writeln!(out, "Table {{ name: {:?}, columns: &[", table_name(&t.name));
+    for t in p.tables.iter().filter(|t| t.stored && p.away(t) == place) {
+        let longest = (t.key.kind == Kind::Text && !t.theirs).then(|| {
+            let (min, max) = (t.key.limits.min.as_deref().unwrap_or("1"), t.key.limits.max.as_deref().unwrap_or(LONGEST_ID));
+            format!("char_length(id) >= {min} AND char_length(id) <= {max}")
+        });
+        _ = writeln!(out, "Table {{ name: {:?}, theirs: {}, key: Ids {{ name: {:?}, sql: {:?}, check: {longest:?} }}, columns: &[", t.called(), t.theirs, t.key.name, pg_key(t.key.kind));
         for c in &t.cols {
             let base = bare(&c.ty);
             let refs = match base {
-                Ty::Id(n) => format!("Some(({:?}, {}))", table_name(n), c.cascade),
-                Ty::File => "Some((\"op_file\", false))".into(),
+                Ty::Id(n) => p.tables.iter().find(|t| t.stored && t.name == *n).map_or("None".into(), |t| format!("Some({})", refs(t, c.cascade))),
+                Ty::File => "Some(OWN_FILE)".into(),
                 _ => "None".into(),
             };
-            let def = c.default.as_ref().and_then(|e| default(p, base, e));
-            let email = *base == Ty::Email || matches!(base, Ty::List(t) if **t == Ty::Email);
-            _ = writeln!(out, "Column {{ name: {:?}, sql: {:?}, email: {email}, null: {}, unique: {}, default: {def:?}, check: {:?}, refs: {refs} }},",
-                c.name, pg(&c.ty), matches!(c.ty, Ty::Opt(_)), c.unique, check(p, c).flatten());
+            let def = c.default.as_ref().and_then(|e| filled(p, t, base, e));
+            let check = if place.is_some() { None } else { check(p, t.theirs, c).flatten() };
+            let item = if let Ty::List(t) = base { &**t } else { base };
+            let choices: Vec<&str> = if let Ty::Enum(n) = item { p.choices(n).unwrap_or_default().iter().map(Choice::text).collect() } else { vec![] };
+            let writes = place.is_some() && written.contains(&(t.name.as_str(), c.name.as_str()));
+            _ = writeln!(out, "Column {{ name: {:?}, says: {:?}, sql: {:?}, email: {}, null: {}, unique: {}, default: {def:?}, check: {check:?}, choices: &{choices:?}, refs: {refs}, writes: {writes} }},",
+                c.called(), show(&c.ty) + &c.kept.map_or(String::new(), |k| format!(" {}", k.0.word())), pg(p, &c.ty), *item == Ty::Email, matches!(c.ty, Ty::Opt(_)), c.unique);
         }
         let lists: HashSet<&str> = t.cols.iter().filter(|c| matches!(c.ty, Ty::List(_))).map(|c| c.name.as_str()).collect();
-        let indexes: Vec<_> = t.indexes.iter().map(|i| format!("{}({})", if i.iter().any(|c| lists.contains(c.0.as_str())) { "USING gin " } else { "" }, sorted(i))).collect();
-        let uniques: Vec<_> = t.uniques.iter().map(sorted).collect();
-        _ = writeln!(out, "], indexes: &{indexes:?}, uniques: &{uniques:?}, inserts: {} }},", added.contains(t.name.as_str()));
+        let indexes: Vec<_> = t.indexes.iter().map(|i| format!("{}({})", if i.iter().any(|c| lists.contains(c.0.as_str())) { "USING gin " } else { "" }, sorted(t, i))).collect();
+        let uniques: Vec<_> = t.uniques.iter().map(|u| sorted(t, u)).collect();
+        let gone: Vec<_> = t.gone.iter().map(|g| &g.0).collect();
+        _ = writeln!(out, "], indexes: &{indexes:?}, uniques: &{uniques:?}, gone: &{gone:?}, inserts: {}, user: {} }},", added.contains(t.name.as_str()), if t.name == "User" { format!("Some(Kept::{})", new_passwords(t)) } else { "None".into() });
     }
     out
 }
+/// How new passwords are made, in the words of the runtime: like those that are
+/// there, if another program has to read them too, and otherwise our own way.
+pub fn new_passwords(t: &Table) -> &'static str {
+    match t.cols.iter().find_map(|c| c.kept).filter(|_| t.theirs) {
+        Some((Kept::Bcrypt, _)) => "Bcrypt",
+        Some((Kept::Pbkdf2, _)) => "Pbkdf2",
+        None => "Argon2",
+    }
+}
+/// What a column with an id of this table points to, for the runtime.
+pub fn refs(t: &Table, cascade: bool) -> String {
+    format!("Refs {{ table: {:?}, id: {:?}, theirs: {}, cascade: {cascade} }}", t.called(), t.key.name, t.theirs)
+}
+/// Most characters in an id that is a text. `in_id` in the runtime goes by this too.
+const LONGEST_ID: &str = "255";
 
-/// Columns as SQL, for an index or ORDER BY.
-fn sorted(cols: &Index) -> String {
-    let cols: Vec<_> = cols.iter().map(|(n, _, desc)| format!("\"{n}\"{}", if *desc { " DESC" } else { "" })).collect();
+/// Columns as SQL, for an index.
+fn sorted(t: &Table, cols: &Index) -> String {
+    let cols: Vec<_> = cols.iter().map(|(n, _, desc)| format!("\"{}\"{}", t.column(n), if *desc { " DESC" } else { "" })).collect();
     cols.join(", ")
+}
+
+/// Most rows of other tables that one query gets to by its columns.
+const MOST_JOINED: usize = 16;
+/// Stands in a query for the tables of those, and around the number of each where
+/// the right to see it goes.
+const JOINS: &str = "\u{2}";
+const RIGHT: char = '\u{3}';
+/// Around the number of a side of an `or`, before and after it.
+const SIDE: char = '\u{4}';
+/// In a query for another database: after the number of a list, around the list that
+/// a loop goes through, where that loop ends, and for the value whose turn it is.
+const LIST: char = '\u{5}';
+const EACH: char = '\u{6}';
+const DONE: char = '\u{7}';
+const IT: char = '\u{8}';
+/// What `db.group` and `into` cannot fill, because no column ever holds it.
+fn never_stored(t: &Ty) -> bool {
+    matches!(t, Ty::Map(..) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password | Ty::Upload | Ty::Image | Ty::HttpAnswer)
+}
+/// Whether this is a total over many rows, like `count()` or `sum(.price)`.
+fn is_total(e: &Expr) -> bool {
+    matches!(&e.k, E::Call(f, _) if matches!(f.k, E::Name(_)))
+}
+/// The id of a row of `t`, which the query calls `a`.
+pub fn id_of(t: &Table, a: &str) -> String {
+    if t.key.name == "id" { format!("{a}.id") } else { format!("{a}.\"{}\"", t.key.name) }
 }
 
 /// Most rows one query may load.
 const MAX_LIMIT: i64 = 10_000;
 /// Most rows that it may pass over. The database reads all of those too.
 const MAX_OFFSET: i64 = 100_000;
+/// How to change what another database cannot change in its place.
+const LOAD: &str = "Load the row with `lock`, and set all of the column.";
 /// How to get further than that.
 const FURTHER: &str = "To go through all of a long list, start where the last page ended: `where .id < last order .id desc limit 50`.";
 
-/// Parameters collected while a query is built, and how many tables have a name
-/// of their own in it.
-#[derive(Default)]
-pub struct Params(Vec<String>, usize);
-impl Params {
+/// A row of another table that a query gets to by a column: `.author.name`.
+struct Joined<'p> {
+    t: &'p Table,
+    /// The column that leads there, and what the query calls the row.
+    link: String,
+    name: String,
+    /// The lines in its table that let others see what the query looks at there.
+    by: Vec<usize>,
+    /// What whoever asks has to be allowed to see, there and in the row before it,
+    /// if that is not sure already.
+    needs: Vec<Beyond<'p>>,
+    sure: bool,
+}
+/// Parameters collected while a query is built, and what else it has by then.
+pub struct Params<'p> {
+    p: &'p Program,
+    all: Vec<String>,
+    /// How many tables have a name of their own in it.
+    tables: usize,
+    /// Whether the next text takes over the type of the column that it is next to.
+    loose: bool,
+    /// Whether one of them may not be in the query itself.
+    spare: bool,
+    /// Who asks, and whether they may see everything.
+    asks: Option<Rc<Asks>>,
+    open: bool,
+    /// Columns that it follows, and that not everyone may see who finds the row.
+    hidden: Vec<&'p str>,
+    joined: Vec<Joined<'p>>,
+    /// The ways to them, like `asset.owner`.
+    ways: HashSet<String>,
+    /// The sides of each `or` that take a right of their own.
+    sides: Vec<&'p Expr>,
+    /// Whether they need one for what they look at in the row itself.
+    splits: bool,
+    /// Whether each value from another table is a query of its own. In an update,
+    /// the database looks at a row again when somebody else has just changed it.
+    apart: bool,
+    /// What accounts can be like, where that makes it another query.
+    pub roles: Vec<Role>,
+    /// Which of the other databases it is for, if it is not for ours.
+    pub away: Option<usize>,
+}
+impl<'p> Params<'p> {
+    /// For a query on this table.
+    pub fn new(p: &'p Program, t: &Table) -> Params<'p> {
+        let away = p.away(t);
+        Params { p, all: vec![], tables: 0, loose: false, spare: false, asks: None, open: false, hidden: vec![], joined: vec![], ways: HashSet::new(), sides: vec![], splits: false, apart: false, roles: vec![], away }
+    }
+    /// Adds what the driver sends, and gives its number.
+    fn push(&mut self, code: String) -> usize {
+        self.all.push(code);
+        self.all.len()
+    }
     /// Adds a value, and gives the SQL that stands for it.
     pub fn add(&mut self, t: &Ty, code: &str) -> String {
-        self.0.push(bind(t, code));
-        format!("${}::{}", self.0.len(), cast(t))
+        let n = self.push(self.sent(t, code));
+        if self.loose && texty(self.p, t) {
+            self.spare = true;
+            return format!("${}", self.push(format!("rt::loose(cx, p{n})")));
+        }
+        format!("${n}{}", self.says(t))
+    }
+    /// The same for a list whose values the query looks at one by one.
+    fn add_list(&mut self, t: &Ty, code: &str) -> String {
+        match self.away {
+            None => self.add(t, code),
+            Some(_) => format!("${}{LIST}", self.push(format!("rt::give::<{}>(cx, {code})", rust(t)))),
+        }
+    }
+    /// The Rust that makes something of a value that can be sent.
+    fn sent(&self, t: &Ty, code: &str) -> String {
+        if self.away.is_some() { give(t, code) } else { bind(t, code) }
+    }
+    /// What stands behind a value to say its type. Only our own database wants that.
+    pub fn says(&self, t: &Ty) -> String {
+        if self.away.is_some() { String::new() } else { format!("::{}", cast(self.p, t)) }
+    }
+    /// Whether `x` is one of those that a query finds. An array of them is what
+    /// lets our own database go by an index next to an `OR`.
+    pub fn among(&self, x: &str, query: &str) -> String {
+        if self.away.is_some() { format!("{x} IN ({query})") } else { format!("{x} = ANY(ARRAY({query}))") }
+    }
+    /// What follows `EXISTS (SELECT`.
+    pub fn one(&self) -> &'static str {
+        if self.away.is_some() { " 1" } else { "" }
+    }
+    /// The SQL for a value that `add` gave, with its type. A condition on another
+    /// table can only compare it like that.
+    fn typed(&self, t: &Ty, sql: &str) -> String {
+        match sql.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()).filter(|_| self.away.is_none()) {
+            Some(n) => format!("${}::{}", n - 1, cast(self.p, t)),
+            None => sql.into(),
+        }
     }
     /// The SQL for a value that the query has already.
     pub fn find(&self, t: &Ty, code: &str) -> Option<String> {
-        let code = bind(t, code);
-        self.0.iter().position(|p| *p == code).map(|n| format!("${}::{}", n + 1, cast(t)))
+        let code = self.sent(t, code);
+        self.all.iter().position(|p| *p == code).map(|n| format!("${}{}", n + 1, self.says(t)))
     }
     /// Adds a value, unless it has that.
     pub fn again(&mut self, t: &Ty, code: &str) -> String {
@@ -345,12 +713,49 @@ impl Params {
     }
     /// A name for a table in the query, that no table of a program can have.
     pub fn alias(&mut self) -> String {
-        self.1 += 1;
-        format!("op_{}", self.1)
+        self.tables += 1;
+        format!("op_{}", self.tables)
     }
     /// How many of those there are.
     pub fn tables(&self) -> usize {
-        self.1
+        self.tables
+    }
+    /// Whether this side of an `or` takes a right of its own.
+    pub fn splits(&self, e: &Expr) -> bool {
+        self.splits && self.sides.iter().any(|s| std::ptr::eq(*s, e))
+    }
+    /// The rows of other tables that this SQL looks at, also on the way to another
+    /// one, where not everyone may see them.
+    fn behind(&self, sql: &str) -> Vec<usize> {
+        let mut all: Vec<usize> = vec![];
+        // The row that leads to another one is before it.
+        for (n, j) in self.joined.iter().enumerate().rev().filter(|_| !self.apart) {
+            let name = format!("{}.", j.name);
+            if sql.contains(&name) || all.iter().any(|k| self.joined[*k].link.starts_with(&name)) {
+                all.push(n);
+            }
+        }
+        all.retain(|n| !self.joined[*n].needs.is_empty());
+        all
+    }
+    /// For a calculation: a value of another table is only there once the database
+    /// knows that whoever asks may see it. Otherwise it could calculate first, and an
+    /// error would say something about that row.
+    fn waits(&self, mut sql: String) -> String {
+        for j in &self.joined {
+            let rights: String = self.behind(&format!("{}.", j.name)).iter().map(|n| format!("{RIGHT}{n}{RIGHT}")).collect();
+            if rights.is_empty() {
+                continue;
+            }
+            let (mut out, mut rest, name) = (String::new(), &sql[..], format!("{}.\"", j.name));
+            while let Some(at) = rest.find(&name) {
+                let end = rest[at + name.len()..].find('"').map_or(rest.len(), |n| at + name.len() + n + 1);
+                _ = write!(out, "{}CASE WHEN true{rights} THEN {} END", &rest[..at], &rest[at..end]);
+                rest = &rest[end..];
+            }
+            sql = out + rest;
+        }
+        sql
     }
 }
 
@@ -378,6 +783,61 @@ fn on_its_own(sql: &str) -> (String, Vec<usize>) {
         rest = &rest[end..];
     }
     (out + rest, used)
+}
+
+/// What finds a new row again in a table without ids: something that only one row
+/// has, that is never empty, and that comes back the way it went in.
+fn known_by(t: &Table) -> Option<Vec<&Column>> {
+    let one = t.cols.iter().filter(|c| c.unique).map(|c| vec![c]);
+    let several = t.uniques.iter().filter_map(|u| u.iter().map(|c| t.cols.iter().find(|x| x.name == c.0)).collect());
+    let same = |c: &&Column| matches!(c.ty, Ty::Id(_) | Ty::Int | Ty::Bool | Ty::Text | Ty::Email | Ty::Date | Ty::Decimal(_) | Ty::Enum(_));
+    one.chain(several).find(|u: &Vec<&Column>| u.iter().all(same))
+}
+
+/// The parts of a query for another database, as Rust. The number of each value is
+/// its place among those that are given.
+pub fn parts(sql: &str) -> String {
+    let (mut out, mut text, mut quoted) = (String::new(), String::new(), false);
+    let mut rest = sql.chars().peekable();
+    let number = |rest: &mut std::iter::Peekable<std::str::Chars>| {
+        let mut n = 0;
+        while let Some(d) = rest.peek().and_then(|c| c.to_digit(10)) {
+            n = n * 10 + d;
+            rest.next();
+        }
+        n.saturating_sub(1)
+    };
+    let flush = |text: &mut String, out: &mut String| if !text.is_empty() {
+        _ = write!(out, "Part::Sql({text:?}), ");
+        text.clear();
+    };
+    while let Some(c) = rest.next() {
+        quoted ^= c == '\'';
+        if quoted || !matches!(c, '$' | EACH | DONE | IT) {
+            text.push(c);
+            continue;
+        }
+        flush(&mut text, &mut out);
+        match c {
+            '$' => {
+                let n = number(&mut rest);
+                let kind = if rest.next_if_eq(&LIST).is_some() { "List" } else { "Value" };
+                _ = write!(out, "Part::{kind}({n}), ");
+            }
+            EACH => {
+                let any = rest.next() == Some('|');
+                // The `$` before the number of the list, and the marks after it.
+                rest.next();
+                let list = number(&mut rest);
+                rest.by_ref().find(|c| *c == EACH);
+                _ = write!(out, "Part::Each {{ list: {list}, any: {any}, parts: &[");
+            }
+            DONE => out.push_str("] }, "),
+            _ => out.push_str("Part::It, "),
+        }
+    }
+    flush(&mut text, &mut out);
+    out
 }
 
 /// Whether a column of type `to` can take what the database has as `from`.
@@ -415,6 +875,38 @@ fn has(e: &Expr, cols: bool, is: &dyn Fn(&str) -> bool) -> bool {
 pub fn has_col(e: &Expr) -> bool {
     has(e, true, &|_| false)
 }
+/// `.title`, or `.author.name`, as the columns in it and where each of them is.
+pub fn steps(e: &Expr) -> Option<Vec<(&str, Span)>> {
+    match &e.k {
+        E::Col(n) => Some(vec![(n, e.s)]),
+        E::Field(b, n, s) => {
+            let mut all = steps(b)?;
+            all.push((n, *s));
+            Some(all)
+        }
+        _ => None,
+    }
+}
+/// Every `.author.name` in an expression, where a query goes to another table.
+pub fn paths<'p>(e: &'p Expr, f: &mut dyn FnMut(Vec<(&'p str, Span)>)) {
+    ways(e, &mut |all| if all.len() > 1 { f(all) });
+}
+/// The same for every column in it, each with the way there.
+pub fn ways<'p>(e: &'p Expr, f: &mut dyn FnMut(Vec<(&'p str, Span)>)) {
+    let mut called: Option<&Expr> = None;
+    crate::walk::expr_if(e, &mut |e| {
+        // In `.created.date()`, `date` is no column.
+        let method = called.take().is_some_and(|c| std::ptr::eq(c, e));
+        if let E::Call(c, _) = &e.k {
+            called = Some(c);
+        }
+        match steps(e).filter(|_| !method) {
+            Some(all) => f(all),
+            None => return !matches!(e.k, E::Db(..)),
+        }
+        false
+    });
+}
 /// Whether the database has to calculate with a row for this. That can end in an
 /// error, like a number that gets too large.
 fn calculates(e: &Expr) -> bool {
@@ -439,7 +931,7 @@ fn at_once<'p>(e: &'p Expr, w: &str) -> Option<(&'p Expr, bool)> {
     match &e.k {
         E::Bin(Op::Eq, a, b) if it(b) && other(a) => Some((&**a, false)),
         E::Bin(Op::Eq, a, b) if it(a) && other(b) => Some((&**b, false)),
-        E::Bin(Op::In, a, b) if it(a) && matches!(b.k, E::Col(_)) => Some((&**b, true)),
+        E::Bin(Op::In, a, b) if it(a) && steps(b).is_some() => Some((&**b, true)),
         _ => None,
     }
 }
@@ -451,14 +943,15 @@ impl<'p> Gen<'p> {
         has(e, true, &|n| self.turns.iter().any(|t| t.0 == n))
     }
     pub fn column(&mut self, t: &'p Table, n: &str, s: Span) -> Ty {
-        if n == "id" {
+        let has_id = t.key.kind != Kind::None;
+        if n == "id" && has_id {
             return Ty::Id(t.name.clone());
         }
         match self.col(t, n) {
             Some(c) => c.ty.clone(),
             None => {
                 let mut known = self.others(t.cols.iter().map(|c| &c.name));
-                known.push("id".into());
+                known.extend(has_id.then(|| "id".into()));
                 let best = known.iter().find(|k| k.eq_ignore_ascii_case(n)).cloned();
                 let d = self.err("OP401", format!("{} has no column `{n}`.", t.name), s);
                 d.help = Some(format!("Columns: {}.", known.join(", ")));
@@ -468,6 +961,172 @@ impl<'p> Gen<'p> {
                 Ty::Err
             }
         }
+    }
+
+    /// What a column is called in this query, or its value where that is known. Its
+    /// type is the one that it has in the database, so that an index on it helps.
+    fn raw(&self, t: &Table, n: &str) -> String {
+        self.place.as_ref().map_or_else(|| format!("\"{}\"", t.column(n)), |p| p.col(t, n))
+    }
+    /// That for a column of another program. A value that it is compared with takes
+    /// over its type, which can be `citext`, `uuid` or an enum of that program.
+    fn theirs(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params<'p>) -> Option<String> {
+        if ps.away.is_some() || !matches!((t.theirs, &e.k), (true, E::Col(_)) | (_, E::Field(..))) {
+            return None;
+        }
+        let before = ps.joined.len();
+        let found = self.quiet(|g| g.reached(t, e, ps)).filter(|(of, ty, _)| of.theirs && *ty != Ty::Err);
+        if found.is_none() {
+            ps.joined.truncate(before);
+        }
+        found.map(|f| f.2)
+    }
+    /// Says that a query cannot do this with a table in another database.
+    fn not_there(&mut self, what: &str, s: Span, help: &str) {
+        self.err("OP401", format!("In another database, a query cannot {what}."), s).help = Some(help.into());
+    }
+    /// The column that `.title` is, or the one that `.author.name` leads to: its
+    /// table, its type, and what the query calls it. `None` if it is no column.
+    fn reached(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params<'p>) -> Option<(&'p Table, Ty, String)> {
+        let path = steps(e)?;
+        let (last, links) = path.split_last()?;
+        if links.is_empty() {
+            return Some((t, self.column(t, last.0, last.1), self.raw(t, last.0)));
+        }
+        let bad = Some((t, Ty::Err, String::new()));
+        let (mut of, mut maybe) = (t, false);
+        // The rows on the way, by their numbers in `joined`.
+        let mut way: Vec<usize> = vec![];
+        for (i, (c, s)) in links.iter().enumerate() {
+            let ty = self.column(of, c, *s);
+            let next = path[i + 1];
+            let to = match bare(&ty) {
+                Ty::Err => return bad,
+                Ty::Id(to) if *c != "id" => self.table(to).filter(|t| t.stored),
+                Ty::Id(_) => {
+                    self.err("OP105", "`.id` is the id of the row itself, so there is nothing behind it.", *s);
+                    None
+                }
+                ty => {
+                    let d = self.err("OP105", format!("`.{c}` is {}, so a query cannot look for `.{}` in it.", show(ty), next.0), next.1);
+                    d.help = is_json(ty).then(|| "Queries cannot look inside JSON. Give what you search by a column of its own.".into());
+                    None
+                }
+            };
+            let Some(to) = to else { return bad };
+            if next.0 == "id" && i + 1 == links.len() {
+                let d = self.err("OP105", format!("`.{c}` is that id already."), next.1);
+                (d.help, d.edit) = (Some("Leave out the `.id`.".into()), Some(((s.1, next.1.1), String::new())));
+                return bad;
+            }
+            if self.p.away(to) != self.p.away(of) {
+                self.err("OP401", format!("{} is in another database than {}, and a query only looks at one.", to.name, of.name), *s).help =
+                    Some(format!("Load what it leads to with a query of its own, like `db.one({} where .id == found.{c})`.", to.name));
+                return bad;
+            }
+            let link = way.last().map_or_else(|| self.raw(of, c), |n| format!("{}.\"{}\"", ps.joined[*n].name, of.column(c)));
+            let open = ps.open || self.is_open(of, c, to);
+            let by = if open { vec![] } else { self.lines_about(to, next.0) };
+            let same = ps.joined.iter().position(|j| !ps.apart && j.link == link && j.by == by);
+            let n = match same {
+                Some(n) => n,
+                None => {
+                    // Where each value is a query of its own, the same row can be there twice.
+                    ps.ways.insert(path[..=i].iter().map(|p| p.0).collect::<Vec<_>>().join("."));
+                    if ps.ways.len() > MOST_JOINED {
+                        self.err("OP401", format!("This gets to more than {MOST_JOINED} rows of other tables at once."), e.s).help = Some("Load some of them in a query of their own.".into());
+                        return bad;
+                    }
+                    let name = ps.alias();
+                    let here = (i == 0 && ps.hidden.contains(c)).then(|| (Beyond { t, cols: vec![c], at: At::table(t) }, *s));
+                    let there = (!open).then(|| (Beyond { t: to, cols: vec![next.0], at: At::one(&name, &link) }, next.1));
+                    let (mut needs, mut sure) = (vec![], open || ps.asks.is_some());
+                    // What they may not see is `none`, as if there was no such row.
+                    for (need, s) in here.into_iter().chain(there) {
+                        if let Some(asks) = ps.asks.clone() {
+                            if !self.can_see(need.t, need.cols[0], s, &asks) {
+                                return bad;
+                            }
+                            let tables = ps.tables;
+                            sure &= self.quiet(|g| g.beyond(&need, &asks, ps)) == Right::Always;
+                            ps.tables = tables;
+                        }
+                        needs.push(need);
+                    }
+                    ps.joined.push(Joined { t: to, link, name, by, needs, sure });
+                    ps.joined.len() - 1
+                }
+            };
+            // Only between tables of ours, the database sees to it that it is there.
+            maybe |= matches!(ty, Ty::Opt(_)) || of.theirs || to.theirs || !ps.joined[n].sure;
+            way.push(n);
+            of = to;
+        }
+        let ty = self.column(of, last.0, last.1);
+        let ty = if maybe && ty != Ty::Err { opt(bare(&ty).clone()) } else { ty };
+        let end = format!("{}.\"{}\"", ps.joined[*way.last()?].name, of.column(last.0));
+        if !ps.apart {
+            return Some((of, ty, end));
+        }
+        let on = |n: &usize| {
+            let j = &ps.joined[*n];
+            (format!("{} {}", j.t.sql(), j.name), format!("{} = {}{RIGHT}{n}{RIGHT}", id_of(j.t, &j.name), j.link))
+        };
+        let (from, first) = on(&way[0]);
+        let more: String = way[1..].iter().map(on).map(|(t, on)| format!(" JOIN {t} ON {on}")).collect();
+        Some((of, ty, format!("(SELECT {end} FROM {from}{more} WHERE {first})")))
+    }
+    /// One of the conditions of a query.
+    fn condition(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params<'p>) -> String {
+        let all = crate::walk::row(Op::Or, e);
+        if all.len() == 1 || ps.asks.is_none() || !ps.splits {
+            let sql = self.truth(t, e, ps, false);
+            return if calculates(e) { ps.waits(sql) } else { sql };
+        }
+        // Each side on its own: what someone may not see on one of them says nothing
+        // about the other. For some accounts that is another right, so it comes later.
+        let sides: Vec<_> = all.into_iter().map(|e| {
+            let sql = self.truth(t, e, ps, false);
+            let sql = if calculates(e) { ps.waits(sql) } else { sql };
+            ps.sides.push(e);
+            let mark = format!("{SIDE}{}{SIDE}", ps.sides.len() - 1);
+            format!("{mark}{sql}{mark}")
+        }).collect();
+        format!("({})", sides.join(" OR "))
+    }
+    /// Puts the right to see what a side of an `or` looks at next to that side.
+    fn with_sides(&mut self, mut sql: String, t: &'p Table, q: &'p Query, ps: &mut Params<'p>) -> String {
+        let Some(asks) = ps.asks.clone() else { return sql };
+        for n in 0..ps.sides.len() {
+            let e = ps.sides[n];
+            let late = calculates(e);
+            let (before, after) = match self.side(t, q, (e, late), &asks, ps).test() {
+                None => Default::default(),
+                Some(may) if !late => ("(".into(), format!(" AND {may})")),
+                Some(may) => (format!("CASE WHEN {may} THEN "), " ELSE false END".into()),
+            };
+            let mark = format!("{SIDE}{n}{SIDE}");
+            sql = sql.replacen(&mark, &before, 1).replacen(&mark, &after, 1);
+        }
+        sql
+    }
+    /// Puts the tables that a query gets to into it, with the right to see them.
+    fn with_joined(&mut self, sql: String, ps: &mut Params<'p>) -> String {
+        if ps.joined.is_empty() {
+            return sql.replace(JOINS, "");
+        }
+        let all: String = ps.joined.iter().enumerate().map(|(n, j)| format!(" LEFT JOIN {} {} ON {} = {}{RIGHT}{n}{RIGHT}", j.t.sql(), j.name, id_of(j.t, &j.name), j.link)).collect();
+        let mut sql = sql.replace(JOINS, &all);
+        for n in 0..ps.joined.len() {
+            let mut right = String::new();
+            if let Some(asks) = ps.asks.clone() {
+                for need in ps.joined[n].needs.clone() {
+                    right.extend(self.beyond(&need, &asks, ps).test().map(|r| format!(" AND {r}")));
+                }
+            }
+            sql = sql.replace(&format!("{RIGHT}{n}{RIGHT}"), &right);
+        }
+        sql.replace("CASE WHEN true AND ", "CASE WHEN ")
     }
 
     fn param(&mut self, e: &'p Expr, want: Option<&Ty>, ps: &mut Params) -> (Ty, String) {
@@ -498,7 +1157,7 @@ impl<'p> Gen<'p> {
     /// An expression over columns, as SQL. Parts without columns become
     /// parameters. `not` marks that it makes a difference whether the result is
     /// false or unknown, because it will be negated, compared or saved.
-    fn sql(&mut self, t: &'p Table, e: &'p Expr, want: Option<&Ty>, ps: &mut Params, not: bool) -> (Ty, String) {
+    fn sql(&mut self, t: &'p Table, e: &'p Expr, want: Option<&Ty>, ps: &mut Params<'p>, not: bool) -> (Ty, String) {
         if !self.has_col(e) {
             return self.param(e, want, ps);
         }
@@ -508,7 +1167,13 @@ impl<'p> Gen<'p> {
                 None => (Ty::Err, String::new()),
             },
             E::Holds(all, c) => (Ty::Bool, self.for_each(t, *all, c, ps, not, e.s)),
-            E::Col(n) => (self.column(t, n, e.s), self.place.as_ref().map_or_else(|| format!("\"{n}\""), |p| p.col(n))),
+            E::Col(_) | E::Field(..) if steps(e).is_some() => match self.reached(t, e, ps) {
+                Some((of, ty, raw)) => {
+                    let sql = if ps.away.is_some() { no_zeros(&ty, raw) } else { ours(self.p, of, &ty, raw) };
+                    (ty, sql)
+                }
+                None => (Ty::Err, String::new()),
+            },
             E::Not(x) => (Ty::Bool, format!("(NOT {})", self.truth(t, x, ps, true))),
             E::Neg(x) => {
                 let (ty, c) = self.sql(t, x, None, ps, false);
@@ -525,7 +1190,7 @@ impl<'p> Gen<'p> {
             E::Bin(op, a, b) => self.compare(t, *op, a, b, ps, not, e.s),
             E::Call(f, args) if matches!(&f.k, E::Field(_, m, _) if ["date", "date_in", "round", "has_any", "has_all"].contains(&m.as_str())) => {
                 let E::Field(x, m, _) = &f.k else { unreachable!() };
-                self.computed(t, x, m, args, ps, e.s)
+                self.computed(t, x, (m, args), ps, not, e.s)
             }
             _ => {
                 let changes = matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "concat" || m == "without"));
@@ -541,31 +1206,46 @@ impl<'p> Gen<'p> {
     }
     /// `all(.title contains w for w in words)`: the database goes through the list
     /// for each row, or finds the rows with an index where that can be.
-    fn for_each(&mut self, t: &'p Table, all: bool, c: &'p Comp, ps: &mut Params, not: bool, s: Span) -> String {
+    fn for_each(&mut self, t: &'p Table, all: bool, c: &'p Comp, ps: &mut Params<'p>, not: bool, s: Span) -> String {
         let ([l], [(w, ws)]) = (&c.turns[..], &c.turns[0].names[..]) else {
             self.err("OP401", "In a query, this goes through one list.", s).help = Some("Make that list before the query, with a name of its own.".into());
             return String::new();
         };
+        if ps.away.is_some() && (!self.turns.is_empty() || self.has_col(&l.over)) {
+            let (what, help) = match self.turns.is_empty() {
+                false => ("go through a list for each value of another one", "Make one list of what to look for before the query."),
+                true => ("look inside a list", "Load the rows, and look in the program."),
+            };
+            self.not_there(what, s, help);
+            return String::new();
+        }
         let parts = if all { vec![&c.value] } else { crate::walk::row(Op::Or, &c.value) };
-        let listed = |x: &Expr| matches!(&x.k, E::Col(n) if t.cols.iter().any(|c| c.name == *n && matches!(c.ty, Ty::List(_))));
-        let parts: Option<Vec<_>> = parts.into_iter().map(|e| at_once(e, w).filter(|(x, many)| c.cond.is_none() && if *many { listed(x) } else { !all && self.has_col(x) })).collect();
+        let parts: Option<Vec<_>> = parts.into_iter().map(|e| at_once(e, w).filter(|(x, many)| c.cond.is_none() && if *many { self.is_list(t, x, ps) } else { !all && self.has_col(x) })).collect();
         if let Some(parts) = parts {
             // The names are checked as in any other loop.
             self.scoped(|g| _ = g.declare(w, *ws, Ty::Err, false));
             let mut is = vec![];
             for (x, many) in parts {
                 is.push(if many {
-                    self.computed(t, x, if all { "has_all" } else { "has_any" }, std::slice::from_ref(&l.over), ps, s).1
+                    self.computed(t, x, (if all { "has_all" } else { "has_any" }, std::slice::from_ref(&l.over)), ps, not, s).1
                 } else {
                     self.compare(t, Op::In, x, &l.over, ps, not, s).1
                 });
             }
             return format!("({})", is.join(" OR "));
         }
-        let (list, code) = if self.has_col(&l.over) { self.sql(t, &l.over, None, ps, false) } else { self.param(&l.over, None, ps) };
-        let of = match list {
+        let (list, code) = match self.has_col(&l.over) {
+            true => self.sql(t, &l.over, None, ps, false),
+            false => {
+                let (list, code) = self.expr(&l.over, None);
+                let code = ps.add_list(&list, &code);
+                (list, code)
+            }
+        };
+        // Where a link leads to nothing, there is nothing to go through.
+        let of = match bare(&list) {
             Ty::Err => Ty::Err,
-            Ty::List(of) if plain(&of) || *of == Ty::Time => *of,
+            Ty::List(of) if plain(of) || **of == Ty::Time => (**of).clone(),
             _ => {
                 let help = if is_json(&list) { Some("Make a list of one of their fields before the query, like `[x.name for x in list]`.") } else { None };
                 self.err("OP105", format!("In a query, this goes through a list of plain values, and this is {}.", show(&list)), l.over.s).help = help.map(Into::into);
@@ -579,16 +1259,29 @@ impl<'p> Gen<'p> {
         self.scoped(|g| {
             g.declare(w, *ws, of.clone(), false);
             // No column of a program starts with an uppercase letter.
-            g.turns.push((w, of, format!("{name}.\"V\"")));
+            g.turns.push((w, of, if ps.away.is_some() { IT.into() } else { format!("{name}.\"V\"") }));
             let cond = c.cond.as_ref().map_or(String::new(), |e| g.truth(t, e, ps, false) + " AND ");
             let is = g.truth(t, &c.value, ps, false);
             g.turns.pop();
+            if ps.away.is_some() {
+                // The runtime writes this down once for each value of the list.
+                let (kind, test) = match (all, cond.strip_suffix(" AND ")) {
+                    (true, Some(cond)) => ('&', format!("({cond} IS NOT TRUE OR {is} IS TRUE)")),
+                    (true, None) => ('&', format!("({is} IS TRUE)")),
+                    (false, _) => ('|', format!("(({cond}{is}) IS TRUE)")),
+                };
+                return format!("{EACH}{kind}{code}{EACH}{test}{DONE}");
+            }
             let from = format!("EXISTS (SELECT FROM unnest({code}) AS {name}(\"V\") WHERE {cond}{is}");
             if all { format!("(NOT {from} IS NOT TRUE))") } else { format!("({from}))") }
         })
     }
+    /// Whether a column is a list that is always there.
+    fn is_list(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params<'p>) -> bool {
+        self.quiet(|g| g.reached(t, e, ps)).is_some_and(|r| matches!(r.1, Ty::List(_)))
+    }
     /// `.nick ?? .name`: the second one where the first is empty.
-    fn instead(&mut self, t: &'p Table, a: &'p Expr, b: &'p Expr, ps: &mut Params) -> (Ty, String) {
+    fn instead(&mut self, t: &'p Table, a: &'p Expr, b: &'p Expr, ps: &mut Params<'p>) -> (Ty, String) {
         let (ta, x) = self.sql(t, a, None, ps, false);
         let Ty::Opt(of) = &ta else {
             if ta != Ty::Err {
@@ -607,14 +1300,22 @@ impl<'p> Gen<'p> {
             return (Ty::Err, x);
         }
         let both = common(of, other);
-        let order = if self.has_col(a) && self.has_col(b) { order(of) } else { "" };
+        let order = if ps.away.is_none() && self.has_col(a) && self.has_col(b) { order(self.p, of) } else { "" };
         (if let Ty::Opt(_) = tb { opt(both) } else { both }, format!("COALESCE({x}, {y}{order})"))
     }
     /// The methods that the database can run.
-    fn computed(&mut self, t: &'p Table, x: &'p Expr, m: &str, args: &'p [Expr], ps: &mut Params, s: Span) -> (Ty, String) {
+    fn computed(&mut self, t: &'p Table, x: &'p Expr, (m, args): (&str, &'p [Expr]), ps: &mut Params<'p>, not: bool, s: Span) -> (Ty, String) {
         let (ty, c) = self.sql(t, x, None, ps, false);
         let (to, code) = match (m, bare(&ty), args) {
             (_, Ty::Err, _) => return (Ty::Err, c),
+            ("date", Ty::Time, []) if ps.away.is_some() => (Ty::Date, format!("DATE({c})")),
+            ("date_in", Ty::Time, _) | ("has_any" | "has_all", Ty::List(_), _) if ps.away.is_some() => {
+                match m {
+                    "date_in" => self.not_there("work out which day it is in a time zone", s, "Load the times, and use `.date_in(zone)` in the program. Or compare with the start and the end of that day, which the program knows."),
+                    _ => self.not_there("look inside a list", s, "Load the rows, and look in the program."),
+                }
+                return (Ty::Err, c);
+            }
             ("date", Ty::Time, []) => (Ty::Date, format!("(({c} AT TIME ZONE 'UTC')::date)")),
             ("date_in", Ty::Time, [z]) => {
                 let (zone, z) = self.sql(t, z, Some(&Ty::Zone), ps, false);
@@ -625,12 +1326,15 @@ impl<'p> Gen<'p> {
             }
             ("round", Ty::Decimal(_), [Expr { k: E::Int(n), .. }]) if (0..=i64::from(MAX_PLACES)).contains(n) => (Ty::Decimal(*n as u32), format!("round({c}, {n})")),
             ("has_any" | "has_all", Ty::List(i), [l]) if !is_json(i) => {
-                let (other, l) = self.sql(t, l, Some(&ty), ps, false);
-                if !also(&other, &ty) && other != Ty::Err {
+                let (other, l) = self.sql(t, l, Some(bare(&ty)), ps, false);
+                if !also(bare(&other), bare(&ty)) && other != Ty::Err {
                     self.err("OP105", format!("Expected {}, found {}.", show(&ty), show(&other)), s);
                 }
-                let order = if self.has_col(&args[0]) { order(&ty) } else { "" };
-                (Ty::Bool, format!("({c} {} {l}{order})", if m == "has_any" { "&&" } else { "@>" }))
+                let order = if self.has_col(&args[0]) { order(self.p, bare(&ty)) } else { "" };
+                let is = format!("({c} {} {l}{order})", if m == "has_any" { "&&" } else { "@>" });
+                // Where a link leads to nothing, there is nothing in the list.
+                let empty = not && [&ty, &other].iter().any(|t| matches!(t, Ty::Opt(_)));
+                return (Ty::Bool, if empty { format!("COALESCE({is}, false)") } else { is });
             }
             _ => {
                 let d = self.err("OP105", format!("`.{m}` cannot be used like this in a query, on {}.", show(&ty)), s);
@@ -641,10 +1345,14 @@ impl<'p> Gen<'p> {
         (if let Ty::Opt(_) = ty { opt(to) } else { to }, code)
     }
     /// `x in .tags`, in the form that can use an index on the list.
-    fn member(&mut self, t: &'p Table, a: &'p Expr, b: &'p Expr, ps: &mut Params, s: Span) -> (Ty, String) {
+    fn member(&mut self, t: &'p Table, a: &'p Expr, b: &'p Expr, ps: &mut Params<'p>, not: bool, s: Span) -> (Ty, String) {
         let (list, y) = self.sql(t, b, None, ps, false);
-        let item = match &list {
+        let item = match bare(&list) {
             Ty::Err => Ty::Err,
+            Ty::List(i) if !is_json(i) && ps.away.is_some() => {
+                self.not_there("look inside a list", s, "Load the rows, and look in the program.");
+                Ty::Err
+            }
             Ty::List(i) if !is_json(i) => (**i).clone(),
             _ => {
                 let help = match bare(&list) {
@@ -661,31 +1369,38 @@ impl<'p> Gen<'p> {
             if !also(bare(&ta), &item) && ta != Ty::Err && item != Ty::Err {
                 self.err("OP105", format!("Cannot look for {} in {}.", show(&ta), show(&list)), s);
             }
-            x + order(&item)
+            x + order(self.p, &item)
         } else {
             self.param(a, Some(&item), ps).1
         };
-        (Ty::Bool, format!("({y} @> ARRAY[{x}])"))
+        let is = format!("({y} @> ARRAY[{x}])");
+        // Where a link leads to nothing, there is nothing in the list.
+        (Ty::Bool, if not && matches!(list, Ty::Opt(_)) { format!("COALESCE({is}, false)") } else { is })
     }
-    pub fn truth(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params, not: bool) -> String {
+    pub fn truth(&mut self, t: &'p Table, e: &'p Expr, ps: &mut Params<'p>, not: bool) -> String {
         let (ty, c) = self.sql(t, e, Some(&Ty::Bool), ps, not);
         if !matches!(ty, Ty::Bool | Ty::Err) {
-            self.err("OP105", format!("Expected Bool, found {}.", show(&ty)), e.s);
+            let text = crate::syntax::one_line(self.src, &self.p.comments, e.s);
+            self.err("OP105", format!("Expected Bool, found {}.", show(&ty)), e.s).help =
+                (*bare(&ty) == Ty::Bool).then(|| format!("Write `{text} == true`, which is false where there is nothing."));
         }
         c
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compare(&mut self, t: &'p Table, op: Op, a: &'p Expr, b: &'p Expr, ps: &mut Params, not: bool, s: Span) -> (Ty, String) {
+    fn compare(&mut self, t: &'p Table, op: Op, a: &'p Expr, b: &'p Expr, ps: &mut Params<'p>, not: bool, s: Span) -> (Ty, String) {
         let (in_a, in_b) = (self.has_col(a), self.has_col(b));
         if op == Op::In && in_b {
-            return self.member(t, a, b, ps, s);
+            return self.member(t, a, b, ps, not, s);
         }
         let sorts = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
         // What an Email contains, or comes before, is any text.
         let beside = |t: &Ty| if *t == Ty::Email && (sorts || op == Op::Contains) { Ty::Text } else { t.clone() };
         // Work out the type from whichever side is a column.
-        let (ta, x, tb, y);
+        let (ta, mut x, tb, mut y);
+        // Next to a value, a column of another program stays what it is there.
+        let compares = sorts || matches!(op, Op::Eq | Op::Ne | Op::In);
+        let theirs = if compares && !(in_a && in_b) { self.theirs(t, if in_a { a } else { b }, ps) } else { None };
         // Either side can be a comparison itself, and then it has to be true or
         // false: `.tag == "x"` is false when there is no tag.
         if in_a {
@@ -695,16 +1410,30 @@ impl<'p> Gen<'p> {
                 if !matches!(ta, Ty::Opt(_) | Ty::Err) {
                     self.err("OP105", "This column is never `none`.", s);
                 }
-                return (Ty::Bool, format!("({x} IS {}NULL)", if op == Op::Ne { "NOT " } else { "" }));
+                return (Ty::Bool, match with_zeros(&ta, &x) {
+                    Some((column, zeros)) if op == Op::Eq => format!("({column} IS NULL OR {column} = {zeros})"),
+                    _ => format!("({x} IS {}NULL)", if op == Op::Ne { "NOT " } else { "" }),
+                });
             }
+            // There, anything but 0 is true. Next to a fixed value, an index still helps.
+            if let (true, E::Bool(yes), Ty::Bool, Op::Eq | Op::Ne) = (ps.away.is_some(), &b.k, &ta, op) {
+                return (Ty::Bool, format!("({x} {} 0)", if *yes == (op == Op::Eq) { "<>" } else { "=" }));
+            }
+            ps.loose = theirs.is_some();
             (tb, y) = match op {
                 _ if in_b => self.sql(t, b, None, ps, true),
                 _ if base == Ty::Err => self.param(b, None, ps),
-                Op::In => self.param(b, Some(&list(base.clone())), ps),
+                Op::In => {
+                    let all = list(base.clone());
+                    let code = self.want(b, &all);
+                    let code = ps.add_list(&all, &code);
+                    (all, code)
+                }
                 // A value that may be `none` has to match an empty column.
                 Op::Eq | Op::Ne if matches!(ta, Ty::Opt(_)) && self.is_optional(b) => self.param(b, Some(&ta), ps),
                 _ => self.value(b, &beside(&base), op, ps),
             };
+            x = theirs.unwrap_or(x);
             if in_b {
                 let bb = bare(&tb);
                 let ok = also(bb, &base) || also(&base, bb) || matches!((bb, &base), (Ty::Decimal(_), Ty::Decimal(_))) || result(op, &base, bb).is_some();
@@ -714,19 +1443,24 @@ impl<'p> Gen<'p> {
             }
         } else {
             (tb, y) = self.sql(t, b, None, ps, true);
+            ps.loose = theirs.is_some();
             // Parameters are numbered, so building the right side first is fine.
             (ta, x) = match bare(&tb).clone() {
                 Ty::Err => self.param(a, None, ps),
                 base => self.value(a, &beside(&base), op, ps),
             };
+            y = theirs.unwrap_or(y);
         }
+        ps.loose = false;
         let base = bare(&ta);
         if *base == Ty::Password {
             self.err("OP302", "Secrets cannot be compared.", s).help = Some("Use `auth.login(email, password)`.".into());
         }
         let nullable = matches!(ta, Ty::Opt(_)) || matches!(tb, Ty::Opt(_));
+        let away = ps.away.is_some();
         // Plain `=` can use an index, so keep it unless both sides can be empty.
         let word = match op {
+            Op::Eq if away && matches!((&ta, &tb), (Ty::Opt(_), Ty::Opt(_))) => "<=>",
             Op::Eq if matches!((&ta, &tb), (Ty::Opt(_), Ty::Opt(_))) => "IS NOT DISTINCT FROM",
             Op::Ne if nullable => "IS DISTINCT FROM",
             Op::Eq => "=",
@@ -738,15 +1472,20 @@ impl<'p> Gen<'p> {
             // Refused below.
             Op::In if matches!(base, Ty::List(_)) || is_json(base) => "=",
             Op::In => {
-                let c = format!("({x} = ANY({y}))");
-                return (Ty::Bool, if not && nullable { format!("COALESCE({c}, false)") } else { c });
+                let x = with_zeros(&ta, &x).map_or(x.as_str(), |w| w.0);
+                let c = if away { format!("({x} IN ({y}))") } else { format!("({x} = ANY({y}))") };
+                // There, an empty list becomes one with nothing in it that is known.
+                return (Ty::Bool, if not && (nullable || away) { format!("COALESCE({c}, false)") } else { c });
             }
             Op::Contains => {
                 if !matches!(base, Ty::Text | Ty::Email | Ty::Err) {
                     self.err("OP105", "`contains` searches in text.", s);
                 }
                 // Not in the order of the column, which only knows the letters a to z.
-                let c = format!("(position(lower({y} COLLATE \"default\") in lower({x} COLLATE \"default\")) > 0)");
+                let c = match away {
+                    true => format!("(LOCATE(LOWER({y}), LOWER({x})) > 0)"),
+                    false => format!("(position(lower({y} COLLATE \"default\") in lower({x} COLLATE \"default\")) > 0)"),
+                };
                 return (Ty::Bool, if not && nullable { format!("COALESCE({c}, false)") } else { c });
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
@@ -755,6 +1494,8 @@ impl<'p> Gen<'p> {
                     Op::Sub => "-",
                     Op::Mul => "*",
                     Op::Rem => "%",
+                    // There, `/` gives a part of a whole number too.
+                    _ if away && matches!(bare(&ta), Ty::Int) => "DIV",
                     _ => "/",
                 };
                 if op == Op::Rem && (ta == Ty::Float || tb == Ty::Float) {
@@ -789,14 +1530,27 @@ impl<'p> Gen<'p> {
         } else if sorts && !matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_) | Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Email | Ty::Id(_) | Ty::Err) {
             self.err("OP105", format!("{} has no order to compare.", show(&ta)), s);
         }
-        let order = if in_a && in_b { order(base) } else { "" };
+        if away && *base == Ty::Bool {
+            for (side, _) in [(&mut x, in_a), (&mut y, in_b)].into_iter().filter(|s| s.1) {
+                *side = format!("({side} <> 0)");
+            }
+        }
+        let order = if in_a && in_b && !away { order(self.p, base) } else { "" };
         let mut c = format!("({x} {word} {y}{order})");
         if word == "IS NOT DISTINCT FROM" && !not {
             // That cannot use an index. Where unknown is as good as false, this
             // says the same and can.
             c = format!("(({x} = {y}{order}) OR ({x} IS NULL AND {y} IS NULL))");
+        } else if away && word == "IS DISTINCT FROM" {
+            c = format!("(NOT ({x} <=> {y}))");
+        } else if away && word != "<=>" {
+            // No value is only zeros, but those come before each of them.
+            let (a, b) = (with_zeros(&ta, &x), with_zeros(&tb, &y));
+            let first = if matches!(op, Op::Lt | Op::Le) { a } else { b.filter(|_| sorts) };
+            let real = first.map_or(String::new(), |(column, zeros)| format!(" AND {column} > {zeros}"));
+            c = format!("({} {word} {}{real})", a.map_or(x.as_str(), |a| a.0), b.map_or(y.as_str(), |b| b.0));
         }
-        let coalesce = not && nullable && word != "IS NOT DISTINCT FROM" && op != Op::Ne;
+        let coalesce = not && nullable && !["IS NOT DISTINCT FROM", "<=>"].contains(&word) && op != Op::Ne;
         (Ty::Bool, if coalesce { format!("COALESCE({c}, false)") } else { c })
     }
 
@@ -838,7 +1592,7 @@ impl<'p> Gen<'p> {
 
     /// One total over columns. `rows` means there is always at least one row,
     /// so a column that is never empty gives a total that is never empty.
-    fn total(&mut self, t: &'p Table, f: &str, e: &'p Expr, ps: &mut Params, rows: bool) -> (Ty, String) {
+    fn total(&mut self, t: &'p Table, f: &str, e: &'p Expr, ps: &mut Params<'p>, rows: bool) -> (Ty, String) {
         if !has_col(e) {
             self.err("OP401", format!("`{f}` needs a column, like `.price`."), e.s);
             return (Ty::Err, String::new());
@@ -852,7 +1606,10 @@ impl<'p> Gen<'p> {
         let number = matches!(base, Ty::Int | Ty::Float | Ty::Decimal(_));
         match f {
             _ if *base == Ty::Err => (Ty::Err, c),
-            "sum" if number => (base.clone(), format!("coalesce(sum({c}), 0)::{}", pg(base))),
+            "sum" if number && ps.away.is_some() => (base.clone(), format!("coalesce(sum({c}), 0)")),
+            // Of exact numbers, it would only give four more decimals than they have.
+            "avg" if number && ps.away.is_some() => (maybe(Ty::Float), format!("avg({c} + 0e0)")),
+            "sum" if number => (base.clone(), format!("coalesce(sum({c}), 0)::{}", pg(self.p, base))),
             "avg" if number => (maybe(Ty::Float), format!("avg({c})::double precision")),
             "min" | "max" if number || matches!(base, Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Text | Ty::Email) => (maybe(base.clone()), format!("{f}({c})")),
             _ => {
@@ -863,9 +1620,10 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// The columns of `db.group`, in the order the type declares them, and
-    /// which of them are what the rows are grouped by.
-    fn group(&mut self, t: &'p Table, q: &'p Query, ps: &mut Params, s: Span) -> Option<(&'p Table, Vec<String>, Vec<String>)> {
+    /// The columns for `into`, in the order the type declares them, and which of
+    /// them are what the rows of `db.group` are grouped by.
+    fn fill(&mut self, op: &str, t: &'p Table, q: &'p Query, ps: &mut Params<'p>, s: Span) -> Option<(&'p Table, Vec<String>, Vec<String>)> {
+        let group = op == "group";
         let Some((name, ns)) = &q.into else {
             self.err("OP401", "`db.group` needs a type to fill.", s).help = Some(format!(
                 "Declare `type Total {{ day: Date, n: Int }}` and write `db.group({} into Total {{ day: .created.date(), n: count() }} where ... limit 100)`.",
@@ -878,24 +1636,30 @@ impl<'p> Gen<'p> {
             return None;
         };
         self.known_fields(to, &q.fields);
-        let is_total = |e: &Expr| matches!(&e.k, E::Call(f, _) if matches!(f.k, E::Name(_)));
         let keyed = q.fields.iter().any(|f| !is_total(&f.2));
         let (mut cols, mut keys) = (vec![], vec![]);
         for c in &to.cols {
-            let base = bare(&c.ty);
             // What a column never holds, and what is too much for one total.
-            if matches!(base, Ty::List(_) | Ty::Map(..) | Ty::Row(_) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password | Ty::Upload | Ty::Image | Ty::HttpAnswer) {
-                self.err("OP105", format!("`db.group` cannot fill `{}`, which is {}.", c.name, show(&c.ty)), *ns);
+            if never_stored(bare(&c.ty)) || group && matches!(bare(&c.ty), Ty::List(_) | Ty::Row(_)) {
+                self.err("OP105", format!("`db.{op}` cannot fill `{}`, which is {}.", c.name, show(&c.ty)), *ns);
                 continue;
             }
             let Some((_, fs, e)) = q.fields.iter().find(|f| f.0 == c.name) else {
                 if !matches!(c.ty, Ty::Opt(_)) {
                     self.err("OP109", format!("`{}` is missing.", c.name), s);
                 }
-                cols.push(format!("NULL::{}", pg(&c.ty)));
+                cols.push(format!("NULL{}", ps.says(&c.ty)));
                 continue;
             };
+            let many = matches!(&e.k, E::Call(f, a) if matches!(&f.k, E::Name(n) if n == "count" && a.is_empty() || ["sum", "avg", "min", "max"].contains(&n.as_str()) && has_col(e)));
             let (ty, code) = match &e.k {
+                _ if !group && many => {
+                    self.err("OP401", format!("This is about many rows, and `db.{op}` gives one row at a time."), e.s).help =
+                        Some("`db.group` works out totals, and gives one row for each group.".into());
+                    (Ty::Err, String::new())
+                }
+                // A value that the program has already comes along with each row.
+                _ if !group => self.sql(t, e, Some(&c.ty), ps, true),
                 E::Call(f, args) if is_total(e) => {
                     let E::Name(f) = &f.k else { unreachable!() };
                     match (f.as_str(), args.as_slice()) {
@@ -908,7 +1672,7 @@ impl<'p> Gen<'p> {
                         }
                     }
                 }
-                E::Col(_) | E::Call(..) if has_col(e) => {
+                E::Col(_) | E::Field(..) | E::Call(..) if has_col(e) => {
                     keys.push((cols.len() + 1).to_string());
                     self.sql(t, e, None, ps, false)
                 }
@@ -919,12 +1683,21 @@ impl<'p> Gen<'p> {
                 }
             };
             if !takes(&c.ty, &ty) {
+                let (far, text) = (steps(e).is_some_and(|s| s.len() > 1), one_line(self.src, &self.p.comments, e.s));
                 let d = self.err("OP105", format!("`{}` is {}, this is {}.", c.name, show(&c.ty), show(&ty)), *fs);
-                if ty == opt(c.ty.clone()) {
-                    d.help = Some(format!("It is `none` when there is nothing to work with. Declare `{}: {}`.", c.name, show(&ty)));
+                if takes(&opt(c.ty.clone()), &ty) {
+                    let when = if far { "when there is no such row, or when whoever asks may not see it" } else { "when there is nothing to work with" };
+                    d.help = Some(format!("It is `none` {when}. Declare `{}: {}`, or say what it is then, like `{text} ?? ...`.", c.name, show(&ty)));
                 }
             }
             cols.push(code);
+        }
+        if ps.away.is_some() {
+            self.far.insert(name.clone());
+            return Some((to, cols, keys));
+        }
+        if t.theirs || ps.joined.iter().any(|j| j.t.theirs) {
+            self.strange.insert(name.clone());
         }
         self.grouped.insert(name.clone());
         Some((to, cols, keys))
@@ -933,15 +1706,20 @@ impl<'p> Gen<'p> {
     /// `.tags.concat([x])` and `.tags.without(x)`, as the new value of `.tags`.
     /// The database changes the list that it has at that moment, so nothing gets
     /// lost that others add at the same time. `None` if it is something else.
-    fn changed(&mut self, c: &'p Column, e: &'p Expr, ps: &mut Params) -> Option<String> {
+    fn changed(&mut self, t: &'p Table, c: &'p Column, e: &'p Expr, ps: &mut Params<'p>) -> Option<String> {
         let (E::Call(f, args), Ty::List(item)) = (&e.k, &c.ty) else { return None };
         let (E::Field(on, m, _), [x]) = (&f.k, &args[..]) else { return None };
         if !(m == "concat" || m == "without") || has_col(x) {
             return None;
         }
         let old = match &on.k {
-            E::Col(n) if *n == c.name => format!("\"{n}\""),
-            _ => self.changed(c, on, ps)?,
+            E::Col(n) if *n == c.name => {
+                if ps.away.is_some() {
+                    self.not_there("change a list that is there", e.s, LOAD);
+                }
+                ours(self.p, t, &c.ty, format!("\"{}\"", c.called()))
+            }
+            _ => self.changed(t, c, on, ps)?,
         };
         if m == "concat" {
             let v = self.want(x, &c.ty);
@@ -954,8 +1732,8 @@ impl<'p> Gen<'p> {
         if !is_json(item) {
             return Some(format!("array_remove({old}, {})", ps.add(item, &v)));
         }
-        ps.0.push(format!("rt::save::<{}>(cx, {v})", rust(item)));
-        let [x, v] = ["x".into(), format!("${}::jsonb", ps.0.len())].map(|x| format!("jsonb_strip_nulls({})", plainly(self.p, item, &x, 0)));
+        let n = ps.push(format!("rt::save::<{}>(cx, {v})", rust(item)));
+        let [x, v] = ["x".into(), format!("${n}::jsonb")].map(|x| format!("jsonb_strip_nulls({})", plainly(self.p, item, &x, 0)));
         Some(format!("(SELECT coalesce(jsonb_agg(x ORDER BY n), '[]') FROM jsonb_array_elements({old}) WITH ORDINALITY AS l(x, n) WHERE {x} IS DISTINCT FROM {v})"))
     }
 
@@ -997,7 +1775,35 @@ impl<'p> Gen<'p> {
         found
     }
 
+    /// The order in which another database has to set these columns. It does one after
+    /// the other, and a value finds what is there by then. So what reads a column comes
+    /// before what sets it.
+    fn in_turn(&mut self, q: &'p Query) -> Vec<&'p str> {
+        let mut left: Vec<(&str, Vec<&str>, Span)> = q.fields.iter().map(|(n, s, e)| {
+            let mut reads = vec![];
+            ways(e, &mut |way| reads.push(way[0].0));
+            (n.as_str(), reads, *s)
+        }).collect();
+        let mut turns = vec![];
+        while !left.is_empty() {
+            let read = |i: usize| left.iter().enumerate().any(|(j, l)| j != i && l.1.contains(&left[i].0));
+            let Some(i) = (0..left.len()).find(|i| !read(*i)) else {
+                self.not_there("set two columns that each need what the other one was before", left[0].2, "Load the row with `lock`, and set both to what the program works out.");
+                break;
+            };
+            turns.push(left.remove(i).0);
+        }
+        turns
+    }
+
     pub fn db(&mut self, op: &str, q: &'p Query, s: Span) -> (Ty, String) {
+        // A value in a query can come from another one.
+        let place = self.place.take();
+        let done = self.one_query(op, q, s);
+        self.place = place;
+        done
+    }
+    fn one_query(&mut self, op: &str, q: &'p Query, s: Span) -> (Ty, String) {
         let bad = (Ty::Err, String::new());
         let unused = std::mem::take(&mut self.unused);
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
@@ -1031,13 +1837,19 @@ impl<'p> Gen<'p> {
         need(insert && q.filter.is_some(), "has no `where`", self);
         need(update && q.set.is_none(), "needs `set .column = value`", self);
         need(!update && q.set.is_some(), "has no `set`", self);
-        need(!insert && !group && q.set.is_none() && !q.fields.is_empty(), "takes no values in braces", self);
+        if !insert && q.into.is_none() && q.set.is_none() && !q.fields.is_empty() {
+            let d = self.err("OP401", format!("`db.{op}` takes no values in braces."), s);
+            if one || all || group {
+                d.help = Some(format!("To load just some columns, or some of what they lead to, name a type for them: `type Line {{ title: Text }}`, and `db.{op}({} into Line {{ title: .title }} ...)`.", t.name));
+            }
+            return bad;
+        }
         need(!all && !one && q.lock.is_some(), "has no `lock`", self);
         if let Some(s) = q.lock {
             // Others have to wait, which a page that anyone can link to must not cause.
             self.use_effect("db.write", s);
         }
-        need(!group && q.into.is_some(), "has no `into`", self);
+        need(!group && !all && !one && q.into.is_some(), "has no `into`", self);
         need(!total && q.of.is_some(), "does not take a column", self);
         if total && q.of.is_none() {
             self.err("OP401", format!("`db.{op}` needs a column."), s).help = Some(format!("Write it after the table: `db.{op}({} .price where ...)`.", t.name));
@@ -1050,7 +1862,7 @@ impl<'p> Gen<'p> {
             d.help = Some(if one { "Say which row, like `where .id == id`." } else { "To change every row on purpose, write `where true`." }.into());
         }
         // Without a column to group by there is only one row.
-        let grouped = group && q.fields.iter().any(|f| !matches!(&f.2.k, E::Call(f, _) if matches!(f.k, E::Name(_))));
+        let grouped = group && q.fields.iter().any(|f| !is_total(&f.2));
         if (all || grouped) && q.limit.is_none() {
             let d = self.err("OP405", "This could load the whole table.", s);
             d.help = Some("Add a `limit`.".into());
@@ -1081,26 +1893,46 @@ impl<'p> Gen<'p> {
         }
 
         // Rows that belong to someone.
-        let asks = self.asked(op, t, q, s);
+        let asks = self.asked(op, t, q, s).map(Rc::new);
         self.searches(op, t, q, s);
-        let mut ps = Params::default();
-        let name = format!("\"{}\"", table_name(&t.name));
-        let cols: String = std::iter::once("id".to_string()).chain(t.cols.iter().map(|c| format!("\"{}\"", c.name))).collect::<Vec<_>>().join(", ");
+        let mut ps = Params::new(self.p, t);
+        let away = ps.away;
+        (ps.asks, ps.open, ps.apart) = (asks.clone(), q.any_owner.is_some(), update || delete);
+        if asks.is_some() {
+            (ps.hidden, ps.splits) = (self.hidden(op, t, q), self.splits(op, t, q));
+        }
+        // Columns of two tables can have the same name.
+        let mut far = q.into.is_some() && !group;
+        worked(op, q).for_each(|e| paths(e, &mut |_| far = true));
+        self.place = far.then(|| At::table(t));
+        let (name, cols) = (t.sql(), COLUMNS);
+        let from = if far && !ps.apart { format!("{name}{JOINS}") } else { name.clone() };
         let row = Ty::Row(t.name.clone());
-        if (!q.fields.is_empty() && !group) || insert {
+        if (!q.fields.is_empty() && q.into.is_none()) || insert {
             self.known_fields(t, &q.fields);
         }
         let mut sets = vec![];
-        for (n, fs, e) in q.fields.iter().filter(|_| !group) {
+        for (n, fs, e) in q.fields.iter().filter(|_| q.into.is_none()) {
+            if n == "id" && t.key.kind == Kind::Text {
+                if update {
+                    self.err("OP105", "Others point to a row by its `id`, so that never changes.", *fs);
+                }
+                let v = self.want(e, &Ty::Text);
+                let l = &t.key.limits;
+                let all = Limits { min: l.min.clone().or(Some("1".into())), max: l.max.clone().or(Some(LONGEST_ID.into())) };
+                sets.push((n, ps.add(&Ty::Text, &within(n, &Ty::Text, limit(&Ty::Text, &all, &Limits::default(), "v"), v))));
+                continue;
+            }
             let Some(c) = self.col(t, n) else { continue };
-            let changed = if update { self.changed(c, e, &mut ps) } else { None };
+            let changed = if update { self.changed(t, c, e, &mut ps) } else { None };
+            ps.loose = t.theirs && away.is_none();
             let v = if let Some(v) = changed {
-                v
+                if t.theirs { kept(self.p, t, c, v) } else { v }
             } else if update && has_col(e) {
+                ps.loose = false;
                 // Who may do this can depend on it, inside a query on another table.
-                self.place = asks.as_ref().map(|_| At::table(t));
+                let old = std::mem::replace(&mut self.place, (far || asks.is_some()).then(|| At::table(t)));
                 let (ty, v) = self.sql(t, e, Some(&c.ty), &mut ps, true);
-                self.place = None;
                 if !takes(&c.ty, &ty) {
                     let d = self.err("OP105", format!("`{n}` is {}, this is {}.", show(&c.ty), show(&ty)), *fs);
                     d.help = match (&ty, &c.ty) {
@@ -1111,7 +1943,14 @@ impl<'p> Gen<'p> {
                         },
                     };
                 }
-                v
+                // Between two columns of another program, a type of its own stays.
+                let same = if t.theirs && ranges(c, "").is_empty() { self.theirs(t, e, &mut ps) } else { None };
+                self.place = old;
+                match same {
+                    Some(same) => same,
+                    _ if t.theirs => kept(self.p, t, c, v),
+                    _ => v,
+                }
             } else if *bare(&c.ty) == Ty::File {
                 let v = self.saved(e, &c.ty);
                 ps.add(&c.ty, &v)
@@ -1120,11 +1959,22 @@ impl<'p> Gen<'p> {
                 // A value that is too long gets a clear message instead of a database error.
                 ps.add(&c.ty, &within(n, &c.ty, limit(&c.ty, &c.limits, &c.items, "v"), v))
             };
-            sets.push((n, v));
+            ps.loose = false;
+            // Another program can have kept an address with capitals. Ours never are.
+            let copied = !t.theirs && *bare(&c.ty) == Ty::Email && self.p.tables.iter().any(|t| t.theirs);
+            sets.push((n, if copied { format!("lower({v} COLLATE \"C\")") } else { v }));
+        }
+        if update && away.is_some() {
+            let turns = self.in_turn(q);
+            sets.sort_by_key(|set| turns.iter().position(|t| t == set.0));
         }
         let mut parts: Vec<(&String, String)> = vec![];
         for (i, p) in q.paths.iter().enumerate().filter(|_| update) {
             let (column, at) = &p.names[0];
+            if away.is_some() {
+                self.not_there("change a part of a record", (at.0, p.names.last().unwrap().1.1), LOAD);
+                continue;
+            }
             let same = |o: &Path| o.names.iter().zip(&p.names).all(|(a, b)| a.0 == b.0);
             if q.paths[..i].iter().any(same) || q.fields.iter().any(|f| f.0 == *column) {
                 self.err("OP102", "This is set twice.", (at.0, p.names.last().unwrap().1.1));
@@ -1141,32 +1991,45 @@ impl<'p> Gen<'p> {
             let v = self.want(&p.value, &f.ty);
             let limit = p.names[1..p.names.len() - 1].iter().rev().fold(limit(&f.ty, &f.limits, &f.items, "v").map(|l| format!("rt::at({:?}, {l})", f.name)), |l, n| l.map(|l| format!("rt::at({:?}, {l})", n.0)));
             // `none` is written as JSON, because a NULL would clear the column.
-            ps.0.push(format!("rt::save::<{}>(cx, {})", rust(&f.ty), within(column, &f.ty, limit, v)));
+            let v = ps.push(format!("rt::save::<{}>(cx, {})", rust(&f.ty), within(column, &f.ty, limit, v)));
             let path: Vec<_> = p.names[1..].iter().map(|n| format!("\"{}\"", n.0)).collect();
             let old = parts.iter().position(|p| p.0 == column);
-            let now = old.map_or(format!("\"{column}\""), |n| parts.remove(n).1);
-            parts.push((column, format!("jsonb_set({now}, '{{{}}}', ${}::jsonb)", path.join(","), ps.0.len())));
+            let now = || ours(self.p, t, &self.col(t, column).map_or(Ty::Err, |c| c.ty.clone()), format!("\"{}\"", t.column(column)));
+            let now = old.map_or_else(now, |n| parts.remove(n).1);
+            parts.push((column, format!("jsonb_set({now}, '{{{}}}', ${v}::jsonb)", path.join(","))));
         }
         sets.extend(parts);
-        let mut sql;
-        // What has to be true for whoever asks.
-        let mut may = None;
-        let (mut result, mut by) = (Ty::Err, String::new());
-        let mut sort_by = t;
+        // The query up to its `where`, and what comes after that.
+        let (mut sql, mut end) = (String::new(), String::new());
+        let (mut result, mut to) = (row.clone(), t);
         if group {
-            let Some((to, cols, keys)) = self.group(t, q, &mut ps, s) else { return bad };
+            let Some((filled, cols, keys)) = self.fill(op, t, q, &mut ps, s) else { return bad };
             // Named, so that ORDER BY can use them.
-            let cols: Vec<_> = cols.iter().zip(&to.cols).map(|(c, to)| format!("{c} AS \"{}\"", to.name)).collect();
-            sql = format!("SELECT {} FROM {name}", cols.join(", "));
+            let cols: Vec<_> = cols.iter().zip(&filled.cols).map(|(c, to)| format!("{c} AS \"{}\"", to.name)).collect();
+            sql = format!("SELECT {} FROM {from}", cols.join(", "));
             if !keys.is_empty() {
-                by = format!(" GROUP BY {}", keys.join(", "));
+                end = format!(" GROUP BY {}", keys.join(", "));
             }
-            (result, sort_by) = (Ty::Row(to.name.clone()), to);
+            (result, to) = (Ty::Row(filled.name.clone()), filled);
+        } else if q.into.is_some() {
+            let Some((filled, cols, _)) = self.fill(op, t, q, &mut ps, s) else { return bad };
+            sql = format!("SELECT {} FROM {from}", if cols.is_empty() { "true".into() } else { cols.join(", ") });
+            (result, to) = (Ty::Row(filled.name.clone()), filled);
         } else if total {
             let c;
             (result, c) = self.total(t, op, q.of.as_ref().unwrap(), &mut ps, false);
-            sql = format!("SELECT {c} FROM {name}");
+            sql = format!("SELECT {c} FROM {from}");
         } else if insert {
+            if t.key.kind == Kind::None && away.is_some() && !unused && known_by(t).is_none() {
+                self.not_there("give a new row back that has no id", s, if t.can_clash() {
+                    "Take what is `unique` out of the table here, and only write `db.insert(...)`. If there is one like it already, the visitor gets 409."
+                } else {
+                    "Only write `db.insert(...)`. What is in the row is what this puts there."
+                });
+            }
+            if t.key.kind == Kind::Text && !q.fields.iter().any(|f| f.0 == "id") {
+                self.err("OP109", "`id` is missing.", s).help = Some(format!("The ids of {} are texts, so whoever adds a row gives it one.", t.name));
+            }
             for c in &t.cols {
                 let optional = c.default.is_some() || matches!(c.ty, Ty::Opt(_));
                 if !optional && !q.fields.iter().any(|f| f.0 == c.name) {
@@ -1175,137 +2038,272 @@ impl<'p> Gen<'p> {
             }
             // The database may still have a default from an older program.
             let rest = t.cols.iter().filter(|c| !q.fields.iter().any(|f| f.0 == c.name));
-            sets.extend(rest.filter_map(|c| Some((&c.name, default(self.p, bare(&c.ty), c.default.as_ref()?)?))));
-            may = asks.as_ref().and_then(|a| self.right(t, q, s, a, &sets, &mut ps).test());
-            if let (Some(_), [], Some(c)) = (&may, &sets[..], t.cols.first()) {
-                sets.push((&c.name, format!("NULL::{}", cast(&c.ty))));
-            }
-            let names: Vec<_> = sets.iter().map(|s| format!("\"{}\"", s.0)).collect();
-            let values = sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>().join(", ");
-            sql = match &may {
-                Some(may) => format!("INSERT INTO {name} ({}) SELECT {values} WHERE {may}", names.join(", ")),
-                None if names.is_empty() => format!("INSERT INTO {name} DEFAULT VALUES"),
-                None => format!("INSERT INTO {name} ({}) VALUES ({values})", names.join(", ")),
-            };
-            if t.can_clash() {
-                sql.push_str(" ON CONFLICT DO NOTHING");
-            }
-            if !unused {
-                _ = write!(sql, " RETURNING {cols}");
+            sets.extend(rest.filter_map(|c| Some((&c.name, filled(self.p, t, bare(&c.ty), c.default.as_ref()?)?))));
+            // Many programs make these themselves, and then the database there does not.
+            static ID: LazyLock<String> = LazyLock::new(|| "id".into());
+            if t.theirs && t.key.kind == Kind::Uuid {
+                sets.push((&ID, if away.is_some() { ps.add(&Ty::Id(t.name.clone()), "rt::new_uuid()?") } else { "gen_random_uuid()".into() }));
             }
         } else if update {
-            let all: Vec<_> = sets.iter().map(|(n, v)| format!("\"{n}\" = {v}")).collect();
+            let all: Vec<_> = sets.iter().map(|(n, v)| format!("\"{}\" = {v}", t.column(n))).collect();
             sql = format!("UPDATE {name} SET {}", all.join(", "));
         } else if delete {
             sql = format!("DELETE FROM {name}");
         } else {
-            sql = format!("SELECT {} FROM {name}", if count { "count(*)" } else { &cols });
+            sql = format!("SELECT {} FROM {from}", if count { "count(*)" } else { cols });
         }
         // A calculation that goes wrong would say something about a row that whoever
         // asks may not see. So it waits until the database knows that they may.
         let (late, first): (Vec<&Expr>, Vec<&Expr>) = match &q.filter {
-            Some(f) if calculates(f) => crate::walk::row(Op::And, f).into_iter().partition(|e| calculates(e)),
+            Some(f) if ps.splits || calculates(f) => crate::walk::row(Op::And, f).into_iter().partition(|e| calculates(e)),
             f => (vec![], f.iter().collect()),
         };
-        let [late, mut tests] = [late, first].map(|l| l.into_iter().map(|e| self.truth(t, e, &mut ps, false)).collect::<Vec<_>>());
-        let test = asks.as_ref().filter(|_| !insert).and_then(|a| self.right(t, q, s, a, &sets, &mut ps).test());
-        // Without `for`, a query on such a table says itself that the rows are theirs.
-        let theirs = test.is_some() || asks.is_none() && q.any_owner.is_none() && (self.guarded(t) || t.name == "User");
-        tests.extend(test);
-        if !late.is_empty() {
-            let late = late.join(" AND ");
-            tests.push(if theirs { format!("CASE WHEN {} THEN {late} ELSE false END", tests.join(" AND ")) } else { late });
-        }
-        if !tests.is_empty() {
-            _ = write!(sql, " WHERE {}", tests.join(" AND "));
-        }
-        sql.push_str(&by);
-        for (n, s, _) in &q.order {
-            if group && n == "id" && !sort_by.cols.iter().any(|c| c.name == "id") {
-                self.err("OP401", format!("{} has no field `id`.", sort_by.name), *s);
-            } else {
-                let ty = self.column(sort_by, n, *s);
-                self.sortable(&ty, *s);
+        let late: Vec<String> = late.into_iter().map(|e| self.condition(t, e, &mut ps)).collect();
+        let tests: Vec<String> = first.into_iter().map(|e| self.condition(t, e, &mut ps)).collect();
+        for (i, (e, desc)) in q.order.iter().enumerate() {
+            let (ty, col) = match &e.k {
+                E::Col(n) if group && n == "id" && !to.cols.iter().any(|c| c.name == "id") => {
+                    self.err("OP401", format!("{} has no field `id`.", to.name), e.s);
+                    continue;
+                }
+                E::Col(n) if group && to.cols.iter().any(|c| c.name == *n) => {
+                    let ty = self.column(to, n, e.s);
+                    self.sortable(&ty, e.s);
+                    (ty, format!("\"{n}\""))
+                }
+                E::Col(_) | E::Field(..) if group => {
+                    let same = steps(e).and_then(|s| q.fields.iter().find(|f| steps(&f.2).is_some_and(|x| x.iter().map(|x| x.0).eq(s.iter().map(|s| s.0)))));
+                    let d = self.err("OP401", format!("The rows of `db.group` are sorted by a field of {}.", to.name), e.s);
+                    d.help = Some(same.map_or("Give it a field with this, and sort by that.".into(), |f| format!("Sort by the field that has this: `.{}`.", f.0)));
+                    d.edit = same.map(|f| (e.s, format!(".{}", f.0)));
+                    continue;
+                }
+                // A field of the type is what it was filled with.
+                E::Col(n) if q.into.is_some() && n != "id" && self.col(t, n).is_none() && q.fields.iter().any(|f| f.0 == *n) => {
+                    let with = q.fields.iter().find(|f| f.0 == *n).map(|f| &f.2);
+                    let text = with.map_or(String::new(), |e| one_line(self.src, &self.p.comments, e.s));
+                    let d = self.err("OP401", format!("`.{n}` is a field of {}, and this sorts the rows of {}.", to.name, t.name), e.s);
+                    d.help = Some(if with.is_some_and(|e| steps(e).is_some()) { format!("Sort by what it is filled with: `{text}`.") } else { "Sort by a column, like `.created`.".into() });
+                    d.edit = with.filter(|e| steps(e).is_some()).map(|_| (e.s, text));
+                    continue;
+                }
+                _ => {
+                    let Some((_, ty, raw)) = self.reached(t, e, &mut ps) else { continue };
+                    self.sortable(&ty, e.s);
+                    (ty, raw)
+                }
+            };
+            let desc = if *desc { " DESC" } else { "" };
+            end.push_str(if i == 0 { " ORDER BY " } else { ", " });
+            // By itself, that database has `none` before everything else.
+            if away.is_some() && matches!(ty, Ty::Opt(_)) {
+                _ = write!(end, "{col} IS NULL{desc}, ");
             }
-        }
-        if !q.order.is_empty() {
-            _ = write!(sql, " ORDER BY {}", sorted(&q.order));
+            _ = write!(end, "{col}{desc}");
         }
         if one {
-            sql.push_str(" LIMIT 1");
+            end.push_str(" LIMIT 1");
         }
         // Written in place, so that Postgres knows it when it makes a plan.
         if let Some(E::Int(n)) = q.limit.as_ref().map(|e| &e.k) {
-            _ = write!(sql, " LIMIT {}", n.min(&MAX_LIMIT));
+            _ = write!(end, " LIMIT {}", n.min(&MAX_LIMIT));
         } else if let Some(e) = &q.limit {
-            let v = self.param(e, Some(&Ty::Int), &mut ps).1;
-            _ = write!(sql, " LIMIT least(greatest({v}, 0), {MAX_LIMIT})");
+            let v = self.want(e, &Ty::Int);
+            _ = match away {
+                None => write!(end, " LIMIT least(greatest({}, 0), {MAX_LIMIT})", ps.add(&Ty::Int, &v)),
+                Some(_) => write!(end, " LIMIT {}", ps.add(&Ty::Int, &format!("i64::clamp({v}, 0, {MAX_LIMIT})"))),
+            };
         }
         // Too far is after the end of the list, and the database is not asked.
         let mut reach = None;
         if let Some(E::Int(n)) = q.offset.as_ref().map(|e| &e.k) {
-            _ = write!(sql, " OFFSET {n}");
+            _ = write!(end, " OFFSET {n}");
         } else if let Some(e) = &q.offset {
             let skip = self.want(e, &Ty::Int);
-            _ = write!(sql, " OFFSET greatest({}, 0)", ps.add(&Ty::Int, if q.reach.is_some() { "skip" } else { &skip }));
+            let v = if q.reach.is_some() { "skip" } else { &skip };
+            _ = match away {
+                None => write!(end, " OFFSET greatest({}, 0)", ps.add(&Ty::Int, v)),
+                Some(_) => write!(end, " OFFSET {}", ps.add(&Ty::Int, &format!("i64::max({v}, 0)"))),
+            };
             reach = q.reach.as_ref().map(|r| (skip, &r.0));
         }
-        if q.lock.is_some() {
+        if q.lock.is_some() && away.is_some() {
+            end.push_str(" FOR UPDATE");
+        } else if q.lock.is_some() {
             // Not `FOR UPDATE`. That also waits for everyone who has just added a
             // row that points at this one, and they would wait for each other.
-            sql.push_str(" FOR NO KEY UPDATE");
+            end.push_str(" FOR NO KEY UPDATE");
+            if far {
+                _ = write!(end, " OF {}", t.short());
+            }
         }
         // A new password signs that person out everywhere. Tokens went to the old
         // address, or were for the old password.
-        let sets = |ty: Ty| update && t.name == "User" && t.cols.iter().any(|c| *bare(&c.ty) == ty && q.fields.iter().any(|f| f.0 == c.name));
-        let password = sets(Ty::Password);
-        let tokens = self.tokens && (password || sets(Ty::Email));
-        if password || tokens {
-            let gone = |from: &str| format!(", {from}s AS (DELETE FROM {from} WHERE user_id IN (SELECT id FROM changed))");
-            let gone = [(password, "op_session"), (tokens, "op_token")].map(|(yes, from)| if yes { gone(from) } else { String::new() }).concat();
-            sql = format!("WITH changed AS ({sql} RETURNING id){gone} SELECT count(*) FROM changed");
-        }
-        let mut used: Vec<usize> = (1..=ps.0.len()).collect();
-        if asks.is_some() {
-            // A right can turn out not to need a value.
-            (sql, used) = on_its_own(&sql);
-        }
-        let id = self.query(sql);
-        let lets: String = ps.0.iter().enumerate().map(|(i, p)| format!("let p{} = {p}; ", i + 1)).collect();
-        let refs: Vec<_> = used.iter().map(|n| format!("&p{n}")).collect();
-        let run = |f: &str| format!("cx.{f}(&Q{id}, &[{}]).await?", refs.join(", "));
-        // Nothing was added, because they may not, or because there is one like it.
-        let refused = may.filter(|_| t.can_clash()).map(|may| {
-            let (test, used) = on_its_own(&may);
-            let id = self.query(format!("SELECT count(*) WHERE {test}"));
-            let refs: Vec<_> = used.iter().map(|n| format!("&p{n}")).collect();
-            format!("cx.count(&Q{id}, &[{}]).await? == 0", refs.join(", "))
-        });
-        let asked = insert && asks.is_some();
-        let (ty, call) = match op {
-            "all" => (list(row), run(&format!("all::<T_{}>", t.name))),
-            "one" => (opt(row), run(&format!("one::<T_{}>", t.name))),
-            "insert" if unused && refused.is_some() => (opt(row), format!("if {} == 0 {{ return Err(if {} {{ Stop::NotFound }} else {{ Stop::Conflict }}); }}", run("exec"), refused.unwrap())),
-            "insert" if refused.is_some() => (opt(row), format!("match {} {{ None if {} => return Err(Stop::NotFound), row => row }}", run(&format!("one::<T_{}>", t.name)), refused.unwrap())),
-            "insert" if asked && !t.can_clash() => match unused {
-                true => (row, format!("if {} == 0 {{ return Err(Stop::NotFound); }}", run("exec"))),
-                false => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::NotFound)?"),
-            },
-            "insert" if unused => (if t.can_clash() { opt(row) } else { row }, format!("if {} == 0 {{ return Err(Stop::Conflict); }}", run("exec"))),
-            "insert" if t.can_clash() => (opt(row), run(&format!("one::<T_{}>", t.name))),
-            "insert" => (row, run(&format!("one::<T_{}>", t.name)) + ".ok_or(Stop::Conflict)?"),
-            "count" => (Ty::Int, run("count")),
-            "group" => (list(result.clone()), run(&format!("all::<T_{}>", sort_by.name))),
-            _ if total => {
-                let read = value(&result, 0);
-                (result, format!("{{ let rows = {}; let (a, r) = (cx.arena, &rows[0]); {read} }}", run("rows")))
+        let changes = |ty: Ty| update && t.name == "User" && t.cols.iter().any(|c| *bare(&c.ty) == ty && q.fields.iter().any(|f| f.0 == c.name));
+        let password = changes(Ty::Password);
+        let tokens = self.tokens && (password || changes(Ty::Email));
+        let new: Vec<(&String, String)> = sets.iter().map(|(n, v)| (*n, self.col(t, n).map_or(v.clone(), |c| ps.typed(&c.ty, v)))).collect();
+        // The query for whoever asks, and the Rust that runs it.
+        let mut call = |g: &mut Self, ps: &mut Params<'p>| {
+            // What has to be true for them.
+            let may = asks.as_ref().and_then(|a| g.right(t, q, a, &new, ps).test());
+            let mut sql = sql.clone();
+            if insert {
+                let mut sets = sets.clone();
+                if let (Some(_), [], Some(c)) = (&may, &sets[..], t.cols.first()) {
+                    sets.push((&c.name, format!("NULL{}", ps.says(&c.ty))));
+                }
+                let names: Vec<_> = sets.iter().map(|s| format!("\"{}\"", t.column(s.0))).collect();
+                let values = sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>().join(", ");
+                sql = match &may {
+                    Some(may) => format!("INSERT INTO {name} ({}) SELECT {values}{} WHERE {may}", names.join(", "), if away.is_some() { " FROM DUAL" } else { "" }),
+                    None if names.is_empty() && away.is_none() => format!("INSERT INTO {name} DEFAULT VALUES"),
+                    None => format!("INSERT INTO {name} ({}) VALUES ({values})", names.join(", ")),
+                };
+                if t.can_clash() && away.is_none() {
+                    sql.push_str(" ON CONFLICT DO NOTHING");
+                }
+                if !unused && away.is_none() {
+                    _ = write!(sql, " RETURNING {cols}");
+                }
             }
-            _ if password || tokens => (Ty::Int, run("count")),
-            _ => (Ty::Int, run("exec")),
+            let mut tests = tests.clone();
+            // Without `for`, a query on such a table says itself that the rows are theirs.
+            let theirs = may.is_some() || asks.is_none() && q.any_owner.is_none() && (g.guarded(t) || t.name == "User");
+            tests.extend(may.iter().filter(|_| !insert).cloned());
+            if !late.is_empty() {
+                let late = late.join(" AND ");
+                let first = if tests.is_empty() { "true".into() } else { tests.join(" AND ") };
+                tests.push(if theirs { format!("CASE WHEN {first} THEN {late} ELSE false END") } else { late });
+            }
+            if !tests.is_empty() {
+                _ = write!(sql, " WHERE {}", tests.join(" AND "));
+            }
+            sql.push_str(&end);
+            sql = g.with_sides(sql, t, q, ps);
+            sql = g.with_joined(sql, ps);
+            // Every table that is not the one it is about has a name like this.
+            if away.is_some() && (update || delete) && sql.contains(&format!("{name} op_")) {
+                let (whom, open) = if asks.is_some() { (format!(" for {}{}", g.signed_in().0, if update { " to change" } else { " to delete" }), format!(" with `{} any_owner`", t.name)) } else { Default::default() };
+                g.not_there(&format!("change rows of {} while it looks at others of that table", t.name), s,
+                    &format!("Load the row first, and then change that one: `let row = db.one({}{whom} where ... lock)?`, and then `where .id == row.id`{open}.", t.name));
+            }
+            if password || tokens {
+                let gone = |from: &str| format!(", {from}s AS (DELETE FROM {from} WHERE user_id IN (SELECT id FROM changed))");
+                let gone = [(password, "op_session"), (tokens, "op_token")].map(|(yes, from)| if yes { gone(from) } else { String::new() }).concat();
+                let id = if t.theirs { format!("\"{}\"::{} AS id", t.key.name, pg_key(t.key.kind)) } else { "id".into() };
+                sql = format!("WITH changed AS ({sql} RETURNING {id}){gone} SELECT count(*) FROM changed");
+            }
+            let mut used: Vec<usize> = (1..=ps.all.len()).collect();
+            if asks.is_some() || ps.spare {
+                // A right can turn out not to need a value.
+                (sql, used) = on_its_own(&sql);
+            }
+            let before = if far { format!("{}.", t.short()) } else { String::new() };
+            let id = if sql.contains(COLUMNS) { g.rows_of(sql, t, &before) } else { g.query_in(away, sql) };
+            // Which database it is for, and how that wants the values.
+            let (cx, by) = away.map_or(("cx".into(), "&"), |n| (format!("cx.on({n})"), ""));
+            let given = |used: &[usize]| used.iter().map(|n| format!("{by}p{n}")).collect::<Vec<_>>().join(", ");
+            let refs = given(&used);
+            let run = |f: &str| format!("{cx}.{f}(&Q{id}, &[{refs}]).await?");
+            // Nothing was added, because they may not, or because there is one like it.
+            let refused = may.filter(|_| insert && t.can_clash()).map(|may| {
+                let (test, used) = on_its_own(&may);
+                let id = g.query_in(away, format!("SELECT count(*){} WHERE {test}", if away.is_some() { " FROM DUAL" } else { "" }));
+                format!("{cx}.count(&Q{id}, &[{}]).await? == 0", given(&used))
+            });
+            let read = match (&q.into, away) {
+                (Some(_), None) => format!("row_{}", to.name),
+                (Some(_), Some(_)) => format!("far_{}", to.name),
+                _ => format!("R{id}"),
+            };
+            let rows = |f: &str| format!("{cx}.{f}(&Q{id}, &[{refs}], {read}).await?");
+            match op {
+                "all" | "group" => rows("all"),
+                "one" => rows("one"),
+                "insert" if away.is_some() => {
+                    let added = format!("{cx}.insert(&Q{id}, &[{refs}], {}).await?", t.can_clash());
+                    let why = if asks.is_some() && !t.can_clash() { "NotFound" } else { "Conflict" };
+                    if unused {
+                        let why = refused.map_or(format!("Stop::{why}"), |r| format!("if {r} {{ Stop::NotFound }} else {{ Stop::Conflict }}"));
+                        return format!("if {added}.is_none() {{ return Err({why}); }}");
+                    }
+                    // It does not give the new row back, so that is another query. An id
+                    // that it did not make itself is one of the values, and so is what
+                    // finds a row without one.
+                    let value = |name: &str| sets.iter().find(|s| s.0 == name).map(|s| s.1.clone());
+                    let by = known_by(t).filter(|_| t.key.kind == Kind::None);
+                    let same = |c: &Column| format!("\"{}\" = {}", c.called(), value(&c.name).unwrap_or_default());
+                    let test = match (&by, value("id")) {
+                        (Some(by), _) => by.iter().map(|c| same(c)).collect::<Vec<_>>().join(" AND "),
+                        (None, Some(id)) => format!("\"{}\" = {id}", t.key.name),
+                        (None, None) => format!("\"{}\" = $1", t.key.name),
+                    };
+                    let (sql, used) = on_its_own(&format!("SELECT {cols} FROM {name} WHERE {test}"));
+                    let load = g.rows_of(sql, t, "");
+                    let given = if by.is_none() && value("id").is_none() { "rt::give::<i64>(cx, id)".into() } else { given(&used) };
+                    let load = format!("Some(id) => Some(rt::added({cx}.one(&Q{load}, &[{given}], R{load}).await?)?)");
+                    match refused {
+                        Some(refused) => format!("match {added} {{ {load}, None if {refused} => return Err(Stop::NotFound), None => None }}"),
+                        None if t.can_clash() => format!("match {added} {{ {load}, None => None }}"),
+                        None => format!("(match {added} {{ {load}, None => None }}).ok_or(Stop::{why})?"),
+                    }
+                }
+                "insert" => match (unused, refused) {
+                    (true, Some(refused)) => format!("if {} == 0 {{ return Err(if {refused} {{ Stop::NotFound }} else {{ Stop::Conflict }}); }}", run("exec")),
+                    (false, Some(refused)) => format!("match {} {{ None if {refused} => return Err(Stop::NotFound), row => row }}", rows("one")),
+                    (true, None) => format!("if {} == 0 {{ return Err(Stop::{}); }}", run("exec"), if asks.is_some() && !t.can_clash() { "NotFound" } else { "Conflict" }),
+                    (false, None) if t.can_clash() => rows("one"),
+                    (false, None) => format!("{}.ok_or(Stop::{})?", rows("one"), if asks.is_some() { "NotFound" } else { "Conflict" }),
+                },
+                "count" => run("count"),
+                _ if total && away.is_some() => format!("{cx}.one(&Q{id}, &[{refs}], |a, r| rt::far::<{}>(a, r, 0, \"a total\")).await?.ok_or(Stop::Conflict)?", rust(&result)),
+                _ if total => format!("{{ let rows = {}; let (a, r) = (cx.arena, &rows[0]); {} }}", run("rows"), value(&result, 0)),
+                _ if password || tokens => run("count"),
+                _ => run("exec"),
+            }
         };
+        let code = self.each_role(&mut ps, s, &mut call);
+        let ty = match op {
+            "all" | "group" => list(result),
+            "one" => opt(result),
+            "insert" if t.can_clash() => opt(row),
+            "insert" => row,
+            _ if total => result,
+            _ => Ty::Int,
+        };
+        let lets: String = ps.all.iter().enumerate().map(|(i, p)| format!("let p{} = {p}; ", i + 1)).collect();
         if let Some((skip, most)) = reach {
-            return (ty, format!("{{ let skip: i64 = {skip}; {lets}if skip <= {most} {{ {call} }} else {{ &[] }} }}"));
+            return (ty, format!("{{ let skip: i64 = {skip}; {lets}if skip <= {most} {{ {code} }} else {{ &[] }} }}"));
         }
-        (ty, format!("{{ {lets}{call} }}"))
+        (ty, format!("{{ {lets}{code} }}"))
+    }
+    /// The Rust for a query that is another one for some accounts, like those of the
+    /// staff, who may see everything. Each way to be one of them is looked at once.
+    fn each_role(&mut self, ps: &mut Params<'p>, s: Span, call: &mut dyn FnMut(&mut Self, &mut Params<'p>) -> String) -> String {
+        let tables = ps.tables;
+        let plain = call(self, ps);
+        if ps.tables > MOST_ASKED {
+            self.err("OP301", format!("To know who may do this, the database would look at more than {MOST_ASKED} rows of other tables."), s).help =
+                Some("Let the lines in the tables go by fewer steps, or by fewer other tables.".into());
+        }
+        if ps.roles.len() > MOST_ROLES {
+            self.err("OP301", format!("Who may do this depends on more than {MOST_ROLES} things about an account."), s).help =
+                Some("Let the lines that say `by User where ...` have fewer conditions that differ, like one column with a role.".into());
+            return plain;
+        }
+        self.with_role(ps, 0, tables, plain, call)
+    }
+    /// `code` is the Rust for whoever is none of these from `i` on.
+    fn with_role(&mut self, ps: &mut Params<'p>, i: usize, tables: usize, code: String, call: &mut dyn FnMut(&mut Self, &mut Params<'p>) -> String) -> String {
+        if i == ps.roles.len() {
+            return code;
+        }
+        let no = self.with_role(ps, i + 1, tables, code, call);
+        (ps.roles[i].is, ps.tables) = (true, tables);
+        let yes = call(self, ps);
+        let yes = self.with_role(ps, i + 1, tables, yes, call);
+        ps.roles[i].is = false;
+        if yes == no { no } else { format!("if {} {{ {yes} }} else {{ {no} }}", ps.roles[i].test) }
     }
 }

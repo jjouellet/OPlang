@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use check::{Made, Public};
 use keys::Keys;
-use syntax::{Diag, Program};
+use syntax::{Diag, Kept, Program};
 
 const HELP: &str = "oplang: a language and web framework for AI to write
 
@@ -45,7 +45,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 25] = [
+const RUNTIME: [(&str, &str); 30] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -55,18 +55,23 @@ const RUNTIME: [(&str, &str); 25] = [
     ("src/file.rs", include_str!("../../runtime/src/file.rs")),
     ("src/input.rs", include_str!("../../runtime/src/input.rs")),
     ("src/json.rs", include_str!("../../runtime/src/json.rs")),
+    ("src/key.rs", include_str!("../../runtime/src/key.rs")),
     ("src/language.rs", include_str!("../../runtime/src/language.rs")),
     ("src/languages.txt", parse::LANGUAGES),
     ("src/limits.rs", include_str!("../../runtime/src/limits.rs")),
     ("src/mail.rs", include_str!("../../runtime/src/mail.rs")),
     ("src/map.rs", include_str!("../../runtime/src/map.rs")),
+    ("src/mysql.rs", include_str!("../../runtime/src/mysql.rs")),
     ("src/outside.rs", include_str!("../../runtime/src/outside.rs")),
     ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
+    ("src/password.rs", include_str!("../../runtime/src/password.rs")),
     ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
     ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
+    ("src/schema.rs", include_str!("../../runtime/src/schema.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
     ("src/settings.rs", include_str!("../../runtime/src/settings.rs")),
     ("src/time.rs", include_str!("../../runtime/src/time.rs")),
+    ("src/tls.rs", include_str!("../../runtime/src/tls.rs")),
     ("src/upload.rs", include_str!("../../runtime/src/upload.rs")),
     ("src/value.rs", include_str!("../../runtime/src/value.rs")),
     ("src/visit.rs", include_str!("../../runtime/src/visit.rs")),
@@ -550,9 +555,17 @@ fn build(s: &Source, made: &Made, release: bool, processor: Option<&str>) -> Res
     };
     put(dir.join(".gitignore"), "*\n")?;
     // The parts of the runtime that only some programs need.
-    let parts: Vec<_> = [(made.patterns, "patterns"), (made.outside, "outside")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    let kept = |k| made.kept == Some(k);
+    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
     put(dir.join("Cargo.toml"), &MANIFEST.replace("path = \"rt\" }", &format!("path = \"rt\", features = {parts:?} }}")))?;
     put(dir.join("Cargo.lock"), LOCK)?;
+    // For cargo all of our programs have the same name. After another one in this
+    // build folder, only a file that is newer tells it that this is not that one.
+    let last = target.join("oplang-last");
+    if !fs::read(&last).is_ok_and(|l| l == dir.as_os_str().as_encoded_bytes()) {
+        let _ = fs::remove_file(dir.join("src/main.rs"));
+    }
+    fs::create_dir_all(&target).and_then(|_| fs::write(&last, dir.as_os_str().as_encoded_bytes())).map_err(|e| format!("{}: {e}", last.display()))?;
     put(dir.join("src/main.rs"), &made.rust)?;
     for (n, t) in RUNTIME {
         put(dir.join("rt").join(n), t)?;
@@ -769,8 +782,11 @@ fn run() -> Result<bool, String> {
             fs::copy(&app, to.join("app")).map_err(wrong)?;
             fs::write(to.join("settings"), for_systemd(&settings)).map_err(wrong)?;
             fs::write(to.join("backup"), for_systemd(&backup)).map_err(wrong)?;
+            // Which databases the server has to look at before it starts.
             if made.stores {
                 fs::write(to.join("stores"), "").map_err(wrong)?;
+            } else if made.away {
+                fs::write(to.join("elsewhere"), "").map_err(wrong)?;
             }
         }
         "run" => {
@@ -782,7 +798,7 @@ fn run() -> Result<bool, String> {
                 c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
                 c
             };
-            if made.stores && !command("migrate").status().map_err(|e| e.to_string())?.success() {
+            if (made.stores || made.away) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
                 return Ok(false);
             }
             use std::os::unix::process::CommandExt;
@@ -824,6 +840,7 @@ mod tests {
             // How often each comes up counts too.
             let mut want: Vec<&str> = title.split(' ').take_while(|w| w.starts_with("OP")).collect();
             want.sort();
+            let shared = if title.ends_with(" (alone)") { "" } else { shared };
             let diags = problems(format!("{shared}\n{code}"));
             let mut got: Vec<&str> = diags.iter().map(|d| d.code).collect();
             got.sort();
@@ -859,7 +876,7 @@ mod tests {
 
         let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
         let without = shared.lines().filter(|l| !l.starts_with("settings ")).collect::<Vec<_>>().join("\n");
-        assert_eq!(codes([&without, whole("settings {"), whole("// Sign something.")].concat()), Vec::<String>::new());
+        assert_eq!(codes([&without, whole("settings {\n"), whole("// Sign something.")].concat()), Vec::<String>::new());
         let more = ["table Photo owned", "fn languages()", "route POST \"/forgot\"", "route POST \"/link\"", "route POST \"/email\"", "settings { github_key", "settings { stripe_hook", "settings { office"];
         let without = without.replace("admin: Bool = false", "admin: Bool = false confirmed: Bool = false") + "\nroute GET \"/tasks\" access public { return not_found() }";
         assert_eq!(codes(more.iter().fold(without, |all, start| all + "\n" + whole(start))), Vec::<String>::new());
@@ -882,6 +899,18 @@ mod tests {
             assert_eq!(codes(tables.clone() + &one).into_iter().filter(|c| !c.starts_with("OP203")).collect::<Vec<_>>(), Vec::<String>::new(), "the guide says this works: {q}");
         }
         assert_eq!(codes(tables + whole("route GET \"/search\"")), Vec::<String>::new());
+        // The rest about tables, each in a program of its own.
+        let login = "route GET \"/login\" access public { return not_found() }\n";
+        let enums = "enum Status { Open, Done }\n";
+        let made = format!("{accounts_start}{login}");
+        assert_eq!(codes(format!("{made}{enums}{}", whole("table Post owned by author"))), Vec::<String>::new());
+        assert_eq!(codes(format!("{made}{}", whole("table Paper as \"document\""))), Vec::<String>::new());
+        assert_eq!(codes(whole("table Customer existing").into()), Vec::<String>::new());
+        assert_eq!(codes(whole("settings { shop_db").into()), Vec::<String>::new());
+        assert_eq!(codes(login.to_string() + whole("enum Role { Reader, Editor }")), Vec::<String>::new());
+        let lines = whole("type Line { id: Id<Post>").split_once("\n\n").unwrap();
+        let posts = format!("table User {{ email: Email unique password: Password name: Text max 80 read .name by signed_in }}\n{login}{enums}{}{}", whole("table Post owned by author").replace("read by everyone", "index .status, .created desc created: Time = now read by everyone"), lines.0);
+        assert_eq!(codes(format!("{posts}\nroute GET \"/x\" access signed_in(user) uses db.read {{ {} return json([l.author for l in lines]) }}", lines.1.replace("// [Line]", ""))), Vec::<String>::new());
         let table = GUIDE.split_once("| Not this | This |").unwrap().1.split_once("\n\n").unwrap().0;
         let mut rows = 0;
         for row in table.lines().filter(|l| l.starts_with("| `")) {
@@ -1250,6 +1279,7 @@ route POST \"/x/{id: Id<User>}\" access signed_in(user) form { password: Secret 
             ("table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at.date() > d) }", "table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at >= d.plus_days(1).start()) }"),
             ("table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where d > .at.date()) }", "table Post { at: Time = now index .at } fn f(d: Date) -> Int uses db.read { return db.count(Post where .at < d.start()) }"),
             ("table Stay { a: Time b: Time index .a index .b } fn f(d: Date) -> Int uses db.read { return db.count(Stay where .a.date() == d or .b.date() == d) }", "table Stay { a: Time b: Time index .a index .b } fn f(d: Date) -> Int uses db.read { return db.count(Stay where .a >= d.start() and .a < d.plus_days(1).start() or .b >= d.start() and .b < d.plus_days(1).start()) }"),
+            ("table Post { a: Int b: Int } fn f() -> Int uses db.read { return db.count(Post where .a == 1 and .a < 5 and .a > 0) }", "table Post { a: Int b: Int index .a } fn f() -> Int uses db.read { return db.count(Post where .a == 1 and .a < 5 and .a > 0) }"),
             ("table Post { a: Int b: Int } fn f() -> Int uses db.read { return db.count(Post where .a == 1 or .b == 2) }", "table Post { a: Int b: Int index .a index .b } fn f() -> Int uses db.read { return db.count(Post where .a == 1 or .b == 2) }"),
             ("table Post { shop: Int a: Int b: Int } fn f() -> Int uses db.read { return db.count(Post where .shop == 1 and (.a == 1 or .b == 2)) }", "table Post { shop: Int a: Int b: Int index .shop } fn f() -> Int uses db.read { return db.count(Post where .shop == 1 and (.a == 1 or .b == 2)) }"),
             ("table Post { by: Int tags: [Text max 9] max 9 } fn f() -> Int uses db.read { return db.count(Post where .by == 1 and \"a\" in .tags) }", "table Post { by: Int tags: [Text max 9] max 9 index .by } fn f() -> Int uses db.read { return db.count(Post where .by == 1 and \"a\" in .tags) }"),
@@ -1339,7 +1369,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             (post("db.update(Paper for user where .id == id set .title = \"x\", .public = true)"), "A line in Paper lets others change `.title`, but none lets them change `.public`, so this only works for the owner.",
                 "Add `.public` to that line in the table. Or if only the owner may do this, write `.owner == user.id` in the `where`, without `for`.", None),
             (post("db.delete(Team for user where true)"), "No line in Team lets anyone delete a Team.", "Say who may, like `delete by Member.person`, `delete by .author` or `delete by signed_in`.", None),
-            (post("db.update(Paper for everyone where .id == id set .title = \"x\")"), "No line in Paper lets everyone change a Paper.",
+            (post("db.update(Paper for everyone where .id == id set .title = \"x\")"), "No line in Paper lets everyone change `.title`.",
                 "Say it there, like `change .title by everyone`, with a `where` if that is not for all of them. Or ask for whoever is signed in: `for user`.", None),
             // The words that others use, in the tables.
             (table("read by public"), "`public` does not say who that is.", "Write `everyone` for all visitors, also who is not signed in.", Some(table("read by everyone"))),
@@ -1373,6 +1403,22 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
                 "Say what they cannot choose, like `add by .person where not .edit`. Or say who may add one, like `add by In.person where .edit`.", None),
             (table("change .t by In.person where .n > 2") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int add by signed_in }", "`.n` decides what people in In may do, and with this line they can add themselves with any `.n`.",
                 "Say what they cannot choose, like `add by signed_in where not (.n > 2)`. Or say who may add one, like `add by In.person where .n > 2`.", None),
+            // Someone else decides, who may not do that either.
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool change .edit by .a to read }", "This lets people decide who may change `.t` of an A, and some of them may not do that themselves.",
+                "Leave `.edit` out of this line, or let only those change it who may do that too, like `change .edit by In.person where .edit`.", None),
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool add by .a to read }", "This lets people decide who may change `.t` of an A, and some of them may not do that themselves.",
+                "Say what the new row cannot have, like `add by .a to read where not .edit`. Or let only those add one who may do that too, like `add by In.person where .edit`.", None),
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool boss: Bool change .edit by In.person where .boss }", "This lets people decide who may change `.t` of an A, and some of them may not do that themselves.",
+                "If they may do that too, say so in A, like `by In.person where .edit or .boss`. Or leave `.edit` out of this line.", None),
+            (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool boss: Bool add by In.person where .boss }", "This lets people decide who may change `.t` of an A, and some of them may not do that themselves.",
+                "If they may do that too, say so in A, like `by In.person where .edit or .boss`. Or let only those add one who may do that, like `add by In.person where .edit`.", None),
+            ("table Event owned by host { host: Id<User> title: Text max 9 cost: Int code: Text max 40 unique read .title, .code by signed_in read by .code } route POST \"/event\" access signed_in(user) uses db.write, random { return json(db.insert(Event { host: user.id, title: \"a\", cost: 1, code: random.token() }) != none) }".to_string(),
+                "Whoever this line is about can also read `.code`, and with that anyone may read all of an Event.", "Say which columns they may read, without that one: `read .host, .title by ...`.", None),
+            // Everyone may change something there, but that is not what this means.
+            ("table Book owned by owner { owner: Id<User> title: Text max 9 likes: Int = 0 read by everyone change .likes by signed_in } table Word owned by who { who: Id<User> book: Id<Book> delete by .book }".to_string(),
+                "Everyone who is signed in may change something in a Book, so this has to say what it takes.", "Write `delete by .book to change .title`, with a column that not everyone may change there. Or only `to change`, if this is for all of them.", None),
+            ("table Book owned by owner { owner: Id<User> title: Text max 9 cost: Int read .title by everyone read .cost by In.person } table In owned by book { book: Id<Book> person: Id<User> } table Word owned by who { who: Id<User> book: Id<Book> read by .book }".to_string(),
+                "Not everyone who may read something of a Book may read all of it, so this has to say what it takes.", "Write `read by .book to read`, for whoever may read all of it. Or `to read .cost`, for whoever may read that column there.", None),
         ] {
             let said = problems(format!("{shared}{code}"));
             let [d] = &said[..] else { panic!("{code}: {said:?}") };
@@ -1744,7 +1790,7 @@ table Paper owned by owner { owner: Id<User> cascade title: Text max 99 text: Te
 table Share owned by paper { paper: Id<Paper> cascade person: Id<User> cascade can_edit: Bool = false until: Time = now unique .paper, .person
   read, delete by .person }
 table Remark owned by author { paper: Id<Paper> cascade author: Id<User> cascade body: Text max 99
-  read, delete by .paper }
+  read by .paper delete by .paper to change .title, .text }
 table Team { name: Text max 9
   change .name by Member.person where .admin }
 table Member owned by team { team: Id<Team> cascade person: Id<User> cascade admin: Bool = false unique .team, .person
@@ -1772,7 +1818,10 @@ table Seat owned by club { club: Id<Club> cascade person: Id<User> cascade yes: 
   add by Seat.person where .yes
   change .yes by .person where not .yes }
 table Buddy owned by me { of: Id<User> cascade me: Id<User> cascade
-  read by Buddy.of }";
+  read by Buddy.of }
+table Page owned by author { author: Id<User> cascade helper: Id<User>? team: Id<Team> cascade n: Int = 0
+  change .n, .team by .helper
+  delete by Member.person }";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
@@ -1791,7 +1840,7 @@ WHO ELSE MAY DO WHAT (worth a human look)
     the person in its `person` may read it and delete it (a.opl:8)
   Remark
     whoever may read its `paper` may read it (a.opl:10)
-    whoever may change its `paper` may delete it (a.opl:10)
+    whoever may change the `title` and `text` of its `paper` may delete it, and then also read it (a.opl:10)
   Team
     whoever is in `Member.person` for it may change its `name`, if `.admin` there, and then also read it (a.opl:12)
     every route may add one (a.opl:11)
@@ -1823,6 +1872,9 @@ WHO ELSE MAY DO WHAT (worth a human look)
     the person in its `person` may change its `yes`, if `not .yes`, and then also read it. So they can change who may do what (a.opl:36)
   Buddy
     whoever is in `Buddy.of` for its `me` may read it (a.opl:38)
+  Page
+    the person in its `helper` may change its `n` and `team`, and then also read it. So they can change who may do what (a.opl:40)
+    whoever is in `Member.person` for its `team` may delete it, and then also read it (a.opl:41)
 
 CROSSES ACCOUNTS (worth a human look)
   nothing
@@ -2554,7 +2606,7 @@ route POST \"/confirm\" access public form { token: Text max 100 } uses db.write
             let (p, _, diags) = analyze(&s);
             (diags.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join("\n"), explain::explain(&p, &s.text, &[], &|at| s.line(at)))
         };
-        for (takes, like) in [("Kind?", Some("Kind.Match")), ("Text? max 9", Some("\"\"")), ("Int? min 0 max 9", Some("0")), ("Date?", None), ("Id<Spot>?", None)] {
+        for (takes, like) in [("Text? max 9", Some("\"\"")), ("Int? min 0 max 9", Some("0")), ("Kind?", None), ("Date?", None), ("Id<Spot>?", None)] {
             let route = |value: &str| format!("route GET \"/\" access public query {{ a: {takes} }} {{ return page(\"Hi\", <main><a href=\"/?a={{{value}}}\">next</a></main>) }}");
             let help = said(&route("query.a")).0;
             match like {
@@ -2618,6 +2670,103 @@ route GET \"/login\" access public { return not_found() }\n";
         }
     }
 
+    /// Whoever was given a whole row may read what belongs to it without being asked
+    /// again. But only the same person, and nobody else who saw that row somehow.
+    #[test]
+    fn a_right_is_asked_once() {
+        let table = "table User { email: Email unique password: Password }
+table Paper owned by owner { owner: Id<User> title: Text max 99 open: Bool = false see: Text max 60 unique read by everyone where .open read by .see read .title by Reader.person }
+table Reader owned by paper { paper: Id<Paper> cascade person: Id<User> cascade unique .paper, .person }
+table Page { paper: Id<Paper> cascade text: Text max 99 read, delete by .paper to read .title index .paper }
+table Line { paper: Id<Paper> cascade text: Text max 99 n: Int = 0 read by .paper to read index .paper index .n }
+type Short { id: Id<Paper> title: Text }
+route GET \"/login\" access public { return not_found() }
+route POST \"/a\" access signed_in(user) uses db.write, random { return json(db.insert(Paper for user { owner: user.id, title: \"a\", see: random.token() }) != none) }\n";
+        let asks = |first: &str, then: &str| {
+            let writes = if [first, then].concat().contains("db.delete") { ", db.write" } else { "" };
+            let (before, first) = first.split_once("; ").unwrap_or(("", first));
+            let text = format!("{table}route POST \"/b\" access signed_in(user) form {{ id: Id<Paper>, code: Text max 60 }} uses db.read{writes} {{ {before} let p = {first}? return json({then}) }}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (_, made, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{first}, {then}: {diags:?}");
+            let sql = made.rust.lines().rfind(|l| l.contains("FROM \\\"line\\\"") || l.contains("FROM \\\"page\\\"")).unwrap_or_else(|| panic!("no query in {}", made.rust));
+            sql.contains("FROM \\\"paper\\\"") || sql.contains("\\\"owner\\\"")
+        };
+        let (whole, lines) = ("db.one(Paper for user where .id == form.id)", "db.count(Line for user where .paper == p.id)");
+        assert!(!asks(whole, lines));
+        assert!(!asks("db.one(Paper for user with form.code where .id == form.id)", "db.count(Line for user with form.code where .paper == p.id and .text == \"x\")"));
+        assert!(!asks("let c = form.code; db.one(Paper for user with c where .id == form.id)", "db.count(Line for user with c where .paper == p.id)"));
+        for (first, then) in [
+            // The code can be another one by then, and they can have changed what they may do.
+            ("var c = form.code; db.one(Paper for user with c where .id == form.id)", "db.count(Line for user with c where .paper == p.id)"),
+            ("let n = db.delete(Reader for user where .person == user.id); db.one(Paper for user where .id == form.id)", lines),
+            ("db.one(Paper for user into Short { id: .id, title: .title } where .id == form.id)", lines),
+            ("db.one(Paper for everyone where .id == form.id)", lines),
+            ("db.one(Paper any_owner where .id == form.id)", lines),
+            ("db.one(Paper for user with form.code where .id == form.id)", lines),
+            (whole, "db.count(Line for user where .paper == p.id or .n == 1)"),
+            (whole, "db.count(Line for user where .paper != p.id)"),
+            (whole, "db.count(Line for user where not (.paper == p.id))"),
+            (whole, "db.count(Line for user where .paper == form.id)"),
+            (whole, "db.delete(Page for user where .paper == p.id)"),
+        ] {
+            assert!(asks(first, then), "{first}, {then}");
+        }
+    }
+
+    /// What another program's MySQL is asked. No value is ever a part of the text.
+    #[test]
+    fn asks_in_another_database() {
+        let table = "settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table User { email: Email unique password: Password }
+table Team existing \"teams\" in shop owned by boss { boss: Id<User> name: Text max 80 open: Bool as \"is_open\" read .name, .open by everyone where .open index .boss index .name, .open }
+table Item existing \"stock.items\" in shop { name: Text? max 80 as \"title\" a: Int b: Int cost: Decimal<2> rate: Float on: Time = now due: Date? index .name index .due }
+route GET \"/login\" access public { return not_found() }\n";
+        let query = |value: &str| {
+            let put = value.contains("db.update") || value.contains("db.insert");
+            let (way, input, uses) = if put { ("POST", "form", "db.write") } else { ("GET", "query", "db.read") };
+            let text = format!("{table}route {way} \"/a\" access signed_in(user) {input} {{ n: Int min 1 max 1_000_000, t: Text max 80, none_or: Text? max 80, all: [Text max 80] max 9, id: Id<Item> }} uses {uses} {{ return json({}) }}", value.replace("query.", &format!("{input}.")));
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (_, made, diags) = analyze(&s);
+            assert!(diags.is_empty(), "{value}: {diags:?}");
+            let found = made.rust.lines().find(|l| l.contains("Ask = Ask"));
+            found.unwrap_or_else(|| panic!("no query in {}", made.rust)).split_once("parts: &[").unwrap().1.replace('\\', "")
+        };
+        for (value, sql) in [
+            ("db.count(Item where .name == query.t)", r#"Part::Sql("SELECT count(*) FROM "stock"."items" WHERE ("title" = "), Part::Value(0), Part::Sql(")")"#),
+            ("db.count(Item where .name == query.none_or)", r#"("title" <=> "), Part::Value(0)"#),
+            ("db.count(Item where .name != query.t)", r#"(NOT ("title" <=> "), Part::Value(0), Part::Sql("))""#),
+            ("db.count(Item where .name in query.all)", r#""title" IN ("), Part::List(0), Part::Sql(")"#),
+            ("db.count(Item where .name contains query.t)", r#"LOCATE(LOWER("), Part::Value(0), Part::Sql("), LOWER("title")) > 0"#),
+            ("db.count(Item where any(.name contains w for w in query.all))", r#"Part::Each { list: 0, any: true, parts: &[Part::Sql("#),
+            ("db.count(Item where all(.name contains w for w in query.all))", r#"Part::Each { list: 0, any: false, parts: &[Part::Sql("#),
+            ("db.count(Item where .a / 2 == query.n)", r#"("a" DIV "#),
+            ("db.sum(Item .a)", r#"coalesce(sum("a"), 0)"#),
+            ("db.count(Item where .on.date() == date(\"2026-01-31\") and .name == \"x\")", r#"DATE("on")"#),
+            ("db.count(Team for everyone where .name == \"x\")", r#"WHERE ("name" = "), Part::Value(0), Part::Sql(") AND "teams"."is_open""#),
+            // Zeros are no day, and an index still helps.
+            ("db.count(Item where .due == none)", r#"WHERE ("due" IS NULL OR "due" = '0000-00-00')"#),
+            ("db.count(Item where .due <= date(\"2026-01-31\"))", r#"WHERE ("due" <= "), Part::Value(0), Part::Sql(" AND "due" > '0000-00-00')"#),
+            ("db.count(Item where date(\"2026-01-31\") > .due)", r#"), Part::Value(0), Part::Sql(" > "due" AND "due" > '0000-00-00')"#),
+            ("db.count(Item where .due > date(\"2026-01-31\"))", r#"WHERE ("due" > "), Part::Value(0), Part::Sql(")")"#),
+            ("db.max(Item .due)", r#"max(CASE WHEN "due" > '0000-00-00' THEN "due" END)"#),
+            // Anything but 0 is true.
+            ("db.count(Team any_owner where .open == true)", r#"WHERE ("is_open" <> 0)"#),
+            ("db.count(Team any_owner where .open != true)", r#"WHERE ("is_open" = 0)"#),
+            ("db.count(Team any_owner where .open == (query.n > 1))", r#"WHERE (("is_open" <> 0) = "), Part::Value(0)"#),
+            // What reads a column comes before what sets it, in whatever order they are written.
+            ("db.update(Item where .id == query.id set .a = .b + 1, .b = 3)", r#"SET "a" = ("b" + "#),
+            ("db.update(Item where .id == query.id set .b = 3, .a = .b + 1)", r#"SET "a" = ("b" + "#),
+            ("db.insert(Item { a: query.n, b: 1, cost: 1.50, rate: 0.5 }).id", r#"INSERT INTO "stock"."items" ("a", "b", "cost", "rate", "on") VALUES ("#),
+        ] {
+            let got = query(value);
+            assert!(got.contains(sql), "{value}: {got}");
+        }
+        let theirs = query("db.count(Team for user where .name == query.t)");
+        assert!(theirs.contains(r#""boss" = "), Part::Value("#) && theirs.contains(r#""is_open""#) && !theirs.contains('$'), "{theirs}");
+    }
+
     /// Looking for a value that can be missing, in a column that can be empty, is
     /// written so that Postgres can use an index. Where false and unknown differ, it
     /// is not.
@@ -2650,7 +2799,7 @@ route GET \"/d\" access public query { code: Text max 40 } uses db.read { return
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        let rule = sql::check(&p, &p.tables.iter().find(|t| t.name == "Week").unwrap().cols[0]).unwrap().unwrap();
+        let rule = sql::check(&p, false, &p.tables.iter().find(|t| t.name == "Week").unwrap().cols[0]).unwrap().unwrap();
         for part in [
             r#"!(exists(@.*.**{64 to last}) && exists(@.keyvalue() ? (@.key != "from" && @.key != "inner").value.**{64 to last}))"#,
             r#"!(exists(@."inner".*.**{64 to last}) && exists(@."inner".keyvalue() ? (@.key != "n").value.**{64 to last}))"#,

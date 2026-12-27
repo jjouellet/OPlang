@@ -1,5 +1,14 @@
 // Exercises the runtime. Driven by tests/live.py.
-table User { email: Email unique password: Password confirmed: Bool = false }
+table User {
+  email: Email unique
+  password: Password
+  confirmed: Bool = false
+  name: Text max 40 = ""
+  staff: Bool = false
+  read .name by signed_in
+  read, change .staff by User where .staff
+  index .name
+}
 enum Kind { Small, Big }
 table Item {
   name: Text max 20 unique

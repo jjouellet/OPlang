@@ -170,7 +170,8 @@ pub struct Query {
     pub paths: Vec<Path>,
     /// Where it says `set`.
     pub set: Option<Span>,
-    pub order: Vec<(String, Span, bool)>,
+    /// `.title, .author.name desc`: each with whether it runs downwards.
+    pub order: Vec<(Expr, bool)>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
     /// `offset n max 10_000`: how many rows it can pass over, and where that goes.
@@ -180,12 +181,14 @@ pub struct Query {
     pub lock: Option<Span>,
     pub end: usize,
 }
-/// `for user to change`: only rows with which this person may do that.
+/// `for user to change`: only rows with which this person may do that. Or
+/// `with query.code`: what is open to whoever knows that code.
 #[derive(Debug, Clone)]
 pub struct Whom {
     pub s: Span,
     /// `None` for everyone, also who is not signed in.
     pub who: Option<Expr>,
+    pub code: Option<Expr>,
     /// What comes after `to`, and where that is with the `to`.
     pub to: Option<(May, Span)>,
 }
@@ -245,12 +248,29 @@ pub struct Column {
     pub unique: bool,
     pub cascade: bool,
     pub default: Option<Expr>,
-    /// What others call it, like `kind: Text as "type"`.
+    /// What others call it, like `kind: Text as "type"`: whoever sends it, or in a
+    /// table the database.
     pub other: Option<(String, Span)>,
+    /// For the passwords of another program.
+    pub kept: Option<(Kept, Span)>,
+}
+/// How another program keeps passwords: `password: Password bcrypt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    Bcrypt,
+    Pbkdf2,
+}
+impl Kept {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kept::Bcrypt => "bcrypt",
+            Kept::Pbkdf2 => "pbkdf2",
+        }
+    }
 }
 impl Column {
-    /// Its name in JSON and in forms.
-    pub fn sent(&self) -> &str {
+    /// Its name in JSON and in forms, or in the database.
+    pub fn called(&self) -> &str {
         self.other.as_ref().map_or(&self.name, |o| &o.0)
     }
 }
@@ -298,6 +318,14 @@ pub enum Access {
     /// How a service signs what it sends, or the header that has the signature,
     /// and the key.
     SignedBy { how: String, header: bool, s: Span, key: Expr },
+}
+/// A database of another program: `database shop mysql settings.shop_db`.
+#[derive(Debug, Clone)]
+pub struct Elsewhere {
+    pub name: String,
+    pub s: Span,
+    /// The setting with its address.
+    pub setting: (String, Span),
 }
 /// Another service that the program calls.
 #[derive(Debug, Clone)]
@@ -358,24 +386,73 @@ pub struct Rule {
     pub may: Vec<May>,
     /// The columns after `change`.
     pub cols: Vec<(String, Span)>,
+    /// And after `read`, if that is not about the whole row.
+    pub reads: Vec<(String, Span)>,
     pub by: By,
+    pub takes: Option<Need>,
     pub when: Option<Expr>,
+}
+/// `by .album to change .title`: what people have to be allowed to do with the row
+/// that a line goes by. Without columns, that is reading all of it, or changing
+/// something in it.
+#[derive(Debug, Clone)]
+pub struct Need {
+    pub may: May,
+    pub cols: Vec<(String, Span)>,
+    pub s: Span,
 }
 #[derive(Debug, Clone)]
 pub enum By {
     /// Also who is not signed in.
     Everyone,
     SignedIn,
+    /// `by User where .is_staff`: whoever has an account like that.
+    Account(Span),
     /// The person in this column, or whoever may do that with the row that it
-    /// points to.
+    /// points to. Or whoever knows the code that is in it.
     Column(String, Span),
     /// The people in a column of another table, in rows for the same thing.
     Table { name: String, s: Span, person: String, ps: Span },
+}
+/// What the ids of a table are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The database numbers the rows.
+    Number,
+    /// The database gives each row one that nobody can guess.
+    Uuid,
+    /// Whoever adds a row gives it one.
+    Text,
+    /// The rows have none.
+    None,
+}
+/// `id: Uuid as "customer_id"`. A table without such a line has numbers.
+#[derive(Debug, Clone)]
+pub struct Key {
+    pub kind: Kind,
+    /// What the database calls it.
+    pub name: String,
+    pub limits: Limits,
+    /// Where that line is, if there is one.
+    pub s: Option<Span>,
+}
+impl Default for Key {
+    fn default() -> Key {
+        Key { kind: Kind::Number, name: "id".into(), limits: Limits::default(), s: None }
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
     pub s: Span,
+    /// What the database calls it, if that is something else: `as "document"`.
+    pub other: Option<(String, Span)>,
+    /// Whether another program made it and takes care of it: `existing "customers"`.
+    /// We only add, change and delete rows there.
+    pub theirs: bool,
+    /// In which other database it is: `in shop`.
+    pub place: Option<(String, Span)>,
+    pub key: Key,
     pub owner: Option<(String, Span)>,
     /// Where it says `owned by nobody`.
     pub nobody: Option<Span>,
@@ -384,6 +461,8 @@ pub struct Table {
     pub indexes: Vec<Index>,
     /// Columns that together may hold each combination only once.
     pub uniques: Vec<Index>,
+    /// `drop .phone`: columns that it had, which go with all that is in them.
+    pub gone: Vec<(String, Span)>,
     /// False for a plain `type`.
     pub stored: bool,
     /// Where its `}` is.
@@ -392,11 +471,51 @@ pub struct Table {
 impl Table {
     /// Whether an insert can find its place taken.
     pub fn can_clash(&self) -> bool {
-        !self.uniques.is_empty() || self.cols.iter().any(|c| c.unique)
+        !self.uniques.is_empty() || self.key.kind == Kind::Text || self.cols.iter().any(|c| c.unique)
+    }
+    /// Its name in the database. One of others can have that of a schema before it.
+    pub fn called(&self) -> String {
+        self.other.as_ref().map_or_else(|| crate::check::table_name(&self.name), |o| o.0.clone())
+    }
+    /// That, as SQL, and what stands before a column of it.
+    pub fn sql(&self) -> String {
+        format!("\"{}\"", self.called().replace('.', "\".\""))
+    }
+    pub fn short(&self) -> String {
+        format!("\"{}\"", self.called().rsplit('.').next().unwrap_or_default())
+    }
+    /// What the database calls a column.
+    pub fn column(&self, name: &str) -> &str {
+        if name == "id" {
+            return &self.key.name;
+        }
+        self.cols.iter().find(|c| c.name == name).map_or("", Column::called)
+    }
+}
+impl Program {
+    /// The number of the other database that a table is in, if it is not in ours.
+    pub fn away(&self, t: &Table) -> Option<usize> {
+        let (name, _) = t.place.as_ref()?;
+        self.databases.iter().position(|d| d.name == *name)
+    }
+}
+/// One of the choices of an enum.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    pub name: String,
+    pub s: Span,
+    /// What others call it, like `Paid as "paid"`.
+    pub other: Option<(String, Span)>,
+}
+impl Choice {
+    /// What it is outside of the program: in the database, in JSON, in forms and
+    /// on pages.
+    pub fn text(&self) -> &str {
+        self.other.as_ref().map_or(&self.name, |o| &o.0)
     }
 }
 /// The name of an enum, where it is, and its choices.
-pub type Enum = (String, Span, Vec<(String, Span)>);
+pub type Enum = (String, Span, Vec<Choice>);
 #[derive(Debug, Default)]
 pub struct Program {
     pub tables: Vec<Table>,
@@ -404,30 +523,41 @@ pub struct Program {
     /// What the server has to say when the program starts.
     pub settings: Vec<Column>,
     pub services: Vec<Service>,
+    pub databases: Vec<Elsewhere>,
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Expr>)>,
     /// Where the text of each `style` block is.
     pub styles: Vec<Span>,
+    /// `drop table Draft`: tables that it had, by their names in the database, which
+    /// go with all that is in them.
+    pub gone: Vec<(String, Span)>,
     /// Where its comments are, from the first to the last.
     pub comments: Vec<Span>,
     /// Where each enum is in `enums`, and the names of its choices. Made when
     /// the first one is looked up: a program can have thousands of them, and
     /// each use would look at all.
     known: OnceCell<HashMap<String, (usize, HashSet<String>)>>,
+    /// The same for the ids of each table.
+    keys: OnceCell<HashMap<String, Kind>>,
 }
 impl Program {
     fn known(&self, name: &str) -> Option<&(usize, HashSet<String>)> {
         // The first of a name counts, as it does for whoever reads the program.
-        let all = || self.enums.iter().enumerate().rev().map(|(i, e)| (e.0.clone(), (i, e.2.iter().map(|c| c.0.clone()).collect()))).collect();
+        let all = || self.enums.iter().enumerate().rev().map(|(i, e)| (e.0.clone(), (i, e.2.iter().map(|c| c.name.clone()).collect()))).collect();
         self.known.get_or_init(all).get(name)
     }
     /// The choices of an enum, if there is one with that name.
-    pub fn choices(&self, name: &str) -> Option<&[(String, Span)]> {
+    pub fn choices(&self, name: &str) -> Option<&[Choice]> {
         self.known(name).map(|k| &self.enums[k.0].2[..])
     }
     pub fn has_choice(&self, name: &str, choice: &str) -> bool {
         self.known(name).is_some_and(|k| k.1.contains(choice))
+    }
+    /// What the ids of a table are.
+    pub fn key(&self, table: &str) -> Kind {
+        let all = || self.tables.iter().rev().filter(|t| t.stored).map(|t| (t.name.clone(), t.key.kind)).collect();
+        self.keys.get_or_init(all).get(table).copied().unwrap_or(Kind::Number)
     }
 }
 
@@ -442,7 +572,7 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 9] = ["table", "type", "enum", "settings", "service", "fn", "route", "style", "test"];
+const ITEMS: [&str; 11] = ["table", "type", "enum", "settings", "service", "database", "fn", "route", "style", "test", "drop"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
     "table", "type", "enum", "fn", "route", "where",
@@ -475,6 +605,8 @@ struct Lines {
     indexes: Vec<Index>,
     uniques: Vec<Index>,
     rules: Vec<Rule>,
+    key: Key,
+    gone: Vec<(String, Span)>,
 }
 
 /// Rows that have a name, and whether a query uses that.
@@ -761,7 +893,7 @@ impl<'s> Parser<'s> {
             T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
             _ => {
                 let f = self.found();
-                return self.fail(format!("Expected table, type, enum, settings, service, fn, route, style or test, found {f}."));
+                return self.fail(format!("Expected table, type, enum, settings, service, database, fn, route, style or test, found {f}."));
             }
         };
         self.next();
@@ -769,30 +901,64 @@ impl<'s> Parser<'s> {
             "table" | "type" => {
                 let stored = kind == "table";
                 let (name, s) = self.cased(true, "a type name")?;
+                let theirs = stored && self.is("existing");
+                let mut other = None;
+                if theirs || stored && self.is("as") {
+                    self.next();
+                    let at = self.at;
+                    other = Some((self.plain("its name in the database")?, at));
+                }
+                let mut place = None;
+                if stored && self.is("in") {
+                    if !theirs {
+                        return self.fail(format!("Only a table that another program takes care of can be in another database: `table {name} existing \"its name there\" in ...`."));
+                    }
+                    self.next();
+                    place = Some(self.cased(false, "the name of a database")?);
+                }
                 let (mut owner, from) = (None, self.at.0);
                 if stored && self.eat("owned") {
                     self.expect("by")?;
                     owner = Some(self.cased(false, "a column name")?);
+                    if let Some(word) = ["as", "existing"].into_iter().find(|w| self.is(w)) {
+                        return self.fail(format!("What the database calls it comes first: `table {name} {word} \"...\" owned by ...`."));
+                    }
                 }
                 let mut lines = Lines::default();
                 let cols = self.columns(stored.then_some(&mut lines), false)?;
                 // Unless there is a column with that name.
                 let nobody = owner.take_if(|o| o.0 == "nobody" && cols.iter().all(|c| c.name != "nobody")).map(|o| (from, o.1 .1));
-                let Lines { indexes, uniques, rules } = lines;
-                p.tables.push(Table { name, s, owner, nobody, rules, cols, indexes, uniques, stored, end: self.prev - 1 });
+                let Lines { indexes, uniques, rules, key, gone } = lines;
+                p.tables.push(Table { name, s, other, theirs, place, key, owner, nobody, rules, cols, indexes, uniques, gone, stored, end: self.prev - 1 });
             }
             "enum" => {
                 let (name, s) = self.cased(true, "a type name")?;
                 self.expect("{")?;
                 let mut v = vec![];
                 while !self.eat("}") {
-                    v.push(self.cased(true, "a choice")?);
+                    let (name, s) = self.cased(true, "a choice")?;
+                    let mut other = None;
+                    if self.eat("as") {
+                        let at = self.at;
+                        other = Some((self.plain("the text that others use")?, at));
+                    }
+                    v.push(Choice { name, s, other });
                     self.eat(",");
                 }
                 if v.is_empty() {
                     self.diag("OP001", "An enum needs at least one choice.", s, None, None);
                 }
                 p.enums.push((name, s, v));
+            }
+            "drop" => {
+                self.expect("table")?;
+                let (name, s) = self.cased(true, "a type name")?;
+                let (mut at, mut called) = (s, crate::check::table_name(&name));
+                if self.eat("as") {
+                    at = self.at;
+                    called = self.plain("its name in the database")?;
+                }
+                p.gone.push((called, at));
             }
             "settings" => p.settings.extend(self.columns(None, true)?),
             "service" => {
@@ -809,6 +975,27 @@ impl<'s> Parser<'s> {
                     }
                 }
                 p.services.push(Service { name, s, address, headers });
+            }
+            "database" => {
+                let (name, s) = self.cased(false, "a name for the database")?;
+                let like = format!("Its address comes from a setting, because there is a password in it: `settings {{ {name}_db: SecretKey }}` and `database {name} mysql settings.{name}_db`.");
+                if !self.is("mysql") {
+                    let (f, at) = (self.found(), self.at);
+                    let edit = ["mariadb", "MySQL", "MariaDB"].iter().any(|w| self.is(w)).then_some((at, "mysql"));
+                    let help = if edit.is_some() { "Write `mysql`, which is for MySQL and for MariaDB.".into() } else { format!("Only MySQL and MariaDB can be another database here. {like}") };
+                    self.diag("OP001", format!("Expected `mysql`, found {f}."), at, Some(&help), edit);
+                    return Err(());
+                }
+                self.next();
+                if !self.is("settings") {
+                    let (f, at) = (self.found(), self.at);
+                    self.diag("OP001", format!("Expected `settings`, found {f}."), at, Some(&like), None);
+                    return Err(());
+                }
+                self.next();
+                self.expect(".")?;
+                let setting = self.ident("the name of a setting")?;
+                p.databases.push(Elsewhere { name, s, setting });
             }
             "fn" => {
                 let (name, s) = self.cased(false, "a function name")?;
@@ -859,9 +1046,9 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    /// Fields in braces. A table may also have `index .a, .b desc` and
-    /// `unique .a, .b` lines, and those that say who may do what. The names of
-    /// settings are looked at later.
+    /// Fields in braces. A table may also have `index .a, .b desc`, `unique .a, .b`
+    /// and `drop .a` lines, one that says what its ids are, and those that say who
+    /// may do what. The names of settings are looked at later.
     fn columns(&mut self, mut lines: Option<&mut Lines>, settings: bool) -> P<Vec<Column>> {
         self.expect("{")?;
         let mut out = vec![];
@@ -872,11 +1059,24 @@ impl<'s> Parser<'s> {
                 return Err(());
             }
             let rule = may(&name).filter(|_| !self.is(":"));
-            if rule.is_some() || (name == "index" || name == "unique") && self.is(".") {
+            if rule.is_some() || ["index", "unique", "drop"].contains(&name.as_str()) && self.is(".") {
                 let mut other = Lines::default();
                 let to = lines.as_deref_mut().unwrap_or(&mut other);
                 if let Some(first) = rule {
                     to.rules.push(self.rule(first, s)?);
+                } else if name == "drop" {
+                    loop {
+                        self.expect(".")?;
+                        let (mut n, mut at) = self.ident("a column name")?;
+                        if self.eat("as") {
+                            at = self.at;
+                            n = self.plain("its name in the database")?;
+                        }
+                        to.gone.push((n, at));
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
                 } else {
                     let line = self.sorted()?;
                     if name == "index" { &mut to.indexes } else { &mut to.uniques }.push(line);
@@ -887,9 +1087,13 @@ impl<'s> Parser<'s> {
                 continue;
             }
             self.expect(":")?;
+            if let Some(to) = lines.as_deref_mut().filter(|_| name == "id") {
+                self.key(to, s)?;
+                continue;
+            }
             let mut items = Limits::default();
             let ty = self.ty_with(Some(&mut items))?;
-            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, default: None, other: None };
+            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, default: None, other: None, kept: None };
             loop {
                 // `min: Int` and `unique .a, .b` are the next line, not about this field.
                 let after = self.src[self.pos..].trim_start();
@@ -908,6 +1112,9 @@ impl<'s> Parser<'s> {
                 } else if self.eat("as") {
                     let s = self.at;
                     c.other = Some((self.plain("the name that others use")?, s));
+                } else if let Some(k) = [Kept::Bcrypt, Kept::Pbkdf2].into_iter().find(|k| c.ty == Ty::Password && self.is(k.word())) {
+                    c.kept = Some((k, self.at));
+                    self.next();
                 } else {
                     break;
                 }
@@ -917,11 +1124,39 @@ impl<'s> Parser<'s> {
         }
         Ok(out)
     }
+    /// What comes after `id:` in a table.
+    fn key(&mut self, to: &mut Lines, s: Span) -> P<()> {
+        if to.key.s.is_some() {
+            self.diag("OP102", "`id` is declared twice.", s, None, None);
+        }
+        // `none` is no type, and the others do not have to be known as one.
+        let (kind, at) = (["Int", "Uuid", "Text", "none"].iter().position(|k| self.is(k)), self.at);
+        let Some(kind) = kind.map(|i| [Kind::Number, Kind::Uuid, Kind::Text, Kind::None][i]) else {
+            let help = "Leave this line out for numbers that the database gives. Otherwise write `id: Uuid`, `id: Text max 40`, or for a table of another program that has none, `id: none`.";
+            self.diag("OP103", "This cannot be the type of an `id`.", at, Some(help), None);
+            return Err(());
+        };
+        self.next();
+        let mut key = Key { kind, s: Some(s), ..Key::default() };
+        loop {
+            if self.limit(&mut key.limits)? {
+                continue;
+            }
+            if !self.eat("as") {
+                break;
+            }
+            key.name = self.plain("its name in the database")?;
+        }
+        self.eat(",");
+        to.key = key;
+        Ok(())
+    }
     /// The rest of a line that says who may do something. `s` is its first word.
     fn rule(&mut self, first: May, s: Span) -> P<Rule> {
-        let (mut may_do, mut cols) = (vec![first], vec![]);
+        let (mut may_do, mut cols, mut reads) = (vec![first], vec![], vec![]);
         loop {
-            if may_do.last() == Some(&May::Change) {
+            let last = may_do.last().copied();
+            if last == Some(May::Change) || last == Some(May::Read) && self.is(".") {
                 loop {
                     let (dot, at) = (self.is("."), self.at);
                     if !dot {
@@ -930,7 +1165,8 @@ impl<'s> Parser<'s> {
                         return Err(());
                     }
                     self.next();
-                    cols.push(self.ident("a column name")?);
+                    let col = self.ident("a column name")?;
+                    if last == Some(May::Change) { &mut cols } else { &mut reads }.push(col);
                     // `change .title, .text, delete by ...`
                     if !(self.is(",") && self.src[self.pos..].trim_start().starts_with('.')) {
                         break;
@@ -938,7 +1174,7 @@ impl<'s> Parser<'s> {
                     self.next();
                 }
             } else if self.is(".") {
-                return self.fail("Only `change` is about some of the columns. The others are about the whole row.");
+                return self.fail("Only `read` and `change` can be about some of the columns. The others are about the whole row.");
             }
             if !self.eat(",") {
                 break;
@@ -958,8 +1194,14 @@ impl<'s> Parser<'s> {
             self.next();
         }
         self.expect("by")?;
+        let mut takes = None;
+        // A column can be called `to` as well, and then a `:` follows.
+        let to = |p: &Self| p.is("to") && !p.src[p.pos..].trim_start().starts_with(':');
         let by = if self.eat(".") {
             let (n, s) = self.ident("a column name")?;
+            if to(self) {
+                takes = Some(self.takes()?);
+            }
             By::Column(n, s)
         } else if self.eat("everyone") {
             By::Everyone
@@ -968,15 +1210,21 @@ impl<'s> Parser<'s> {
         } else {
             self.not_a_person()?;
             let (name, s) = self.cased(true, "a table name")?;
-            if !self.eat(".") {
+            if name == "User" && self.is("where") {
+                By::Account(s)
+            } else if self.eat(".") {
+                let (person, ps) = self.ident("a column name")?;
+                By::Table { name, s, person, ps }
+            } else {
                 let all = name == "User";
-                let help = if all { "Write `signed_in` for everyone who is signed in.".into() } else { format!("Say which of its columns has the person: `by {name}.person`.") };
+                let help = if all { "Write `signed_in` for everyone who is signed in, or say which accounts, like `by User where .is_staff`.".into() } else { format!("Say which of its columns has the person: `by {name}.person`.") };
                 self.diag("OP001", format!("`{name}` is a table, not a person."), s, Some(&help), all.then_some((s, "signed_in")));
                 return Err(());
             }
-            let (person, ps) = self.ident("a column name")?;
-            By::Table { name, s, person, ps }
         };
+        if to(self) {
+            return self.fail("Only a line that goes by a row of another table can say what that takes there: `read by .album to read .title`.");
+        }
         let (word, at) = (["if", "when"].into_iter().find(|w| self.is(w)), self.at);
         if let Some(w) = word.filter(|w| *w == "if" || !self.src[self.pos..].trim_start().starts_with(':')) {
             self.diag("OP001", format!("Write `where`, not `{w}`."), at, None, Some((at, "where")));
@@ -984,7 +1232,26 @@ impl<'s> Parser<'s> {
         }
         let when = if self.eat("where") { Some(self.expr()?) } else { None };
         self.eat(",");
-        Ok(Rule { s: (s.0, self.prev), may: may_do, cols, by, when })
+        Ok(Rule { s: (s.0, self.prev), may: may_do, cols, reads, by, takes, when })
+    }
+    /// `to read .title`: what people have to be allowed to do with the row above.
+    fn takes(&mut self) -> P<Need> {
+        let s = self.at;
+        self.next();
+        let what = if let T::Id(n) = &self.tok { may(n) } else { None };
+        let Some(may) = what.filter(|m| matches!(m, May::Read | May::Change)) else {
+            return self.fail("After this `to` comes `read` or `change`, like `read by .album to read .title`.");
+        };
+        self.next();
+        let mut cols = vec![];
+        while self.eat(".") {
+            cols.push(self.ident("a column name")?);
+            if !(self.is(",") && self.src[self.pos..].trim_start().starts_with('.')) {
+                break;
+            }
+            self.next();
+        }
+        Ok(Need { may, cols, s: (s.0, self.prev) })
     }
     /// Says how to write it, if a small word stands after `by` that means nothing there.
     fn not_a_person(&mut self) -> P<()> {
@@ -1385,7 +1652,7 @@ impl<'s> Parser<'s> {
         let next = self.src[self.at.1..].trim_start();
         let word = next.split(|c| !in_word(c)).next().unwrap_or("");
         match &self.tok {
-            T::Id(n) if n.starts_with(|c: char| c.is_ascii_uppercase()) => ["for", "where", "any_owner"].contains(&word),
+            T::Id(n) if n.starts_with(|c: char| c.is_ascii_uppercase()) => ["for", "with", "where", "any_owner"].contains(&word),
             T::Id(n) => word == "where" && self.rows.iter().any(|r| r.name == *n),
             _ => false,
         }
@@ -1696,7 +1963,7 @@ impl<'s> Parser<'s> {
                     let upper = n.starts_with(|c: char| c.is_ascii_uppercase());
                     if upper && self.eat("{") {
                         E::Rec(n, self.fields(":")?)
-                    } else if let Some(w) = ["where", "any_owner", "for"].into_iter().find(|w| upper && self.is(w)) {
+                    } else if let Some(w) = ["where", "any_owner", "for", "with"].into_iter().find(|w| upper && self.is(w)) {
                         self.diag("OP001", format!("`{n} {w} ...` only stands in a query, or right after `let found =`."), s,
                             Some("To let an `if` choose the rows, let it choose what to compare with: `let kinds = if let k = query.kind { [k] } else { Kind.all() }`, and then `where .kind in kinds`."), None);
                         return Err(());
@@ -1762,9 +2029,10 @@ impl<'s> Parser<'s> {
         Ok(e)
     }
 
-    /// `for user to change`, after the `for`, which is at `start`.
-    fn whom(&mut self, start: usize) -> P<Whom> {
-        let who = if self.eat("everyone") {
+    /// `for user with query.code to change`, all of it or some.
+    fn whom(&mut self) -> P<Whom> {
+        let start = self.at.0;
+        let who = if !self.eat("for") || self.eat("everyone") {
             None
         } else {
             let (n, s) = self.cased(false, "the name of who asks")?;
@@ -1775,18 +2043,54 @@ impl<'s> Parser<'s> {
             }
             Some(Expr { s, k: E::Name(n) })
         };
-        let (mut to, at) = (None, self.at);
-        if self.eat("to") {
-            match &self.tok {
-                T::Id(n) if may(n).is_some() => to = may(n).map(|m| (m, (at.0, self.at.1))),
-                _ => {
-                    let f = self.found();
-                    return self.fail(format!("Expected `change` or `delete` after `to`, found {f}."));
+        let (mut to, mut code) = (None, None);
+        loop {
+            let at = self.at;
+            if code.is_none() && self.eat("with") {
+                // A space ends it: `db.sum(Bill with query.code .cents where ...)`.
+                let (n, s) = self.cased(false, "a name for the code")?;
+                let mut e = Expr { s, k: E::Name(n) };
+                while self.is(".") && self.at.0 == self.prev {
+                    self.next();
+                    let (n, at) = self.ident("a field name")?;
+                    e = Expr { s: (s.0, self.prev), k: E::Field(Box::new(e), n, at) };
                 }
+                code = Some(e);
+            } else if to.is_none() && self.eat("to") {
+                match &self.tok {
+                    T::Id(n) if may(n).is_some() => to = may(n).map(|m| (m, (at.0, self.at.1))),
+                    _ => {
+                        let f = self.found();
+                        return self.fail(format!("Expected `change` or `delete` after `to`, found {f}."));
+                    }
+                }
+                self.next();
+            } else {
+                return Ok(Whom { s: (start, self.prev), who, code, to });
             }
-            self.next();
         }
-        Ok(Whom { s: (start, self.prev), who, to })
+    }
+    /// `.title, .author.name desc`
+    fn by_columns(&mut self) -> P<Vec<(Expr, bool)>> {
+        let mut out = vec![];
+        loop {
+            let at = self.at.0;
+            self.expect(".")?;
+            let k = E::Col(self.ident("a column name")?.0);
+            let mut e = Expr { s: (at, self.prev), k };
+            while self.eat(".") {
+                let (n, s) = self.ident("a column name")?;
+                e = Expr { s: (at, self.prev), k: E::Field(Box::new(e), n, s) };
+            }
+            let desc = self.eat("desc");
+            if !desc {
+                self.eat("asc");
+            }
+            out.push((e, desc));
+            if !self.eat(",") {
+                return Ok(out);
+            }
+        }
     }
 
     /// `Table for user`, before a `where`.
@@ -1798,9 +2102,8 @@ impl<'s> Parser<'s> {
         if self.eat("any_owner") {
             q.any_owner = Some(at);
         }
-        let at = self.at;
-        if self.eat("for") {
-            q.whom = Some(self.whom(at.0)?);
+        if self.is("for") || self.is("with") {
+            q.whom = Some(self.whom()?);
         }
         Ok(q)
     }
@@ -1855,7 +2158,7 @@ impl<'s> Parser<'s> {
         }
         if self.eat("order") {
             self.eat("by");
-            q.order = self.sorted()?;
+            q.order = self.by_columns()?;
         }
         q.end = self.prev;
         if self.eat("limit") {
@@ -1873,8 +2176,12 @@ impl<'s> Parser<'s> {
         if self.eat("lock") {
             q.lock = Some(at);
         }
-        if let Some(w) = ["for", "any_owner"].into_iter().find(|w| self.is(w)) {
-            let whose = if w == "for" { "for user" } else { w };
+        if let Some(w) = ["for", "with", "any_owner"].into_iter().find(|w| self.is(w)) {
+            let whose = match w {
+                "for" => "for user",
+                "with" => "with query.code",
+                w => w,
+            };
             let (before, help) = match q.named.first() {
                 Some((n, _)) => ("the table", format!("Where `{n}` is made: `let {n} = {} {whose} ...`.", q.table)),
                 None => ("the name of the table", format!("Like `db.{name}({} {whose} ...)`.", q.table)),

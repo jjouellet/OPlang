@@ -19,7 +19,7 @@ docker run --rm --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t oplang-dev ba
   (cd /w/bench/axum && CARGO_TARGET_DIR=/t/axum cargo build --release --quiet --locked) & c=$!
   wait $a && wait $b && wait $c && wait $d'
 [ -d bench/node/node_modules ] || docker run --rm -u "$(id -u)" -e HOME=/tmp -v "$PWD/bench/node":/w -w /w node:22-slim npm ci --silent
-stop() { docker rm -f opbench-pg opbench-dev opbench-node >/dev/null 2>&1 || true; }
+stop() { docker rm -fv opbench-pg opbench-dev opbench-node >/dev/null 2>&1 || true; }
 trap stop EXIT; stop
 docker run -d --name opbench-pg --network host --cpuset-cpus 4-7,12-15 -m 2g -e POSTGRES_PASSWORD=bench \
   postgres:17-alpine -p 19439 -c listen_addresses=127.0.0.1 -c shared_buffers=256MB >/dev/null

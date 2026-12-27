@@ -53,7 +53,7 @@ route POST "/tasks"
 
 - All `.opl` files in the folder are one program. There are no imports. Names are global. Every file is whole on its own: nothing starts in one file and ends in the next. A file that is a link to somewhere outside the folder is refused.
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
-- Top-level items: `table`, `type`, `enum`, `settings`, `service`, `fn`, `route`, `style`, `test`. Order does not matter.
+- Top-level items: `table`, `type`, `enum`, `settings`, `database`, `service`, `fn`, `route`, `style`, `test`, and `drop table`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
 - Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`. Emoji and languages that are written with a joiner (U+200C, U+200D) or a variation selector stay as they are, because there it follows a character that English is not written with: `"❤️"` is fine, and a joiner after `admin` is not.
 
@@ -69,7 +69,7 @@ route POST "/tasks"
 | `TimeOfDay` | What a clock shows: `14:30`, or `14:30:15` |
 | `Zone` | A time zone, shown and read as `Europe/Paris` |
 | `Language` | A language that people read, shown and read as `nl` or `en-GB` |
-| `Id<Table>` | Every table has `id` automatically, and a later row has a higher one. Ids of different tables do not mix |
+| `Id<Table>` | Every table has `id` automatically: a number, and a later row has a higher one. Ids of different tables do not mix. For other kinds of ids, see Tables |
 | `T?` | Optional. The empty value is `none` |
 | `[T]` | List |
 | `Map<K, V>` | Lookup table, with one value for each key |
@@ -83,8 +83,8 @@ route POST "/tasks"
 | `HttpAnswer` | What another service answers, see Other services |
 
 `type Card { title: Text, note: Text? }` declares a record. Make one with `Card { title: "x" }` (optional fields may be left out).
-When others call a field something else, or something that cannot be a name here, say so: `kind: Text max 50 as "type"`. JSON, forms and addresses then have `type`, and the program has `kind`. This is for `type`, `form`, `query` and `body`, and not for a `type` that a column keeps.
-`enum Status { Open, Done }` declares choices, written `Status.Open`. `Status.all()` is the list of all of them. Everywhere outside the code (pages, `"{s}"`, JSON, form values, addresses) a choice is its exact name, `Open`. Form and query fields can be enums, so do not parse them from Text.
+When others call a field something else, or something that cannot be a name here, say so: `kind: Text max 50 as "type"`. JSON, forms and addresses then have `type`, and the program has `kind`. This is for `type`, `form`, `query` and `body`, and not for a `type` that a column keeps. In a table, `as` says what the database calls a column, see Tables that are in use.
+`enum Status { Open, Done }` declares choices, written `Status.Open`. `Status.all()` is the list of all of them. Everywhere outside the code (pages, `"{s}"`, JSON, form values, addresses, the database) a choice is its exact name, `Open`, or another text: `enum Status { Open as "open", Done as "it is done" }`. Form and query fields can be enums, so do not parse them from Text.
 
 ## Statements
 
@@ -207,13 +207,86 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Do not declare `id`. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
+Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `date("2027-01-31")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
 
 A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). A list that something is added to needs a `max`, because without one it grows until the row is too large to load. Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
 `index .author, .status, .id desc` on a line of its own inside the table makes queries that filter and sort by those columns fast. `unique` and `Id<...>` columns already have an index. The compiler asks for one where a query would read the whole table to find its rows, and says which. With `or`, each side needs one, and so does a value between two others, also when the list is sorted by something else. `contains` cannot use an index. `index .tags` makes looking in a list fast. All text in one `index` or `unique` together can have at most 2600 letters, so give those columns a `max`.
 
 `unique .post, .user` on a line of its own allows each combination once, such as one vote per person per post. A row where one of these columns is `none` never counts as taken. The line is also an index for queries on its first columns. `migrate` refuses to add it while the table holds duplicates.
+
+Do not declare `id`, unless it should be something else than a number: `id: Uuid` gives every row one that nobody can guess, and says nothing about how many there are. With `id: Text max 40`, whoever adds a row gives it one, like the code of a country: `if let c = db.insert(Country { id: form.code, name: form.name }) { ... }`, because there can be one like it already.
+
+### Tables that are in use
+
+`migrate` changes the tables to what the program says, also when people have saved things in there already. By itself it takes nothing away, and when something does not fit, it says so and changes nothing.
+
+```
+table Paper as "document" owned by owner {     // was `table Document`
+  owner: Id<User> cascade
+  heading: Text max 120 as "title"             // was `title`
+  state: State = State.Draft
+  drop .old_notes                              // was a column, and goes with all that is in it
+}
+enum State { Draft, Finished as "Done" }       // was `Done`
+drop table Visitor                             // was a table
+```
+
+- **A new column** needs a default or a `?`, unless the table is still empty. Rows that are there get the default. So do the empty ones, when you take away a `?`, and `migrate` says how many.
+- **Another name:** write the new one, and with `as` the one that the database has. Nothing moves there, so everything goes on while the program is updated, and an older version still works. The database calls a table like the program does, but in small letters, with `_` between the words: `user_note` for `UserNote`. Without `as`, `migrate` finds something new next to something that nobody uses, and asks whether that is the same.
+- **What the program does not mention any more** stays in the database, and `migrate` says so. `drop .old_notes` in a table, or `drop table Visitor`, takes it out with everything that is in it. Here you write the name that the database has: for a column that was `heading: Text as "title"`, that is `drop .title`. For a name that cannot be written like that, `drop .notes as "Old Notes"`. Nothing but a backup brings it back, so only write `drop` after asking the person.
+- **The type** of a column that is there stays. For another one, make a new column, and let a route fill it for the rows that are there.
+- `migrate` builds an index while people go on saving, however large the table is.
+
+### Tables of other programs
+
+A program can also work with a database that is there already, like the one of a shop or a forum. That other program goes on taking care of its tables. Say what they are called there, and name just the columns that you need:
+
+```
+table Customer existing "customers" {
+  id: Int as "customer_no"
+  name: Text max 80 as "full_name"
+  phone: Text?
+  kind: Kind
+  index .name
+}
+table Invoice existing "billing.invoices" {    // in the schema `billing`
+  id: Uuid
+  customer: Id<Customer> as "customer_id"
+  total: Decimal<2>
+  paid: Bool = false
+}
+table Visit existing "visits" {                // its rows have no id
+  id: none
+  customer: Id<Customer>
+  at: Time = now
+  index .at
+}
+enum Kind { Person as "person", Company as "legal entity" }
+```
+
+- **`migrate` changes nothing in such a table.** It compares it with the program, and says what does not fit and what to write in its place: a column that can be empty is a `Text?`, another number has other decimals. So run it early. `index` and `unique` only say what the database has already, and `migrate` says what is missing. When an insert leaves out a column that the database wants, it says that too.
+- Without a line for `id`, the ids are numbers in a column `id`. A table that points to people needs `owned by` or lines, like any other one.
+- What is in there can be anything, and the program does not start to trust it: a row with something that its type cannot have, like a choice that the `enum` does not know, ends the request with status 500, and the log says which column.
+- Text is compared and sorted there by the rules of that database. A text that is too long for its column ends in 400.
+- A link may lead to a row that is gone. So what `.customer.name` finds is always a `Text?`. And when your own table points to one of theirs, nothing checks that the row is there: load it first. Only with `cascade` does the database check it, and then it deletes yours together with theirs.
+- `User` can be such a table too, see Accounts.
+
+Tables of another program can also be in MySQL or MariaDB:
+
+```
+settings { shop_db: SecretKey }                // APP_SHOP_DB on the server: mysql://user:password@host:3306/name
+database shop mysql settings.shop_db
+table Customer existing "customers" in shop { name: Text max 80 as "full_name" email: Email unique }
+table Pin { customer: Id<Customer> text: Text max 99 index .customer }
+```
+
+- Your own tables, and `User`, are always in Postgres. A program that has neither needs no Postgres.
+- **One query looks at one database.** An id of a row there can be saved here, but no dot leads from one to the other: load both. Lines like `read by .customer` do not get there either. To save the id of a row that not everyone may see, load that row first, with `for user`.
+- **A route can save in both, but not as one thing.** What goes there is saved first, and what is here right after that. If the connection breaks in between, the visitor hears that the server does not know whether it was saved, and the log says which of them has its part.
+- In there, a query cannot look inside lists, work out the day in a time zone, change a list or a record in its place, or change rows while it looks at others of the same table. Load the row with `lock`, and set the whole column. The compiler says so where it matters.
+- Text there mostly minds neither capitals nor spaces at the end: `==` finds `Ann` for `ann`. A `datetime` says nothing about its time zone, and counts as UTC.
+- A day of zeros, `0000-00-00`, is `none`. So there, a `Time?` or a `Date?` also fits a column that is never empty, but then nothing can save `none` in it.
 
 ## Who may do what
 
@@ -259,10 +332,11 @@ db.insert(Paper { owner: user.id, title: form.title, text: "" })   // a new one 
 let s = db.insert(Share for user { paper: id, person: friend.id }) // ends in 404 if they may not
 ```
 
-- A line has `read`, `change .a, .b`, `add` or `delete`, or several of them, like `read, add, delete by .paper`. After `by` comes who: `everyone`, `signed_in` for everyone with an account, a column, or a column of a table that lists people. Whoever may change or delete a row may read it too.
-- A column after `by` or `owned by` has a person, or a row of another table that says who may do what. In `by .paper`, `read` is for whoever may read that paper, and `change`, `add` and `delete` for whoever may change something in it.
-- `by Share.person` is whoever has a row in `Share` for the same thing. The compiler finds out how the two belong together: here by `Share.paper`, and for a table that has a `paper` itself, by both of those. The list has to be `owned by` the column with the thing that it is for. Otherwise people could let themselves in. And nobody chooses there what they may do themselves: not `add by .person`, but `add by .person where not .can_edit`, or `add by Share.person where .can_edit`. With `change .accepted by .person where not .accepted`, someone accepts an invitation, and then only others may add them, like `add by Share.person where .accepted`.
-- `where` compares columns with fixed values: `where .role == Role.Editor and .until > time.now()`. After `by Share.person` these are columns of `Share`, and otherwise of the table itself.
+- A line has `read`, `change .a, .b`, `add` or `delete`, or several of them, like `read, add, delete by .paper`. After `by` comes who: `everyone`, `signed_in` for everyone with an account, `User where .admin` for some of the accounts, a column, or a column of a table that lists people. Whoever may change or delete a row may read it too.
+- A column after `by` or `owned by` has a person, or a row of another table that says who may do what. In `by .paper`, `read` is for whoever may read that paper, and `change`, `add` and `delete` for whoever may change something in it. When people may only read or change some columns there, or everyone may change something like `.likes`, say what it takes: `read by .paper to read .title`, `add by .paper to change .text`, or just `to read` for all of it.
+- `by Share.person` is whoever has a row in `Share` for the same thing. The compiler finds out how the two belong together: here by `Share.paper`, and for a table that has a `paper` itself, by both of those. The list has to be `owned by` the column with the thing that it is for. Otherwise people could let themselves in.
+- **Nobody can let others do more than they may do themselves.** Whoever adds a row to `Share`, or changes one, decides what the person in it may do. So a line there has to keep out what the people that it is about may not do: `add by .paper to read where not .can_edit` for whoever may read the paper, and `add, change .can_edit by Share.person where .can_edit` for whoever may change it. People who add themselves choose nothing either: not `add by .person`, but `add by .person where not .can_edit`. With `change .accepted by .person where not .accepted`, someone accepts an invitation, and then no line may let them invite themselves. The same goes for accounts: with `change .is_staff by User where .is_admin`, what staff may do has to be open to admins too, like `read by User where .is_staff or .is_admin`.
+- `where` compares columns with fixed values: `where .role == Role.Editor and .until > time.now()`. After `by Share.person` these are columns of `Share`, in the row of whoever asks. Otherwise they are columns of the table itself: for `add` in the new row, and for `change` in the row as it was before.
 - `for` takes the name from `signed_in(user)` or `public(visitor)`, a parameter like `who: SignedIn?`, or `everyone`. A visitor without an account may do what `everyone` may do.
 - A row that someone adds with `for user` has to be theirs, by `owner: user.id` or because they own what it hangs on, or a line with `add` has to let them. And they have to be able to read what it hangs on: nobody adds a remark to a paper that they cannot see. `add by .author` lets everyone add what has them in `author`.
 - A table without an owner needs a line with `add`, like `add by .sender` for a message that has a `sender` and a `to`. Only something without people in it that belongs to nothing else can be added without one, like a new team.
@@ -289,9 +363,56 @@ route POST "/teams" access signed_in(user) form { name: Text min 1 max 80 } uses
 }
 ```
 
-- `any_owner` in the place of `for user` asks nothing. It is for what the app does itself, like `db.update(Paper any_owner where .id == id set .views = .views + 1)`, and for what no line can say, like a link with a secret code. Then the route has to look who may do it. People review every `any_owner`, so do not write it where a line in the table can say the same.
+- `any_owner` in the place of `for user` asks nothing. It is for what the app does itself, like `db.update(Paper any_owner where .id == id set .views = .views + 1)`. Then the route has to look who may do it. It also asks nothing about the rows that such a query gets to with a dot. People review every `any_owner`, so do not write it where a line in the table can say the same.
 - A table with an `Id<User>` that has no owner and no lines says `owned by nobody`. Then every route decides who may see its rows, and people review that too.
-- **Accounts:** `User` has no such lines. Use `.id == user.id`, or `User any_owner` to look up other people. `db.insert(User { ... })` needs neither.
+
+Lines can also be about some columns, some accounts, or whoever has a secret link:
+
+```
+enum Role { Reader, Editor }
+table User {
+  email: Email unique
+  password: Password
+  name: Text max 80
+  role: Role = Role.Reader
+  read .name by signed_in                                 // of everyone, but only this
+}
+table Event owned by host {
+  host: Id<User> cascade
+  title: Text max 120
+  budget: Decimal<2> max 1_000_000 = 0
+  code: Text max 40 unique
+  read .title, .host by signed_in                         // not the budget
+  read, delete by User where .role == Role.Editor         // accounts like that, and all of it
+  read .title by .code                                    // whoever knows what is in there
+}
+table Guest owned by event {
+  event: Id<Event> cascade
+  name: Text max 80
+  read by .event to read .title
+}
+type Listed { id: Id<Event>, title: Text, host: Text? }
+
+route GET "/events" access signed_in(user) uses db.read {
+  let events = db.all(Event for user into Listed { id: .id, title: .title, host: .host.name } order .id desc limit 50)
+  return page("Events", <ul>{for e in events { <li>{e.title}, by {e.host ?? "someone"}</li> }}</ul>)
+}
+route POST "/events" access signed_in(user) form { title: Text max 120 } uses db.write, random {
+  let e = db.insert(Event { host: user.id, title: form.title, code: random.token() })?
+  return page("Made", <a href="/come?code={e.code}">Send this link to your guests</a>)
+}
+route GET "/come" access public query { code: Text max 40 } uses db.read {
+  let e = db.one(Event with query.code into Listed { id: .id, title: .title, host: none } where .code == query.code)?
+  let guests = db.all(Guest with query.code where .event == e.id order .id limit 100)
+  return page(e.title, <main><h1>{e.title}</h1><ul>{for g in guests { <li>{g.name}</li> }}</ul></main>)
+}
+```
+
+- **Some columns:** once a line has columns after `read`, nobody but the owner reads more of a row than the lines say, also not who may change or delete it. Then a query has to load just those, with `into`. Only `id` is always free. Without `into`, a query asks for the whole row, and finds the rows of which someone may read everything.
+- **Some accounts:** `by User where` compares columns of `User` with fixed values. Whoever can set such a column in their own account gives themselves that right, so no route for everyone may do that.
+- **A secret link:** in `by .code`, the column has a text that nobody can guess. So a program only ever fills it with `random.token()`, or with `none` to end the link, and it is `unique`. Whoever may read that column has what it opens, so other lines name the columns without it. The one who asks brings it along: `Event with query.code` without an account, `Event for user with query.code` for what either of the two lets them do. It also opens what goes by that row, like the guests here. For a link that people can also write with, take a second code: `change .title by .edit_code`. In a table of another program, that one can fill it. Then you have to know that it makes them by chance: a name or a number there would let anybody in. A code with fewer than 16 characters never opens anything.
+- **Accounts:** a line in `User` is about the accounts of others, for `User for user`. Everyone works with their own by `.id == user.id`, without `for`. `User any_owner` looks up anyone, for what the app does itself. `db.insert(User { ... })` needs neither.
+- **Ids that a visitor sends:** a row can only point to what someone may see. Where a column gets an id from a form or an address, like `folder: form.folder`, and `Folder` says who may see its rows, the compiler asks for `for user` in that insert or update. Then it only happens when they may read something of that folder. Where a line goes by that column, like `change .text, .folder by .folder`, moving a row takes the same right in the new folder.
 
 ## Database
 
@@ -307,13 +428,24 @@ db.update(Post for user where .id == id set .body = b, .edits = .edits + 1)  // 
 db.delete(Post for user where .id == id)                          // Int, rows deleted
 ```
 
-- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. An optional value that is `none` finds the rows where the column is empty, so take a code or key out first: `.code == query.code?`. When a field of a search can stay empty, every row has to fit then: `(term == "" or .title contains term)`, and for a choice `.kind in kinds`, after `let kinds = if let k = query.kind { [k] } else { Kind.all() }`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own. Text in a column that another program made sorts by the rules of that database.
+- In `where`: comparisons, `and or not`, `.col contains text`, `.col in list`, `value in .tags`, `.col == none`. An optional value that is `none` finds the rows where the column is empty, so take a code or key out first: `.code == query.code?`. With a column that is never empty, the compiler asks for that. When a field of a search can stay empty, every row has to fit then: `(term == "" or .title contains term)`, and for a choice `.kind in kinds`, after `let kinds = if let k = query.kind { [k] } else { Kind.all() }`. In a query, `contains` ignores upper and lower case. Queries cannot look inside JSON: give what you search or sort by a column of its own.
 - The only functions on a column are `.created.date()` (the day in UTC), `.created.date_in(zone)`, `.price.round(2)`, also as `(.price * 1.055).round(2)`, and for lists `.tags.has_any(list)` and `.tags.has_all(list)`.
 - `limit` is required on `db.all`, and never gives more than 10_000 rows. `where` is required on one, update and delete.
 - For pages, use `offset`. The database reads all rows that it passes over, so if that is not a fixed number, say how far it goes, at most `100_000`: `limit 50 offset (query.page - 1) * 50 max 5_000`. After that, the list is empty. In a longer list, go on after the last row that someone has seen: `where .id < query.before order .id desc limit 50`.
 - In a query, `/` and `%` are optional too: `set .each = .cents / .amount ?? 0`. There is no `%` for a Float there.
 - To find a day in a Time column, compare with its start: `.created >= d.start() and .created < d.plus_days(1).start()`. No index helps with `.created.date() == d`, so the compiler only takes that when something else finds the rows. For a zone, the start is `d.at(time_of_day("00:00"), zone)`.
-- There are no joins. Load related rows with a second query: `where .id in [p.author for p in posts]`.
+- **What a row points to** is a dot away: `.author.name`, and `.post.author.name`. That works everywhere in a query: `where .author.name == name`, `order .folder.title, .id`, `sum(.shop.price)`, `set .title = .folder.title`, and in what `into` fills in:
+
+```
+type Line { id: Id<Post>, body: Text, author: Text }
+
+let lines = db.all(Post for user into Line { id: .id, body: .body, author: .author.name }
+                   where .status == Status.Open order .created desc limit 50)    // [Line]
+```
+
+  A field needs a `?` where there can be nothing: when the link is optional, and when someone may see the row, but not that of what it points to. Then the value is `none`, and the row is still there. `into` works with `db.one` too. One query gets to 16 rows of other tables at most. For what points to a row, use a second query: `where .post in [p.id for p in posts]`.
+- A query only loads the columns that the route does something with. So do not leave any out to make it faster.
+- An `or` over columns of different tables reads all of the rows, because no index knows both. The compiler says so. First load the ids of what fits there, and look for those: `.title == t or .folder in ids`.
 - Reading inside a loop is refused. Load everything first, then loop. Writing in a loop is allowed, but slow: keep it short.
 - An insert into a table with a `unique` column or line gives `none` if the value or combination is taken: `if let p = db.insert(...) { ... }`. An update that hits a taken value is undone and answered with 409; there is no need to look first.
 - A value outside the `min` or `max` of its column is not saved, and answered with 400, also when it is one too many for a stored list. Give the form the same limits, so that the message says what is wrong.
@@ -370,7 +502,6 @@ db.group(Sale for user into PerDay { day: .created.date(), n: count(), cents: su
 - Each field is a column to group by (`.status`, `.created.date()`, or `.created.date_in(zone)`), or a total: `count()`, `sum(.x)`, `avg(.x)`, `min(.x)`, `max(.x)`. `order` uses the field names of the type.
 - Without a column to group by there is exactly one row, and no `limit` is needed. Then `avg`, `min` and `max` can be `none`, so declare those fields optional.
 - Do not load rows only to count or add them up.
-- `db.all` loads whole rows. For a long list that needs little of them, `db.group` can load just a few columns, when one of them is `unique`: `db.group(Post for everyone into Listed { slug: .slug, title: .title } order .slug limit 10_000)`.
 
 ## Routes
 
@@ -547,7 +678,9 @@ route POST "/language" access public form { to: Language } uses cookies {
 
 ## Accounts
 
-Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page in a browser, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes. After that the answer is status 429. A `Password` that another program stored works too, if it is an Argon2 hash that takes at most 128 MB to check, and at most a quarter of the server's memory.
+Signing in needs `table User` with `email: Email unique` and `password: Password`. Who is not signed in is sent to `/login`, if that route exists, when opening a page in a browser, and gets 401 otherwise. A program signs in like a browser: it posts the login form and keeps the cookie. `auth.login` already limits guessing, to 10 tries per visitor and account in 5 minutes. After that the answer is status 429.
+
+**Accounts of another program:** `table User existing "users" { ... }` lets its people sign in here too. There, `email` can also be an `Email?`. Whoever has capitals in their address there cannot sign in, because the program looks for small letters. `migrate` says how many those are. The passwords can be Argon2 hashes that take at most 128 MB to check, and at most a quarter of the server's memory. Most programs keep them in another way: `password: Password bcrypt as "encrypted_password"` for Rails, Laravel, Phoenix, Supabase and most programs in Node, or `Password pbkdf2` for Django. New ones are then made like that as well, so that the other program can go on reading them. In a table that you have taken over with `as`, the same words let people keep their passwords, and new ones are Argon2.
 
 ```
 route GET "/login" access public {
@@ -677,7 +810,7 @@ settings {
 - On the server the name is `APP_` and then the name in capitals. An empty value counts as not set. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
 - `./oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `./oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
-- Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
+- Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
 - A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter.
 
 A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
@@ -843,15 +976,20 @@ A test holds nothing but `assert` lines. They can only call functions without ef
 `{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
 
 ```ebnf
-program   = { table | type | enum | settings | service | fn | route | style | test } ;
-table     = "table" Name [ "owned" "by" ( name | "nobody" ) ] "{" { field | ( "index" | "unique" ) columns | line } "}" ;
-line      = may { "," may } "by" ( "everyone" | "signed_in" | "." name | Name "." name ) [ "where" expr ] ;
-may       = "read" | "change" "." name { "," "." name } | "add" | "delete" ;
+program   = { table | type | enum | settings | database | service | fn | route | style | test | "drop" "table" Name [ "as" string ] } ;
+table     = "table" Name [ "as" string | "existing" string [ "in" name ] ] [ "owned" "by" ( name | "nobody" ) ]
+            "{" { id | field | ( "index" | "unique" ) columns | line | "drop" "." name [ "as" string ] { "," "." name [ "as" string ] } } "}" ;
+id        = "id" ":" ( "Int" | "Uuid" | "Text" | "none" ) { limit } [ "as" string ] ;    (* only when it is not a number called `id` *)
+line      = may { "," may } "by" who [ "where" expr ] ;
+who       = "everyone" | "signed_in" | "User" | Name "." name | "." name [ "to" ( "read" [ names ] | "change" [ names ] ) ] ;    (* after "User" there is a "where" *)
+may       = "read" [ names ] | "change" names | "add" | "delete" ;
+names     = "." name { "," "." name } ;
 type      = "type" Name "{" { field } "}" ;
-enum      = "enum" Name "{" { Name } "}" ;
+enum      = "enum" Name "{" { Name [ "as" string ] } "}" ;
 settings  = "settings" "{" { field } "}" ;
+database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
-field     = name ":" kind { limit | "unique" | "cascade" | "=" expr | "as" string } ;
+field     = name ":" kind { limit | "unique" | "cascade" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
 limit     = ( "min" | "max" ) [ "-" ] ( int | float ) ;
 kind      = ( Name | "Id" "<" Name ">" | "Decimal" "<" int ">" | "Map" "<" kind "," kind ">" | "[" kind { limit } "]" ) [ "?" ] ;
 columns   = "." name [ "desc" ] { "," "." name [ "desc" ] } ;
@@ -900,10 +1038,11 @@ string    = '"' { text | "{" expr "}" } '"' | '"""' text '"""' ;
 query     = "db." name "(" ( rows | name ) [ expr ]
             [ [ "into" Name ] "{" name ":" expr { "," name ":" expr } "}" ]
             [ "where" expr ] [ "set" change { "," change } ]
-            [ "order" columns ] [ "limit" expr ] [ "offset" expr [ "max" int ] ] [ "lock" ] ")" ;
-rows      = Name [ "any_owner" | "for" ( name | "everyone" ) [ "to" ( "change" | "delete" ) ] ] ;
-change    = "." name { "." name } "=" expr ;
-(* inside where, set, into and totals, a value can also be a column: "." name. A total starts with a column, a number, `-` or `(` *)
+            [ "order" way [ "desc" ] { "," way [ "desc" ] } ] [ "limit" expr ] [ "offset" expr [ "max" int ] ] [ "lock" ] ")" ;
+rows      = Name [ "any_owner" | [ "for" ( name | "everyone" ) ] [ "with" expr ] [ "to" ( "change" | "delete" ) ] ] ;
+way       = "." name { "." name } ;                                        (* a column, or one of the row that a column points to *)
+change    = way "=" expr ;
+(* inside where, set, into and totals, a value can also be a way. A total starts with one, a number, `-` or `(` *)
 
 html      = "<" tag { attr } ">" { content } "</" tag ">" | "<" tag { attr } "/>" | "<>" { content } "</>" ;
 attr      = attrname [ "=" ( string | "{" expr "}" ) ] ;
@@ -916,4 +1055,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Browser scripts, background jobs, joins, packages, databases other than Postgres.
+Browser scripts, background jobs, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.

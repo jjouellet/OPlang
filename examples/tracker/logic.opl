@@ -25,10 +25,6 @@ fn is_slug(s: Text) -> Bool {
   return not s.is_empty() and rest.is_empty()
 }
 
-fn name_of(users: [User], id: Id<User>) -> Text {
-  let names = [u.name for u in users if u.id == id]
-  return names.first() ?? "unknown"
-}
 
 fn public_project(slug: Text) -> Project? uses db.read {
   return db.one(Project for everyone where .slug == slug)

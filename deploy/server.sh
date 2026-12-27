@@ -832,6 +832,9 @@ if [ -e stores ]; then
   changed=yes
   # The same when it is moving, and has its database somewhere else.
   run $new migrate ${old:+add} $([ -n "$old" ] || [ -z "$moving" ] || echo add) >/dev/null || give_up "the database could not be updated"
+elif [ -e elsewhere ]; then
+  # It only has tables that another program takes care of. This changes nothing in there.
+  run $new migrate >/dev/null || give_up "it cannot work with the database of the other program"
 fi
 
 # ---- the new version, next to the old one ----

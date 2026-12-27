@@ -1,0 +1,107 @@
+// What a query takes from other tables, and lines for some columns, for accounts of one kind and
+// for whoever has a code. tests/live.py asks as several people. `tests/rights.py` works out
+// what such queries have to find, for random tables, people and rows.
+table Team {
+  name: Text max 40 unique
+  city: Text? max 40
+  since: Date = date("2026-01-31")
+  fee: Decimal<2> = 1.25
+  tags: [Text max 20] max 5 = []
+}
+table Desk owned by boss {
+  boss: Id<User> cascade
+  team: Id<Team>?
+  next: Id<Desk>?
+  name: Text max 40
+  pay: Int = 0
+  open: Bool = false
+  read .name, .team, .next, .open by everyone where .open
+  read by User where .staff
+  change .open by User where .staff
+  index .open
+}
+type DeskLine {
+  id: Id<Desk> name: Text team: Text? city: Text? since: Date? fee: Decimal<2>? tags: [Text]? boss: Text? next: Text? its_team: Text?
+}
+type PerTeam { team: Text? n: Int pay: Int fee: Decimal<2>? }
+
+route POST "/teams" access public form { name: Text max 40, city: Text? max 40, tag: [Text max 20] max 5 } uses db.write {
+  return json(db.insert(Team { name: form.name, city: form.city, tags: form.tag })?.id)
+}
+route POST "/desks" access signed_in(user) form { name: Text max 40, team: Id<Team>?, next: Id<Desk>?, pay: Int min 0 max 999, open: Bool } uses db.write {
+  return json(db.insert(Desk for user { boss: user.id, team: form.team, next: form.next, name: form.name, pay: form.pay, open: form.open }).id)
+}
+route GET "/desks" access public(visitor) uses db.read {
+  return json(db.all(Desk for visitor into DeskLine {
+    id: .id, name: .name, team: .team.name, city: .team.city, since: .team.since, fee: .team.fee, tags: .team.tags, boss: .boss.name, next: .next.name, its_team: .next.team.name
+  } order .team.name desc, .id limit 50))
+}
+type Called { name: Text }
+route GET "/desks/of/{team: Text}" access public(visitor) uses db.read {
+  let some = db.all(Desk for visitor into Called { name: .name } where .team.name == team order .id limit 50)
+  // Whole rows are only for whoever may read every column of them.
+  let whole = db.all(Desk for visitor where .team.name == team order .id limit 50)
+  return json([[d.name for d in some], [d.name for d in whole]])
+}
+// Each side only counts for whoever may see what it looks at.
+route GET "/desks/either" access public(visitor) uses db.read {
+  return json([d.name for d in db.all(Desk for visitor into Called { name: .name } where (.pay * 2 > 9 or (.next.pay ?? 0) * 2 > 9 or .name == "side") order .id limit 50)])
+}
+route GET "/desks/per-team" access public(visitor) uses db.read {
+  return json(db.group(Desk for visitor into PerTeam { team: .team.name, n: count(), pay: sum(.pay), fee: max(.team.fee) } order .team limit 50))
+}
+route GET "/desks/beside" access public(visitor) uses db.read {
+  return json([db.count(Desk for visitor where .next.open == true), db.count(Desk for visitor where .next.team == .team), db.count(Desk for visitor where .next == none)])
+}
+route POST "/desks/{id: Id<Desk>}" access signed_in(user) form { open: Bool } uses db.write { return json(db.update(Desk for user where .id == id set .open = form.open)) }
+route POST "/desks/{id: Id<Desk>}/next" access signed_in(user) form { next: Id<Desk>? } uses db.write { return json(db.update(Desk for user where .id == id set .next = form.next)) }
+// What the desk next to it is called, as far as whoever asks may know that.
+route POST "/desks/{id: Id<Desk>}/same" access signed_in(user) uses db.write { return json(db.update(Desk for user where .id == id and .boss == user.id set .name = .next.name ?? "nothing")) }
+
+// ---- accounts ----
+type Named { id: Id<User> name: Text }
+route POST "/people/me" access signed_in(user) form { name: Text max 40 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+route GET "/people" access public(visitor) uses db.read {
+  return json({
+    "names": [p.name for p in db.all(User for visitor into Named { id: .id, name: .name } where .name != "" order .name, .id limit 100)],
+    "mails": ["{p.email}" for p in db.all(User for visitor where .name != "" order .name, .id limit 100)]
+  })
+}
+route POST "/people/{id: Id<User>}/staff" access signed_in(user) form { staff: Bool } uses db.write { return json(db.update(User for user where .id == id set .staff = form.staff)) }
+
+// ---- whoever has the link ----
+table Doc owned by owner {
+  owner: Id<User> cascade
+  title: Text max 99
+  text: Text max 999 = ""
+  hidden: Text max 99 = "only the owner"
+  see: Text max 60 unique
+  edit: Text max 60 unique
+  read .title, .text by .see
+  read .title, .text by .edit
+  change .text by .edit
+}
+table DocPart owned by doc {
+  doc: Id<Doc> cascade
+  text: Text max 99
+  read by .doc to read .title
+  add by .doc
+}
+type DocSeen { id: Id<Doc> title: Text text: Text }
+route POST "/docs" access signed_in(user) form { title: Text max 99 } uses db.write, random {
+  let d = db.insert(Doc for user { owner: user.id, title: form.title, see: random.token(), edit: random.token() })?
+  return json([d.see, d.edit])
+}
+route GET "/docs" access public query { code: Text max 60 } uses db.read {
+  let d = db.one(Doc with query.code into DocSeen { id: .id, title: .title, text: .text } where .see == query.code or .edit == query.code)?
+  return json([d.title, d.text].concat([p.text for p in db.all(DocPart with query.code where .doc == d.id order .id limit 50)]))
+}
+route POST "/docs/text" access public form { code: Text max 60, text: Text max 999 } uses db.write { return json(db.update(Doc with form.code where .edit == form.code set .text = form.text)) }
+route GET "/docs/{id: Id<Doc>}" access public(visitor) query { code: Text? max 60 } uses db.read {
+  return json(db.one(Doc for visitor with query.code into DocSeen { id: .id, title: .title, text: .text } where .id == id)?.title)
+}
+route POST "/docs/{id: Id<Doc>}/parts" access public(visitor) form { code: Text? max 60, text: Text max 99 } uses db.write {
+  db.insert(DocPart for visitor with form.code { doc: id, text: form.text })
+  return json("added")
+}
+route GET "/docs/mine" access signed_in(user) uses db.read { return json([d.id for d in db.all(Doc where .owner == user.id order .id limit 50)]) }

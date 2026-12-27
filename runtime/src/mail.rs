@@ -5,6 +5,8 @@ use crate::outside::{secure, Host, Stream};
 use crate::parse;
 use crate::reply::SITE;
 use crate::server::{caught, MAILED};
+use crate::schema::{OURS, PLAIN};
+use crate::tls::Database;
 use crate::{decode, Buf, Bump, Column, Ctx, Html, Query, Stop, Table, Time};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -16,24 +18,22 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, timeout};
-use tokio_postgres::{Client, Config};
+use tokio_postgres::Client;
 
-const TEXT: Column = Column { name: "recipient", sql: "text", email: false, null: false, unique: false, default: None, check: None, refs: None };
-const TIME: Column = Column { sql: "timestamp with time zone", default: Some("now()"), ..TEXT };
+const TIME: Column = Column { sql: "timestamp with time zone", default: Some("now()"), ..PLAIN };
 /// Mail that still has to go out.
 pub const MAIL_TABLE: Table = Table {
     name: "op_mail",
     columns: &[
-        TEXT,
-        Column { name: "subject", ..TEXT },
-        Column { name: "html", ..TEXT },
+        Column { name: "recipient", ..PLAIN },
+        Column { name: "subject", ..PLAIN },
+        Column { name: "html", ..PLAIN },
         Column { name: "created", ..TIME },
-        Column { name: "tries", sql: "bigint", default: Some("0"), ..TEXT },
+        Column { name: "tries", sql: "bigint", default: Some("0"), ..PLAIN },
         Column { name: "due", ..TIME },
     ],
     indexes: &["(\"due\", \"id\")"],
-    uniques: &[],
-    inserts: true,
+    ..OURS
 };
 
 /// Tries before it gives up, and minutes until then.
@@ -399,7 +399,7 @@ impl Talk {
 
 /// What the conversations share.
 struct Shared<'a> {
-    config: &'a Config,
+    at: &'a Database,
     /// One connection for all who are at work, until the last of them is done.
     /// So nobody keeps one while there is no mail.
     db: Mutex<Weak<Client>>,
@@ -412,8 +412,8 @@ struct Shared<'a> {
 }
 /// Sends mail until the server stops, but it does not stop in the middle of a
 /// message.
-pub(crate) async fn work(config: &Config, stop: watch::Receiver<bool>) {
-    let all = Shared { config, db: Mutex::default(), opening: Cell::new(0), quiet: Cell::new(Instant::now()), pause: Cell::new(RETRY) };
+pub(crate) async fn work(at: &Database, stop: watch::Receiver<bool>) {
+    let all = Shared { at, db: Mutex::default(), opening: Cell::new(0), quiet: Cell::new(Instant::now()), pause: Cell::new(RETRY) };
     let one = || all.one(stop.clone());
     tokio::join!(one(), one(), one(), one());
 }
@@ -448,7 +448,7 @@ impl Shared<'_> {
         if let Some(open) = db.upgrade().filter(|c| !c.is_closed()) {
             return Ok(open);
         }
-        let new = Rc::new(crate::connect(self.config).await?);
+        let new = Rc::new(crate::connect(self.at).await?);
         *db = Rc::downgrade(&new);
         Ok(new)
     }

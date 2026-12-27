@@ -4,6 +4,7 @@ table User {
   email: Email unique
   password: Password
   name: Text max 80
+  read .name by everyone    // it is next to each comment
 }
 
 table Project owned by owner {
@@ -37,3 +38,6 @@ table Comment owned by author {
   created: Time = now
   read by .issue
 }
+
+// What pages show of a comment.
+type Said { author: Text, body: Text, created: Time }

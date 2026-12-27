@@ -74,12 +74,30 @@ pub fn small(s: &str) -> impl Iterator<Item = char> + '_ {
 /// that every mail server takes: others are often not delivered, and some of
 /// them cannot be seen, or look like another letter.
 pub fn email(s: &str) -> bool {
-    s.len() <= 254
+    s.len() <= LONGEST_ADDRESS
         && s.bytes().all(|b| b.is_ascii_graphic() && !b"<>\",;:\\()[]".contains(&b))
         && s.split_once('@').is_some_and(|(a, b)| {
             !a.is_empty() && !b.contains('@') && b.contains('.') && !b.starts_with('.') && !b.ends_with('.')
         })
 }
+
+/// Most characters in one.
+pub const LONGEST_ADDRESS: usize = 254;
+/// The same as a pattern for the database, apart from how long it is. Each `'` is
+/// there twice, and there is no `"` or `\` in it, so that it can go into a JSON path.
+pub const ADDRESS: &str = "^[A-Za-z0-9!#$%&''*+./=?^_`{|}~-]+@[A-Za-z0-9!#$%&''*+/=?^_`{|}~-][A-Za-z0-9!#$%&''*+./=?^_`{|}~-]*[.][A-Za-z0-9!#$%&''*+./=?^_`{|}~-]*[A-Za-z0-9!#$%&''*+/=?^_`{|}~-]$";
+/// The same for an address that a program of ours keeps, which is in small letters.
+/// Nobody could sign in with another one.
+pub fn small_address() -> String {
+    ADDRESS.replace("A-Z", "")
+}
+/// What the functions are called that look into lists: how long the texts in one
+/// are, whether all of them are mail addresses, and how large exact numbers are.
+/// One that does something else gets another number, so a program from before an
+/// update keeps the one it knows.
+pub const LENGTHS: &str = "op_lengths_1";
+pub const ADDRESSES: &str = "op_addresses_1";
+pub const AMOUNTS: &str = "op_amounts_1";
 
 /// Where a service is, taken from its address.
 #[derive(Debug, PartialEq)]
@@ -159,7 +177,7 @@ pub fn date(s: &str) -> Option<i64> {
 }
 
 /// The opposite of `civil`.
-pub fn days(y: i64, m: i64, d: i64) -> i64 {
+pub const fn days(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

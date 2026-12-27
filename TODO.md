@@ -74,22 +74,26 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
 - [ ] Background and scheduled jobs
-- [ ] Database joins
-- [ ] Migrations that rename or remove a column
-- [ ] Existing databases that do not follow OPlang's own table layout
-- [ ] Database rules for the limits inside lists and stored types, and for the form of an `Email`. Now only the program checks those, so another program that writes to the same database is not held to them
-- [ ] Databases other than Postgres, and encrypted database connections
+- [x] Database joins, by following a link: `.author.name`
+- [x] Migrations that rename or remove a column or a table (`as "old_name"`, `drop .column`, `drop table`)
+- [x] Existing databases that do not follow OPlang's own table layout (`table Customer existing "customers"`)
+- [x] Database rules for the limits inside lists and stored types, and for the form of an `Email`
+- [x] Encrypted connections to databases
+- [x] Tables of other programs in MySQL and MariaDB
+- [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
+- [ ] A command that looks into the database of another program and writes down its tables as OPlang. Now `migrate` says for each column what does not fit, and what to write
 - [ ] Sign-in with Google and others, two-factor codes, API keys
 - [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
-- [ ] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else. A column in a line, like `by .project`, is checked already. First measure how often this would stop a program that is right
-- [ ] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link
-- [ ] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it ask the database again whether this person may see that paper. In the test against TypeScript, these checks took 0.10 of the 0.62 ms for such a page
+- [x] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else
+- [x] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link (`read by .code`)
+- [ ] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. Now only `GUIDE.md` says it
+- [x] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it no longer ask whether this person may see that paper
 - [ ] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
 - [x] The visitor's real address behind a proxy, for the login limit
-- [ ] Building an index on a large table while people keep saving to it (`CREATE INDEX CONCURRENTLY`, which cannot be part of a transaction)
+- [x] Building an index on a large table while people keep saving to it
 - [x] A search for any number of words in the database, and one `where` for a list, its count and its sum (`all(.title contains w for w in words)`, `let found = Paper for user where ...`)
 - [ ] A limit of its own for any route, such as how many accounts one address can make in an hour. Now only signing in and sending mail have one
-- [ ] Reading only the columns that a page uses. Now `db.all` and `db.one` always load whole rows
+- [x] Reading only the columns that a page uses
 - [ ] Caching
 
 ## 7. Tools
@@ -113,6 +117,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 ## Project
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] A speed recording for ARM too, and for programs that are built on one kind of processor for the other. It knows functions by names that Rust makes from both, so the one from x86-64 fits none of those programs
+- [ ] The same for programs with MySQL, with passwords of another program, or with patterns in text. They are built from other parts, so no recording fits them yet
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it

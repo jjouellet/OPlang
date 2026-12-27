@@ -8,19 +8,20 @@ struct Note<'a> {
     title: &'a str,
     body: &'a str,
 }
-impl<'a> FromRow<'a> for Note<'a> {
-    fn from_row(a: &'a Bump, r: &DbRow) -> Self {
-        Note { id: r.get(0), title: col(a, r, 1), body: col(a, r, 2) }
-    }
+fn note<'a>(a: &'a Bump, r: &DbRow) -> Result<Note<'a>, Stop> {
+    Ok(Note { id: col(a, r, 0), title: col(a, r, 1), body: col(a, r, 2) })
 }
 
 static ONE: Query = Query { id: 0, sql: "SELECT id, title, body FROM \"note\" WHERE id = $1::bigint LIMIT 1" };
 static LIST: Query = Query { id: 1, sql: "SELECT id, title, body FROM \"note\" ORDER BY id DESC LIMIT $1::bigint" };
 
-const COL: Column = Column { name: "title", sql: "text", email: false, null: false, unique: false, default: None, check: None, refs: None };
 struct Hand;
 impl App for Hand {
-    const TABLES: &'static [Table] = &[Table { name: "note", columns: &[COL, Column { name: "body", ..COL }], indexes: &[], uniques: &[], inserts: false }];
+    const NEEDS: &'static Needs = &Needs {
+        tables: &[Table { name: "note", columns: &[Column { name: "title", says: "Text", ..PLAIN }, Column { name: "body", says: "Text", ..PLAIN }], inserts: false, ..OURS }],
+        gone: &[],
+        queries: &[],
+    };
     const ZONES: bool = false;
     const LOGIN: Option<&'static str> = None;
     async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {
@@ -34,7 +35,7 @@ impl App for Hand {
             }
             (&Method::GET, ["notes", id]) => {
                 let id: i64 = id.parse().map_err(|_| Stop::NotFound)?;
-                let n: Note = cx.one(&ONE, &[&id]).await?.ok_or(Stop::NotFound)?;
+                let n = cx.one(&ONE, &[&id], note).await?.ok_or(Stop::NotFound)?;
                 let mut o = cx.buf();
                 o.push_str("<article><h1>");
                 n.title.html(&mut o);
@@ -44,7 +45,7 @@ impl App for Hand {
                 Ok(page(cx, "", n.title, Html(o.into_bump_str())))
             }
             (&Method::GET, ["list"]) => {
-                let l: &[Note] = cx.all(&LIST, &[&50i64]).await?;
+                let l = cx.all(&LIST, &[&50i64], note).await?;
                 let mut o = cx.buf();
                 o.push_str("<ul>");
                 for n in l {

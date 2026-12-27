@@ -119,7 +119,7 @@ pub fn expr_if<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr) -> bool) {
         }
         E::Html(n) | E::Xml(n) => nodes_if(n, f),
         E::Db(_, q) => {
-            q.whom.iter().flat_map(|w| &w.who).chain(&q.of).chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr_if(e, f));
+            q.whom.iter().flat_map(|w| w.who.iter().chain(&w.code)).chain(&q.of).chain(&q.filter).chain(&q.limit).chain(&q.offset).for_each(|e| expr_if(e, f));
             q.fields.iter().for_each(|x| expr_if(&x.2, f));
             q.paths.iter().for_each(|p| expr_if(&p.value, f));
         }

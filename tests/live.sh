@@ -3,7 +3,7 @@
 # Runs inside the toolchain container; see ./oplang.
 set -eu
 cd "$(dirname "$0")/.."
-export PGHOST=127.0.0.1 PGPORT=${PGPORT:-19438} PGUSER=postgres PGPASSWORD=test
+export PGHOST=127.0.0.1 PGPORT=${PGPORT:-19438} PGUSER=postgres PGPASSWORD=test PGSSLMODE=disable
 # What tests/features does not start without.
 export APP_OWNER=Rich@Example.com APP_LINK_KEY=${APP_LINK_KEY:-a-key-that-signs-links} APP_JOB_KEY=${APP_JOB_KEY:-a-key-that-starts-jobs}
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
@@ -19,7 +19,8 @@ prepare tests/features t19202 & b=$!
 prepare examples/tracker t19203 & c=$!
 prepare examples/blog t19204 & d=$!
 prepare tests/outside outside & e=$!
-wait $a; wait $b; wait $c; wait $d; wait $e
+CARGO_TARGET_DIR=$base python3 tests/databases.py build & f=$!
+wait $a; wait $b; wait $c; wait $d; wait $e; wait $f
 for port in 19201 19202 19203 19204; do
   db=t$port
   # Text in the order of English, to notice where a program leaves that to the database.
@@ -96,12 +97,18 @@ wait $reader
 /tmp/t19202 migrate >/dev/null
 # When the step after it fails for another reason, the version that runs goes on,
 # and a new `unique` must not refuse what it saves. So the index goes again.
-ask rules "insert into item (name) values ('kept'); alter table item drop column name; do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'); end \$\$"
-expect "a column that the rows there cannot get" "$(/tmp/t19202 migrate 2>&1 | grep -c 'contains null values')" 1
-expect "and nothing of it stays" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")/$(ask rules "select count(*) from information_schema.columns where table_name = 'item' and column_name = 'name'")" 0/0
+ask rules "alter table word rename to words; create view word as select id from words; do \$\$ begin execute (select 'drop index ' || indexname from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'); end \$\$"
+expect "a view cannot get a column" "$(/tmp/t19202 migrate 2>&1 | grep -c 'migration refused: .*word')" 1
+expect "and nothing of it stays" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")" 0
+ask rules "drop view word; alter table words rename to word"
+/tmp/t19202 migrate >/dev/null
+expect "and later all of it comes" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")" 1
+# What the rows that are there cannot get is said before anything happens.
+ask rules "insert into item (name) values ('kept'); alter table item drop column name"
+expect "a column that the rows there cannot get" "$(/tmp/t19202 migrate 2>&1 | grep -c 'item.name is new, and the rows that are there have nothing for it. Nothing was changed')" 1
 ask rules "delete from item"
 /tmp/t19202 migrate >/dev/null
-expect "and later all of it comes" "$(ask rules "select count(*) from pg_indexes where tablename = 'pair' and indexname like 'op_uq%'")/$(ask rules "select count(*) from information_schema.columns where table_name = 'item' and column_name = 'name'")" 1/1
+expect "without rows it comes" "$(ask rules "select count(*) from information_schema.columns where table_name = 'item' and column_name = 'name'")" 1
 # A new column gets its default in the rows that are there. An optional one does
 # not keep it in the database, where it would outlive the one in the program.
 ask rules "alter table pair drop column note; insert into pair (x_y) values ('old')"
@@ -122,13 +129,14 @@ expect "a rule that nobody checked" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>
 /tmp/t19202 migrate >/dev/null
 expect "is checked by the next one" "$((half > 0))/$(unsure)" 1/0
 ask rules "drop view shown; drop table kept"
-# Exact numbers may have fewer digits in the database, but not other decimals.
-fits() { expect "$1" "$(/tmp/t19202 migrate 2>&1)" "The database is up to date."; }
+# Exact numbers may have fewer digits in the database, but not other decimals. What
+# is only a hint, like a column that nothing uses, does not count here.
+fits() { expect "$1" "$(/tmp/t19202 migrate 2>&1 | grep -v '^\[note\] ')" "The database is up to date."; }
 ask rules 'alter table "order" alter total type numeric(10,2)'
 fits "fewer digits"
-ask rules 'alter table "order" alter total type numeric(10,3), alter rate set not null'
-expect "columns that differ" "$(/tmp/t19202 migrate 2>&1 | grep -c 'order.total is numeric(10,3), but the program needs numeric(38,2), order.rate can be empty in the program, but not in the database. `migrate` never')" 1
-ask rules 'alter table "order" alter total type numeric(10,2), alter rate drop not null'
+ask rules 'alter table "order" alter total type numeric(10,3)'
+expect "a column that differs" "$(/tmp/t19202 migrate 2>&1 | grep -c 'order.total is numeric(10,3), but the program needs numeric(38,2). `migrate` never changes the type')" 1
+ask rules 'alter table "order" alter total type numeric(10,2)'
 # JSON from an older version of a program, which the new one could not read.
 ask rules "do \$\$ begin execute (select 'alter table \"order\" drop constraint ' || conname from pg_constraint where conname like 'op_ck%order_lines'); end \$\$"
 ask rules "insert into \"order\" (code, lines) values ('old', '[{\"sku\": \"a\"}]')"
@@ -136,12 +144,16 @@ expect "JSON that does not fit" "$(/tmp/t19202 migrate 2>&1 | grep -c 'violated 
 ask rules "update \"order\" set lines = '[{\"sku\": \"a\", \"amount\": 1, \"price\": 1.5, \"gift\": true, \"colors\": []}]'"
 fits "JSON that fits"
 # A required column that the program does not know, in a table that it adds rows to.
+empty() { ask rules "select string_agg(is_nullable, '/' order by table_name) from information_schema.columns where column_name = 'old' and table_schema = 'public'"; }
 ask rules "alter table pair add column old text not null"
 fits "only where it adds rows"
 ask rules "alter table vote add column old text not null"
-expect "unknown required column" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'without "old"')" 1
+expect "unknown required column" "$(PORT=19209 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'the program adds rows to vote without old, but the database requires it. Run the `migrate` command')" 1
 ask rules "create function fill() returns trigger language plpgsql as 'begin new.old := 1; return new; end'; create trigger fill before insert on vote for each row execute function fill()"
 fits "a trigger fills it in"
+ask rules "drop trigger fill on vote"
+fits "nobody fills it in"
+expect "so it can be empty from now on" "$(empty)" NO/YES
 # Other programs often number their rows with a smaller type, or not at all.
 ask rules 'alter table pair alter id type integer'
 expect "a smaller id" "$(/tmp/t19202 migrate 2>&1 | grep -c 'pair.id is integer, but the program needs bigint: ALTER TABLE "pair" ALTER COLUMN "id" TYPE bigint')" 1
@@ -170,8 +182,10 @@ expect "own schema" "$(ask rules "select count(*) from apart.item")/$(ask rules 
 ln -s /tmp/t19201 /tmp/notes; ln -s /tmp/t19202 /tmp/features
 python3 tests/limits.py /tmp/notes /tmp/features & limits=$!
 python3 tests/outside.py /tmp/outside & outside=$!
+python3 tests/databases.py run & databases=$!
 failed=0
 python3 tests/live.py 19201 19202 19203 19204 || { failed=1; tail -n 5 /tmp/t19*.log; }
 wait $limits || { failed=1; tail -n 5 /tmp/limits*.log; }
 wait $outside || failed=1
+wait $databases || failed=1
 exit $failed

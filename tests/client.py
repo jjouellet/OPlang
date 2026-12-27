@@ -28,11 +28,28 @@ def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=Non
 
 def token(r): return (r.getheader("set-cookie") or "").split("=", 1)[-1].split(";")[0]
 def psql(db, q): return subprocess.run(["psql", "-d", db, "-qtAX", "-c", q], capture_output=True, text=True).stdout.strip()
+# Two more servers, with tables that another program takes care of.
+MYSQLS = {"mariadb": os.environ.get("MARIADB", "127.0.0.1:19441"), "mysql": os.environ.get("MYSQL", "127.0.0.1:19442")}
+# How the runtime sets up each connection there.
+SQL_MODE = "ANSI_QUOTES,STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_UNSIGNED_SUBTRACTION,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
+def mysql(which, db, q, *more):
+    """What one of those says to this. It is an error when it says that something is wrong."""
+    host, port = MYSQLS[which].split(":")
+    r = subprocess.run(["mariadb", f"-h{host}", f"-P{port}", "-uroot", "-ptest", "--default-character-set=utf8mb4", "-NBr", *more, *([db] if db else [])], input=q, capture_output=True, text=True)
+    if r.returncode: raise RuntimeError(f"{q}\n{r.stderr}")
+    return r.stdout.strip()
 def until(f, seconds=8):
     """Waits for something, at most this long. Better than a pause, because this computer may be busy."""
     end = time.time() + seconds
     while not f() and time.time() < end: time.sleep(0.03)
     return f()
+def ready():
+    """Waits until both of those answer. When they are new, that takes them a while."""
+    def answers(which):
+        try: return mysql(which, None, "select 1") == "1"
+        except RuntimeError: return False
+    for which in MYSQLS:
+        if not until(lambda: answers(which), 120): raise SystemExit(f"The test database {which} did not start.")
 def waiting(db, what): return int(psql(db, f"select count(*) from pg_stat_activity where datname = current_database() and '{what}' in (wait_event, wait_event_type)") or 0)
 def someone(db, does, seconds, then="commit"):
     """Someone else, who does this in the database, and is in the middle of it for a while."""

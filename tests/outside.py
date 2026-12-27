@@ -327,17 +327,25 @@ def other_letters(s, p):
     check("what cannot be one is refused", bad == [400] * 4, bad)
     team = lambda **t: s.ask("POST", "/teams", js=t)
     check("in JSON too", team(mails=["A@\u00fc.example", "b@example.com"], boss="c@\u00fc.example")[1] == '["a@xn--tda.example","b@example.com"]' and s.ask("GET", "/teams?boss=C%40%C3%BC.example")[1] == '["a@xn--tda.example,b@example.com"]' and team(mails=["\u00fc@example.com"])[0] == 400, team(mails=["A@\u00fc.example"]))
-    # What an older version saved as it was typed. One of them signed up again as mail servers write it.
-    s.sql("insert into \"user\" (email, password) values ('old@b\u00fccher.example', 'x'), ('two@b\u00fccher.example', 'x'), ('two@xn--bcher-kva.example', 'x'), ('odd@b\u2615.example', 'x')")
-    s.sql("insert into team (mails, boss) select array['x@\u00fc.example', 'y@example.com'], 'z@\u00fc.example' from generate_series(1, 2500)")
-    migrate = lambda: subprocess.run([APP, "migrate"], env=s.env, capture_output=True, text=True)
-    r, again = migrate(), migrate()
-    who = s.sql("select string_agg(email, ' ' order by email collate \"C\") from \"user\" where password = 'x' and email ~ '^(old|two|odd)@'")
-    check("an update writes older ones in the same way", r.returncode == 0 and who == "odd@b\u2615.example old@xn--bcher-kva.example two@b\u00fccher.example two@xn--bcher-kva.example", (r, who))
-    left = s.sql("select count(*), count(distinct mails), min(mails::text), min(boss) from team where mails[2] = 'y@example.com'")
+    # What an older version saved as it was typed, without a rule for it in the database. One of them
+    # signed up again as mail servers write it. This has a database of its own, because no server starts
+    # on one without these rules.
+    db = f"{s.db}_old"; psql("postgres", f"create database {db}"); sql = lambda q: psql(db, q)
+    migrate = lambda: subprocess.run([APP, "migrate"], env={**s.env, "DATABASE_URL": s.env["DATABASE_URL"].replace(f"/{s.db}", f"/{db}")}, capture_output=True, text=True)
+    migrate(); sql("do $$ declare r record; begin for r in select conrelid::regclass t, conname n from pg_constraint where conname ~ '^op_ck_[0-9a-f]{16}_(user_email|team_mails|team_boss)' loop execute format('alter table %s drop constraint %I', r.t, r.n); end loop; end $$")
+    sql("insert into \"user\" (email, password) values ('old@b\u00fccher.example', 'x'), ('two@b\u00fccher.example', 'x'), ('two@xn--bcher-kva.example', 'x')")
+    sql("insert into team (mails, boss) select array['x@\u00fc.example', 'y@example.com'], 'z@\u00fc.example' from generate_series(1, 2500)")
+    r = migrate(); two = sql("select id from \"user\" where email = 'two@b\u00fccher.example'")
+    who = sql("select string_agg(email, ' ' order by email collate \"C\") from \"user\" where password = 'x' and email ~ '^(old|two)@'")
+    check("an update writes older ones in the same way", who == "old@xn--bcher-kva.example two@b\u00fccher.example two@xn--bcher-kva.example", (r, who))
+    left = sql("select count(*), count(distinct mails), min(mails::text), min(boss) from team where mails[2] = 'y@example.com'")
     check("in lists too, and in many rows", left == "2500|1|{x@xn--tda.example,y@example.com}|z@xn--tda.example", left)
-    said = [x.stderr.count("another row has the same mail address") for x in (r, again)]
-    check("and says which one it could not", said == [1, 1] and "example" not in r.stderr and again.returncode == 0, (r.stderr, again.stderr))
+    check("and says which one it could not", r.returncode == 1 and f"row {two} stays as it is, because another row has the same mail address" in r.stderr and f"user.email is violated by some row, like the one with the id {two}. Correct" in r.stderr and "example" not in r.stderr, (r.stderr, two))
+    sql(f"delete from \"user\" where id = {two}"); r = migrate()
+    check("without that one, the database has a rule for them", r.returncode == 0 and sql("select count(*) from pg_constraint where convalidated and conname ~ '^op_ck_[0-9a-f]{16}_(user_email|team_mails|team_boss)'") == "3", r)
+    bad = ["update \"user\" set email = 'a@b\u2615.example'", "update \"user\" set email = 'no address'", "update team set mails = array['a@example.com', 'b']", "update team set boss = 'x y@example.com'", f"update team set boss = '{'a' * 60}@{'b' * 60}.{'c' * 60}.{'d' * 60}.{'e' * 20}'"]
+    said = [sql(f"do $$ begin {b}; raise exception 'saved'; exception when check_violation then null; end $$; select 'refused'") for b in bad]
+    check("and nobody else can save something else", said == ["refused"] * 5, said)
 
 def mailing(s, p):
     v = Visitor(s)

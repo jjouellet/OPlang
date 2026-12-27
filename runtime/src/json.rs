@@ -1,5 +1,6 @@
 //! JSON: written from any value, and read straight into the types of a program.
-use crate::input::{at, bad, in_email, in_id, in_time_of_day, positive, too_many, Bad};
+use crate::input::{at, bad, in_email, in_time_of_day, too_many, Bad};
+use crate::key::{in_id, Key};
 use crate::{parse, Buf, Choice, Ctx, Date, DbRow, Decimal, Kind, Language, List, Put, Reply, Stop, Time, TimeOfDay, Url, Zone};
 use bumpalo::Bump;
 use bytes::{BufMut, BytesMut};
@@ -292,8 +293,8 @@ impl<'a> Json<'a> {
     }
     /// Others often give an id back as text, because many programs round numbers
     /// that are large.
-    pub fn id(&mut self) -> Read<i64> {
-        if self.peek() == Some(b'"') { in_id(self.text()?) } else { self.int().and_then(positive) }
+    pub fn id<K: Key<'a>>(&mut self) -> Read<K> {
+        if self.peek() == Some(b'"') { in_id(self.text()?) } else { self.int().and_then(K::number) }
     }
     /// Seconds since 1970.
     pub fn time(&mut self) -> Read<Time> {
@@ -412,7 +413,7 @@ impl<'a> Ctx<'a> {
 
 /// JSON text on its way to or from a `jsonb` column.
 #[derive(Debug)]
-pub struct Saved<'a>(&'a str);
+pub struct Saved<'a>(pub(crate) &'a str);
 
 pub fn save<'a, T: ToJson>(cx: &Ctx<'a>, v: T) -> Saved<'a> {
     let mut o = cx.buf();

@@ -30,6 +30,8 @@ table Note owned by owner {
 }
 ```
 
+It works with a database that is there already, too: tables that another program made, in Postgres, MySQL or MariaDB, under the names that they have there.
+
 **Status:** an early version that works. It has not been used in production or reviewed by a security expert. Do not put real people's data in it yet.
 
 ## Try it
@@ -69,7 +71,7 @@ You need a server that you can reach with `ssh`, and a domain whose A record has
 
 Run it again to put a new version online. Nobody on the site notices, because the old version goes on until the front page of the new one works. If that never happens, visitors keep the old one, and the database stays as that one needs it, or `deploy` says what is in the way. Only the front page is tried, so write `test` blocks for the rest: when one of them fails, nothing is sent to the server.
 
-- **Settings** go in a file `.env.example.com` in the folder of the app. Keep it out of git. The server remembers them, so later the file only needs what changes. `HOST`, `PORT`, `OP_URL` and `OP_PROXIES` do not belong in it, because `deploy` knows them. With a `DATABASE_URL`, the app uses that database, and no Postgres is installed.
+- **Settings** go in a file `.env.example.com` in the folder of the app. Keep it out of git. The server remembers them, so later the file only needs what changes. `HOST`, `PORT`, `OP_URL` and `OP_PROXIES` do not belong in it, because `deploy` knows them. With a `DATABASE_URL`, the app uses that database, and no Postgres is installed. Whoever runs that one then has to make its backups.
 - **Several sites** can share a server. Each has users and a database of its own, and cannot get at those of another. Each counts on 60% of the memory, unless you give it less with `OP_MEMORY_MB`.
 - **Another web server**, such as nginx or Apache, cannot be on the same server. A Caddy that is there already keeps its own sites. Only its settings must not be open to every program on the server, as they normally are. `deploy` notices that, and says what to change.
 - **The processor** can be x86-64 or a 64-bit ARM, whatever your computer has.
@@ -82,6 +84,8 @@ Run it again to put a new version online. Nobody on the site notices, because th
 ./oplang backup root@203.0.113.7 example.com            # all that the site keeps, in a file on this computer
 ./oplang restore root@203.0.113.7 example.com file      # puts that back
 ```
+
+That is what the site has in the Postgres on its server. A database of another program is not in there, and neither is one that `DATABASE_URL` names.
 
 The server also makes one by itself every day, if you say where to. Not on that same server, because then they are gone together with it. Put these in `.env.example.com`, and run `deploy`, which makes the first one right away and says so if that does not work:
 
@@ -125,12 +129,12 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 
 | Setting | |
 | --- | --- |
-| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name` |
+| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name`. Outside of your own network, the connection is always encrypted, and the database has to show who it is: with a certificate that someone known has signed, or with one in `OP_CA`. Many who rent out databases sign their own. Then a password of at least 16 letters, made by chance, will do as well |
 | `APP_...` | What the app itself asks for in its `settings`, such as `APP_SHOP_NAME`. `oplang explain` lists them. When one is missing or wrong, the app says so and does not start. An empty one counts as not set. A secret key can also be in a file, with `APP_LINK_KEY_FILE=/run/secrets/link_key` |
 | `OP_URL` | What people type to get there, such as `https://example.com`. Feeds, sitemaps and shared links need it, because they hold whole addresses |
 | `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080`. With `StandardInput=socket`, systemd can give it a socket that only the proxy may use, as `deploy` does |
 | `OP_MAIL`, `OP_MAIL_FROM` | Only for an app that sends mail: the mail server, such as `smtps://name:password@smtp.example.com` (or `smtp://` for port 587), and whom mail is from, such as `Shop <hello@example.com>`. `OP_MAIL=log` writes mail to the log instead, to try things out. In a password, write `%40` for `@`, `%2F` for `/` and `%25` for `%` |
-| `OP_CA` | A file with certificates to trust as well, for services and mail servers inside a company |
+| `OP_CA` | Certificates to trust as well, for databases, and for services and mail servers inside a company: the name of a file, or the text itself |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed |
 | `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait in the middle of saving, for a service or for their turn to hash a password. The second one is about how many people can pay at the same moment |
@@ -143,6 +147,7 @@ Told to stop, it answers the requests that have arrived and finishes what it is 
 - A route that does not say who may use it
 - A query on someone's data, or on accounts, that does not ask what the signed-in user may do (unless it says `any_owner`)
 - A change to something shared that its table lets nobody but the owner make
+- A row that points to something which the visitor chose, like a project, without asking whether they may see that
 - A table that points to a person, but does not say whose its rows are
 - Text put into a page, an address or a query without being made safe
 - A password or secret key that is shown, logged or sent, and a key written in the code or in a file that everyone can open
@@ -178,14 +183,14 @@ Read this with care. These are three small read-only pages, measured by the auth
 `.opl` files → the OPlang compiler checks them → Rust → one native program.
 
 - `compiler/` uses one library, for patterns in text (`regex`), so that it can check them the way they will run.
-- `runtime/` is the web server, database access and sign-in that every program is built with.
+- `runtime/` is the web server, database access and sign-in that every program is built with. What a program does not use, like MySQL, is left out.
 - `deploy/` puts a program on a server.
 - [SPEC.md](SPEC.md) explains the design, what it protects against and the known gaps.
 
-Missing so far: browser scripts, packages, and databases other than Postgres.
+Missing so far: browser scripts, background jobs and packages. An app keeps its own tables in Postgres, and works with those of other programs in Postgres, MySQL and MariaDB, but not in SQL Server, Oracle or SQLite.
 
 ## License
 
 Copyright 2026 the OPlang authors. OPlang is free software under the [Apache License 2.0](LICENSE). How dates and amounts look in each language comes from the Unicode CLDR, which has [a license of its own](LICENSE-UNICODE).
 
-A program that you build contains OPlang's runtime and about 80 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it.
+A program that you build contains OPlang's runtime and about 100 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it.

@@ -168,7 +168,7 @@ mod tests {
         let mut r = hyper::Request::new(());
         headers.iter().for_each(|(n, v)| _ = r.headers_mut().append(*n, v.parse().unwrap()));
         let req = Req { body: body.into(), ..Req::new(r.into_parts().0, [127, 0, 0, 1].into(), None) };
-        let (arena, pool) = (Bump::new(), Pool::new(tokio_postgres::Config::new(), 1, 0, 1, 0));
+        let (arena, pool) = (Bump::new(), Pool::new(crate::tls::Database::none(), 1, 0, 1, 0));
         f(&Ctx::new(&arena, &req, &pool))
     }
 

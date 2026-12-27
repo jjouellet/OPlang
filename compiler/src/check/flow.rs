@@ -60,6 +60,8 @@ struct Source<'p> {
     q: Option<&'p Query>,
     /// Columns that had to be equal to something, and to what.
     by: Vec<(&'p str, Option<Key<'p>>)>,
+    /// The row and the column that led to it, as in `.author.name`.
+    link: Option<(usize, &'p str)>,
 }
 
 /// What one value is called, to see whether two are the same: `form.id`.
@@ -320,7 +322,7 @@ impl<'p> Flow<'_, 'p> {
     }
     /// The person who makes the request, or whom a token was for.
     fn person(&mut self, s: Span) -> Val<'p> {
-        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Loaded, s, table: Some("User"), locked: Some(false), held: None, many: false, q: None, by: vec![] });
+        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Loaded, s, table: Some("User"), locked: Some(false), held: None, many: false, q: None, by: vec![], link: None });
         self.row(of)
     }
     /// Whether others wait for this request already, because of a row that it has
@@ -369,6 +371,7 @@ impl<'p> Flow<'_, 'p> {
                         many: matches!(ty, Ty::List(_)),
                         q: None,
                         by: vec![],
+                        link: None,
                     });
                     let v = Val { key: None, ..f.row(of) };
                     f.bind(name, *s, v, false);
@@ -409,7 +412,7 @@ impl<'p> Flow<'_, 'p> {
                 };
                 // Whoever is signed in did not come from a query with `lock`.
                 let locked = (*ty == Ty::SignedIn).then_some(false);
-                let of = me.source((*s, 0, 0), |_| Source { kind: Kind::Given(i), s: *s, table, locked, held: None, many, q: None, by: vec![] });
+                let of = me.source((*s, 0, 0), |_| Source { kind: Kind::Given(i), s: *s, table, locked, held: None, many, q: None, by: vec![], link: None });
                 let v = Val { key: Some(vec![Word::Given(i)]), ..me.row(of) };
                 me.bind(n, *s, v, false);
             }
@@ -508,11 +511,12 @@ impl<'p> Flow<'_, 'p> {
         for e in crate::walk::row(Op::And, e) {
             let E::Bin(Op::Eq, a, b) = &e.k else { continue };
             for (a, b) in [(a, b), (b, a)] {
-                let E::Field(on, n, _) = &a.k else { continue };
-                if spelled(on).is_none() || spelled(b).is_none() {
+                if !matches!(a.k, E::Field(..)) || spelled(a).is_none() || spelled(b).is_none() {
                     continue;
                 }
-                if let (Some(&[Word::Row(of)]), Some(key)) = (self.value(on).key.as_deref(), self.value(b).key) {
+                let from = self.value(a).from;
+                let (1, Some(&Origin { of, col: Some(n), how: How::Same })) = (from.len(), from.first()) else { continue };
+                if let Some(key) = self.value(b).key.filter(|_| self.sources[of].table.is_some() && !self.sources[of].many) {
                     self.sources[of].by.push((n, Some(key)));
                     found.push(of);
                 }
@@ -586,7 +590,8 @@ impl<'p> Flow<'_, 'p> {
         let Some((n, s)) = l.names.last() else { return vec![] };
         let one = self.one_of(over, *s, key);
         self.bind(n, *s, one, false);
-        over.from.iter().filter_map(|o| Some((*self.placed.get(&(*s, o.of, 0))?, o.of))).collect()
+        let fields = over.fields.iter().flat_map(|f| f.iter()).flat_map(|f| f.1.from.iter());
+        over.from.iter().chain(fields).filter_map(|o| Some((*self.placed.get(&(*s, o.of, 0))?, o.of))).collect()
     }
 
     // ---- values -------------------------------------------------------------
@@ -773,13 +778,61 @@ impl<'p> Flow<'_, 'p> {
         }
         let by: Vec<_> = v.by.zip(key).into_iter().map(|(c, k)| (c, Some(k))).collect();
         let from: BTreeSet<_> = v.from.iter().map(|o| Origin { of: self.out_of(o.of, (s, o.of, 0), &by), ..*o }).collect();
-        Val { key: self.row_key(&from), fields: v.fields.clone(), ..Val::of(Rc::new(from)) }
+        // What `into` took from the rows is now from just this one.
+        let fields = v.fields.as_ref().map(|all| all.iter().map(|(n, v)| (*n, self.field_of(v, (s, 0)))).collect());
+        Val { key: self.row_key(&from), fields, ..Val::of(Rc::new(from)) }
+    }
+    fn field_of(&mut self, v: &Val<'p>, at: (Span, usize)) -> Val<'p> {
+        let from: BTreeSet<_> = v.from.iter().map(|o| Origin { of: if self.sources[o.of].table.is_some() { self.out_of(o.of, (at.0, o.of, at.1), &[]) } else { o.of }, ..*o }).collect();
+        match (from.len(), from.first()) {
+            (1, Some(Origin { of, col: Some(c), how: How::Same })) if from != *v.from => self.at(*of, c),
+            _ => Val { from: Rc::new(from), ..v.clone() },
+        }
     }
     fn out_of(&mut self, of: usize, at: (Span, usize, usize), by: &[(&'p str, Option<Key<'p>>)]) -> usize {
         if !self.sources[of].many {
             return of;
         }
-        self.source(at, |f| Source { kind: Kind::OneOf(of), many: false, by: by.to_vec(), ..f.sources[of].clone() })
+        // The row that led there is just one of them too.
+        let by = match self.sources[of].link {
+            Some((row, c)) => {
+                let one = self.out_of(row, (at.0, row, at.2), &[]);
+                vec![("id", self.at(one, c).key)]
+            }
+            None => by.to_vec(),
+        };
+        self.source(at, |f| Source { kind: Kind::OneOf(of), many: false, by, ..f.sources[of].clone() })
+    }
+    /// What is in one column of a row.
+    fn at(&self, of: usize, c: &'p str) -> Val<'p> {
+        let key = if self.sources[of].many { None } else { self.key_field(vec![Word::Row(of)], c) };
+        Val { key, ..Val::of(Rc::new(BTreeSet::from([Origin { of, col: Some(c), how: How::Same }]))) }
+    }
+    /// The same, also for a row that columns lead to: `.author.name`.
+    fn along(&mut self, of: usize, t: &'p Table, path: &[(&'p str, Span)]) -> Val<'p> {
+        let Some(((end, _), links)) = path.split_last() else { return Val::default() };
+        let (mut of, mut t) = (of, t);
+        for (link, s) in links {
+            let Some(to) = self.g.leads(t, link) else { return Val::default() };
+            let id = self.at(of, link).key;
+            // With `lock`, others do not wait for that one.
+            of = self.source((*s, of, 0), |f| Source { kind: Kind::Loaded, s: *s, table: Some(&to.name), locked: Some(false), held: f.sources[of].held, many: f.sources[of].many, q: None, by: vec![("id", id)], link: Some((of, link)) });
+            t = to;
+        }
+        self.at(of, end)
+    }
+    /// What `into` puts in a field. `v` is what else is in there.
+    fn filled(&mut self, of: usize, t: &'p Table, e: &'p Expr, v: Val<'p>) -> Val<'p> {
+        if let Some(path) = sql::steps(e) {
+            return self.along(of, t, &path);
+        }
+        let mut paths = vec![];
+        sql::ways(e, &mut |p| paths.push(p));
+        if paths.is_empty() {
+            return v;
+        }
+        let all: Vec<_> = paths.into_iter().map(|p| self.along(of, t, &p)).chain([v]).collect();
+        self.worked(all)
     }
 
     fn comp(&mut self, c: &'p Comp) -> Val<'p> {
@@ -906,6 +959,18 @@ impl<'p> Flow<'_, 'p> {
     fn moved(&mut self, from: &Origins<'p>, args: &[Val<'p>], s: Span) -> Origins<'p> {
         let mut all = BTreeSet::new();
         for o in from.iter() {
+            // A field of a record that says what it was filled with.
+            let (given, one) = match self.sources[o.of].kind {
+                Kind::OneOf(all) => (all, true),
+                _ => (o.of, false),
+            };
+            let given = if let Kind::Given(i) = self.sources[given].kind { args.get(i) } else { None };
+            let field = given.zip(o.col).and_then(|(v, c)| v.fields.as_ref()?.iter().find(|f| f.0 == c).map(|f| f.1.clone()));
+            if let Some(v) = field {
+                let v = if one { self.field_of(&v, (s, o.of + 1)) } else { v };
+                all.extend(v.from.iter().map(|x| Origin { how: x.how.max(o.how), ..*x }));
+                continue;
+            }
             for x in self.moved_source(o.of, args, s) {
                 let col = x.col.or(o.col.filter(|c| self.has(x.of, c)));
                 all.insert(Origin { of: x.of, col, how: x.how.max(o.how) });
@@ -973,6 +1038,10 @@ impl<'p> Flow<'_, 'p> {
             }
         }
         self.values(q.of.iter().chain(&q.limit).chain(&q.offset));
+        if let Some(code) = q.whom.as_ref().and_then(|w| w.code.as_ref()) {
+            let code = self.value(code);
+            self.secret(&code.from);
+        }
         let t = self.g.table(&q.table).filter(|t| t.stored);
         if op == "update" {
             let at: Rc<[_]> = at.into();
@@ -1008,12 +1077,10 @@ impl<'p> Flow<'_, 'p> {
         let one = at.iter().any(|(c, _)| self.g.only_one(&t.name, c));
         // What a total was made of.
         let mut cols = vec![];
-        q.of.iter().chain(q.fields.iter().map(|f| &f.2).filter(|_| op == "group")).for_each(|e| {
-            crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k { cols.push(c.as_str()) })
-        });
+        q.of.iter().chain(q.fields.iter().map(|f| &f.2).filter(|_| op == "group")).for_each(|e| sql::ways(e, &mut |p| cols.push(p)));
         let whole = ["one", "all", "insert"].contains(&op);
         if op == "count" {
-            cols = vec![ANY];
+            cols = vec![vec![(ANY, s)]];
         } else if !whole && cols.is_empty() {
             return Val::default();
         }
@@ -1027,14 +1094,22 @@ impl<'p> Flow<'_, 'p> {
             many: !one && op != "one" && op != "insert",
             q: (op != "insert").then_some(q),
             by: at.into_iter().map(|(c, v)| (c, v.key)).collect(),
+            link: None,
         });
         self.does.holds |= q.lock.is_some();
         if whole {
-            return self.row(of);
+            let row = self.row(of);
+            let Some(to) = q.into.as_ref().and_then(|i| self.g.table(&i.0)) else { return row };
+            let filled = |f: &mut Self, c: &'p Column| match q.fields.iter().zip(&new).find(|(f, _)| f.0 == c.name) {
+                Some(((_, _, e), v)) => f.filled(of, t, e, v.clone()),
+                None => Val::fixed("none".into()),
+            };
+            return Val { fields: Some(to.cols.iter().map(|c| (c.name.as_str(), filled(self, c))).collect()), ..row };
         }
-        let from: BTreeSet<_> = cols.into_iter().map(|c| Origin { of, col: Some(c), how: How::Worked }).collect();
-        let tested = self.tested(&Rc::new(from.clone()));
-        Val::of(Rc::new(&from | &tested))
+        let cols: Vec<_> = cols.into_iter().map(|p| self.along(of, t, &p)).collect();
+        let from = self.worked(cols).from;
+        let tested = self.tested(&from);
+        Val::of(Rc::new(&*from | &tested))
     }
 
     /// Whether an update changes the row that `of` is. Only if that is certain:

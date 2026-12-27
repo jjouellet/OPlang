@@ -49,6 +49,13 @@ struct Whom<'p> {
     known_as: Option<String>,
     /// Whether they were looked up by a code that nobody can guess.
     by_code: bool,
+    /// The query that filled another type with something about them.
+    into: Option<&'p Query>,
+}
+impl<'p> Whom<'p> {
+    fn row(at: usize, table: &'p str) -> Self {
+        Whom { what: What::Row, at, name: "", table, me: false, sent: None, given: None, known_as: None, by_code: false, into: None }
+    }
 }
 /// What a name stands for, as far as it matters here.
 #[derive(Clone, Default)]
@@ -71,27 +78,33 @@ struct Is<'p> {
 }
 /// A value, with what the names in it stood for there.
 type Told<'p> = (&'p Expr, Rc<Place<'p>>);
+/// Columns, each after the name of its table.
+type Cols<'p> = HashSet<(&'p str, &'p str)>;
 /// The functions and tables of a program, by name.
 struct Parts<'p> {
     p: &'p Program,
     funcs: HashMap<&'p str, &'p Func>,
     tables: HashMap<&'p str, &'p Table>,
-    /// Columns that only ever get a `random.token()`.
-    codes: HashSet<(&'p str, &'p str)>,
+    /// Columns that only ever get a `random.token()`, and those that get something
+    /// else. Nobody here knows what another program fills in, so none of its columns
+    /// is one of the first kind.
+    codes: Cols<'p>,
+    others: Cols<'p>,
 }
 impl<'p> Parts<'p> {
     fn new(p: &'p Program) -> Rc<Self> {
-        let with = |codes| {
+        let with = |(codes, others)| {
             Rc::new(Parts {
                 p,
                 funcs: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
                 tables: p.tables.iter().rev().filter(|t| t.stored).map(|t| (t.name.as_str(), t)).collect(),
                 codes,
+                others,
             })
         };
         let random = |uses: &Uses| uses.names.iter().any(|u| u.0 == "random");
-        let parts = with(HashSet::new());
-        if p.routes.iter().any(|r| random(&r.uses)) || p.funcs.iter().any(|f| random(&f.uses)) { with(codes(&parts)) } else { parts }
+        let parts = with(Default::default());
+        if p.tables.iter().any(|t| t.theirs) || p.routes.iter().any(|r| random(&r.uses)) || p.funcs.iter().any(|f| random(&f.uses)) { with(codes(&parts)) } else { parts }
     }
 }
 /// What is known where a value is worked out.
@@ -107,6 +120,9 @@ struct Place<'p> {
     outer: Option<Rc<Place<'p>>>,
     /// The same with all that is known there, if this is about what routes do.
     from: Option<Rc<Place<'p>>>,
+    /// Whether a column is one of the account of whoever asks, as in
+    /// `read by User where .is_staff`.
+    account: bool,
 }
 /// Is told about every value. Whatever is inside of it only follows if it says so.
 type Look<'a, 'p> = &'a mut dyn FnMut(&'p Expr, &Place<'p>) -> bool;
@@ -177,7 +193,7 @@ fn asks_for(e: &Expr) -> Option<(&Expr, &str, bool)> {
 
 impl<'p> Place<'p> {
     fn new(all: &Rc<Parts<'p>>) -> Self {
-        Place { all: all.clone(), known: vec![], names: vec![], inside: 0, outer: None, from: None }
+        Place { all: all.clone(), known: vec![], names: vec![], inside: 0, outer: None, from: None, account: false }
     }
     /// This place, and all from where the function was called that it is in.
     fn places(&self) -> impl Iterator<Item = &Self> {
@@ -219,7 +235,7 @@ impl<'p> Place<'p> {
         at
     }
     fn person(&mut self, name: &'p str, s: Span, what: What, table: &'p str, me: bool, given: Option<usize>) {
-        let whom = Whom { what, at: s.0, name, table, me, sent: None, given, known_as: None, by_code: false };
+        let whom = Whom { what, name, me, given, ..Whom::row(s.0, table) };
         self.names.push((name, Is { whom: Some(whom), ..Is::default() }));
     }
     /// What a function knows that is called from here.
@@ -315,7 +331,7 @@ impl<'p> Place<'p> {
 
     /// Whom `e` is about, if that is somebody.
     fn about(&self, e: &'p Expr) -> Option<Whom<'p>> {
-        let new = |table: &'p str| Whom { what: What::Row, at: e.s.0, name: "", table, me: false, sent: None, given: None, known_as: None, by_code: false };
+        let new = |table: &'p str| Whom::row(e.s.0, table);
         if let Some([_, Expr { k: E::Str(why), .. }]) = called(e, "auth", "redeem") {
             return Some(Whom { sent: Some(self.purpose(why)), ..new("User") });
         }
@@ -324,9 +340,10 @@ impl<'p> Place<'p> {
             E::Name(n) => self.name(n)?.whom.clone(),
             E::Field(on, n, _) => {
                 let whom = self.about(on).filter(|w| w.what == What::Row)?;
-                let holds = |c: &&Column| c.name == *n && (*bare(&c.ty) == Ty::Email || c.ty == list(Ty::Email));
-                let what = if n == "id" { What::Id } else { self.all.tables.get(whom.table)?.cols.iter().find(holds).map(|_| What::Address)? };
-                Some(Whom { what, ..whom })
+                match whom.into {
+                    Some(q) => self.led(whom, q, &sql::steps(&q.fields.iter().find(|f| f.0 == *n)?.2)?),
+                    None => self.part(whom, n),
+                }
             }
             // A part of an address still says whose it is.
             E::Str(parts) => parts.iter().find_map(|p| if let Part::Ex(e) = p { self.about(e) } else { None }).filter(|w| w.what == What::Address),
@@ -345,7 +362,7 @@ impl<'p> Place<'p> {
                 _ => None,
             },
             E::Db(op, q) if ["one", "all", "insert"].contains(&op.as_str()) => {
-                let whom = new(self.all.tables.get(q.table.as_str())?.name.as_str());
+                let whom = Whom { into: q.into.as_ref().map(|_| &**q), ..new(self.all.tables.get(q.table.as_str())?.name.as_str()) };
                 if whom.table != "User" {
                     let by_code = equal(q).iter().any(|b| self.all.codes.contains(&(whom.table, b.0)));
                     return Some(Whom { by_code, ..whom });
@@ -358,12 +375,39 @@ impl<'p> Place<'p> {
                 let by = equal(q);
                 // The same person again.
                 if let Some(same) = by.iter().filter(|b| b.0 == "id").find_map(|b| self.about(b.1)).filter(|w| w.what == What::Id && w.table == "User") {
-                    return Some(Whom { what: What::Row, ..same });
+                    return Some(Whom { what: What::Row, into: whom.into, ..same });
                 }
                 Some(Whom { known_as: by.iter().find(|b| b.0 == "email").and_then(|b| self.spell(b.1)), ..whom })
             }
             _ => None,
         }
+    }
+    /// Whom a column of a row is about: its id, or an address.
+    fn part(&self, whom: Whom<'p>, n: &str) -> Option<Whom<'p>> {
+        let holds = |c: &&Column| c.name == n && (*bare(&c.ty) == Ty::Email || c.ty == list(Ty::Email));
+        let what = if n == "id" { What::Id } else { self.all.tables.get(whom.table)?.cols.iter().find(holds).map(|_| What::Address)? };
+        Some(Whom { what, into: None, ..whom })
+    }
+    /// The same for what a query puts in a field. `.author` and `.author.email` are
+    /// about the same person.
+    fn led(&self, whom: Whom<'p>, q: &'p Query, path: &[(&str, Span)]) -> Option<Whom<'p>> {
+        let leads = |t: &str, c: &str| match self.all.tables.get(t)?.cols.iter().find(|x| x.name == c).map(|c| bare(&c.ty)) {
+            Some(Ty::Id(to)) => self.all.tables.get(to.as_str()).map(|t| t.name.as_str()),
+            _ => None,
+        };
+        let ((end, _), mut links) = path.split_last()?;
+        let (mut to, mut end) = (whom.table, *end);
+        for (c, _) in links {
+            to = leads(to, c)?;
+        }
+        if let Some(t) = leads(to, end) {
+            (to, links, end) = (t, path, "id");
+        }
+        if links.is_empty() {
+            return self.part(whom, end);
+        }
+        let same = |e: &Expr| sql::steps(e).is_some_and(|s| s.len() >= links.len() && s.iter().zip(links).all(|(a, b)| a.0 == b.0));
+        self.part(Whom::row(q.fields.iter().find(|f| same(&f.2))?.2.s.0, to), end)
     }
     /// How the address of someone with a name is spelled here.
     fn address_of(&self, w: &Whom<'p>) -> Option<String> {
@@ -752,6 +796,12 @@ impl<'p> Picks<'p> {
     pub(crate) fn new(p: &'p Program) -> Self {
         Self::of(&Parts::new(p))
     }
+    /// Whether the program only ever fills this column with `random.token()`. In a
+    /// table of another program, that one can be the only one that does.
+    pub(crate) fn is_code(&self, table: &Table, col: &str) -> bool {
+        let it = (table.name.as_str(), col);
+        if table.theirs { !self.all.others.contains(&it) } else { self.all.codes.contains(&it) }
+    }
     fn of(parts: &Rc<Parts<'p>>) -> Self {
         let mut all = Picks { all: parts.clone(), given: HashSet::new(), open: vec![], rest: vec![], mails: vec![], enters: vec![], renews: HashMap::new(), strangers: false };
         // How each function was called so far.
@@ -784,7 +834,7 @@ impl<'p> Picks<'p> {
             });
             closed = still;
             let mut next: Vec<(String, &'p [Stmt], Place<'p>)> = open.iter().map(|r| (format!("{} {}", r.method, r.path), &r.body[..], Place::start(parts, r))).collect();
-            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut waiting).into_iter().partition(|w| !all.only_picked(&w.2));
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut waiting).into_iter().partition(|w| !all.closed(w.1, &w.2));
             waiting = later;
             let mut found = now;
             if next.is_empty() && found.is_empty() && all.given.len() == before {
@@ -814,7 +864,7 @@ impl<'p> Picks<'p> {
                             all.enters.push((e, at.clone()));
                         }
                         if let Some(does) = Does::of(e, parts) {
-                            let to = if all.only_picked(at) { &mut waiting } else { &mut found };
+                            let to = if all.closed(does, at) { &mut waiting } else { &mut found };
                             to.push((name.clone(), does, at.clone()));
                         }
                         true
@@ -948,6 +998,22 @@ impl<'p> Picks<'p> {
     fn only_picked(&self, at: &Place<'p>) -> bool {
         at.known.iter().any(|(e, met)| self.picks(at, e, *met, 0))
     }
+    /// The same for what is done there. With `for user` the lines in `User` say who
+    /// may, like `change .is_staff by User where .is_staff`.
+    fn closed(&self, does: Does<'p>, at: &Place<'p>) -> bool {
+        let lines = || {
+            let Does::Saves { adds: false, q } = does else { return None };
+            q.whom.as_ref()?.who.as_ref()?;
+            let t = self.all.tables.get("User")?;
+            let me = Place { account: true, ..Place::new(&self.all) };
+            let mut cols = q.fields.iter().map(|f| &f.0).chain(q.paths.iter().map(|p| &p.names[0].0));
+            cols.find(|c| {
+                let mut lines = t.rules.iter().filter(|r| r.may.contains(&May::Change) && r.cols.iter().any(|x| x.0 == **c));
+                lines.all(|r| matches!(r.by, By::Account(_)) && r.when.as_ref().is_some_and(|e| self.picks(&me, e, true, 0)))
+            })
+        };
+        self.only_picked(at) || lines().is_some()
+    }
     fn column(&self, n: &str) -> Option<&'p Column> {
         self.all.tables.get("User")?.cols.iter().find(|c| c.name == n)
     }
@@ -959,7 +1025,8 @@ impl<'p> Picks<'p> {
         // Their whole address, and not a part that anyone can have in theirs.
         let whole = |e: &'p Expr| at.about(e).is_some_and(|w| w.what == What::Address && w.table == "User" && (w.me || w.sent.is_some())) && at.spell(e).is_some_and(|s| s.ends_with(".email"));
         let of = |e: &'p Expr| match &e.k {
-            E::Field(b, n, _) if at.about(b).is_some_and(|w| w.what == What::Row && w.table == "User" && (w.me || w.sent.is_some())) => self.column(n),
+            E::Field(b, n, _) if at.about(b).is_some_and(|w| w.what == What::Row && w.table == "User" && (w.me || w.sent.is_some()) && w.into.is_none()) => self.column(n),
+            E::Col(n) if at.account => self.column(n),
             _ => None,
         };
         let kept = |c: &Column, v: &str| {
@@ -988,7 +1055,7 @@ impl<'p> Picks<'p> {
             };
             let all = match &c.ty {
                 _ if met => these.iter().all(|v| kept(v)),
-                Ty::Enum(t) => self.all.p.choices(t).unwrap_or_default().iter().filter(|v| !these.contains(&v.0.as_str())).all(|v| kept(&v.0)),
+                Ty::Enum(t) => self.all.p.choices(t).unwrap_or_default().iter().filter(|v| !these.contains(&v.name.as_str())).all(|v| kept(&v.name)),
                 _ => ["true", "false"].iter().filter(|v| !these.contains(v)).all(|v| kept(v)),
             };
             all && some
@@ -997,7 +1064,7 @@ impl<'p> Picks<'p> {
             (E::Not(x), _) => self.picks(at, x, !met, deep),
             (E::Bin(Op::And, a, b), true) | (E::Bin(Op::Or, a, b), false) => self.picks(at, a, met, deep) || self.picks(at, b, met, deep),
             (E::Bin(Op::Or, a, b), true) | (E::Bin(Op::And, a, b), false) => self.picks(at, a, met, deep) && self.picks(at, b, met, deep),
-            (E::Field(..), _) => of(e).is_some_and(|c| c.ty == Ty::Bool && kept(c, if met { "true" } else { "false" })),
+            (E::Field(..) | E::Col(_), _) => of(e).is_some_and(|c| c.ty == Ty::Bool && kept(c, if met { "true" } else { "false" })),
             (E::Bin(op @ (Op::Eq | Op::Ne), a, b), _) => {
                 let met = met == (*op == Op::Eq);
                 among(a, &[b], met) || among(b, &[a], met)
@@ -1454,12 +1521,13 @@ fn asks_about<'p>(e: &'p Expr, is: &dyn Fn(&'p Expr, &Place<'p>) -> bool, at: &P
 }
 
 /// Columns that a program only ever fills with `random.token()`, so that whoever
-/// has one was given it.
-fn codes<'p>(parts: &Rc<Parts<'p>>) -> HashSet<(&'p str, &'p str)> {
+/// has one was given it, and columns that it fills with something else.
+fn codes<'p>(parts: &Rc<Parts<'p>>) -> (Cols<'p>, Cols<'p>) {
     let (mut random, mut other) = (HashSet::new(), HashSet::new());
     let mut look = |e: &'p Expr, at: &Place<'p>| {
         if let E::Db(op, q) = &e.k {
-            for (col, _, e) in q.fields.iter().filter(|_| op == "insert" || op == "update") {
+            // With `none` there is no code any more, and that opens nothing.
+            for (col, _, e) in q.fields.iter().filter(|f| (op == "insert" || op == "update") && !matches!(f.2.k, E::None)) {
                 let is = called(e, "random", "token").or_else(|| at.through(e, |_, e| called(e, "random", "token")).flatten()).is_some();
                 if is { &mut random } else { &mut other }.insert((q.table.as_str(), col.as_str()));
             }
@@ -1468,7 +1536,9 @@ fn codes<'p>(parts: &Rc<Parts<'p>>) -> HashSet<(&'p str, &'p str)> {
     };
     parts.p.routes.iter().for_each(|r| Place::start(parts, r).block(&r.body, &mut look));
     parts.p.funcs.iter().for_each(|f| Place::among(parts, f, &HashSet::new(), &HashMap::new()).block(&f.body, &mut look));
-    &random - &other
+    let ours = |c: &(&'p str, &'p str)| !parts.tables.get(c.0).is_some_and(|t| t.theirs);
+    random.retain(|c| ours(c) && !other.contains(c));
+    (random, other)
 }
 /// Looks at all that functions are given. Those who call one come before it.
 fn same_each_time<'p>(parts: &Rc<Parts<'p>>, ordered: &[&'p Func]) -> Same<'p> {

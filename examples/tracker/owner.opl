@@ -82,7 +82,7 @@ route GET "/mine/issues/{id: Id<Issue>}" access signed_in(user) uses db.read {
     <form method="post" action="/issues/{issue.id}/status">
       <label>Status
         <select name="status">
-          {for s in all_statuses() {
+          {for s in [issue.status].concat(issue.status.next()) {
             <option value={s} selected={s == issue.status}>{status_label(s)}</option>
           }}
         </select>

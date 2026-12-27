@@ -119,6 +119,9 @@ struct Save<'p> {
     better: Option<Span>,
     /// Whether the row may have something else there by now, from this request.
     again: bool,
+    /// Whether a job does it, which runs after what started it is done. What was
+    /// locked there is free again by then.
+    later: bool,
 }
 /// A row that is added, and what went into it or decided that.
 #[derive(Clone)]
@@ -126,6 +129,7 @@ struct Add<'p> {
     t: &'p Table,
     s: Span,
     from: Origins<'p>,
+    later: bool,
 }
 /// The column of an `Origin` that says whether there is such a row, or how many.
 const ANY: &str = "";
@@ -176,6 +180,8 @@ struct Flow<'a, 'p> {
     handed: bool,
     /// Whether this is a route, and not a function that others call.
     route: bool,
+    /// Whether nothing can be locked when it starts. That also goes for a job.
+    fresh: bool,
     /// What the function does that is looked at now.
     does: Does<'p>,
     known: HashMap<&'p str, Rc<Does<'p>>>,
@@ -236,11 +242,12 @@ impl<'p> Gen<'p> {
             saved: vec![],
             handed: false,
             route: false,
+            fresh: false,
             does: Does::default(),
             known: HashMap::new(),
         };
         functions.into_iter().for_each(|x| f.function(x));
-        f.route = true;
+        (f.route, f.fresh) = (true, true);
         p.routes.iter().for_each(|r| f.route(r));
     }
 
@@ -328,7 +335,7 @@ impl<'p> Flow<'_, 'p> {
     /// Whether others wait for this request already, because of a row that it has
     /// locked or changed. `None` if whoever calls the function decides that.
     fn held(&self) -> Option<bool> {
-        if self.does.holds { Some(true) } else { self.route.then_some(false) }
+        if self.does.holds { Some(true) } else { self.fresh.then_some(false) }
     }
     /// What decided so far that it gets here.
     fn gate(&self) -> Origins<'p> {
@@ -398,6 +405,7 @@ impl<'p> Flow<'_, 'p> {
         does
     }
     fn function(&mut self, f: &'p Func) {
+        self.fresh = f.job.is_some();
         self.scoped(|me| {
             for (i, (n, s, t)) in f.params.iter().enumerate() {
                 let (mut ty, mut many) = (t, false);
@@ -888,6 +896,14 @@ impl<'p> Flow<'_, 'p> {
         // `time.now()`, `Color.all()`, or another service.
         if let E::Name(ns) = &on.k {
             if self.names.find(ns).is_none() && !INPUTS.contains(&ns.as_str()) {
+                if let (("jobs", "start"), [Expr { k: E::Call(job, given), .. }, when @ ..]) = ((ns.as_str(), m.as_str()), args) {
+                    let given = self.values(given);
+                    self.values(when);
+                    if let Some(does) = if let E::Name(n) = &job.k { self.known.get(n.as_str()).cloned() } else { None } {
+                        self.started(&does, &given, s);
+                    }
+                    return Val::default();
+                }
                 let args = self.values(args);
                 if ns == "auth" && m == "redeem" {
                     args.first().into_iter().for_each(|a| self.secret(&a.from));
@@ -921,6 +937,18 @@ impl<'p> Flow<'_, 'p> {
                 Val { key: key.filter(|k| k.len() <= LONGEST), ..self.worked([v].into_iter().chain(args)) }
             }
         }
+    }
+
+    /// What a job does with what it is given here. It gives nothing back, and what it
+    /// locks and changes is not a part of this.
+    fn started(&mut self, does: &Does<'p>, args: &[Val<'p>], s: Span) {
+        let later = Does {
+            saves: does.saves.iter().map(|x| Save { later: true, better: None, ..x.clone() }).collect(),
+            adds: does.adds.iter().map(|x| Add { later: true, ..x.clone() }).collect(),
+            secrets: does.secrets.clone(),
+            ..Does::default()
+        };
+        self.done(&later, args, s);
     }
 
     // ---- what a function does for one that calls it -------------------------
@@ -1060,7 +1088,7 @@ impl<'p> Flow<'_, 'p> {
                     let from = rows(&self.value(x).from);
                     !from.is_empty() && from.iter().all(|o| self.same_row(t, &at, only, o.of))
                 });
-                self.judge(Save { t, q, col, e, path, from: v.from, at: at.clone(), only, gate: self.gate(), better: better.map(|e| e.s), again });
+                self.judge(Save { t, q, col, e, path, from: v.from, at: at.clone(), only, gate: self.gate(), better: better.map(|e| e.s), again, later: false });
             }
             self.does.holds = true;
             return Val::default();
@@ -1072,7 +1100,7 @@ impl<'p> Flow<'_, 'p> {
             let on = q.fields.iter().zip(&new).flat_map(|((c, ..), v)| v.from.iter().filter(move |o| o.how == How::Worked && o.col == Some(c)));
             let on = on.filter(|o| o.col.is_some_and(|c| self.counted(&t.name, c) && !self.refused(t, c))).map(|o| Origin { col: Some(ANY), ..*o }).collect();
             let from = self.made(new.iter().map(|v| Rc::new(self.asks(&v.from))).chain([Rc::new(on), self.gate()]), How::Worked);
-            self.added(Add { t, s, from });
+            self.added(Add { t, s, from, later: false });
         }
         let one = at.iter().any(|(c, _)| self.g.only_one(&t.name, c));
         // What a total was made of.
@@ -1152,7 +1180,11 @@ impl<'p> Flow<'_, 'p> {
         if save.at.iter().any(|(c, v)| was(v) && tells(c) && q.fields.iter().any(|f| f.0 == *c)) {
             return;
         }
-        let free = |o: &&Origin| self.sources[o.of].locked == Some(false) && self.same_row(t, &save.at, save.only, o.of);
+        let open = |of: usize| match self.sources[of].locked {
+            Some(locked) => save.later || !locked,
+            None => false,
+        };
+        let free = |o: &&Origin| open(o.of) && self.same_row(t, &save.at, save.only, o.of);
         let looked = save.gate.iter().find(|o| o.col == Some(save.col) && self.sources[o.of].table == Some(&t.name) && free(o)).map(|o| o.of);
         if let Some(o) = ours.iter().find(free) {
             // It is not enough that the update works it out, if this has asked for it before.
@@ -1188,8 +1220,18 @@ impl<'p> Flow<'_, 'p> {
             _ => format!("db.one({} where .id == id lock)", save.t.name),
         }
     }
+    /// The same, when a job does it: by then, others have changed the row.
+    fn outrun(&mut self, col: &str, s: Span) {
+        self.g.err("OP407", format!("A job saves this in `.{col}` after what started it is done. What someone else saved there until then gets lost."), s).help =
+            Some("Let the update work it out itself, like `.views = .views + 1`, or load the row in the job with `lock`, and work it out from that.".into());
+    }
     /// Someone else can take the last one between the question and the update.
     fn overtaken(&mut self, save: &Save<'p>, of: usize) {
+        if save.later {
+            self.g.err("OP407", format!("A job changes `.{}` here, after what started it has looked at that. Others can do the same in between.", save.col), save.e.s).help =
+                Some("Load the row in the job with `lock`, and look again there. Or ask for that in the `where` of the update too, which gives 0 when someone else was faster.".into());
+            return;
+        }
         let load = self.with_lock(save, of);
         self.g.err("OP407", format!("Two requests at once can both see the same `.{}` before this, and then both change it.", save.col), save.e.s).help =
             Some(format!("Load the row with `lock`, and others wait until this is done: `{load}`. Or ask for that in the `where` of the update too, which gives 0 when someone else was faster."));
@@ -1205,9 +1247,14 @@ impl<'p> Flow<'_, 'p> {
         let seen = add.from.iter().find(|o| {
             let row = &self.sources[o.of];
             let asks = o.col.is_some_and(|c| c == ANY || row.many && !self.refused(add.t, c));
-            asks && row.table == Some(&add.t.name) && row.held == Some(false) && !self.only_there(o.of)
+            asks && row.table == Some(&add.t.name) && (row.held == Some(false) || add.later && row.held.is_some()) && !self.only_there(o.of)
         });
         if let Some(o) = seen {
+            if add.later {
+                self.g.err("OP407", format!("A job adds to `{}` here, after what started it has looked at what is in there. Others can do the same in between.", add.t.name), add.s).help =
+                    Some("Look at that in the job, after it has loaded a row that they share with `lock`. If there can only be one, say so in the table with `unique`.".into());
+                return;
+            }
             return self.crowded(add.t, o.of);
         }
         let same = |a: &Add<'p>| a.s == add.s && a.from == add.from;
@@ -1247,6 +1294,9 @@ impl<'p> Flow<'_, 'p> {
     }
     fn lost(&mut self, save: &Save<'p>, of: usize) {
         let (col, e) = (save.col, save.e);
+        if save.later {
+            return self.outrun(col, e.s);
+        }
         let at = |s: Span| self.g.src.get(s.0..s.1).unwrap_or("");
         let load = self.with_lock(save, of);
         // Written like that, the database takes what is there at that moment.

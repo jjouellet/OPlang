@@ -489,6 +489,8 @@ impl Fault {
         match code {
             // There is one like it, or two waited for each other.
             1062 | 1586 | 1213 | 1020 => Stop::Conflict,
+            // What the row has now is nothing that the new choice may follow.
+            1292 if words.contains("'op_step ") => Stop::Conflict,
             // It is full or stops, or something took too long.
             1040 | 1053 | 1203 | 1205 | 1226 | 1317 | 1461 | 1927 | 1969 | 3024 | 4031 => {
                 log!("[busy] database: {}", self.why().escape_debug());
@@ -1024,9 +1026,12 @@ impl Address {
 pub(crate) struct Database {
     name: &'static str,
     to: Address,
-    /// What every connection says first, and what lets it take as long as it needs.
+    /// What every connection says first, what lets it take as long as it needs, and
+    /// what one for jobs says after the first.
     setup: String,
     insist: String,
+    #[cfg_attr(not(feature = "jobs"), allow(dead_code))]
+    longer: String,
     /// Most connections of this program.
     room: usize,
     /// Most of each thread. Some of them can be of requests that wait for something
@@ -1085,13 +1090,16 @@ async fn first(away: &Away, key: Option<SecretKey<'_>>) -> Result<(Database, Con
     let mut setup = "SET NAMES utf8mb4, SESSION sql_mode = 'ANSI_QUOTES,STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_UNSIGNED_SUBTRACTION,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION', \
         SESSION time_zone = '+00:00', SESSION autocommit = 1, SESSION completion_type = 0, SESSION wait_timeout = 100, SESSION lock_wait_timeout = 10, SESSION innodb_lock_wait_timeout = 10".to_string();
     let mut insist = "SET SESSION innodb_lock_wait_timeout = 90".to_string();
+    let mut longer = format!("SET SESSION innodb_lock_wait_timeout = 90, SESSION wait_timeout = {}", crate::db::LONG_PAUSE / 1000);
     // Only one of these two has it, and each counts it in another way.
     if has("max_statement_time") {
         setup.push_str(", SESSION max_statement_time = 10");
         insist.push_str(", SESSION max_statement_time = 90");
+        longer.push_str(&format!(", SESSION max_statement_time = {}", crate::db::LONG_QUERY / 1000));
     } else if has("max_execution_time") {
         setup.push_str(", SESSION max_execution_time = 10000");
         insist.push_str(", SESSION max_execution_time = 90000");
+        longer.push_str(&format!(", SESSION max_execution_time = {}", crate::db::LONG_QUERY));
     }
     // With the old way to pass changes on to a copy, it refuses them otherwise. Then
     // whoever waited for a `lock` goes on with what was there before that.
@@ -1102,7 +1110,7 @@ async fn first(away: &Away, key: Option<SecretKey<'_>>) -> Result<(Database, Con
     conn.tell(&setup).await.map_err(|f| trouble(&f))?;
     let room = (number("max_connections").min(number("max_user_connections")) / PART_OF_ALL).max(1);
     let remembers = number("max_prepared_stmt_count");
-    Ok((Database { name: away.name, to, setup, insist, room, each: 1, patient: 1, remembers, most: REMEMBERED.0, by_words }, conn))
+    Ok((Database { name: away.name, to, setup, insist, longer, room, each: 1, patient: 1, remembers, most: REMEMBERED.0, by_words }, conn))
 }
 fn address(away: &Away, key: Option<SecretKey<'_>>) -> Result<Address, String> {
     Address::read(key.map_or("", |k| k.0)).map_err(|e| format!("{} {e}", away.setting))
@@ -1129,12 +1137,13 @@ pub(crate) async fn reach(all: &[Away], keys: Vec<Option<SecretKey<'_>>>) -> Res
 fn cannot_look(away: &Away, why: &Fault) -> String {
     format!("cannot look at the tables of the database `{}`: {}", away.name, why.why())
 }
-/// Divides the connections, once it is clear how many threads there are.
-pub(crate) fn divide(all: &mut [Database], threads: usize) {
+/// Divides the connections, once it is clear how many threads there are, and how many
+/// `jobs` run at the same time.
+pub(crate) fn divide(all: &mut [Database], threads: usize, jobs: usize) {
     for d in all.iter_mut() {
-        d.each = (d.room / threads).clamp(1, MOST_EACH);
+        d.each = (d.room.saturating_sub(jobs) / threads).clamp(1, MOST_EACH);
         d.patient = (d.each / 2).max(1);
-        d.most = (d.remembers / PART_OF_ALL / (d.each * threads)).clamp(REMEMBERED.0, REMEMBERED.1);
+        d.most = (d.remembers / PART_OF_ALL / (d.each * threads + jobs)).clamp(REMEMBERED.0, REMEMBERED.1);
     }
     MAY_WAIT.store(all.iter().map(|d| d.patient * threads).sum(), Relaxed);
 }
@@ -1148,6 +1157,8 @@ pub(crate) struct Pool {
     places: Arc<Semaphore>,
     /// For requests that keep one while they wait for something else.
     patience: Arc<Semaphore>,
+    /// Whether these are for jobs.
+    long: bool,
 }
 /// What one request changes there.
 pub(crate) struct Tx {
@@ -1162,9 +1173,12 @@ pub(crate) struct Tx {
 }
 
 impl Pool {
-    pub(crate) fn all(all: &Arc<Vec<Database>>) -> Vec<Rc<Pool>> {
+    /// Those of a thread. For the one with the jobs, `jobs` is how many of them run at
+    /// the same time.
+    pub(crate) fn all(all: &Arc<Vec<Database>>, jobs: Option<usize>) -> Vec<Rc<Pool>> {
         let one = |(n, d): (usize, &Database)| {
-            Rc::new(Pool { all: all.clone(), n, idle: RefCell::default(), places: Arc::new(Semaphore::new(d.each)), patience: Arc::new(Semaphore::new(d.patient)) })
+            let (each, patient) = (jobs.unwrap_or(d.each), d.patient);
+            Rc::new(Pool { all: all.clone(), n, idle: RefCell::default(), places: Arc::new(Semaphore::new(each)), patience: Arc::new(Semaphore::new(patient)), long: jobs.is_some() })
         };
         all.iter().enumerate().map(one).collect()
     }
@@ -1186,6 +1200,9 @@ impl Pool {
         let mut conn = d.to.enter(CONNECT_TIME).await?;
         conn.most = d.most;
         conn.tell(&d.setup).await?;
+        if self.long {
+            conn.tell(&d.longer).await?;
+        }
         Ok((conn, true))
     }
     fn put_back(&self, mut c: Conn) {
@@ -1323,7 +1340,7 @@ impl<'a> On<'_, 'a> {
                         tx => break tx?,
                     }
                 };
-                if cx.sure() {
+                if cx.sure() && !cx.at_work() {
                     let _ = tx.step_aside(cx);
                     tx.insist().await?;
                 }
@@ -1845,6 +1862,7 @@ mod tests {
         };
         assert_eq!(stop(1292, "Truncated incorrect INTEGER value: 'op_limit points '", false), "The value for points is too large or not allowed.");
         assert_eq!([stop(1062, "Duplicate entry 'Ann' for key 'x'", false), stop(1213, "", false), stop(1205, "", true), stop(3024, "", true)], ["conflict", "conflict", "busy", "busy"]);
+        assert_eq!(stop(1292, "Truncated incorrect INTEGER value: 'op_step Draft'", false), "conflict");
         assert_eq!([stop(1406, "", false), stop(1452, "", false), stop(3854, "Cannot convert string 'Ann' from utf8mb4 to latin1", true)], ["A value is too long.", "This refers to something that does not exist or is still in use.", "A value is not allowed."]);
         // For the log, without what is in a row or came from a visitor.
         assert_eq!(stop(1690, "BIGINT value is out of range in '(5 + 7)'", true), "database: 1690 a value does not fit");

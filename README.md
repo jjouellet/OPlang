@@ -44,6 +44,7 @@ You need Docker, nothing else.
 ./demo examples/blog              # a blog with drafts and search, also written by an AI from GUIDE.md
 ./oplang check examples/notes     # find problems
 ./oplang explain examples/notes   # what the app can do, in plain English
+./oplang changes examples/notes   # what it can do now that it could not do at the last commit
 ./oplang build examples/notes     # one native program
 ./oplang deploy                   # puts an app on a server, see below. Also backup, restore, move and remove
 ./test                            # every test
@@ -95,7 +96,7 @@ The server also makes one by itself every day, if you say where to. Not on that 
 | `OP_BACKUP_KEY` | They are locked with this before they leave the server: `openssl rand -hex 32` makes a good one. **Keep it somewhere else too.** Without it nobody can open them, also not you |
 | `OP_BACKUP_USER`, `OP_BACKUP_PASSWORD` | The name and the password for that storage. S3 calls them access key and secret key |
 
-It keeps the newest 7, and one for each of the last 7 days, 5 weeks and 12 months. Everything about the people who use the site is in there, so older ones go. `./oplang restore root@203.0.113.7 example.com` shows them all, and with the name of one behind it, it puts that one back. It asks first, and what the site had up to then comes to your computer. Everyone has to sign in again after that, because a session that someone ended since could be in there.
+It keeps the newest 7, and one for each of the last 7 days, 5 weeks and 12 months. Everything about the people who use the site is in there, so older ones go. `./oplang restore root@203.0.113.7 example.com` shows them all, and with the name of one behind it, it puts that one back. It asks first, and what the site had up to then comes to your computer. Everyone has to sign in again after that, because a session that someone ended since could be in there. Mail that had not gone out yet is left out, and so are jobs whose time has come since, or both would happen twice.
 
 The app does not know where its backups are, so whoever breaks into it cannot get at them. [restic](https://restic.net) makes them, so they can be opened without OPlang too.
 
@@ -105,7 +106,7 @@ The app does not know where its backups are, so whoever breaks into it cannot ge
 ./oplang move root@203.0.113.7 root@198.51.100.9 example.com examples/blog
 ```
 
-This sets the site up on the new server with all it has, and tries it there. Then the old one shows a page for a moment that says so, while the last of the data goes over. After that it sends everyone on to the new one, so the site works before and after you change the domain. If anything goes wrong on the way, the site goes on where it was.
+This sets the site up on the new server with all it has, and tries it there. Then the old one shows a page for a moment that says so, while the last of the data goes over. After that it sends everyone on to the new one, so the site works before and after you change the domain. Up to then, only the old one runs its jobs. If anything goes wrong on the way, the site goes on where it was.
 
 If someone broke into the old server, do not move the site, because its settings and its data come along, and both could have been changed. Put it on a new one with `deploy`, with new keys and passwords in `.env.example.com`, and then `restore` a backup from before that.
 
@@ -138,9 +139,10 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed |
 | `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait in the middle of saving, for a service or for their turn to hash a password. The second one is about how many people can pay at the same moment |
+| `OP_JOBS` | Only for an app with jobs: how many of them run at the same time, normally up to 4. Each needs a database connection. With `0`, this server leaves them all to others that have the same database |
 | `OP_MEMORY_MB` | How much memory to count on, at least 128. Normally all there is, or the limit of the container |
 
-Told to stop, it answers the requests that have arrived and finishes what it is doing, within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.
+Told to stop, it answers the requests that have arrived and finishes what it is doing, within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. A job that needs more than that is undone, and runs again when a server is there. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.
 
 ## What does not compile
 
@@ -158,6 +160,7 @@ Told to stop, it answers the requests that have arrived and finishes what it is 
 - A link that changes data
 - A database read inside a loop, one that could load a whole table, or one that searches all of it because an index is missing
 - A row that is loaded, changed and saved while someone else could change it too
+- A status that changes when nothing says which one may follow which. Once it does, the database refuses every other step, so nothing that was rejected gets paid
 - A division that has no answer when there is nothing to count
 - A field, button, link or picture without a text for people who cannot see it
 
@@ -187,7 +190,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 - `deploy/` puts a program on a server.
 - [SPEC.md](SPEC.md) explains the design, what it protects against and the known gaps.
 
-Missing so far: browser scripts, background jobs and packages. An app keeps its own tables in Postgres, and works with those of other programs in Postgres, MySQL and MariaDB, but not in SQL Server, Oracle or SQLite.
+Missing so far: browser scripts and packages. An app keeps its own tables in Postgres, and works with those of other programs in Postgres, MySQL and MariaDB, but not in SQL Server, Oracle or SQLite.
 
 ## License
 

@@ -272,3 +272,31 @@ route POST "/pay" access public form { items: [Text max 50] max 4, tell: Text? m
 }
 route POST "/orders" access public form { item: Text max 50 } uses db.write { return json(db.insert(Order { item: form.item }).id) }
 route GET "/safe" access public uses http.read { return json(safe.get("/things/x").status()) }
+
+// ---- jobs ----
+// Mail from a job counts for whoever started it. What runs by itself has no limit.
+job write(to: Email) uses mail { mail.send(to, "Hi", <p>Hi</p>) }
+job invite_one(me: SignedIn, to: Email) uses mail { mail.send(to, "{me.name} invites you", <p><a href="/photos">Look</a></p>) }
+job news every month on day 28 at time_of_day("05:00") in zone("Pacific/Kiritimati") uses db.read, mail {
+  for u in db.all(User any_owner order .id limit 500) { mail.send(u.email, "News", <p>Hi</p>) }
+}
+route POST "/later/write" access public form { to: Email } uses jobs { jobs.start(write(form.to)) return json("started") }
+route POST "/later/invite" access signed_in(user) when not user.confirmed form { to: [Email] max 100 } uses jobs {
+  for to in form.to { jobs.start(invite_one(user, to)) }
+  return json("started")
+}
+route POST "/later/all" access signed_in(user) when user.confirmed and user.email == "boss@example.com" form { to: [Email] max 100 } uses jobs {
+  for to in form.to { jobs.start(write(to)) }
+  return json("started")
+}
+job charge(id: Id<Order>) uses db.read, db.write, http.write {
+  let order = db.one(Order where .id == id lock)?
+  if order.paid { return }
+  if not hub.post("/things/{order.item}", {"order": "{id}"}).ok() { return try_later("the service says no") }
+  db.update(Order where .id == id set .paid = true)
+}
+route POST "/later/buy" access public form { item: Text max 50 } uses db.write, jobs {
+  let order = db.insert(Order { item: form.item })
+  jobs.start(charge(order.id))
+  return json(order.id)
+}

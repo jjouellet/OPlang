@@ -1,4 +1,9 @@
-enum Status { Open, InProgress, Closed }
+// A closed issue can be opened again, and nothing else
+enum Status {
+  Open then InProgress or Closed
+  InProgress then Open or Closed
+  Closed then Open
+}
 
 table User {
   email: Email unique

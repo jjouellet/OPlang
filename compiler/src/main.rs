@@ -39,13 +39,15 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang remove you@server yourdomain.com
                                          take a site off a server, with all it keeps
   oplang explain [path]                  say in plain English what the program can do
+  oplang changes [path] [commit]         say what it can do now that it could not do in
+                                         the last commit, and the other way around
   oplang guide                           print the language guide
 
 path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 30] = [
+const RUNTIME: [(&str, &str); 31] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -54,6 +56,7 @@ const RUNTIME: [(&str, &str); 30] = [
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
     ("src/file.rs", include_str!("../../runtime/src/file.rs")),
     ("src/input.rs", include_str!("../../runtime/src/input.rs")),
+    ("src/jobs.rs", include_str!("../../runtime/src/jobs.rs")),
     ("src/json.rs", include_str!("../../runtime/src/json.rs")),
     ("src/key.rs", include_str!("../../runtime/src/key.rs")),
     ("src/language.rs", include_str!("../../runtime/src/language.rs")),
@@ -313,6 +316,9 @@ impl Source {
         let (f, l, _) = self.place(at);
         format!("{}:{l}", name(f))
     }
+    fn explain(&self, p: &Program) -> explain::Said {
+        explain::explain(p, &self.text, &self.public, &|at| self.line(at))
+    }
     fn show(&self, d: &Diag) -> String {
         let (f, l, c) = self.place(d.span.0);
         let (from, to) = (self.text.floor_char_boundary(d.span.0), self.text.ceil_char_boundary(d.span.1));
@@ -556,7 +562,7 @@ fn build(s: &Source, made: &Made, release: bool, processor: Option<&str>) -> Res
     put(dir.join(".gitignore"), "*\n")?;
     // The parts of the runtime that only some programs need.
     let kept = |k| made.kept == Some(k);
-    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
     put(dir.join("Cargo.toml"), &MANIFEST.replace("path = \"rt\" }", &format!("path = \"rt\", features = {parts:?} }}")))?;
     put(dir.join("Cargo.lock"), LOCK)?;
     // For cargo all of our programs have the same name. After another one in this
@@ -683,7 +689,7 @@ fn our_fault(log: &str) -> bool {
 fn run() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
-    let (mut json, mut fix, mut output, mut site, mut processor, mut path) = (false, false, None, None, None, None);
+    let (mut json, mut fix, mut output, mut site, mut processor, mut paths) = (false, false, None, None, None, vec![]);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => json = true,
@@ -693,11 +699,14 @@ fn run() -> Result<bool, String> {
             "--site" => site = args.next(),
             "--for" => processor = args.next(),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
-            a => path = Some(PathBuf::from(a)),
+            a => paths.push(PathBuf::from(a)),
         }
     }
     match command.as_str() {
         "check" | "test" | "build" | "run" | "explain" => {}
+        // The script ./oplang gets the older version out of git.
+        "changes" if paths.len() == 2 && paths.iter().all(|p| p.exists()) => {}
+        "changes" => return Err("`changes` is a part of the script ./oplang, because it needs git. Run that, or give this the folders of both versions, the older one first".into()),
         "deploy" if site.is_some() && output.is_some() => {}
         c @ ("deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs ssh. Run that")),
         "guide" => {
@@ -710,7 +719,7 @@ fn run() -> Result<bool, String> {
         }
         c => return Err(format!("unknown command `{c}`. Run `oplang help`.")),
     }
-    let path = path.unwrap_or_else(|| ".".into());
+    let path = paths.pop().unwrap_or_else(|| ".".into());
     let mut s = match load(&path) {
         // Who reads the problems as JSON gets an answer in every case.
         Err(e) if json => {
@@ -743,7 +752,16 @@ fn run() -> Result<bool, String> {
     }
     match command.as_str() {
         "check" if !json => println!("No problems."),
-        "explain" => print!("{}", explain::explain(&p, &s.text, &s.public, &|at| s.line(at))),
+        "explain" => print!("{}", s.explain(&p)),
+        "changes" => {
+            let old = load(&paths[0])?;
+            let (before, _, wrong) = analyze(&old);
+            // An older version can be from before a rule that this compiler has.
+            if let Some(d) = wrong.first() {
+                eprintln!("Note: the older version does not pass `check`, so this can miss something. {}\n", old.show(d));
+            }
+            print!("{}", explain::changes(&old.explain(&before), &s.explain(&p)));
+        }
         "test" => {
             let app = build(&s, &made, false, None)?;
             return Ok(Command::new(app).arg("test").status().map_err(|e| e.to_string())?.success());
@@ -855,7 +873,10 @@ mod tests {
     /// Finds the problems, and writes them out in both ways.
     fn problems(text: String) -> Vec<Diag> {
         let s = Source::new(text, vec![("case".into(), 0)], ".".into());
-        let all = analyze(&s).2;
+        let (p, _, all) = analyze(&s);
+        // An older version that someone compares with can have any problem.
+        let said = s.explain(&p);
+        assert_eq!(explain::changes(&said, &said), "Nothing is different.\n");
         s.json(&all);
         all.iter().take(SHOWN).for_each(|d| assert!(s.show(d).contains(&d.msg)));
         all.iter().for_each(|d| assert!(d.span.0 <= d.span.1 && s.text.get(d.span.0..d.span.1).is_some(), "bad span in {d:?}"));
@@ -908,6 +929,10 @@ mod tests {
         assert_eq!(codes(whole("table Customer existing").into()), Vec::<String>::new());
         assert_eq!(codes(whole("settings { shop_db").into()), Vec::<String>::new());
         assert_eq!(codes(login.to_string() + whole("enum Role { Reader, Editor }")), Vec::<String>::new());
+        let page = |path: &str| format!("{made}route GET \"{path}\" access public {{ return not_found() }}\n");
+        assert_eq!(codes(page("/bills") + whole("enum Stage {")), Vec::<String>::new());
+        assert_eq!(codes(page("/bills") + &whole("enum Stage {").replace(" then Sent, Sent then Paid or Draft", ", Sent")).len(), 1);
+        assert_eq!(codes(page("/visits") + whole("table Visit owned")), Vec::<String>::new());
         let lines = whole("type Line { id: Id<Post>").split_once("\n\n").unwrap();
         let posts = format!("table User {{ email: Email unique password: Password name: Text max 80 read .name by signed_in }}\n{login}{enums}{}{}", whole("table Post owned by author").replace("read by everyone", "index .status, .created desc created: Time = now read by everyone"), lines.0);
         assert_eq!(codes(format!("{posts}\nroute GET \"/x\" access signed_in(user) uses db.read {{ {} return json([l.author for l in lines]) }}", lines.1.replace("// [Line]", ""))), Vec::<String>::new());
@@ -1199,7 +1224,7 @@ mod tests {
             let s = Source::new(text.clone(), vec![("a.opl".into(), 0)], ".".into());
             let (p, _, diags) = analyze(&s);
             assert!(diags.is_empty(), "{diags:?}");
-            let shown = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+            let shown = s.explain(&p).to_string();
             assert!(shown.contains("\n  Grade (belongs to nobody)\n") && shown.ends_with(&format!("(worth a human look)\n  Grade (a.opl:2)\n    points to a person with {who}, but belongs to nobody, so each route decides who may see and change it\n")), "{shown}");
         }
         // Accounts cannot be a part of something else. A route that sets the password
@@ -1544,7 +1569,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             ("functions on the way to an account", 300, |_| 0, |n| format!("{JOIN}fn f0(ok: Bool, id: Id<User>) uses db.write {{ if ok {{ db.update(User any_owner where .id == id set .confirmed = true) }} }}\n{}route POST \"/x\" access signed_in(user) uses db.write {{ f{n}(user.confirmed, user.id) return json(1) }}\n",
                 many(n, |i| format!("fn f{}(ok: Bool, id: Id<User>) uses db.write {{ let yes = not ok f{i}(not yes, id) }}\n", i + 1)))),
             // As many rounds as there are roles, and each looks at all that are left.
-            ("roles that open the next route", 25, |_| 0, |n| format!("enum Role {{ {} }}\ntable User {{ email: Email unique password: Password role: Role = Role.C0 }}\nroute GET \"/login\" access public {{ return not_found() }}\n{}route POST \"/x\" access signed_in(user) when user.role == Role.C{n} form {{ to: Email }} uses mail {{ mail.send(form.to, \"x\", <p>x</p>) return json(1) }}\n", list(n + 1, |i| format!("C{i}")),
+            ("roles that open the next route", 25, |_| 0, |n| format!("enum Role in any order {{ {} }}\ntable User {{ email: Email unique password: Password role: Role = Role.C0 }}\nroute GET \"/login\" access public {{ return not_found() }}\n{}route POST \"/x\" access signed_in(user) when user.role == Role.C{n} form {{ to: Email }} uses mail {{ mail.send(form.to, \"x\", <p>x</p>) return json(1) }}\n", list(n + 1, |i| format!("C{i}")),
                 many(n, |i| format!("route POST \"/r{i}\" access signed_in(user) when user.role == Role.C{i} uses db.write {{ db.update(User where .id == user.id set .role = Role.C{}) return json(1) }}\n", i + 1)))),
             // No more than that are followed out of one function.
             ("functions that look and then take", 100, |n| n.min(100), |n| format!("table Item {{ n: Int = 0 }}\ntable Log {{ item: Id<Item> n: Int = 0 index .item, .n }}\nroute GET \"/login\" access public {{ return not_found() }}\nfn f0(id: Id<Item>, n: Int) {{}}\n{}route POST \"/x/{{id: Id<Item>}}\" access public uses db.read, db.write {{ f{n}(id, 1) return redirect(\"/login\") }}\n", many(n, |i| format!("fn f{}(id: Id<Item>, n: Int) uses db.read, db.write {{ if db.count(Log where .item == id and .n > {i}) > {i} {{ db.insert(Log {{ item: id, n: n }}) }} f{i}(id, n) f{i}(id, n + 1) }}\n", i + 1)))),
@@ -1653,7 +1678,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             let (p, made, all) = analyze(&s);
             all.iter().for_each(|d| assert!(s.show(d).contains(&d.msg)));
             assert!(all.is_empty() || s.json(&all).contains("\"ok\":false"));
-            (all.iter().map(|d| format!("{} {}", d.code, s.line(d.span.0).rsplit_once("public/").map_or(String::new(), |n| n.1.into())).trim().into()).collect::<Vec<String>>(), made.rust, explain::explain(&p, &s.text, &s.public, &|at| s.line(at)))
+            (all.iter().map(|d| format!("{} {}", d.code, s.line(d.span.0).rsplit_once("public/").map_or(String::new(), |n| n.1.into())).trim().into()).collect::<Vec<String>>(), made.rust, s.explain(&p).to_string())
         };
         let (codes, rust, said) = check("fn f(n: Int, t: Text) -> Html { return <p><img src=\"/logo.png\" alt=\"\" srcset=\"/logo.png, /img/a-1.jpg 2x\"/><a href=\"/img/a-{n}.jpg\">{b()}</a><a href=\"/{t}/a-1.{t}\">x</a><a href=\"/logo.png?x=1#y\">x</a></p> }
             style \"\"\" a { background: url('/logo.png#x') } \"\"\"
@@ -1708,7 +1733,7 @@ type Going { to: Text max 9 }";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)), "DATA
+        assert_eq!(s.explain(&p).to_string(), "DATA
   Shop
     name: Text, at least 1, at most 20, no duplicates
     lines: [Line], at most 9
@@ -1726,7 +1751,7 @@ type Going { to: Text max 9 }";
 PAGES AND ACTIONS
   POST /w
     who:   anyone
-    does:  reads the database
+    does:  reads Shop
     takes: wish (Wish?)
   GET /go
     who:   anyone
@@ -1750,6 +1775,208 @@ CROSSES ACCOUNTS (worth a human look)
 ");
     }
 
+    /// What happens later, or by itself, is also something that a program can do.
+    #[test]
+    fn explains_jobs() {
+        let of = |text: &str| {
+            let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{:?}", wrong.iter().map(|d| s.show(d)).collect::<Vec<_>>());
+            s.explain(&p)
+        };
+        let old = "table User { email: Email unique password: Password }
+table Bill owned by owner { owner: Id<User> title: Text max 99 paid: Bool = false }
+service bank \"https://bank.example\" { \"x-app\": \"bills\" }
+route GET \"/login\" access public { return not_found() }
+route POST \"/bills/{id: Id<Bill>}\" access signed_in(user) uses db.read, jobs, clock {
+  let b = db.one(Bill for user where .id == id)?
+  jobs.start(pay(b.id))
+  jobs.start(remind(user, b.title), time.now().plus_days(1))
+  return json(1)
+}
+job pay(id: Id<Bill>) uses db.write, http.write, jobs {
+  if not bank.post(\"/pay\", {\"bill\": \"{id}\"}).ok() { return try_later(\"no\") }
+  db.update(Bill any_owner where .id == id set .paid = true)
+  thank(id)
+}
+fn thank(id: Id<Bill>) uses jobs { jobs.start(tell(id)) }
+job tell(id: Id<Bill>) uses db.read, mail {
+  let b = db.one(Bill any_owner where .id == id)?
+  mail.send(db.one(User any_owner where .id == b.owner)?.email, \"Paid\", <p>{b.title}</p>)
+}
+job remind(me: SignedIn, title: Text) uses mail { mail.send(me.email, \"Remember\", <p>{title}</p>) }
+job nightly every day at time_of_day(\"03:00\") in zone(\"UTC\") uses db.read, mail {
+  for u in db.all(User any_owner order .id limit 9) { mail.send(u.email, \"Hi\", <p>Hi</p>) }
+}
+job never { return }
+";
+        let said = of(old).to_string();
+        assert_eq!(said[..said.find("\nCROSSES").unwrap()].split_once("PAGES AND ACTIONS\n").unwrap().1, "  GET /login
+    who:   anyone
+    does:  only shows a page
+  POST /bills/{id: Id<Bill>}
+    who:   signed-in users
+    does:  reads Bill, starts the jobs pay and remind, leads to mail (at most 100 for each person in 5 minutes, and 10 to each address), reads the time
+
+JOBS (work that nobody waits for)
+  pay
+    POST /bills/{id: Id<Bill>} (a.opl:7) starts it
+    does:  changes Bill, starts the job tell, leads to mail, which counts for whoever started it, sends to other services
+    takes: id (Id<Bill>)
+  tell
+    function thank (a.opl:16) starts it
+    does:  reads Bill and User, sends mail, which counts for whoever started it
+    takes: id (Id<Bill>)
+  remind
+    POST /bills/{id: Id<Bill>} (a.opl:8) starts it, not before `time.now().plus_days(1)`
+    does:  sends mail, which counts for whoever started it
+    takes: me (whoever started it), title (Text)
+  nightly
+    when:  every day at time_of_day(\"03:00\") in zone(\"UTC\")
+    does:  reads User, sends any number of mails
+  never
+    when:  never, because nothing starts it
+    does:  nothing that anyone sees
+
+OTHER SERVICES
+  bank: \"https://bank.example\"
+    every call says x-app: \"bills\"
+    job pay (a.opl:12)
+      bank.post(\"/pay\", {\"bill\": \"{id}\"})
+
+COOKIES (kept in the browser of a visitor)
+  none
+
+SENDS MAIL
+  job tell (a.opl:19)
+    mail.send(db.one(User any_owner where .id == b.owner)?.email, \"Paid\", <p>{b.title}</p>)
+  job remind (a.opl:21)
+    mail.send(me.email, \"Remember\", <p>{title}</p>)
+  job nightly (a.opl:23)
+    mail.send(u.email, \"Hi\", <p>Hi</p>)
+");
+        let new = old.replace("\"03:00\"", "\"04:00\"").replace("job never { return }", "job never(again: Bool) uses db.write { if again { db.delete(Bill any_owner where .paid) } }")
+            .replace("  thank(id)\n", "  db.delete(Bill any_owner where .id == id and .paid)\n").replace("jobs.start(remind(user, b.title), time.now().plus_days(1))", "jobs.start(never(true))")
+            .replace(" uses db.read, jobs, clock", " uses db.read, jobs").replace("http.write, jobs {", "http.write {");
+        assert_eq!(explain::changes(&of(old), &of(&new)), "PAGES AND ACTIONS
+  changed: POST /bills/{id: Id<Bill>}
+    does:  reads Bill, starts the jobs never and pay
+      was: reads Bill, starts the jobs pay and remind, leads to mail (at most 100 for each person in 5 minutes, and 10 to each address), reads the time
+
+JOBS (work that nobody waits for)
+  changed: pay
+    does:  changes Bill, deletes Bill, sends to other services
+      was: changes Bill, starts the job tell, leads to mail, which counts for whoever started it, sends to other services
+  changed: remind
+    new: when:  never, because nothing starts it
+    gone: POST /bills/{id: Id<Bill>} starts it, not before `time.now().plus_days(1)`
+  changed: nightly
+    when:  every day at time_of_day(\"04:00\") in zone(\"UTC\")
+      was: every day at time_of_day(\"03:00\") in zone(\"UTC\")
+  changed: never
+    new: POST /bills/{id: Id<Bill>} (a.opl:8) starts it
+    does:  deletes Bill
+      was: nothing that anyone sees
+    new: takes: again (Bool)
+    gone: when:  never, because nothing starts it
+
+CROSSES ACCOUNTS (worth a human look)
+  changed: job pay
+    new: db.delete(Bill any_owner where .id == id and .paid) (a.opl:14)
+  new: job never
+    db.delete(Bill any_owner where .paid) (a.opl:25)
+");
+    }
+
+    /// What another version can do, for a person who does not read code. Neither does
+    /// it say anything about what only moved.
+    #[test]
+    fn compares_versions() {
+        let of = |text: &str, file: &str| {
+            let s = Source::new(text.into(), vec![(file.into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{:?}", wrong.iter().map(|d| s.show(d)).collect::<Vec<_>>());
+            s.explain(&p)
+        };
+        let old = "settings { limit: Int = 5 }
+enum Status { Draft then Sent, Sent then Paid, Paid }
+table User { email: Email unique password: Password }
+table Bill owned by owner { owner: Id<User> title: Text max 99 status: Status = Status.Draft old: Text = \"\" }
+table Gone { n: Int }
+route GET \"/login\" access public { return not_found() }
+route GET \"/bills\" access signed_in(user) uses db.read { return json(db.all(Bill for user order .id limit 9)) }
+route POST \"/bills/{id: Id<Bill>}/send\" access signed_in(user) uses db.write, mail {
+  mail.send(user.email, \"a\", <p>a</p>)
+  return json(db.update(Bill for user where .id == id set .status = Status.Sent))
+}
+route GET \"/old\" access public uses db.read { return json(db.count(Gone)) }
+fn price(n: Int) -> Int { return n * 2 }
+test \"twice\" { assert price(1) == 2 }
+test \"never less\" { assert price(0) == 0 }
+";
+        assert_eq!(explain::changes(&of(old, "a.opl"), &of(old, "a.opl")), "Nothing is different.\n");
+        let moved = format!("// More.\n{}", old.replace("n * 2 }", "n *\n    2 // twice\n}"));
+        assert_eq!(explain::changes(&of(old, "a.opl"), &of(&moved, "b.opl")), "Nothing is different.\n");
+        assert_eq!(explain::changes(&of(old, "a.opl"), &of(&old.replace("n * 2", "n + n"), "a.opl")), "Nothing that `explain` says is different, only code.\n\nOTHER CODE\n  changed: function price (a.opl:13)\n");
+        let new = old.replace("limit: Int = 5", "limit: Int = 50").replace("Sent then Paid, Paid", "Sent then Paid or Draft, Paid then Draft").replace("old: Text = \"\"", "note: Text max 5 = \"\" read by everyone where .title == \"x\" index .title")
+            .replace("\"/bills\" access signed_in(user) uses db.read { return json(db.all(Bill for user", "\"/bills\" access public uses db.read { if db.count(User any_owner) > 9 { return json(1) } return json(db.all(Bill for everyone")
+            .replace("  mail.send(user.email, \"a\", <p>a</p>)\n", "").replace(", mail {", " {").replace("Status.Sent)", "Status.Paid)").replace("table Gone { n: Int }\n", "").replace("route GET \"/old\" access public uses db.read { return json(db.count(Gone)) }\n", "")
+            .replace("test \"never less\" { assert price(0) == 0 }\n", "fn less(n: Int) -> Int { return n - 1 }\ntest \"less\" { assert less(1) == 0 }\n");
+        assert_eq!(explain::changes(&of(old, "a.opl"), &of(&new, "a.opl")), "DATA
+  changed: Bill (each belongs to its `owner`)
+    new: note: Text, at most 5
+    gone: old: Text
+  gone: Gone
+
+WHAT CAN BECOME WHAT
+  changed: Bill.status
+    Sent: can become Paid or Draft
+      was: can become Paid
+    Paid: can become Draft
+      was: stays that
+    new: POST /bills/{id: Id<Bill>}/send (a.opl:8) sets `Status.Paid`
+    gone: POST /bills/{id: Id<Bill>}/send sets `Status.Sent`
+
+PAGES AND ACTIONS
+  changed: GET /bills
+    who:   anyone
+      was: signed-in users
+    does:  reads Bill and User
+      was: reads Bill
+  changed: POST /bills/{id: Id<Bill>}/send
+    does:  changes Bill
+      was: changes Bill, sends mail (at most 100 for each person in 5 minutes, and 10 to each address)
+  gone: GET /old
+
+SETTINGS OF THE SERVER
+  changed: APP_LIMIT: Int, 50 if not set
+    was: APP_LIMIT: Int, 5 if not set
+
+SENDS MAIL
+  gone: POST /bills/{id: Id<Bill>}/send
+
+WHO ELSE MAY DO WHAT (worth a human look)
+  new: Bill
+    everyone, also without an account, may read it, if `.title == \"x\"` (a.opl:4)
+
+CROSSES ACCOUNTS (worth a human look)
+  new: GET /bills
+    db.count(User any_owner) (a.opl:6)
+
+OTHER CODE
+  changed: enum Status (a.opl:2)
+  new: function less (a.opl:12)
+  new: test \"less\" (a.opl:13)
+  gone: test \"never less\"
+");
+        // Two calls in one place stay apart, each with where it is.
+        let two = old.replace("  mail.send(user.email, \"a\", <p>a</p>)\n", "  mail.send(user.email, \"a\", <p>a</p>)\n  mail.send(user.email, \"b\", <p>b</p>)\n");
+        assert_eq!(explain::changes(&of(old, "a.opl"), &of(&two, "a.opl")), "SENDS MAIL
+  changed: POST /bills/{id: Id<Bill>}/send
+    new: mail.send(user.email, \"b\", <p>b</p>) (a.opl:10)
+");
+    }
+
     /// The keys and settings of a program, for a person who has to look after it.
     #[test]
     fn explains_settings() {
@@ -1760,7 +1987,7 @@ route GET \"/b\" access public query { sig: Text max 64 } uses secrets { return 
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        let said = s.explain(&p).to_string();
         assert!(said.contains("    does:  uses secret keys\n"), "{said}");
         assert!(said.contains("
 SETTINGS OF THE SERVER
@@ -1825,7 +2052,7 @@ table Page owned by author { author: Id<User> cascade helper: Id<User>? team: Id
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        let said = s.explain(&p).to_string();
         for whose in ["\n  Paper (each belongs to its `owner`)\n", "\n  Share (each belongs to whoever has its `paper`)\n", "\n  Team\n"] {
             assert!(said.contains(whose), "{said}");
         }
@@ -1881,6 +2108,57 @@ CROSSES ACCOUNTS (worth a human look)
 "), "{said}");
     }
 
+    /// What `check` cannot know to be wrong, and a person can see.
+    #[test]
+    fn explains_what_to_look_at() {
+        let text = "table User { email: Email unique password: Password role: Role = Role.New boss: Bool = false confirmed: Bool = false
+  read by User where .role == Role.Owner
+  read by User where .boss
+  read by User where .confirmed and .role in [Role.New, Role.Mechanic] }
+enum Role in any order { New, Mechanic, Owner }
+enum Phase { Received then Ready, Ready }
+type Progress { phase: Phase in any order note: Text max 9 }
+table Work { progress: Progress steps: [Progress] max 9 }
+route GET \"/login\" access public { return not_found() }
+route POST \"/boss/{id: Id<User>}\" access signed_in(user) when user.boss uses db.write { return json(db.update(User any_owner where .id == id set .boss = true)) }
+route POST \"/owner\" access signed_in(user) uses db.write { return json(db.update(User where .id == user.id set .role = Role.Owner)) }
+route POST \"/confirm\" access signed_in(user) form { token: Text max 100 } uses db.write, auth {
+  let me = auth.redeem(form.token, \"confirm\")?
+  if user.id != me.id { return forbidden() }
+  return json(db.update(User where .id == me.id set .confirmed = true))
+}
+route POST \"/work/{id: Id<Work>}\" access public body { all: [Progress] max 9 } uses db.write {
+  db.update(Work where .id == id set .progress.note = \"a\")
+  db.update(Work where .id == id set .progress.phase = Phase.Ready, .steps = .steps.concat(body.all))
+  return json(db.update(Work where .id == id set .steps = body.all))
+}
+route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"Hi\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) return json(1) }
+";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, diags) = analyze(&s);
+        assert!(diags.is_empty(), "{diags:?}");
+        let said = s.explain(&p).to_string();
+        for want in ["
+WHAT CAN BECOME WHAT
+  User.role, where each can become every other one (worth a human look)
+    a new one has `Role.New`
+    POST /owner (a.opl:11) sets `Role.Owner`
+  Progress.phase inside of Work, where each can become every other one (worth a human look)
+    POST /work/{id: Id<Work>} (a.opl:19) changes it
+    POST /work/{id: Id<Work>} (a.opl:20) changes it
+
+PAGES", "
+WHO ELSE MAY DO WHAT (worth a human look)
+  User
+    whoever has an account with `.role == Role.Owner`, which anyone can get with POST /owner, may read it (a.opl:2)
+    whoever has an account with `.boss` may read it (a.opl:3)
+    whoever has an account with `.confirmed and .role in [Role.New, Role.Mechanic]`, which anyone can get with POST /confirm, may read it (a.opl:4)
+
+CROSSES"] {
+            assert!(said.contains(want), "{said}");
+        }
+    }
+
     /// Rows with a name: what it stands for is said with each query.
     #[test]
     fn explains_rows_with_a_name() {
@@ -1896,7 +2174,7 @@ route GET \"/a\" access signed_in(user) when user.admin query { q: [Text max 9] 
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        let said = s.explain(&p).to_string();
         assert!(said.ends_with("
 CROSSES ACCOUNTS (worth a human look)
   GET /a (a.opl:8)
@@ -1968,7 +2246,7 @@ route POST \"/join\" access public form { token: Text max 100 as \"token (Text),
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)), "DATA
+        assert_eq!(s.explain(&p).to_string(), "DATA
   Photo
     file: File
   User
@@ -1989,7 +2267,7 @@ PAGES AND ACTIONS
     takes: type (Text)
   POST /photos
     who:   anyone
-    does:  changes the database, sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address), sends to other services
+    does:  adds Photo, sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address), sends to other services
     takes: file (Image), to (Email)
   GET /login
     who:   anyone
@@ -2043,8 +2321,8 @@ CROSSES ACCOUNTS (worth a human look)
         let most = "const MAX_MAILS: u32 = 100;";
         assert!(include_str!("../../runtime/src/auth.rs").contains(most) && include_str!("../../runtime/src/auth.rs").contains("const MAX_TRIES: u32 = 10;"));
         let said = |when: &str, more: &str| {
-            let text = format!("enum Role {{ Member, Editor, Boss }}
-enum Kind {{ Reader, Writer }}
+            let text = format!("enum Role in any order {{ Member, Editor, Boss }}
+enum Kind in any order {{ Reader, Writer }}
 settings {{ owner: Email }}
 table User {{ email: Email unique password: Password name: Text max 9 age: Int admin: Bool = false blocked: Bool = false active: Bool = true role: Role = Role.Member
   confirmed: Bool = false paid: Bool = false kind: Kind = Kind.Reader }}
@@ -2054,7 +2332,7 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
             let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
             let (p, made, diags) = analyze(&s);
             assert!(diags.is_empty(), "{when}: {diags:?}");
-            let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+            let said = s.explain(&p).to_string();
             let any = made.rust.contains("cx.some_mail();");
             assert_eq!((said.contains("does:  sends any number of mails\n"), said.contains("does:  sends mail (at most 100 for each person in 5 minutes, and 10 to each address)\n")), (any, !any), "{when}");
             any
@@ -2174,7 +2452,7 @@ route POST \"/x\" access signed_in(user) when {when} form {{ to: Email }} uses m
             let (p, rust, diags) = analyze(&s);
             assert!(diags.is_empty(), "{made}: {diags:?}");
             assert_eq!(rust.rust.contains("cx.some_mail();"), any, "{made} {when}");
-            assert_eq!(explain::explain(&p, &s.text, &[], &|at| s.line(at)).contains("sends any number of mails"), any, "{made} {when}");
+            assert_eq!(s.explain(&p).to_string().contains("sends any number of mails"), any, "{made} {when}");
         }
     }
 
@@ -2604,7 +2882,7 @@ route POST \"/confirm\" access public form { token: Text max 100 } uses db.write
         let said = |code: &str| {
             let s = Source::new(format!("enum Kind {{ Match, Training }}\ntable Spot {{ name: Text max 9 }}\n{code}"), vec![("a.opl".into(), 0)], ".".into());
             let (p, _, diags) = analyze(&s);
-            (diags.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join("\n"), explain::explain(&p, &s.text, &[], &|at| s.line(at)))
+            (diags.iter().map(|d| format!("{} {}", d.msg, d.help.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join("\n"), s.explain(&p).to_string())
         };
         for (takes, like) in [("Text? max 9", Some("\"\"")), ("Int? min 0 max 9", Some("0")), ("Kind?", None), ("Date?", None), ("Id<Spot>?", None)] {
             let route = |value: &str| format!("route GET \"/\" access public query {{ a: {takes} }} {{ return page(\"Hi\", <main><a href=\"/?a={{{value}}}\">next</a></main>) }}");
@@ -2827,7 +3105,7 @@ route POST \"/logout\" access signed_in(user) uses auth, cookies { auth.logout()
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        let said = s.explain(&p).to_string();
         let short = "until the browser closes, and at most 16 hours";
         assert_eq!(said.split("\nCOOKIES").nth(1).unwrap().split("\n\n").next().unwrap(), format!(" (kept in the browser of a visitor)
   __Host-session: who is signed in
@@ -2902,7 +3180,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         let s = Source::new(text.into(), vec![("a\n\u{202e}b.opl".into(), 0)], ".".into());
         let (p, _, diags) = analyze(&s);
         assert!(diags.is_empty(), "{diags:?}");
-        let said = explain::explain(&p, &s.text, &[], &|at| s.line(at));
+        let said = s.explain(&p).to_string();
         for line in ["  GET /x/{id: Int max 9 min 1}", "    who:   signed-in users when user.motto == \"a does:  only shows a page\" or true", "  APP_OPEN: Date, date( \"2026-01-31\") if not set",
             "  APP_MOTTO: Text, \"a // b APP_FAKE: Text, required\" if not set", "  GET /y (a\u{fffd}\u{fffd}b.opl:10)", "    redirect_outside( url.parse(query.to)?)"] {
             assert!(said.lines().any(|l| l == line), "{line} is not in {said}");
@@ -2968,7 +3246,9 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
             ("settings { a: Emial = \"a@example.com\" }", "There is no type `Emial`. Did you mean `Email`?"),
             ("settings { a: time_of_day }", "There is no type `time_of_day`. Did you mean `TimeOfDay`?"),
             ("settings { a: Int max 5 = 6 }", "This default is outside its own limits. -"),
-            ("settings { a: Text unique = \"a\" }", "`unique` and `cascade` only work in a table, and defaults also in `settings`. -"),
+            ("settings { a: Text unique = \"a\" }", "`unique` and `cascade` only work in a table, `in any order` also in a `type`, and defaults also in `settings`. -"),
+            ("table Spot { a: Int b: Int }\nroute POST \"/x/{id: Id<Spot>}\" access public uses db.write { db.update(Spot where .id == id set .a = if .b > 1 { .a } else { 2 }) return not_found() }",
+             "This cannot run inside a query. In a query, this only works without columns in it. Load the row with `lock`, and work out the value from that. Or write one query for each case, with the condition in its `where`."),
             ("fn f(t: Text) -> Text { return t.replace_matches(\"\\s+\", \" \") }", r#"Unknown escape. Use \n, \t, \", \\, \{ or \}. For a pattern, write it between three quotes, where a `\` stays as it is: `"""\s+"""`."#),
             ("fn f(t: Text) -> Text { return t.replace_matches(\"\"\"\\s+\"\"\", \" \") }", ""),
             ("fn config() -> Int { return 1 }\nfn f() -> Int { return config }", "`config` is a function, not a value. Call it: `config(...)`."),

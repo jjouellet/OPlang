@@ -427,7 +427,7 @@ def backups():
     check("a site", code in (0, 1) and motto() == "One" and ask("/notes", "POST", {"body": "x"}, cookie)[1] == b"1" and (not folder or theirs() == b"near"), said)
     name, user = "op_shop_internal", f"op{current()}_shop_internal"
     root, notes, fine = f"root@{SERVER}", lambda: ask("/notes", cookie=cookie)[1], lambda: (motto(), ask("/notes", "POST", {"body": "y"}, cookie)[0]) == ("One", 200)
-    sql("create table op_mail (id int); insert into op_mail values (1)", who=name)
+    sql("create table op_mail (id int); insert into op_mail values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who=name)
     said, code = oplang("backup", root, SHOP, "one.sql.gz")
     text = gzip.open(f"{W}/one.sql.gz", "rt", encoding="utf-8").read()
     check("a backup has all of it, and is only for who made it", code == 0 and os.stat(f"{W}/one.sql.gz").st_mode & 0o777 == 0o600 and f'\n--   APP_LINK_KEY="{KEY}"\n' in text and "\nCOPY public.note " in text and "keep it safe" in said, said)
@@ -454,6 +454,7 @@ def backups():
     check("a backup brings everything back", code == 0 and motto() == "One" and ask("/notes", cookie=cookie)[0] != 200, said)
     cookie = back()
     check("but nobody is signed in, and no mail goes out again", notes() == b"1" and fine() and sql("select count(*) from op_mail") == "0", notes())
+    check("nor does a job run again, and one that has to wait still waits", sql("select string_agg(id::text, ' ') from op_job") == "2", sql("select * from op_job"))
     check("and what was there is not lost either", len(before()) == 1 and "COPY public.note (id, owner) " in before()[0] and not there_is(f"{name}.before"), before())
     # One from before an update, when the program had another rule for a column. Someone saves something while it goes in.
     changed(lambda t: re.sub("op_ck_[0-9a-f]{16}_note_body", "op_ck_0123456789abcdef_note_body", t)); wait_at("sed", "transaction_timeout")
@@ -535,13 +536,15 @@ def move():
     names(f"{SHOP} www.{SHOP}"); there(f"echo '{SERVER} {SHOP}' >>/etc/hosts", at=SECOND)
     said, code = deploy(settings=f"APP_MOTTO=One\nAPP_LINK_KEY={KEY}\n"); trust(); cookie = ann()
     check("a site", code in (0, 1) and motto() == "One" and ask("/notes", "POST", {"body": "x"}, cookie)[1] == b"1", said)
-    sql("create table op_mail (id int); insert into op_mail values (1)", who="op_shop_internal")
+    sql("create table op_mail (id int); insert into op_mail values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who="op_shop_internal")
     going = [f"root@{SERVER}", f"root@{SECOND}", SHOP, "site"]
+    tells = lambda: there(f"tr '\\0' '\\n' </proc/$(systemctl show -p MainPID --value oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).service)/environ | grep -E '^OP_(JOBS|PROXIES)=' | sort", at=SECOND)
     check("not to where it is", "the same server twice" in oplang("move", going[0], going[0], SHOP, "site")[0])
     # Here Caddy makes its certificates itself, and the servers do not know it yet.
     said, code = oplang("move", *going)
     check("when the old server does not get to the new one, nothing changes", code == 1 and "does not get to the new one" in said and "Nothing has changed for visitors" in said and "Closing" not in said and motto() == "One", said)
     check("nor does the new one let anybody save something that the last copy replaces", ask("/motto", at=SECOND)[0] == ask("/notes", "POST", {"body": "x"}, cookie, at=SECOND)[0] == 503, motto(at=SECOND))
+    check("and it runs no jobs, because the old one still does", tells() == "OP_JOBS=0\nOP_PROXIES=1", tells())
     there("cat >/usr/local/share/ca-certificates/caddy.crt && update-ca-certificates" if APT else "cat >/etc/pki/ca-trust/source/anchors/caddy.pem && update-ca-trust", input=open(f"{W}/root.crt").read()); there("systemctl restart caddy")
 
     # ---- someone broke into the old server, and would like to have the new one and this computer too ----
@@ -600,7 +603,7 @@ def move():
     ended = [k for _, k in results if "RemoteDisconnected" in str(k) or "ConnectionReset" in str(k)]
     check("visitors only wait a moment, or see that page", set(kinds) - set(ended) <= {200, 503} and len(ended) <= 2 * len(crowd) and max(shut) - min(shut) < 30, (kinds, max(shut) - min(shut)))
     check("nothing that they saved is lost, and they are still signed in", ask("/notes", cookie=cookie)[1] == str(len(saved) + 1).encode() and len(saved) > 20, (ask("/notes", cookie=cookie), len(saved)))
-    check("mail that still has to go out goes along", sql("select count(*) from op_mail", at=SECOND) == "1")
+    check("mail that still has to go out goes along, and so do all jobs, which run there now", sql("select count(*) from op_mail", at=SECOND) == "1" and sql("select count(*) from op_job", at=SECOND) == "2" and tells() == "OP_PROXIES=1", tells())
     check("both servers lead to it, with its certificate", motto(at=SERVER) == motto(at=SECOND) == "Two" and there(f"cat /opt/oplang/{SHOP}/current/settings", at=SECOND) == f'APP_LINK_KEY="{KEY}"\nAPP_MOTTO="Two"')
     # Or it would send the mail that is still in its database once more, when the server starts again.
     check("the old one has stopped for good", set(there(f"for f in is-active is-enabled; do systemctl $f oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).{{socket,service}}; done").split()) == {"inactive", "disabled"})

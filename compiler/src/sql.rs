@@ -6,6 +6,7 @@
 //! with marks in it, and `parts` turns those into what the runtime takes.
 
 use crate::check::rights::{worked, Asks, At, Beyond, Right, Role, MOST_ASKED, MOST_ROLES};
+use crate::check::steps::Step;
 use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, plain, result, rust, show, written, Gen, COLUMNS, NO_PASSWORD};
 use crate::parse;
 use crate::syntax::*;
@@ -253,7 +254,7 @@ pub fn default(p: &Program, t: &Ty, e: &Expr) -> Option<String> {
     })
 }
 /// A text in SQL. Without a backslash in it, that is all it takes.
-fn text(s: &str) -> String {
+pub(crate) fn text(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -579,12 +580,18 @@ const JOINS: &str = "\u{2}";
 const RIGHT: char = '\u{3}';
 /// Around the number of a side of an `or`, before and after it.
 const SIDE: char = '\u{4}';
+/// No query that is ready has any of these in it.
+pub const MARKS: [char; 3] = ['\u{2}', RIGHT, SIDE];
 /// In a query for another database: after the number of a list, around the list that
 /// a loop goes through, where that loop ends, and for the value whose turn it is.
 const LIST: char = '\u{5}';
 const EACH: char = '\u{6}';
 const DONE: char = '\u{7}';
 const IT: char = '\u{8}';
+/// Whether this is only a value that comes with the query, like `$2`.
+fn is_param(sql: &str) -> bool {
+    sql.strip_prefix('$').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+}
 /// What `db.group` and `into` cannot fill, because no column ever holds it.
 fn never_stored(t: &Ty) -> bool {
     matches!(t, Ty::Map(..) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password | Ty::Upload | Ty::Image | Ty::HttpAnswer)
@@ -1105,8 +1112,13 @@ impl<'p> Gen<'p> {
                 Some(may) if !late => ("(".into(), format!(" AND {may})")),
                 Some(may) => (format!("CASE WHEN {may} THEN "), " ELSE false END".into()),
             };
+            // What has to be true first is there again next to what waits for it.
             let mark = format!("{SIDE}{n}{SIDE}");
-            sql = sql.replacen(&mark, &before, 1).replacen(&mark, &after, 1);
+            let mut open = false;
+            while let Some(at) = sql.find(&mark) {
+                open = !open;
+                sql.replace_range(at..at + mark.len(), if open { &before } else { &after });
+            }
         }
         sql
     }
@@ -1197,6 +1209,7 @@ impl<'p> Gen<'p> {
                 let w = self.turns.iter().find(|t| has(e, false, &|n| n == t.0)).map(|t| t.0);
                 self.err("OP401", "This cannot run inside a query.", e.s).help = Some(match w {
                     _ if changes => "In `set`, a list can change itself, with values from outside of the query: `.tags = .tags.concat([tag])` or `.tags = .tags.without(tag)`.".into(),
+                    _ if matches!(e.k, E::If(..) | E::Match(..)) => "In a query, this only works without columns in it. Load the row with `lock`, and work out the value from that. Or write one query for each case, with the condition in its `where`.".into(),
                     Some(w) => format!("Make a list of these before the query, like `let ready = [{w}.trim() for {w} in list]`, and go through that."),
                     None => "Compare a column with a value, like `.title == name`.".into(),
                 });
@@ -1911,7 +1924,7 @@ impl<'p> Gen<'p> {
         if (!q.fields.is_empty() && q.into.is_none()) || insert {
             self.known_fields(t, &q.fields);
         }
-        let mut sets = vec![];
+        let (mut sets, mut moves) = (vec![], vec![]);
         for (n, fs, e) in q.fields.iter().filter(|_| q.into.is_none()) {
             if n == "id" && t.key.kind == Kind::Text {
                 if update {
@@ -1962,6 +1975,12 @@ impl<'p> Gen<'p> {
             ps.loose = false;
             // Another program can have kept an address with capitals. Ours never are.
             let copied = !t.theirs && *bare(&c.ty) == Ty::Email && self.p.tables.iter().any(|t| t.theirs);
+            if insert {
+                self.first_choice(t, c, e);
+            } else {
+                let old = ours(self.p, t, &c.ty, format!("\"{}\"", c.called()));
+                moves.extend(self.step((t, c), (e, q), (&old, &ps.typed(&c.ty, &v)), away.is_some()).map(|step| (n, step)));
+            }
             sets.push((n, if copied { format!("lower({v} COLLATE \"C\")") } else { v }));
         }
         if update && away.is_some() {
@@ -1999,6 +2018,12 @@ impl<'p> Gen<'p> {
             parts.push((column, format!("jsonb_set({now}, '{{{}}}', ${v}::jsonb)", path.join(","))));
         }
         sets.extend(parts);
+        if update {
+            self.unwatched(t, q);
+        }
+        // There, a column can have a type of its own that only a value on its own
+        // takes over. So the condition looks at the steps, and not the new value.
+        let by_type = t.theirs && away.is_none();
         // The query up to its `where`, and what comes after that.
         let (mut sql, mut end) = (String::new(), String::new());
         let (mut result, mut to) = (row.clone(), t);
@@ -2045,7 +2070,16 @@ impl<'p> Gen<'p> {
                 sets.push((&ID, if away.is_some() { ps.add(&Ty::Id(t.name.clone()), "rt::new_uuid()?") } else { "gen_random_uuid()".into() }));
             }
         } else if update {
-            let all: Vec<_> = sets.iter().map(|(n, v)| format!("\"{}\" = {v}", t.column(n))).collect();
+            let all: Vec<_> = sets.iter().map(|(n, v)| match moves.iter().find(|s| s.0 == *n) {
+                Some((_, Step { test, no })) if !by_type => format!("\"{}\" = CASE WHEN {test} THEN {v} ELSE {no}{} END", t.column(n), if away.is_some() { "" } else { "::text" }),
+                // The text of a choice that was worked out, or that another column has. With
+                // a row of this table, the database turns it into the type that this one has.
+                _ if by_type && !is_param(v) && self.col(t, n).is_some_and(|c| matches!(bare(&c.ty), Ty::Enum(_))) => {
+                    let c = t.column(n);
+                    format!("\"{c}\" = (jsonb_populate_record({name}.*, jsonb_build_object({}, {v}))).\"{c}\"", text(c))
+                }
+                _ => format!("\"{}\" = {v}", t.column(n)),
+            }).collect();
             sql = format!("UPDATE {name} SET {}", all.join(", "));
         } else if delete {
             sql = format!("DELETE FROM {name}");
@@ -2175,6 +2209,12 @@ impl<'p> Gen<'p> {
                 let late = late.join(" AND ");
                 let first = if tests.is_empty() { "true".into() } else { tests.join(" AND ") };
                 tests.push(if theirs { format!("CASE WHEN {first} THEN {late} ELSE false END") } else { late });
+            }
+            if by_type && !moves.is_empty() {
+                // Only for a row that all the rest fits.
+                let first = if tests.is_empty() { "true".into() } else { tests.join(" AND ") };
+                let all: Vec<_> = moves.iter().map(|(_, Step { test, no })| format!("CASE WHEN {test} THEN true ELSE {no} > 0 END")).collect();
+                tests.push(format!("CASE WHEN {first} THEN {} ELSE false END", all.join(" AND ")));
             }
             if !tests.is_empty() {
                 _ = write!(sql, " WHERE {}", tests.join(" AND "));

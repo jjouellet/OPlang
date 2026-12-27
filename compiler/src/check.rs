@@ -10,28 +10,30 @@ use std::rc::Rc;
 
 mod address;
 mod flow;
+mod jobs;
 mod loads;
 mod picked;
 pub(crate) mod rights;
 mod slow;
 mod spoken;
+pub(crate) mod steps;
 pub(crate) use loads::COLUMNS;
 pub(crate) use picked::Picks;
 
-pub(crate) const EFFECTS: [&str; 12] =
-    ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail"];
+pub(crate) const EFFECTS: [&str; 13] =
+    ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail", "jobs"];
 /// What a link to a page must not cause.
-const CHANGES: [&str; 5] = ["db.write", "auth", "cookies", "http.write", "mail"];
+const CHANGES: [&str; 6] = ["db.write", "auth", "cookies", "http.write", "mail", "jobs"];
 const BUILT_IN: [&str; 26] = [
     "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Language", "Url", "Html", "Xml",
     "Reply", "Secret", "SecretKey", "Password", "SignedIn", "Id", "Map", "PageInfo", "Upload", "Image", "File", "HttpAnswer",
 ];
 /// The functions that every program has.
-const FUNCTIONS: [&str; 16] = [
+const FUNCTIONS: [&str; 17] = [
     "page", "json", "file", "plain_text", "xml", "redirect", "redirect_outside", "moved", "with_status", "not_found", "forbidden",
-    "bad_request", "date", "time_of_day", "zone", "language",
+    "bad_request", "date", "time_of_day", "zone", "language", "try_later",
 ];
-const NAMESPACES: [&str; 9] = ["url", "time", "log", "password", "auth", "random", "request", "cookie", "mail"];
+const NAMESPACES: [&str; 10] = ["url", "time", "log", "password", "auth", "random", "request", "cookie", "mail", "jobs"];
 
 /// A file in the folder `public`, which is part of the program.
 #[derive(Clone)]
@@ -56,6 +58,8 @@ pub struct Made {
     pub kept: Option<Kept>,
     /// Whether some tables are in another database.
     pub away: bool,
+    /// Whether it has jobs.
+    pub jobs: bool,
 }
 
 #[derive(Clone)]
@@ -170,6 +174,7 @@ impl<'p, T> Names<'p, T> {
 enum Ret {
     Route,
     Func { ty: Ty, awaits: bool },
+    Job,
     Pure,
 }
 
@@ -222,8 +227,18 @@ pub(crate) struct Gen<'p> {
     action: Option<&'p Route>,
     /// Whether it sends mail.
     mails: bool,
+    /// The functions and jobs that do, or that lead to one that does.
+    mailing: HashSet<&'p str>,
     /// Who may send any number of them. Made when the first route asks.
     picks: Option<Picks<'p>>,
+    /// What the program does with columns that have a choice in them. Made when the
+    /// first query asks.
+    moved: Option<steps::Moves<'p>>,
+    /// Enums that should say which choice may follow which, and do not. And columns
+    /// that should say whether that counts for them.
+    unsaid: HashSet<(&'p str, &'p str)>,
+    /// The last place that reads what a service has answered.
+    answered: Option<Span>,
     /// Whether it makes tokens that work once.
     pub tokens: bool,
     /// What those are for: the text, its place, and whether it is where one is made.
@@ -276,6 +291,8 @@ struct Spare<'p> {
 }
 
 type Typed = (Ty, String);
+/// Columns, each as its table and its own name.
+type Cols<'p> = HashSet<(&'p str, &'p str)>;
 /// Only there a token can be written.
 #[derive(Default)]
 struct Sending {
@@ -727,7 +744,7 @@ impl<'p> Gen<'p> {
                     Some("Point to the things that such a row is about.".into());
             }
             Ty::Row(n) if self.table(n).is_none() => {
-                let ours = self.others(self.p.tables.iter().map(|t| &t.name).chain(self.p.enums.iter().map(|e| &e.0)));
+                let ours = self.others(self.p.tables.iter().map(|t| &t.name).chain(self.p.enums.iter().map(|e| &e.name)));
                 let best = closest(n, &[ours.clone(), BUILT_IN.map(String::from).to_vec()].concat());
                 self.unknown("OP101", "type", n, self.word(n, s), &best.map_or(ours, |b| vec![b]))
             }
@@ -845,8 +862,10 @@ impl<'p> Gen<'p> {
             }
             self.limits(&c.limits, base, c.s);
             self.limits(&c.items, item, c.s);
-            if !table && (c.unique || c.cascade || c.default.is_some() && !setting) {
-                let d = self.err("OP103", "`unique` and `cascade` only work in a table, and defaults also in `settings`.", c.s);
+            // A record in a column can note a choice too.
+            let kept = table || kind == "type";
+            if !table && (c.unique || c.cascade || c.free.is_some() && !kept || c.default.is_some() && !setting) {
+                let d = self.err("OP103", "`unique` and `cascade` only work in a table, `in any order` also in a `type`, and defaults also in `settings`.", c.s);
                 if c.default.is_some() && !setting {
                     d.help = Some("Make the field optional, and write `?? 1` where it is used.".into());
                 }
@@ -857,6 +876,9 @@ impl<'p> Gen<'p> {
             }
             if c.cascade && !matches!(base, Ty::Id(_)) {
                 self.err("OP103", "`cascade` only works on an Id.", c.s);
+            }
+            if let Some(s) = c.free.filter(|_| kept && !unknown) {
+                self.any_order(base, s);
             }
             match item {
                 Ty::Row(n) if ok && kind != "type" => self.reads(n, match (table, signed) {
@@ -1078,17 +1100,13 @@ impl<'p> Gen<'p> {
             }
             let base = bare(&c.ty);
             let item = if let Ty::List(t) = base { &**t } else { base };
-            let ok = match item {
-                Ty::Id(_) => !column,
-                Ty::Row(n) => self.table(n).is_none_or(|t| !t.stored),
-                Ty::Time => true,
-                t => plain(t),
-            };
+            let ok = self.in_json(item, column);
             if !ok {
                 let place = match from {
                     From::Column => "kept in a column",
                     From::Request | From::Signed => "read from a request",
                     From::Service => "read from an answer",
+                    From::Job => "given to a job",
                 };
                 self.err("OP103", format!("{name} is {place} as JSON, so its field `{}` cannot be {}.", c.name, show(&c.ty)), c.s).help = Some(match item {
                     Ty::Id(_) => "The database cannot look after ids inside JSON. Use a table with a row for each.".into(),
@@ -1103,6 +1121,16 @@ impl<'p> Gen<'p> {
                 Ty::Row(n) if ok => self.reads(n, from),
                 _ => {}
             }
+        }
+    }
+
+    /// Whether JSON that the program reads can have such a value in it.
+    fn in_json(&self, t: &Ty, column: bool) -> bool {
+        match t {
+            Ty::Id(_) => !column,
+            Ty::Row(n) => self.table(n).is_none_or(|t| !t.stored),
+            Ty::Time => true,
+            t => plain(t),
         }
     }
 
@@ -1200,7 +1228,7 @@ impl<'p> Gen<'p> {
         self.columns(&p.settings, "setting", false);
         self.databases();
         let (mut names, mut tables) = (HashSet::new(), HashSet::new());
-        let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.0, e.1)));
+        let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.name, e.s)));
         for (n, s) in types {
             if !names.insert(n.clone()) {
                 self.err("OP102", format!("`{n}` is declared twice."), s);
@@ -1210,11 +1238,14 @@ impl<'p> Gen<'p> {
                 self.err("OP102", format!("`{n}` is built in. Pick a different name."), s);
             }
         }
-        for (_, _, vs) in &p.enums {
+        for e in &p.enums {
             let (mut seen, mut texts) = (HashSet::new(), HashSet::new());
-            for v in vs {
+            for v in &e.choices {
                 if !seen.insert(&v.name) {
-                    self.err("OP102", format!("`{}` is listed twice.", v.name), v.s);
+                    let d = self.err("OP102", format!("`{}` is listed twice.", v.name), v.s);
+                    if e.has_steps() {
+                        d.help = Some("A choice is there once, with all that may follow it. Between those there is an `or`: `Submitted then Approved or Rejected`.".into());
+                    }
                 } else if !texts.insert(v.text()) {
                     self.err("OP102", format!("Two choices are both called \"{}\" outside of the program.", v.text()), v.other.as_ref().map_or(v.s, |o| o.1));
                 }
@@ -1222,6 +1253,7 @@ impl<'p> Gen<'p> {
                     self.err("OP103", if n.is_empty() { "This text is empty." } else { "This cannot be the text of a choice." }, *s).help =
                         Some("It has at most 100 bytes, and no line breaks, `\"`, `\\` or `$`.".into());
                 }
+                self.steps_of(e, v);
             }
         }
         for t in &p.tables {
@@ -1309,8 +1341,12 @@ impl<'p> Gen<'p> {
                 }
             }
             self.check_type(&f.ret, f.s);
+            if f.job.is_some() {
+                self.job(f);
+            }
         }
         self.recursion();
+        self.no_sessions();
     }
 
     /// Checks what a table and its columns are called in the database, and what
@@ -1399,8 +1435,17 @@ impl<'p> Gen<'p> {
             f.body.iter().for_each(|s| crate::walk::stmt(s, &mut find));
             calls
         }).collect();
+        self.who_mails(&calls);
+        self.never_rests(&places);
+        // What a job does counts where it is started, so jobs come first too. But one
+        // can start itself, or whatever leads to it, and that is no recursion.
+        let all = callees_first(&calls);
+        let calls: Vec<Vec<usize>> = calls.into_iter().map(|c| c.into_iter().filter(|g| self.p.funcs[*g].job.is_none()).collect()).collect();
         let order = callees_first(&calls);
-        self.ordered = order.iter().map(|i| &self.p.funcs[*i]).collect();
+        let mut at = vec![0; all.len()];
+        all.iter().enumerate().for_each(|(n, f)| at[*f] = n);
+        let fits = calls.iter().enumerate().all(|(f, to)| to.iter().all(|g| at[*g] < at[f]));
+        self.ordered = if fits { &all } else { &order }.iter().map(|i| &self.p.funcs[*i]).collect();
         for i in circles(&calls, &order) {
             let f = &self.p.funcs[i];
             self.err("OP104", format!("`{}` ends up calling itself. Recursion is not supported.", f.name), f.s).help = Some("Use a loop over a list.".into());
@@ -1419,7 +1464,7 @@ impl<'p> Gen<'p> {
         if self.find(name).is_some_and(|v| copied.is_none_or(|c| v.at < c.1)) {
             self.err("OP102", format!("`{name}` already exists here. Pick a different name."), s);
         }
-        if ["db", "settings"].contains(&name) || NAMESPACES.contains(&name) {
+        if ["db", "settings"].contains(&name) || self.built_in(name) {
             self.err("OP102", format!("`{name}` is built in. Pick a different name."), s);
         }
         if self.by_service.contains_key(name) {
@@ -1428,6 +1473,11 @@ impl<'p> Gen<'p> {
         let code = format!("v_{name}");
         self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None, made: false, known: false, seen: None, rows: false, at: s.0 });
         code
+    }
+    /// Whether this is what stands before the functions of one kind, like `mail`. In
+    /// a program without jobs, `jobs` can be a list of vacancies.
+    fn built_in(&self, name: &str) -> bool {
+        NAMESPACES.contains(&name) && (name != "jobs" || self.p.funcs.iter().any(|f| f.job.is_some()))
     }
     /// The whole number that `e` always is.
     pub fn always(&self, e: &Expr) -> Option<i64> {
@@ -1725,13 +1775,17 @@ impl<'p> Gen<'p> {
                 let (v, b) = self.looped(l, each, |g| g.block(body));
                 format!("for {v} in {it} {{ cx.tick();\n{b}}}\n")
             }
+            Stmt::Return(_, e) if self.ret == Ret::Job => self.job_ends(e.as_ref()),
             Stmt::Return(s, e) => {
                 let (want, wrap) = match &self.ret {
                     Ret::Route => (Ty::Reply, true),
                     Ret::Func { ty, awaits } => (ty.clone(), *awaits),
-                    Ret::Pure => (Ty::Err, false),
+                    Ret::Job | Ret::Pure => (Ty::Err, false),
                 };
+                let later = |e: &Expr| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Name(n) if n == "try_later"));
                 let c = match e {
+                    // That says what to do about it.
+                    Some(e) if later(e) => self.expr(e, None).1,
                     Some(e) if want == Ty::Unit => {
                         self.err("OP105", "This function returns nothing.", e.s).help = Some("Add `-> Type` to the function.".into());
                         String::new()
@@ -1793,6 +1847,8 @@ impl<'p> Gen<'p> {
         }
         let kind = if let Some(all) = self.p.choices(n) {
             Some(("an enum", format!("Write one of its choices, like `{n}.{}`, or `{n}.all()` for a list of them.", all.first().map_or("Name", |v| &v.name))))
+        } else if self.by_func.get(n).is_some_and(|f| f.job.is_some()) {
+            Some(("a job", format!("Start it: `jobs.start({n}(...))`.")))
         } else if func {
             Some(("a function", format!("Call it: `{n}(...)`.")))
         } else {
@@ -2035,12 +2091,16 @@ impl<'p> Gen<'p> {
                     }
                     return none(self);
                 };
+                if self.ret == Ret::Job && self.answered == Some(x.s) {
+                    self.err("OP105", "This ends the job for good when the service does not answer.", e.s).help =
+                        Some("Let it run again: `if let made = answer.read(Made) { ... return }`, and after that `return try_later(\"no answer\")`.".into());
+                }
                 let bail = match &self.ret {
-                    Ret::Route => "return Err(Stop::NotFound)",
+                    Ret::Route | Ret::Job => "return Err(Stop::NotFound)",
                     Ret::Func { ty: Ty::Opt(_), awaits: true } => "return Ok(None)",
                     Ret::Func { ty: Ty::Opt(_), awaits: false } => "return None",
                     _ => {
-                        self.err("OP105", "`?` works in a route, or in a function that returns an optional.", e.s);
+                        self.err("OP105", "`?` works in a route, in a job, or in a function that returns an optional.", e.s);
                         ""
                     }
                 };
@@ -2676,7 +2736,7 @@ impl<'p> Gen<'p> {
             E::Name(n) => n,
             E::Field(b, m, ms) => {
                 if let E::Name(ns) = &b.k {
-                    if NAMESPACES.contains(&ns.as_str()) {
+                    if self.built_in(ns) || ns == "jobs" && self.find(ns).is_none() {
                         return self.namespace(ns, m, a, s);
                     }
                     if let Some(&i) = self.by_service.get(ns.as_str()) {
@@ -2700,6 +2760,14 @@ impl<'p> Gen<'p> {
             }
         };
         if let Some(f) = self.by_func.get(n.as_str()).copied() {
+            if f.job.is_some() {
+                let call = self.src.get(s.0..s.1).unwrap_or("").to_string();
+                let d = self.err("OP105", format!("`{n}` is a job, so it is started, and nothing waits for it."), s);
+                d.help = Some("Write `jobs.start(...)` around it. What has to be there right away is for a function.".into());
+                d.edit = Some((s, format!("jobs.start({call})")));
+                self.visit(a);
+                return bad;
+            }
             if n == "error_page" {
                 // Its page would go out with status 200.
                 self.err("OP105", "`error_page` runs by itself when something goes wrong.", s).help =
@@ -2726,6 +2794,12 @@ impl<'p> Gen<'p> {
             "not_found" | "forbidden" => &[],
             "range" => {
                 self.err("OP105", "`range` only works as the source of a loop.", s);
+                self.visit(a);
+                return bad;
+            }
+            "try_later" => {
+                self.err("OP105", "`try_later` ends a job, so it only works after `return` in one.", s).help =
+                    Some("Write `return try_later(\"why\")` in the job itself. A function that it calls can say by what it gives back whether that is needed.".into());
                 self.visit(a);
                 return bad;
             }
@@ -2951,6 +3025,9 @@ impl<'p> Gen<'p> {
             flush(&o, &mut c, &mut lit);
             return (Ty::Url, format!("{{ let mut {o} = cx.buf(); {c} rt::address(rt::done({o})) }}"));
         }
+        if (ns, m) == ("jobs", "start") {
+            return self.start(a, s);
+        }
         if let Some(r) = self.named(ns, m, a, s) {
             return r;
         }
@@ -2973,7 +3050,7 @@ impl<'p> Gen<'p> {
             _ => {
                 let known = [
                     "url.to", "url.parse", "time.now", "time.zones", "random.token", "log.info", "password.hash", "password.none", "auth.login", "auth.sign_in", "auth.logout", "auth.token", "auth.redeem",
-                    "request.header", "request.language", "request.bearer", "cookie.get", "cookie.set", "cookie.remove", "mail.send",
+                    "request.header", "request.language", "request.bearer", "cookie.get", "cookie.set", "cookie.remove", "mail.send", "jobs.start",
                 ];
                 self.unknown("OP101", "function", &format!("{ns}.{m}"), s, &known.map(String::from));
                 self.visit(a);
@@ -3362,6 +3439,9 @@ impl<'p> Gen<'p> {
             Ty::HttpAnswer => self.answer(&c, m, a, s),
             _ => None,
         };
+        if t == Ty::HttpAnswer {
+            self.answered = Some(s);
+        }
         if let Some(r) = special {
             return r;
         }
@@ -3514,6 +3594,7 @@ impl<'p> Gen<'p> {
             }
             Opt(_) => vec![("is_some", vec![], Bool, "{s}.is_some()"), ("is_none", vec![], Bool, "{s}.is_none()")],
             Language => vec![("name", vec![], Text, "{s}.name()")],
+            Enum(n) if self.p.find_enum(n).is_some_and(|e| e.has_steps()) => vec![("next", vec![], list(t.clone()), "{s}.next()")],
             Url => vec![("full", vec![], Text, "rt::full(cx, {s})")],
             SecretKey => vec![("equals", vec![Secret], Bool, "{s}.equals({0})")],
             _ => vec![],
@@ -3548,6 +3629,9 @@ impl<'p> Gen<'p> {
                 } else if matches!((&t, m), (Float, "money" | "format" | "divide" | "with_commas")) {
                     self.err("OP101", format!("There is no method on Float `{m}`."), ms).help =
                         Some("A Decimal has it: `let price: Decimal<2> = 5.00`, or `x.to_decimal(2)`.".into());
+                } else if let (Enum(n), "next") = (&t, m) {
+                    self.err("OP101", format!("`enum {n}` does not say which choice may follow which, so there is no `next`."), ms).help =
+                        Some("Say it where the choices are, after each one that others may follow, like `Sent then Paid or Lost`.".into());
                 } else if matches!((&t, m), (Decimal(_), "to_int")) {
                     self.err("OP105", format!("{} is not a whole number.", show(&t)), ms).help = Some("Round it first: `.round(0).to_int()`.".into());
                 } else if m == "contains" || matches!((&t, m), (Map(..), "has" | "has_key" | "contains_key")) {
@@ -4389,6 +4473,8 @@ enum From {
     Signed,
     Column,
     Service,
+    /// The program itself, which gives it to a job.
+    Job,
 }
 
 /// Largest file that a form can take, in bytes, and all files of one form.
@@ -4530,7 +4616,7 @@ impl<'p> Sent<'_, 'p> {
 }
 
 fn awaits(u: &Uses) -> bool {
-    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth", "cookies", "http.read", "http.write", "mail"].contains(&n.as_str()))
+    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth", "cookies", "http.read", "http.write", "mail", "jobs"].contains(&n.as_str()))
 }
 
 // ---- whole program ------------------------------------------------------------
@@ -4550,7 +4636,7 @@ fn settle(t: &mut Ty, enums: &HashSet<String>) {
 fn settle_all(p: &mut Program, src: &str) {
     if src.contains("PageInfo") {
         let col = |(name, ty): (&str, Ty)| Column {
-            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, default: None, other: None, kept: None,
+            name: name.into(), s: (0, 0), ty: opt(ty), end: 0, limits: Limits::default(), items: Limits::default(), unique: false, cascade: false, free: None, default: None, other: None, kept: None,
         };
         let cols = PAGE_INFO.map(col).into();
         p.tables.push(Table {
@@ -4558,7 +4644,7 @@ fn settle_all(p: &mut Program, src: &str) {
             indexes: vec![], uniques: vec![], gone: vec![], stored: false, end: 0,
         });
     }
-    let enums: HashSet<String> = p.enums.iter().map(|e| e.0.clone()).collect();
+    let enums: HashSet<String> = p.enums.iter().map(|e| e.name.clone()).collect();
     fn stmts(b: &mut [Stmt], e: &HashSet<String>) {
         for s in b {
             match s {
@@ -4737,7 +4823,11 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         markup: HashSet::new(),
         action: None,
         mails: false,
+        mailing: HashSet::new(),
         picks: None,
+        moved: None,
+        answered: None,
+        unsaid: HashSet::new(),
         tokens: calls(p, "auth", "token") || calls(p, "auth", "redeem"),
         purposes: vec![],
         unused: false,
@@ -4766,7 +4856,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         "// Generated by oplang. Edit the .opl source instead.\n#![forbid(unsafe_code)]\n#![allow(warnings, arithmetic_overflow, unconditional_panic)]\nuse rt::*;\nuse std::marker::PhantomData;\n\n",
     );
 
-    for (n, _, vs) in &p.enums {
+    for e @ Enum { name: n, choices: vs, .. } in &p.enums {
         let arms: String = vs.iter().map(|v| format!("E_{n}::V_{} => {:?}, ", v.name, v.text())).collect();
         let back: String = vs.iter().map(|v| format!("{:?} => Some(E_{n}::V_{}), ", v.text(), v.name)).collect();
         let all: String = vs.iter().map(|v| format!("V_{}, ", v.name)).collect();
@@ -4774,13 +4864,22 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         if let Some(v) = vs.first() {
             _ = writeln!(out, "impl Blank for E_{n} {{ const BLANK: Self = E_{n}::V_{}; }}", v.name);
         }
+        if e.has_steps() {
+            let then = |v: &Choice| v.then.iter().map(|t| format!("E_{n}::V_{}, ", t.0)).collect::<String>();
+            let next: String = vs.iter().map(|v| format!("E_{n}::V_{} => &[{}], ", v.name, then(v))).collect();
+            _ = writeln!(out, "impl E_{n} {{ fn next(self) -> &'static [Self] {{ match self {{ {next}}} }} }}");
+        }
     }
 
     for f in &p.funcs {
         g.here = Some(loads::Place::Func(f.name.clone()));
         g.writes = f.uses.names.iter().any(|u| u.0 == "db.write");
-        g.ret = Ret::Func { ty: f.ret.clone(), awaits: awaits(&f.uses) };
         g.names = Names::default();
+        if f.job.is_some() {
+            g.job_code(f, &mut out);
+            continue;
+        }
+        g.ret = Ret::Func { ty: f.ret.clone(), awaits: awaits(&f.uses) };
         let mut params = String::new();
         for (n, s, t) in &f.params {
             let v = g.declare(n, *s, t.clone(), false);
@@ -4887,7 +4986,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.unneeded();
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
-    (Made { rust: out, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
+    let jobs = p.funcs.iter().any(|f| f.job.is_some());
+    (Made { rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Whether the program calls `auth.token(...)`, for example.
 fn calls(p: &Program, ns: &str, name: &str) -> bool {
@@ -5139,7 +5239,7 @@ impl<'p> Gen<'p> {
             self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None, made: false, known: false, seen: None, rows: false, at: s.0 });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
         }
-        if r.uses.names.iter().any(|n| n.0 == "mail") {
+        if jobs::uses(&r.uses, "mail") || jobs::uses(&r.uses, "jobs") && self.mails_later(&r.body) {
             match &r.access {
                 Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
                 Some(Access::SignedIn(who, s, Some(e))) if self.picks.get_or_insert_with(|| Picks::new(self.p)).picked(who, *s, e) => body.push_str("cx.some_mail();\n"),
@@ -5213,6 +5313,9 @@ impl<'p> Gen<'p> {
         if self.mails {
             tables.push_str("rt::MAIL_TABLE,\n");
         }
+        if p.funcs.iter().any(|f| f.job.is_some()) {
+            tables.push_str("rt::JOBS_TABLE,\n");
+        }
         // Only the database can say whether these go with a table of someone else.
         let theirs = p.tables.iter().any(|t| t.theirs && t.place.is_none());
         let of = |away: Option<usize>| self.queries.iter().enumerate().filter(|q| q.1.away == away).map(|(i, _)| format!("&Q{i}, ")).collect::<String>();
@@ -5235,6 +5338,7 @@ impl<'p> Gen<'p> {
         if !p.services.is_empty() {
             self.services(out);
         }
+        self.jobs(out);
         out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()?) {\n");
         for i in order {
             let r = &p.routes[i];

@@ -10,7 +10,7 @@ table Remark owned by author { paper: Id<Paper> cascade author: Id<User> cascade
 table Sheet owned by paper { paper: Id<Paper> cascade name: Text max 99 read, add, delete by .paper }
 table Team { name: Text max 9 read by Member.person change .name by Member.person where .admin }
 table Member owned by team { team: Id<Team> cascade person: Id<User> cascade admin: Bool = false unique .team, .person read by Member.person add, delete by Member.person where .admin }
-enum Status { Open, Done }
+enum Status in any order { Open, Done }
 type Card { title: Text }
 settings { shop_name: Text = "My shop" link_key: SecretKey }
 route GET "/login" access public { return not_found() }
@@ -2068,7 +2068,7 @@ route POST "/x/{id: Id<Page>}" access public form { text: Text max 99 } uses db.
   return json(new.id)
 }
 //# OP407 OP407 OP407 OP407 a next state that depends on the one before
-enum State { Open, Busy, Done }
+enum State in any order { Open, Busy, Done }
 table Task { state: State = State.Open }
 fn next(s: State) -> State { if s == State.Open { return State.Busy } return State.Done }
 route POST "/x/{id: Id<Task>}" access public uses db.read, db.write {
@@ -2081,6 +2081,179 @@ route POST "/x/{id: Id<Task>}" access public uses db.read, db.write {
   db.update(Task where .id == id set .state = new)
   return redirect("/login")
 }
+//# ok sides of an `or` with rights of their own, next to a calculation
+table Sketch owned by owner { owner: Id<User> title: Text max 99 a: Int = 0 b: Int = 0 n: Int = 1 read .title, .a, .n by signed_in where .n > 2 read .title, .b, .n by Shown.person change .title, .n by Shown.person index .a index .b }
+table Shown owned by sketch { sketch: Id<Sketch> cascade person: Id<User> cascade unique .sketch, .person }
+route POST "/a" access signed_in(user) uses db.read, db.write {
+  let found = db.count(Sketch for user where (.a == 1 or .b == 2) and .n / 2 > 3)
+  return json(db.update(Sketch for user where (.a == found or .b == 2) and .n / 2 > 3 set .title = "x"))
+}
+//# ok which choice may follow which
+enum Step { Draft then Sent, Sent as "it's sent" then Paid or Lost, Paid, Lost then Sent }
+table Claim { step: Step = Step.Draft second: Step? paid: Int = 0 }
+table Noted { from: Step to: Step }
+fn move(id: Id<Claim>, to: Step) -> Int uses db.write { return db.update(Claim where .id == id set .step = to) }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step, ok: Bool } uses db.write {
+  db.insert(Claim {})
+  db.insert(Claim { step: if form.ok { Step.Draft } else { Step.Sent }, second: none })
+  db.insert(Noted { from: form.step, to: form.step })
+  db.update(Claim where .id == id set .step = form.step)
+  db.update(Claim where .id == id set .step = Step.Paid, .paid = .paid + 1)
+  db.update(Claim where .id == id set .step = if form.ok { Step.Paid } else { Step.Lost })
+  db.update(Claim where .id == id set .step = match form.step { Step.Draft => Step.Sent, else => Step.Lost })
+  db.update(Claim where .id == id and .step == Step.Sent set .step = Step.Paid)
+  db.update(Claim where .id == id and .step in [Step.Draft, Step.Lost] set .step = Step.Sent)
+  db.update(Claim where .id == id and (.step == Step.Draft or Step.Lost == .step) set .step = Step.Sent)
+  db.update(Claim where .id == id and .step != Step.Paid set .step = Step.Paid)
+  db.update(Claim where .id == id set .second = form.step)
+  db.update(Claim where .id == id and .second == none set .second = Step.Draft)
+  return json([form.step.next().len(), move(id, Step.Lost)])
+}
+test "what may follow" { assert Step.Sent.next() == [Step.Paid, Step.Lost] and Step.Paid.next().is_empty() }
+//# OP408 OP408 OP408 OP408 OP408 a step that is none
+enum Step { Draft then Sent, Sent then Paid or Lost, Paid, Lost then Sent }
+table Claim { step: Step = Step.Draft second: Step? }
+route POST "/a/{id: Id<Claim>}" access public form { ok: Bool } uses db.write {
+  db.update(Claim where .id == id and .step == Step.Paid set .step = Step.Sent)
+  db.update(Claim where .id == id and .step in [Step.Sent, Step.Draft] set .step = Step.Paid)
+  db.update(Claim where .id == id and .step == Step.Paid set .step = if form.ok { Step.Paid } else { Step.Lost })
+  db.update(Claim where .id == id set .step = Step.Draft)
+  db.update(Claim where .id == id set .second = if form.ok { Step.Draft } else { none })
+  return redirect("/login")
+}
+//# OP204 a step in a test, which cannot change anything
+enum Step { Draft then Sent, Sent }
+table Bill { title: Text max 9, step: Step = Step.Draft }
+test "sent" { assert db.update(Bill where .title == "a" set .step = Step.Sent) == 0 }
+
+//# OP408 a page that shows a choice gives a row no start
+enum Step { Draft then Sent, Sent }
+table Bill { title: Text max 9, step: Step? }
+type Shown { title: Text, step: Step? }
+route GET "/bills" access public uses db.read { return json(db.all(Bill into Shown { title: .title, step: Step.Draft } limit 9)) }
+route POST "/bills/{id: Id<Bill>}" access public form { step: Step } uses db.write {
+  return json(db.update(Bill where .id == id set .step = form.step))
+}
+
+//# OP408 a choice that never gets a start
+enum Step { Draft then Sent, Sent }
+table Claim { step: Step = Step.Draft second: Step? }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.update(Claim where .id == id set .second = form.step, .step = Step.Sent)
+  return redirect("/login")
+}
+//# OP408 OP408 a status that only ever gets what a visitor put into another column
+enum Step { Draft then Sent, Sent then Paid or Lost, Paid, Lost then Sent }
+table Wish { to: Step }
+table Claim { step: Step = Step.Draft second: Step = Step.Draft wanted: Step wish: Id<Wish>? index .wish }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.insert(Claim { wanted: form.step })
+  db.insert(Wish { to: form.step })
+  db.update(Claim where .id == id set .step = .wanted)
+  db.update(Claim where .id == id set .second = .wish.to ?? .second)
+  db.update(Claim where .id == id set .second = .wanted)
+  return redirect("/login")
+}
+//# OP408 a first choice that a visitor put into another column
+enum Step { Draft then Sent, Sent then Lost, Lost then Sent }
+table Claim { wanted: Step second: Step? before: Step? in any order step: Step = Step.Draft }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.insert(Claim { wanted: form.step, before: form.step })
+  db.update(Claim where .id == id set .second = .wanted)
+  db.update(Claim where .id == id set .second = .before, .before = .step)
+  db.update(Claim where .id == id set .second = form.step, .step = form.step)
+  return redirect("/login")
+}
+//# OP408 an order that is missing, also when the choice comes from another column
+enum Step { Draft, Sent, Paid }
+table Claim { step: Step = Step.Draft wanted: Step }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.insert(Claim { wanted: form.step })
+  db.update(Claim where .id == id set .step = .wanted)
+  return redirect("/login")
+}
+//# OP103 OP103 OP103 OP103 a column in any order that has none anyway
+enum Step { Draft then Sent, Sent }
+enum Size in any order { Small, Large }
+enum Kind { One, Two }
+table Claim { n: Int in any order size: Size in any order kind: Kind in any order step: Step? = Step.Draft in any order }
+route POST "/a" access public form { step: Step in any order } { return redirect("/login") }
+//# ok a column in any order
+enum Step { Draft then Sent, Sent then Lost, Lost then Sent }
+table Claim { step: Step = Step.Draft before: Step? in any order first: Step in any order = Step.Lost }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.insert(Claim { before: form.step, first: form.step })
+  db.update(Claim where .id == id set .before = .step, .step = Step.Lost, .first = form.step)
+  db.update(Claim where .id == id set .before = none, .first = Step.Draft)
+  db.update(Claim where .id == id set .step = .before ?? .step)
+  return redirect("/login")
+}
+//# OP408 OP408 a step inside of a record, where nothing looks at it
+enum Phase { Received then Ready, Ready then Gone, Gone }
+enum Color { Red, Blue }
+type Progress { phase: Phase note: Text max 9 }
+type Part { size: Int min 1 max 9 color: Color }
+type Bike { parts: [Part] max 9 }
+table Work { progress: Progress bike: Bike }
+route POST "/a/{id: Id<Work>}" access public body { note: Text max 9 bike: Bike } uses db.write {
+  db.update(Work where .id == id set .progress.note = body.note)
+  db.update(Work where .id == id set .progress.phase = Phase.Gone)
+  db.update(Work where .id == id set .bike = body.bike)
+  db.update(Work where .id == id set .bike.parts = body.bike.parts, .progress = Progress { phase: Phase.Gone, note: body.note })
+  return redirect("/login")
+}
+//# ok choices in records that only note something
+enum Phase { Received then Ready, Ready then Gone, Gone }
+enum Color in any order { Red, Blue }
+type Progress { phase: Phase in any order color: Color? }
+type Event { phase: Phase at: Time }
+table Work { progress: Progress log: [Event] max 99 phase: Phase = Phase.Received seen: [Phase] max 9 }
+route POST "/a/{id: Id<Work>}" access public body { progress: Progress } uses db.write, clock {
+  db.update(Work where .id == id set .progress = body.progress)
+  db.update(Work where .id == id set .progress.phase = Phase.Gone, .progress.color = Color.Red)
+  db.update(Work where .id == id set .phase = Phase.Ready, .log = .log.concat([Event { phase: Phase.Ready, at: time.now() }]), .seen = .seen.concat([Phase.Ready]))
+  return redirect("/login")
+}
+//# OP103 OP103 OP103 a record with an order that means nothing
+enum Color in any order { Red, Blue }
+type Progress { color: Color in any order note: Text max 9 in any order }
+route POST "/a" access public form { color: Color in any order } { return redirect("/login") }
+//# OP408 a change of something that has no order yet, said once
+enum Step { Draft, Sent }
+table Claim { step: Step = Step.Draft }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.update(Claim where .id == id set .step = Step.Sent)
+  db.update(Claim where .id == id set .step = form.step)
+  return redirect("/login")
+}
+//# ok a change that needs no order: of what has nothing yet, and where the enum says so
+enum Answer { Yes, No }
+enum Level in any order { Low, High }
+table Asked { answer: Answer? level: Level = Level.Low }
+route POST "/a/{id: Id<Asked>}" access public form { yes: Bool, level: Level } uses db.write {
+  db.insert(Asked { level: form.level })
+  db.update(Asked where .id == id and .answer == none set .answer = if form.yes { Answer.Yes } else { Answer.No })
+  db.update(Asked where .id == id set .level = form.level)
+  return redirect("/login")
+}
+//# OP408 OP408 a first choice that comes from a visitor
+enum Step { Draft then Sent, Sent }
+table Claim { step: Step second: Step? }
+route POST "/a/{id: Id<Claim>}" access public form { step: Step } uses db.write {
+  db.insert(Claim { step: form.step, second: form.step })
+  db.update(Claim where .id == id set .step = Step.Sent, .second = Step.Sent)
+  return redirect("/login")
+}
+//# OP101 OP102 a choice after another that is not there, or twice
+enum Step { Draft then Sant, Sent then Paid or Paid, Paid }
+//# OP102 OP102 a comma where it takes an `or`, and an order for what has none
+enum Step { Draft then Sent, Paid, Sent then Paid, Paid }
+enum Level in any order { Low then High, High }
+//# OP002 OP002 OP002 other ways to write it
+enum Step { Draft -> Sent, Sent => Paid and Lost, Paid, Lost }
+//# OP101 what may follow, where nothing says so
+enum Step { Draft, Sent }
+fn f(s: Step) -> [Step] { return s.next() }
 //# OP407 OP407 OP407 a value that can still be what was there
 table Item { stock: Int = 0 place: Int = 0 }
 fn load(id: Id<Item>) -> Item? uses db.read { return db.one(Item where .id == id) }
@@ -3673,7 +3846,7 @@ route GET "/people" access signed_in(user) uses db.read { return json(db.all(Per
 type Line { by: Text? }
 //# ok lines in the table with the accounts (alone)
 table User { email: Email unique password: Password name: Text max 80 role: Role = Role.Guest blocked: Bool = false read .name, .role by signed_in read by User where .role == Role.Admin change .role, .blocked by User where .role == Role.Admin delete by User where .role == Role.Admin index .name }
-enum Role { Guest, Editor, Admin }
+enum Role in any order { Guest, Editor, Admin }
 table Post owned by author { author: Id<User> title: Text max 99 text: Text max 999 public: Bool = false read by everyone where .public read, change .title, .text by User where .role in [Role.Editor, Role.Admin] delete by User where .role == Role.Admin }
 type Person { id: Id<User> name: Text role: Role }
 route GET "/people" access signed_in(user) uses db.read { return json(db.all(User for user into Person { id: .id, name: .name, role: .role } order .name limit 50)) }
@@ -4071,3 +4244,177 @@ route POST "/x/{id: Id<Folder2>}" access public uses db.write { return json(db.u
 //# OP401 seventeen rows of other tables in a list
 table Folder2 { up: Id<Folder2>? name: Text max 40 index .up }
 route GET "/x/{id: Id<Folder2>}" access public uses db.read { return json(db.count(Folder2 where .id == id and .up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.up.name != "a")) }
+//# ok jobs of all kinds
+job tidy_up every hour uses db.read { let n = db.count(Tag) if n > 5 { return } return try_later("too few: {n}") }
+job weekly every monday at time_of_day("07:00") in zone("Europe/Paris") uses mail { mail.send(settings.office, "Hi", <p>Hi</p>) }
+job yearly every month on day 1 at time_of_day("07:00") in zone("UTC") uses clock, log { if time.now().date().month() != 1 { return } log.info("A new year") }
+job rename(tag: Id<Tag>, name: Text, again: Int) uses db.read, db.write, jobs {
+  let t = db.one(Tag where .id == tag lock)?
+  if t.name == name { return }
+  if db.update(Tag where .id == tag set .name = name) != 1 { return try_later("changed") }
+  if again > 0 { jobs.start(rename(tag, name, again - 1)) }
+}
+settings { office: Email }
+route POST "/x/{id: Id<Tag>}" access public form { name: Text max 9 } uses jobs, clock {
+  jobs.start(rename(id, form.name, 1), time.now().plus_seconds(300))
+  jobs.start(weekly())
+  return redirect("/login")
+}
+//# ok a list that is called jobs, in a program without any
+table Vacancy { name: Text max 99 index .name }
+route GET "/x" access public uses db.read { let jobs = db.all(Vacancy order .name limit 9) return json([j.name for j in jobs]) }
+//# OP105 OP203 a job that is called
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public uses db.write { tidy_up() return redirect("/login") }
+//# OP105 OP203 what a job gives, used as a value
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public uses db.write { let n = tidy_up() return redirect("/login") }
+//# OP105 a function that is started
+fn tidy_up() uses db.write { db.delete(Tag where .name == "") }
+job other { return }
+route POST "/x" access public uses jobs { jobs.start(tidy_up()) return redirect("/login") }
+//# OP101 a job that nobody knows
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public uses jobs { jobs.start(tidy_upp()) return redirect("/login") }
+//# OP101 starting without any job
+route POST "/x" access public uses jobs { jobs.start(tidy_up()) return redirect("/login") }
+//# OP105 a job without its brackets
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public uses jobs { jobs.start(tidy_up) return redirect("/login") }
+//# OP105 OP105 no job at all, and too much
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public uses jobs { jobs.start() jobs.start("tidy_up") return redirect("/login") }
+//# OP105 OP105 wrong values for a job
+job tidy_up(n: Int) uses log { log.info("{n}") }
+route POST "/x" access public uses jobs { jobs.start(tidy_up("a")) jobs.start(tidy_up()) return redirect("/login") }
+//# OP105 later, as a number
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public uses jobs { jobs.start(tidy_up(), 60) return redirect("/login") }
+//# OP303 starting one when someone only looks
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route GET "/x" access public uses jobs { jobs.start(tidy_up()) return redirect("/login") }
+//# OP202 starting one without saying so
+job tidy_up uses db.write { db.delete(Tag where .name == "") }
+route POST "/x" access public { jobs.start(tidy_up()) return redirect("/login") }
+//# OP105 OP105 a job that gives something back
+job a(n: Int) { return n }
+job b { return "x" }
+//# OP001 a job that says what it gives back
+job a(n: Int) -> Int { return n }
+//# OP105 trying later without a job
+fn a() { try_later("x") }
+//# OP105 trying later, and going on
+job a { try_later("x") }
+//# OP105 trying later in a function
+job a { b() }
+fn b() { return try_later("x") }
+//# OP103 OP103 OP103 OP103 what a job cannot be given
+type Form2 { pin: Secret }
+job a(note: Note, pin: Secret, page: Html, all: Form2) { return }
+//# OP103 OP103 whom a job is for, twice or maybe
+job a(me: SignedIn, you: SignedIn) uses log { log.info("{me.name} {you.name}") }
+job b(me: SignedIn?) { return }
+//# OP103 giving something to a job that runs by itself
+job a(n: Int) every hour uses log { log.info("{n}") }
+//# OP204 OP204 a job without a browser
+job a uses request { let a = request.header("x") }
+job b uses cookies { cookie.remove("x") }
+//# OP204 OP204 a job that signs someone in
+job a(me: SignedIn) uses auth { auth.sign_in(me) }
+job b uses auth { c() }
+fn c() uses auth { auth.logout() }
+//# OP001 OP001 OP001 how often a job cannot run
+job a every 5 seconds { return }
+job b every week { return }
+job c every 3 days { return }
+//# OP103 OP103 OP103 times that some months or days do not have
+job a every month on day 31 at time_of_day("07:00") in zone("UTC") { return }
+job b every 0 minutes { return }
+job c every 48 hours { return }
+//# OP002 OP001 the name of a day
+job a every Monday at time_of_day("07:00") in zone("UTC") { return }
+job b every tue at time_of_day("07:00") in zone("UTC") { return }
+//# OP001 a time without a zone
+job a every day at time_of_day("07:00") { return }
+//# OP001 a day without a time
+job a every day { return }
+//# OP105 OP105 a time and a zone as text
+job a every day at "07:00" in "Europe/Paris" { return }
+//# OP105 OP105 a time and a zone that nobody has
+job a every day at time_of_day("25:00") in zone("Europe/Pariss") { return }
+//# OP105 a time that is worked out
+fn t() -> TimeOfDay { return time_of_day("07:00") }
+job a every day at t() in zone("UTC") { return }
+//# OP105 a setting that is no time
+job a every day at settings.shop_name in zone("UTC") { return }
+//# OP102 a job with the name of a function
+fn a() { return }
+job a { return }
+//# OP407 a job saves what was looked up before it
+job save(note: Id<Note>, views: Int) uses db.write { db.update(Note any_owner where .id == note set .views = views) }
+route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.read, jobs {
+  let n = db.one(Note for user where .id == id)?
+  jobs.start(save(n.id, n.views + 1))
+  return redirect("/login")
+}
+//# ok a job that works it out itself
+job save(note: Id<Note>) uses db.write { db.update(Note any_owner where .id == note set .views = .views + 1) }
+route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.read, jobs {
+  let n = db.one(Note for user where .id == id)?
+  jobs.start(save(n.id))
+  return redirect("/login")
+}
+//# OP101 a job as a value
+job a { return }
+route GET "/x" access public { let f = a return json(1) }
+//# OP407 a job adds what was not there before it
+table Seat { note: Id<Note> number: Int index .note }
+job take(note: Id<Note>, n: Int) uses db.write { db.insert(Seat any_owner { note: note, number: n }) }
+route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.read, jobs {
+  if db.count(Seat where .note == id) < 5 { jobs.start(take(id, 1)) }
+  return redirect("/login")
+}
+//# OP304 a job for whoever is signed in, in a program without accounts (alone)
+job a(me: SignedIn) { return }
+//# OP306 a text of any size, from a visitor over a job
+job find(text: Text) uses db.read, log { for n in db.all(Tag where .name == text order .id limit 9) { log.info(n.name) } }
+route POST "/x" access public form { text: Text } uses jobs { jobs.start(find(form.text)) return redirect("/login") }
+//# OP301 a job that does not say whose rows it reads
+job a uses db.read, log { for n in db.all(Note where .title == "x" order .id limit 9) { log.info(n.title) } }
+//# ok a job for whoever started it
+job a(me: SignedIn) uses db.read, log { for n in db.all(Note for me where .title == "x" order .id limit 9) { log.info(n.title) } }
+route POST "/x" access signed_in(user) uses jobs { jobs.start(a(user)) return redirect("/login") }
+//# OP105 OP105 a job that ends for good when a service is down
+service labels "https://labels.example.com"
+type Made { number: Int }
+table Bike { label: Int? code: Text? max 99 }
+job label(id: Id<Bike>) uses db.write, http.write {
+  let answer = labels.post("/labels", { "bike": "{id}" })
+  db.update(Bike where .id == id set .label = answer.read(Made)?.number, .code = labels.post("/codes", { "bike": "{id}" }).text()?)
+}
+route POST "/a/{id: Id<Bike>}" access public uses jobs { jobs.start(label(id)) return redirect("/login") }
+//# ok a route that gives up, and a job that does not, when a service is down
+service labels "https://labels.example.com"
+type Made { number: Int }
+table Bike { label: Int? }
+job label(id: Id<Bike>) uses db.read, db.write, http.write {
+  let b = db.one(Bike where .id == id)?
+  if let made = labels.post("/labels", { "bike": "{b.id}" }).read(Made) {
+    db.update(Bike where .id == id set .label = made.number)
+    return
+  }
+  return try_later("no label")
+}
+route POST "/a/{id: Id<Bike>}" access public uses jobs { jobs.start(label(id)) return redirect("/login") }
+route GET "/a" access public uses http.read { return json(labels.get("/one").read(Made)?.number) }
+//# OP104 OP104 OP104 jobs that never rest
+job again() uses jobs { jobs.start(again()) }
+job ping(n: Int) uses jobs { let m = n + 1 jobs.start(pong(m)) }
+job pong(n: Int) uses jobs, log { log.info("{n}") jobs.start(ping(n)) if n > 3 { return } }
+//# ok jobs that start themselves again, and rest or end
+table Line { text: Text max 9 }
+job later() uses jobs, clock { jobs.start(later(), time.now().plus_seconds(60)) }
+job some(left: Int) uses jobs { if left == 0 { return } jobs.start(some(left - 1)) }
+job more() uses jobs, db.read, db.write { if db.delete(Line where .id in [x.id for x in db.all(Line order .id limit 100)]) == 100 { jobs.start(more()) } }
+job while_there(id: Id<Line>) uses jobs, db.read { jobs.start(while_there(id)) let n = db.one(Line where .id == id)? if n.text == "" { return } }
+job tick every minute uses jobs { jobs.start(later()) }

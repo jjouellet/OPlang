@@ -78,8 +78,6 @@ struct Is<'p> {
 }
 /// A value, with what the names in it stood for there.
 type Told<'p> = (&'p Expr, Rc<Place<'p>>);
-/// Columns, each after the name of its table.
-type Cols<'p> = HashSet<(&'p str, &'p str)>;
 /// The functions and tables of a program, by name.
 struct Parts<'p> {
     p: &'p Program,
@@ -810,6 +808,8 @@ impl<'p> Picks<'p> {
         let (mut tokens, mut mailed) = (vec![], HashSet::new());
         // Routes that ask for something, and are not open to everyone so far.
         let mut closed: Vec<&'p Route> = parts.p.routes.iter().filter(|r| !matches!(r.access, Some(Access::SignedBy { .. }))).collect();
+        // Nobody is asked anything before a job runs by itself.
+        let mut alone: Vec<(String, &'p [Stmt], Place<'p>)> = parts.p.funcs.iter().filter(|f| f.every().is_some()).map(|f| (format!("job {}", f.name), &f.body[..], Place::new(parts))).collect();
         // What only happens for people who were picked, as far as it is known.
         let mut waiting: Vec<(String, Does<'p>, Place<'p>)> = vec![];
         // The changes that give something, until it is known that this is all.
@@ -834,6 +834,7 @@ impl<'p> Picks<'p> {
             });
             closed = still;
             let mut next: Vec<(String, &'p [Stmt], Place<'p>)> = open.iter().map(|r| (format!("{} {}", r.method, r.path), &r.body[..], Place::start(parts, r))).collect();
+            next.append(&mut alone);
             let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut waiting).into_iter().partition(|w| !all.closed(w.1, &w.2));
             waiting = later;
             let mut found = now;
@@ -845,7 +846,7 @@ impl<'p> Picks<'p> {
                     match does {
                         Does::Calls(f, args) => {
                             if let Some(inside) = at.go(f, args, &mut seen) {
-                                next.push((format!("function {}", f.name), &f.body, inside));
+                                next.push((format!("{} {}", f.kind(), f.name), &f.body, inside));
                             }
                         }
                         Does::Saves { .. } => all.open.push((name, does, at)),
@@ -993,6 +994,37 @@ impl<'p> Picks<'p> {
         let mut at = Place::new(&self.all);
         at.person(who, s, What::Row, "User", true, None);
         self.picks(&at, e, true, 0)
+    }
+    /// The route that lets anyone get an account that meets this condition, if there is one.
+    pub(crate) fn anyone_gets(&self, e: &'p Expr) -> Option<&str> {
+        if self.picks(&Place { account: true, ..Place::new(&self.all) }, e, true, 0) {
+            return None;
+        }
+        let mut asks = vec![];
+        crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k { asks.push(c.as_str()) });
+        // What every new account has is nothing that a route gives.
+        let new = |c: &str| self.column(c).and_then(|c| self.written(c.default.as_ref()?));
+        let fits = |c: &str, v: &str| new(c).is_none_or(|n| n != v) && self.with_value(e, c, v) != Some(false);
+        let gives = |q: &'p Query, at: &Place<'p>| self.gives(q, at).iter().any(|(c, v)| asks.contains(&c.as_str()) && v.as_ref().is_none_or(|v| fits(c, v)));
+        self.open.iter().find(|(_, does, at)| matches!(does, Does::Saves { q, .. } if gives(q, at))).map(|o| &o.0[..])
+    }
+    /// Whether a condition is met in a row that has `v` in the column `col`, if that
+    /// says it.
+    fn with_value(&self, e: &Expr, col: &str, v: &str) -> Option<bool> {
+        let it = |e: &Expr| matches!(&e.k, E::Col(c) if c == col);
+        let is = |e: &Expr| self.written(e).map(|w| w == v);
+        match &e.k {
+            E::Col(_) if it(e) => Some(v == "true"),
+            E::Not(x) => self.with_value(x, col, v).map(|b| !b),
+            E::Bin(op @ (Op::And | Op::Or), a, b) => {
+                // One side is enough to say no to both, or yes to one of them.
+                let (a, b, enough) = (self.with_value(a, col, v), self.with_value(b, col, v), *op == Op::Or);
+                if a == Some(enough) || b == Some(enough) { Some(enough) } else { a.and(b) }
+            }
+            E::Bin(op @ (Op::Eq | Op::Ne), a, b) if it(a) || it(b) => is(if it(a) { b } else { a }).map(|same| same == (*op == Op::Eq)),
+            E::Bin(Op::In, a, b) if it(a) => if let E::List(all) = &b.k { Some(all.iter().map(is).collect::<Option<Vec<_>>>()?.contains(&true)) } else { None },
+            _ => None,
+        }
     }
     /// Whether nobody gets to this place but people who were picked.
     fn only_picked(&self, at: &Place<'p>) -> bool {

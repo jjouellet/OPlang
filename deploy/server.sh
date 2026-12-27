@@ -249,8 +249,9 @@ let_in() {
 # lets them change places if the program works with it. What the site had stays until
 # all of it is on your computer. A copy from before this would not have what people
 # save while it runs. With `all`, that is really all. In a backup, mail that has not
-# gone out is of another day, and has gone out since. And who was signed in then may
-# have signed out, or have been thrown out. No other site has a name like these two.
+# gone out is of another day, and has gone out since. So have jobs run whose time has
+# come by now. And who was signed in then may have signed out, or have been thrown out.
+# No other site has a name like these two.
 load() {
   local next=$name.new before=$name.before why
   id -u "$(user a)" >/dev/null 2>&1 || fail "an older version of OPlang put $domain here. Run ./oplang deploy first."
@@ -264,8 +265,8 @@ load() {
   spoiled() { rm -f "${home:?}/other"; drop "$next"; fail "$1, for the reason above. Nothing was changed."; }
   # A Postgres older than the one that it is from does not know this one.
   gzip -dc saved | sed '1,/^SET client_encoding/{/^SET transaction_timeout/d}' | own_sql "$next" -1 || spoiled "the database does not take this backup"
-  for each in op_mail op_session; do
-    [ "${1:-}" = all ] || own_sql "$next" <<<"do \$\$ begin if to_regclass('$each') is not null then delete from $each; end if; end \$\$"
+  for each in op_mail op_session 'op_job where due <= now()'; do
+    [ "${1:-}" = all ] || own_sql "$next" <<<"do \$\$ begin if to_regclass('${each%% *}') is not null then delete from $each; end if; end \$\$"
   done
   # The program can be newer than what was saved. Where SELinux is on, systemd
   # reads nothing in /var/tmp.
@@ -629,7 +630,11 @@ END
     exit
     ;;
   stay)
+    # From here on, it also does its jobs. Whoever comes now waits until it is back.
     rm -f "${home:?}/coming"
+    systemctl restart "$unit$old.service" || true
+    why=$(trouble "$old")
+    [ -z "$why" ] || { heard "$unit$old.*" | tail -n 15 >&2 || true; wrong="$domain has moved here, but $why"; }
     backups "$old"
     # If its database is somewhere else, the old server had the same one. Up to here, that
     # one could have had to go on, and it needs its rules in there.
@@ -667,7 +672,8 @@ done
 # An older `deploy` had one user for both places.
 [ -z "$old" ] || chgrp "$(user "$old")" "$home/$old/app"
 mkdir -p "$to"
-if [ -n "$moving" ]; then touch "$home/coming"; else rm -f "${home:?}/coming"; fi
+# Until a move is done, the old server still does all jobs. Here, each would run twice.
+if [ -n "$moving" ]; then echo OP_JOBS=0 >"$home/coming"; else rm -f "${home:?}/coming"; fi
 # Only its own user has to run it.
 install -m 750 -g "$(user $new)" app "$to/app"
 # What the file does not mention stays as it is. With other names than those that
@@ -869,6 +875,8 @@ StartLimitIntervalSec=0
 User=$(user %i)
 EnvironmentFile=$home/%i/settings
 EnvironmentFile=$home/%i/own
+# Only there while it moves to this server.
+EnvironmentFile=-$home/coming
 ExecStart=$home/%i/app serve
 StandardInput=socket
 StandardOutput=journal

@@ -68,12 +68,13 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] An `Id` from a text that a program already has, like the number in a link from a mail: `text.to_id(Note)`
 - [x] A hint for a long row of `else if`. Up to 500 of them work
 - [x] The hint for a `Bool?` in a page says at once to choose what to show with `if`, after `?? false`
+- [x] Which choice may follow which, like `Approved` before `Paid` (`enum Status { Approved then Paid ... }`, an idea from the language Brass). Before that, a program could pay a report that was rejected, or pay one twice, and the compiler said nothing
 
 ## 6. Bigger apps
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
-- [ ] Background and scheduled jobs
+- [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Database joins, by following a link: `.author.name`
 - [x] Migrations that rename or remove a column or a table (`as "old_name"`, `drop .column`, `drop table`)
 - [x] Existing databases that do not follow OPlang's own table layout (`table Customer existing "customers"`)
@@ -101,6 +102,9 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database, like the first pages of a site
 - [ ] Live reload while writing
+- [x] Say in plain words what a change did: what the program can do now that it could not do before, for people who do not read the code (`./oplang changes`, an idea from Brass)
+- [ ] An outline of a program in one call: every table, function and page with its place, without the code in it, and where each is used. In Brass's own test, that made the work of AI cheaper. Measure with `bench/ai` whether it does here
+- [ ] Only the part of the guide that is asked for, like `oplang guide mail`. The guide has 100 KB. In a test of the language Tacit, AI did better with a longer guide up to a point, and then worse. So first measure with `bench/ai` whether a short one and looking things up do as well
 - [ ] Code formatter and editor support
 - [ ] Ready-made admin area, and a command that makes someone the first admin
 - [ ] Grow `examples/blog` into a small site like WordPress: pages as well as posts, a menu to edit, more than one author role

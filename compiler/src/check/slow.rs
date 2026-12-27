@@ -59,7 +59,7 @@ type Line<'p> = Vec<(&'p str, bool)>;
 struct Indexes<'p> {
     lines: HashMap<(&'p str, &'p str), Vec<Line<'p>>>,
     /// Lists that can be searched for a value.
-    lists: HashSet<(&'p str, &'p str)>,
+    lists: Cols<'p>,
 }
 
 /// Whether many rows have the same in such a column, so that looking for one
@@ -357,11 +357,12 @@ impl<'p> Gen<'p> {
         let mut all = std::mem::take(&mut self.needs);
         // In another database, a query cannot do these at all, and that was said.
         all.retain(|n| self.p.away(n.table).is_none() || n.lists.is_empty() && n.days.iter().all(|d| d.zone.is_none()));
-        let mut ready = Indexes::default();
+        let (mut ready, mut there) = (Indexes::default(), HashSet::new());
         for t in &self.p.tables {
             let own = t.cols.iter().filter(|c| c.unique || matches!(bare(&c.ty), Ty::Id(_))).map(|c| vec![(c.name.as_str(), false)]);
             let more = t.indexes.iter().chain(&t.uniques).map(|l| l.iter().map(|c| (c.0.as_str(), c.2)).collect());
             for l in own.chain(more).chain([vec![("id", false)]]) {
+                there.insert((t.name.as_str(), l[0].0));
                 ready.lines.entry((&t.name, l[0].0)).or_default().push(l);
             }
             ready.lists.extend(t.indexes.iter().map(|l| (t.name.as_str(), l[0].0.as_str())));
@@ -423,7 +424,13 @@ impl<'p> Gen<'p> {
             }
             let edit = open.is_none().then(|| self.new_line(t, &text));
             let rows = if n.side { format!("the rows where `{}`", one_line(self.src, &self.p.comments, n.s)) } else { "these rows".into() };
-            let d = self.err("OP406", format!("This reads all of {}, because no index helps to find {rows}.", t.name), n.s);
+            // With an index on a status, it does not read those with another one.
+            let some = n.same.iter().find(|c| there.contains(&(t.name.as_str(), **c)));
+            let why = match some {
+                Some(c) => format!("This reads every row of {} with that `.{c}`, because no index helps with the rest.", t.name),
+                None => format!("This reads all of {}, because no index helps to find {rows}.", t.name),
+            };
+            let d = self.err("OP406", why, n.s);
             (d.help, d.edit) = (Some(help), edit);
             let begins = (t.name.as_str(), line[0].0);
             if list {

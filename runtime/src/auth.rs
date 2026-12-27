@@ -1,4 +1,6 @@
 //! Passwords and sessions.
+#[cfg(any(feature = "outside", feature = "jobs"))]
+use crate::key::Who;
 use crate::key::{who, Key, Loose, Someone};
 use crate::limits::lock;
 use crate::password::{self, blocking, Kept, NO_PASSWORD};
@@ -262,10 +264,21 @@ impl<'a> Ctx<'a> {
     pub fn some_mail(&self) {
         self.chosen.set(true);
     }
-    /// The account that sends mail, or the visitor without one.
-    #[cfg(feature = "outside")]
-    fn sender(&self) -> Result<crate::Who, std::net::IpAddr> {
-        self.user.get().map(|u| u.0).ok_or_else(|| self.req.visitor())
+    /// Whom mail counts for: the account that is signed in, or the visitor without
+    /// one. With a job, this waits in the database. So it says nothing about where a
+    /// visitor is: nobody else has the key of this hash, and it is never saved.
+    #[cfg(any(feature = "outside", feature = "jobs"))]
+    pub(crate) fn sender(&self) -> String {
+        #[cfg(feature = "jobs")]
+        if let Some(job) = self.job {
+            return job.sender();
+        }
+        match self.user.get().map(|u| u.0) {
+            Some(Who::Number(n)) => format!("person {n}"),
+            Some(Who::Uuid(id)) => format!("person {}", hex(&id.0)),
+            Some(Who::Text(hash)) => format!("person {}", hex(&hash)),
+            None => format!("visitor {:016x}", hashed(("visitor", self.req.visitor()))),
+        }
     }
     /// Whether this address may get one more message now. For people who are
     /// signed in, it counts what each of them has sent there.

@@ -53,6 +53,12 @@ const EXTRA_IDLE: Duration = Duration::from_secs(30);
 const UNUSED: Duration = Duration::from_secs(60);
 /// How long to wait for a connection to save something with.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// For a job, in milliseconds: how long one query may take, and how long the database
+/// waits for the next one. That is more than a job has.
+#[cfg(any(feature = "jobs", feature = "mysql"))]
+pub(crate) const LONG_QUERY: u32 = 300_000;
+#[cfg(any(feature = "jobs", feature = "mysql"))]
+pub(crate) const LONG_PAUSE: u32 = 720_000;
 
 /// Requests that wait for something else, such as a service, in the middle of
 /// saving. Each keeps a connection meanwhile.
@@ -444,6 +450,9 @@ impl From<tokio_postgres::Error> for Stop {
         }
         match e.code().map(|c| c.code()) {
             Some("23505" | "40001" | "40P01") => Stop::Conflict,
+            // What the row has now is nothing that the new choice may follow. `step` in
+            // the compiler makes this.
+            Some("22P02") if e.as_db_error().is_some_and(|d| d.message().contains("\"op_step ")) => Stop::Conflict,
             Some("23514" | "22003") => Stop::Invalid(match column_of(&e) {
                 Some(column) => format!("The value for {column} is too large or not allowed."),
                 None => "A value is too large or not allowed.".into(),
@@ -530,6 +539,9 @@ impl<'a> Ctx<'a> {
     /// on it counts as one of the spare ones, or it may be one of the few that
     /// keep theirs. It cannot wait for that, because it would keep it meanwhile.
     pub(crate) fn step_aside(&self) -> Result<(), Stop> {
+        if self.at_work() {
+            return Ok(());
+        }
         #[cfg(feature = "mysql")]
         self.step_aside_there()?;
         let mut tx = self.tx.borrow_mut();
@@ -550,6 +562,9 @@ impl<'a> Ctx<'a> {
     /// in which nothing happens for a while. A request that has to go on gets more
     /// time than it can use, so only its own limit counts.
     pub(crate) async fn insist(&self) -> Result<(), Stop> {
+        if self.at_work() {
+            return Ok(());
+        }
         #[cfg(feature = "mysql")]
         self.insist_there().await?;
         let Some(conn) = self.tx.borrow().as_ref().map(|t| t.conn.clone()) else { return Ok(()) };
@@ -622,6 +637,11 @@ impl<'a> Ctx<'a> {
     }
     pub async fn one<T>(&self, q: &Query, p: &[Param<'_>], read: impl FromRow<'a, T>) -> Result<Option<T>, Stop> {
         self.rows(q, p).await?.first().map(|r| read(self.arena, r)).transpose()
+    }
+    /// One of our own queries, together with all else that this saves.
+    #[cfg(feature = "jobs")]
+    pub(crate) async fn own(&self, sql: &str, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
+        Ok(self.conn().await?.conn.client.query(sql, p).await?)
     }
     pub async fn count(&self, q: &Query, p: &[Param<'_>]) -> Result<i64, Stop> {
         Ok(self.rows(q, p).await?.first().map_or(0, |r| r.get(0)))

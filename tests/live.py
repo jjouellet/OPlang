@@ -512,6 +512,92 @@ for field, value in [("amount", ["1", "2"]), ("kind", ["Big", "Big"]), ("all", [
     s, t, _ = save(**{field: value})
     check(f"refused: {field} twice", s == 400 and f"{field} is given twice." in t, (s, t))
 
+# ---- which choice may follow which ----
+def claim(name="a"): return json.loads(feat("POST", "/claims", {"name": name})[1])
+def does(id, what="", **f): s, t, _ = feat("POST", f"/claims/{id}{what}", f); return json.loads(t) if s == 200 else s
+def has(id, *names): c = json.loads(feat("GET", f"/claims/{id}")[1]); return [c[n] for n in names]
+c = claim()
+check("only a step that the enum names", [does(c, "/pay"), does(c, "/judge", ok="on"), does(c, name="b", stage="Lost")] == [409] * 3)
+check("and nothing else of that request stays", has(c, "stage", "paid", "name", "notes", "next") == ["Draft", "0", "a", "0", "1"], has(c, "stage", "paid", "name", "notes", "next"))
+check("whoever saves the same again changes nothing about it", [does(c, name="b", stage="Draft"), does(c, name="c", stage="Sent"), does(c, name="d", stage="Sent"), does(c, name="e", stage="Draft")] == [1, 1, 1, 409] and has(c, "stage", "name") == ["Sent", "d"], has(c, "stage", "name"))
+with concurrent.futures.ThreadPoolExecutor(12) as pool: many = list(pool.map(lambda _: does(c, "/pay"), range(12)))
+check("paid once, also when many do it at once", sorted(many) == [1] + [409] * 11 and has(c, "stage", "paid", "notes", "next") == ["it's paid", "1", "1", "0"], (many, has(c, "stage", "paid", "notes")))
+check("what is the end stays that", [does(c, "/pay"), does(c, "/judge"), does(c, name="x", stage="Sent"), does(c, name="x", stage="it's paid")] == [409, 409, 409, 1])
+check("a row that is not there is no conflict", does(999999, "/pay") == 404 and does(999999, "/judge") == 0)
+c = claim()
+check("none is before the start", [does(c, "/second", stage="Sent"), does(c, "/second", stage=""), does(c, "/second/begin"), does(c, "/second", stage="Sent"), does(c, "/second", stage=""), does(c, "/second", stage="Lost"), does(c, "/second/begin")] == [409, 1, 1, 1, 409, 1, 1] and has(c, "second") == ["Sent"], has(c, "second"))
+row = [claim("row") for _ in range(3)]; does(row[1], name="row", stage="Sent"); does(row[1], "/judge", ok="on")
+check("one that cannot follow stops all of them", does("row", "/send") == 409 and [has(r, "stage")[0] for r in row] == ["Draft", "it's paid", "Draft"], [has(r, "stage") for r in row])
+check("a condition leaves them out", does("row", "/send/drafts") == 2 and [has(r, "stage")[0] for r in row] == ["Sent", "it's paid", "Sent"])
+# What it was before is only a note, so that follows no steps. Going back to that is a change like all others.
+c = row[0]; does(c, "/judge"); was = has(c, "stage", "before"); does("row", "/send/drafts")
+check("a note of what it was", was == ["Lost", "Draft"] and has(c, "stage", "before") == ["Sent", "Lost"], (was, has(c, "stage", "before")))
+check("going back has to be a step too", [does(c, "/undo"), does(row[1], "/undo"), does(row[2], "/undo")] == [1, 1, 409] and [has(r, "stage")[0] for r in row] == ["Lost", "it's paid", "Sent"], [has(r, "stage", "before") for r in row])
+d = claim("asked"); asks = [does(d, "/want", stage="it's paid"), does(d, "/want/yes"), *has(d, "stage"), does(d, "/want", stage="Sent"), does(d, "/want/yes"), *has(d, "stage")]
+check("what someone asked for has to be a step too", asks == [1, 409, "Draft", 1, 1, "Sent"], asks)
+
+# ---- jobs ----
+def job(path, who=None, **f): return feat("POST", f"/jobs/{path}", f, who)[0]
+def ran(name): t = sql(f"select what from ran where name = '{name}'", FEATURES); return t if t or sql(f"select count(*) from ran where name = '{name}'", FEATURES) == "1" else None
+def waits(like): return sql(f"select tries || ' ' || case when due = 'infinity' then 'never' else round(extract(epoch from due - now()) / 60)::text end from op_job where input->>'name' = '{like}'", FEATURES)
+def about(what): return [l.strip() for l in open(f"/tmp/t{FEATURES}.log") if "[job]" in l and what in l]
+def due(where):
+    """Has some run now. The server looks for work whenever someone starts a job."""
+    sql(f"update op_job set due = now() - interval '1 second' where {where}", FEATURES)
+    global woken; woken += 1; job("later", name=f"wake {woken}", days=0); return until(lambda: ran(f"wake {woken}") is not None)
+woken, odd = 0, "q\"uo\\te\n<é> '; --"
+job("everything", item=7, text=odd, day="2026-02-28", mail="Ann@Example.com")
+want = f"7|-9223372036854775807|0.1|12345678901.25|yes|{odd}|ann@example.com|2026-02-28|2026-03-01 08:59:59|08:05|Asia/Tokyo|pt|a 'small' one|2026-02-28 \"{odd}\" 1+-2 a 'small' one+Large|7+7|2|-1|-|yes|a+{odd}|yes|no"
+check("a job gets what it was given", until(lambda: ran("everything")) == want, (ran("everything"), about("everything")))
+job("tries", name="t done", how="done")
+check("a job runs, and what it started too", until(lambda: ran("t done went on") is not None) and ran("t done") == "done" and waits("t done") == waits("t done went on") == "", waits("t done"))
+sql("insert into ran (name) values ('taken')", FEATURES)
+for how, why in {"later": r'not \"ready\"\nyet', "crash": "the handler panicked", "taken": "this conflicts with a change that already happened"}.items():
+    job("tries", name=f"t {how}", how=how)
+    check(f"undone and tried again: {how}", until(lambda: waits(f"t {how}") == "1 1") and ran(f"t {how}") is None and ran(f"t {how} went on") is None and waits(f"t {how} went on") == "", waits(f"t {how}"))
+    check(f"and the log says why: {how}", until(lambda: any(l.startswith("[job] tries ") and l.endswith(f"did not work, and will run again in 1 minute: {why}") for l in about("tries"))), about("tries"))
+job("tries", name="t nothing", how="nothing")
+check("something that is not there ends it", until(lambda: about("is over, because something is not there")) and ran("t nothing") is None and waits("t nothing") == "", waits("t nothing"))
+sql("update op_job set tries = 3 where input->>'name' = 't later'; update op_job set tries = 9 where input->>'name' = 't taken'", FEATURES)
+due("tries in (3, 9)")
+check("the waits get longer", until(lambda: waits("t later") == "4 64"), waits("t later"))
+check("and at some point nobody tries again", until(lambda: waits("t taken") == "10 never"), waits("t taken"))
+how = until(lambda: re.findall(r"this was the last try\. It stays in the table op_job for 30 days\. To run it again: (UPDATE op_job SET .* WHERE id = \d+): ", "\n".join(about("tries"))))
+sql(f"delete from ran where name = 'taken'; {(how or [''])[0]}", FEATURES); due("false")
+check("the log says how to run it again", until(lambda: ran("taken") == "taken") and waits("t taken") == "", (how, waits("t taken")))
+got = [job("undone", name=f"u {how}", how=how) for how in ("refused", "crash", "missing", "fine")]
+check("a request that is undone starts nothing", got == [400, 500, 404, 200] and until(lambda: ran("u fine") is not None) and [ran(f"u {how}") for how in ("refused", "crash", "missing")] == [None] * 3 and sql("select count(*) from op_job where input->>'name' like 'u %'", FEATURES) == "0", got)
+job("later", name="l before", days=-3); job("later", name="l after", days=3)
+check("a moment that is over means now", until(lambda: ran("l before") is not None) and ran("l after") is None and waits("l after") == "0 4320", waits("l after"))
+due("input->>'name' = 'l after'")
+check("and one later on waits for it", until(lambda: ran("l after") is not None))
+job("many", name="m", n=100)
+check("each of many runs once", until(lambda: sql("select count(*) || ' ' || count(distinct name) from ran where name like 'm %'", FEATURES) == "200 200", 20) and sql("select count(*) from op_job where name = 'count_down'", FEATURES) == "0", sql("select count(*) from ran where name like 'm %'", FEATURES))
+gail, gone = (token(feat("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in ("gail", "gone"))
+ids = {n: sql(f"select id from \"user\" where email = '{n}@example.com'", FEATURES) for n in ("gail", "gone")}
+job("greet", gail, word="hello", days=0); job("greet", gone, word="hello", days=5); job("later", name="l visitor", days=5)
+check("a job acts for whoever started it", until(lambda: ran(f"greet {ids['gail']}")) == "hello gail@example.com 1", ran(f"greet {ids['gail']}"))
+who = sql("select string_agg(starter, ',' order by id) from op_job where due > now() + interval '4 days'", FEATURES)
+check("whom it counts for, and nothing about where a visitor is", re.fullmatch(rf"person {ids['gone']},visitor [0-9a-f]{{16}}", who), who)
+over = len(about("is over")); sql(f"delete from \"user\" where id = {ids['gone']}", FEATURES); due("name = 'greet'")
+check("but not for someone who is gone", until(lambda: len(about("is over")) == over + 1) and ran(f"greet {ids['gone']}") is None and sql("select count(*) from op_job where name = 'greet'", FEATURES) == "0", about("greet"))
+check("nobody starts one without being asked", [job("greet", word="x", days=0), feat("GET", "/jobs/report")[0]] == [401, 404])
+
+# Those that run by themselves have a row with the next time.
+def plan(what): return sql(f"select {what} from op_job where schedule is not null order by schedule", FEATURES).split("\n")
+def times(name): return sql(f"select times from ran where name = '{name}'", FEATURES)
+check("what runs by itself", plan("name") == ["every_ten every 10 minutes", "nightly every day at 03:30:00 in America/New_York", "report every month on day 28 at 06:15:30 in Asia/Tokyo"], plan("name"))
+check("and when", plan("case schedule when 'every_ten' then extract(epoch from due)::bigint % 600 || ' ' || (due <= now() + interval '10 minutes')::text when 'nightly' then to_char(due at time zone 'America/New_York', 'HH24:MI:SS') || ' ' || (due <= now() + interval '25 hours')::text "
+    "else to_char(due at time zone 'Asia/Tokyo', 'DD HH24:MI:SS') || ' ' || (due <= now() + interval '32 days')::text end") == ["0 true", "03:30:00 true", "28 06:15:30 true"], plan("due"))
+before = plan("due")
+due("schedule = 'nightly'")
+check("one that did not work is tried again", until(lambda: plan("tries")[1] == "1") and plan("round(extract(epoch from due - now()) / 60)")[1] == "1", plan("tries"))
+sql("insert into ran (name) values ('nightly'), ('every ten')", FEATURES); due("schedule is not null and schedule <> 'report'")
+check("and then goes on as planned", until(lambda: (times("nightly"), times("every ten")) == ("1", "1")) and until(lambda: plan("tries") == ["0"] * 3) and plan("due")[1:] == before[1:] and plan("(due > now())::text") == ["true"] * 3, (times("nightly"), times("every ten"), plan("due"), before))
+job("report")
+check("someone can start one of those too", until(lambda: ran("report") is not None) and plan("due")[2] == before[2])
+check("the queue itself had no trouble", "[later]" not in open(f"/tmp/t{FEATURES}.log").read(), [l for l in open(f"/tmp/t{FEATURES}.log") if "[later]" in l])
+
 # ---- fixed files ----
 PUBLIC = "tests/features/public"
 def body(path): return open(PUBLIC + path, "rb").read().decode("latin-1")

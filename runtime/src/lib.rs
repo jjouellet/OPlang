@@ -24,6 +24,8 @@ mod db;
 mod decimal;
 mod file;
 mod input;
+#[cfg(feature = "jobs")]
+mod jobs;
 mod json;
 mod key;
 mod language;
@@ -60,6 +62,8 @@ pub use file::File;
 pub use hyper::Method;
 pub use password::Kept;
 pub use input::*;
+#[cfg(feature = "jobs")]
+pub use jobs::{Days, Every, JOBS_TABLE};
 pub use json::*;
 pub use key::*;
 pub use language::*;
@@ -139,8 +143,13 @@ pub struct Ctx<'a> {
     /// Who is signed in, if the route looked, and with which session. Without one,
     /// this request ended it.
     pub(crate) user: Cell<Option<(Who, Option<[u8; 32]>)>>,
-    /// How many mails this request has saved.
+    /// How many mails this request has saved, and whether it has started a job.
     pub(crate) mails: Cell<u32>,
+    #[cfg(feature = "jobs")]
+    pub(crate) started: Cell<bool>,
+    /// The job that this is, if nobody has asked for anything.
+    #[cfg(feature = "jobs")]
+    pub(crate) job: Option<&'a jobs::Taken>,
     /// Whether a service signed this request.
     pub(crate) signed: Cell<bool>,
     /// Whether only some people may use this route.
@@ -164,6 +173,8 @@ const LOOP_BUDGET: u64 = 100_000_000;
 /// How long loops may run without a pause. Until then, everyone else on the
 /// same thread has to wait.
 const LOOP_TIME: Duration = Duration::from_secs(5);
+/// The same for a job. Only other jobs wait for that.
+const JOB_LOOP_TIME: Duration = Duration::from_secs(60);
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(arena: &'a Bump, req: &'a Req, pool: &'a Rc<Pool>) -> Self {
@@ -184,6 +195,10 @@ impl<'a> Ctx<'a> {
             steady: Cell::new(None),
             user: Cell::new(None),
             mails: Cell::new(0),
+            #[cfg(feature = "jobs")]
+            started: Cell::new(false),
+            #[cfg(feature = "jobs")]
+            job: None,
             signed: Cell::new(false),
             chosen: Cell::new(false),
             made: RefCell::new(None),
@@ -228,8 +243,9 @@ impl<'a> Ctx<'a> {
         }
         let now = Instant::now();
         let start = self.looping.get().unwrap_or(now);
-        if now.duration_since(start) > LOOP_TIME {
-            panic!("a loop ran for more than {LOOP_TIME:?}");
+        let most = if self.at_work() { JOB_LOOP_TIME } else { LOOP_TIME };
+        if now.duration_since(start) > most {
+            panic!("a loop ran for more than {most:?}");
         }
         self.looping.set(Some(start));
         // Quick turns look again after twice as many, up to 256. Slow ones look
@@ -259,6 +275,25 @@ impl<'a> Ctx<'a> {
     /// When there is no room for this request: ends it, unless it has to go on.
     pub(crate) fn busy(&self) -> Result<(), Stop> {
         if self.sure() { Ok(()) } else { Err(Stop::Busy) }
+    }
+    /// Whether this is a job. It gets more time, and connections that no visitor
+    /// waits for.
+    pub(crate) fn at_work(&self) -> bool {
+        #[cfg(feature = "jobs")]
+        return self.job.is_some();
+        #[cfg(not(feature = "jobs"))]
+        false
+    }
+    /// Once everything is saved: wakes those who go on with what this has left for
+    /// them.
+    pub(crate) fn pass_on(&self) {
+        if self.mails.get() > 0 {
+            MAILED.notify_one();
+        }
+        #[cfg(feature = "jobs")]
+        if self.started.get() {
+            jobs::STARTED.notify_one();
+        }
     }
 
     pub fn method(&self) -> &'a Method {

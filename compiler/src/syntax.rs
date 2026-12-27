@@ -247,6 +247,9 @@ pub struct Column {
     pub items: Limits,
     pub unique: bool,
     pub cascade: bool,
+    /// Where it says `in any order`: what its enum says about the order does not count
+    /// here, because this only notes something.
+    pub free: Option<Span>,
     pub default: Option<Expr>,
     /// What others call it, like `kind: Text as "type"`: whoever sends it, or in a
     /// table the database.
@@ -289,6 +292,44 @@ pub struct Func {
     pub uses: Uses,
     pub body: Vec<Stmt>,
     pub end: Span,
+    /// Set for a `job`, which nobody calls: something starts it, or the clock does.
+    pub job: Option<Job>,
+}
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub every: Option<Every>,
+}
+/// When a job runs by itself.
+#[derive(Debug, Clone)]
+pub struct Every {
+    pub s: Span,
+    pub often: Often,
+}
+#[derive(Debug, Clone)]
+pub enum Often {
+    /// So many minutes apart.
+    Minutes(i64),
+    /// At a time on some days, as the clocks in a zone show it.
+    Days { on: Days, at: Expr, zone: Expr },
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Days {
+    All,
+    /// Monday to Friday.
+    Work,
+    /// One day of the week. Monday is 1.
+    Week(i64),
+    /// One day of the month.
+    Month(i64),
+}
+impl Func {
+    /// When it runs by itself, if it is a job that does.
+    pub fn every(&self) -> Option<&Every> {
+        self.job.as_ref()?.every.as_ref()
+    }
+    pub fn kind(&self) -> &'static str {
+        if self.job.is_some() { "job" } else { "function" }
+    }
 }
 #[derive(Debug, Clone)]
 pub enum Seg {
@@ -506,6 +547,8 @@ pub struct Choice {
     pub s: Span,
     /// What others call it, like `Paid as "paid"`.
     pub other: Option<(String, Span)>,
+    /// What a row can get after it, like `Submitted then Approved or Rejected`.
+    pub then: Vec<(String, Span)>,
 }
 impl Choice {
     /// What it is outside of the program: in the database, in JSON, in forms and
@@ -514,8 +557,20 @@ impl Choice {
         self.other.as_ref().map_or(&self.name, |o| &o.0)
     }
 }
-/// The name of an enum, where it is, and its choices.
-pub type Enum = (String, Span, Vec<Choice>);
+#[derive(Debug, Clone)]
+pub struct Enum {
+    pub name: String,
+    pub s: Span,
+    /// Where it says `in any order`: each choice may follow every other one.
+    pub free: Option<Span>,
+    pub choices: Vec<Choice>,
+}
+impl Enum {
+    /// Whether it says which choice may follow which.
+    pub fn has_steps(&self) -> bool {
+        self.choices.iter().any(|c| !c.then.is_empty())
+    }
+}
 #[derive(Debug, Default)]
 pub struct Program {
     pub tables: Vec<Table>,
@@ -532,6 +587,8 @@ pub struct Program {
     /// `drop table Draft`: tables that it had, by their names in the database, which
     /// go with all that is in them.
     pub gone: Vec<(String, Span)>,
+    /// Where each table, route and so on is, from its first word to its last.
+    pub items: Vec<Span>,
     /// Where its comments are, from the first to the last.
     pub comments: Vec<Span>,
     /// Where each enum is in `enums`, and the names of its choices. Made when
@@ -544,12 +601,15 @@ pub struct Program {
 impl Program {
     fn known(&self, name: &str) -> Option<&(usize, HashSet<String>)> {
         // The first of a name counts, as it does for whoever reads the program.
-        let all = || self.enums.iter().enumerate().rev().map(|(i, e)| (e.0.clone(), (i, e.2.iter().map(|c| c.name.clone()).collect()))).collect();
+        let all = || self.enums.iter().enumerate().rev().map(|(i, e)| (e.name.clone(), (i, e.choices.iter().map(|c| c.name.clone()).collect()))).collect();
         self.known.get_or_init(all).get(name)
+    }
+    pub fn find_enum(&self, name: &str) -> Option<&Enum> {
+        self.known(name).map(|k| &self.enums[k.0])
     }
     /// The choices of an enum, if there is one with that name.
     pub fn choices(&self, name: &str) -> Option<&[Choice]> {
-        self.known(name).map(|k| &self.enums[k.0].2[..])
+        self.find_enum(name).map(|e| &e.choices[..])
     }
     pub fn has_choice(&self, name: &str, choice: &str) -> bool {
         self.known(name).is_some_and(|k| k.1.contains(choice))
@@ -572,7 +632,8 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 11] = ["table", "type", "enum", "settings", "service", "database", "fn", "route", "style", "test", "drop"];
+const ITEMS: [&str; 12] = ["table", "type", "enum", "settings", "service", "database", "fn", "job", "route", "style", "test", "drop"];
+const WEEK: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
     "table", "type", "enum", "fn", "route", "where",
@@ -854,6 +915,7 @@ impl<'s> Parser<'s> {
         while self.tok != T::End {
             let (first, said) = (self.at, self.diags.len());
             let failed = self.item(&mut p).is_err();
+            p.items.push((first.0, self.prev.max(first.1)));
             // Where this got to. In the next file, it stopped at something that is
             // not there, like a `}`, and the next file would get the blame. After
             // an item that is whole, a message can be about the word that follows it.
@@ -893,7 +955,7 @@ impl<'s> Parser<'s> {
             T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
             _ => {
                 let f = self.found();
-                return self.fail(format!("Expected table, type, enum, settings, service, database, fn, route, style or test, found {f}."));
+                return self.fail(format!("Expected table, type, enum, settings, service, database, fn, job, route, style or test, found {f}."));
             }
         };
         self.next();
@@ -933,8 +995,9 @@ impl<'s> Parser<'s> {
             }
             "enum" => {
                 let (name, s) = self.cased(true, "a type name")?;
+                let free = self.any_order()?;
                 self.expect("{")?;
-                let mut v = vec![];
+                let mut choices = vec![];
                 while !self.eat("}") {
                     let (name, s) = self.cased(true, "a choice")?;
                     let mut other = None;
@@ -942,13 +1005,13 @@ impl<'s> Parser<'s> {
                         let at = self.at;
                         other = Some((self.plain("the text that others use")?, at));
                     }
-                    v.push(Choice { name, s, other });
+                    choices.push(Choice { name, s, other, then: self.then()? });
                     self.eat(",");
                 }
-                if v.is_empty() {
+                if choices.is_empty() {
                     self.diag("OP001", "An enum needs at least one choice.", s, None, None);
                 }
-                p.enums.push((name, s, v));
+                p.enums.push(Enum { name, s, free, choices });
             }
             "drop" => {
                 self.expect("table")?;
@@ -999,20 +1062,22 @@ impl<'s> Parser<'s> {
             }
             "fn" => {
                 let (name, s) = self.cased(false, "a function name")?;
-                self.expect("(")?;
-                let mut params = vec![];
-                while !self.eat(")") {
-                    let (n, ps) = self.cased(false, "a parameter name")?;
-                    self.expect(":")?;
-                    params.push((n, ps, self.ty()?));
-                    if !self.is(")") {
-                        self.expect(",")?;
-                    }
-                }
+                let params = self.params()?;
                 let ret = if self.eat("->") { self.ty()? } else { Ty::Unit };
                 let uses = self.uses()?;
                 let (body, end) = self.with_xml(is_xml(&ret), |p| p.body())?;
-                p.funcs.push(Func { name, s, params, ret, uses, body, end });
+                p.funcs.push(Func { name, s, params, ret, uses, body, end, job: None });
+            }
+            "job" => {
+                let (name, s) = self.cased(false, "the name of a job")?;
+                let params = if self.is("(") { self.params()? } else { vec![] };
+                if self.is("->") {
+                    return self.fail("A job gives nothing back, because nobody waits for it. Leave out the `->`, and save what comes out of it in a table.");
+                }
+                let every = if self.is("every") { Some(self.every()?) } else { None };
+                let uses = self.uses()?;
+                let (body, end) = self.body()?;
+                p.funcs.push(Func { name, s, params, ret: Ty::Unit, uses, body, end, job: Some(Job { every }) });
             }
             "route" => {
                 let r = self.route()?;
@@ -1044,6 +1109,127 @@ impl<'s> Parser<'s> {
             }
         }
         Ok(())
+    }
+
+    /// `(id: Id<Order>, day: Date)`
+    fn params(&mut self) -> P<Vec<(String, Span, Ty)>> {
+        self.expect("(")?;
+        let mut params = vec![];
+        while !self.eat(")") {
+            let (n, ps) = self.cased(false, "a parameter name")?;
+            self.expect(":")?;
+            params.push((n, ps, self.ty()?));
+            if !self.is(")") {
+                self.expect(",")?;
+            }
+        }
+        Ok(params)
+    }
+    /// `every 10 minutes`, or `every monday at time_of_day("07:00") in zone("Europe/Paris")`.
+    fn every(&mut self) -> P<Every> {
+        const LIKE: &str = "Write it like `every 10 minutes`, `every hour`, `every day at time_of_day(\"07:00\") in zone(\"Europe/Paris\")`, or `every weekday`, `every monday` or `every month on day 1`, each with `at` and `in`.";
+        let from = self.at.0;
+        self.next();
+        let count = if let T::Int(n) = self.tok { Some((n, self.at)) } else { None };
+        if count.is_some() {
+            self.next();
+        }
+        let s = self.at;
+        let T::Id(word) = self.tok.clone() else {
+            let f = self.found();
+            self.diag("OP001", format!("Expected how often this runs, found {f}."), s, Some(LIKE), None);
+            return Err(());
+        };
+        self.next();
+        let small = word.to_ascii_lowercase();
+        let n = count.map_or(1, |c| c.0);
+        let unit = small.strip_suffix('s').unwrap_or(&small);
+        let on = match unit {
+            "minute" | "hour" => {
+                let minutes = if unit == "hour" { n.saturating_mul(60) } else { n };
+                if !(1..=24 * 60).contains(&minutes) {
+                    let at = count.map_or(s, |c| c.1);
+                    self.diag("OP103", "This is from 1 minute to 24 hours.", at, Some("For once a day, or less often, say on which days and at what time. ".trim_end()), None);
+                    return Err(());
+                }
+                return Ok(Every { s: (from, self.prev), often: Often::Minutes(minutes) });
+            }
+            _ if count.is_some() || unit == "second" || unit == "week" || unit == "year" => {
+                let (what, help) = match unit {
+                    "second" => ("Nothing runs more often than once a minute.", "Write `every minute`. What has to happen at once is started where it is needed: `jobs.start(...)`."),
+                    "week" => ("This does not say on which day.", "Write `every monday at ... in ...`, or another day."),
+                    "day" => ("A job runs every day, or on some days.", "Write `every day at ... in ...`, and see in the job whether this is one of the days."),
+                    _ => ("This is no way to say how often a job runs.", LIKE),
+                };
+                self.diag("OP001", what, (from, s.1), Some(help), None);
+                return Err(());
+            }
+            "day" => Days::All,
+            "weekday" => Days::Work,
+            "month" => {
+                self.expect("on")?;
+                self.expect("day")?;
+                let T::Int(day) = self.tok else {
+                    let f = self.found();
+                    return self.fail(format!("Expected a day of the month, like 1, found {f}."));
+                };
+                if !(1..=28).contains(&day) {
+                    let at = self.at;
+                    self.diag("OP103", "This is a day that every month has, so from 1 to 28.", at, Some("For the last day, run it every day, and see in the job whether tomorrow is the first: `if today.plus_days(1).day() != 1 { return }`."), None);
+                }
+                self.next();
+                Days::Month(day)
+            }
+            _ => match WEEK.iter().position(|d| small.strip_suffix('s').unwrap_or(&small) == *d) {
+                Some(i) => {
+                    if word != WEEK[i] {
+                        self.diag("OP002", format!("Write `{}`, not `{word}`.", WEEK[i]), s, None, Some((s, WEEK[i])));
+                    }
+                    Days::Week(i as i64 + 1)
+                }
+                None => {
+                    self.diag("OP001", format!("`{word}` does not say how often this runs."), s, Some(LIKE), None);
+                    return Err(());
+                }
+            },
+        };
+        if !self.is("at") {
+            let f = self.found();
+            return self.fail(format!("Expected the time of day, like `at time_of_day(\"07:00\") in zone(\"Europe/Paris\")`, found {f}."));
+        }
+        self.next();
+        let at = self.unary()?;
+        if !self.is("in") {
+            let f = self.found();
+            return self.fail(format!("Expected the time zone, like `in zone(\"Europe/Paris\")`, found {f}. It is not 7 o'clock everywhere at the same moment."));
+        }
+        self.next();
+        let zone = self.unary()?;
+        Ok(Every { s: (from, self.prev), often: Often::Days { on, at, zone } })
+    }
+
+    /// `then Approved or Rejected`, after a choice.
+    fn then(&mut self) -> P<Vec<(String, Span)>> {
+        let mut out = vec![];
+        if ["->", "=>"].iter().any(|w| self.is(w)) {
+            let (at, sign) = (self.at, self.found());
+            self.diag("OP002", format!("Write `then`, not {sign}."), at, None, Some((at, "then")));
+            self.tok = T::Id("then".into());
+        }
+        if !self.eat("then") {
+            return Ok(out);
+        }
+        loop {
+            out.push(self.cased(true, "a choice")?);
+            if self.is("and") {
+                let at = self.at;
+                self.diag("OP002", "Write `or`, not `and`. A row has one choice at a time.", at, None, Some((at, "or")));
+                self.tok = T::Id("or".into());
+            }
+            if !self.eat("or") {
+                return Ok(out);
+            }
+        }
     }
 
     /// Fields in braces. A table may also have `index .a, .b desc`, `unique .a, .b`
@@ -1093,7 +1279,7 @@ impl<'s> Parser<'s> {
             }
             let mut items = Limits::default();
             let ty = self.ty_with(Some(&mut items))?;
-            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, default: None, other: None, kept: None };
+            let mut c = Column { name, s, ty, end: self.prev, limits: Limits::default(), items, unique: false, cascade: false, free: None, default: None, other: None, kept: None };
             loop {
                 // `min: Int` and `unique .a, .b` are the next line, not about this field.
                 let after = self.src[self.pos..].trim_start();
@@ -1107,6 +1293,8 @@ impl<'s> Parser<'s> {
                     c.unique = true;
                 } else if self.eat("cascade") {
                     c.cascade = true;
+                } else if self.is("in") {
+                    c.free = self.any_order()?;
                 } else if self.eat("=") {
                     c.default = Some(self.expr()?);
                 } else if self.eat("as") {
@@ -1123,6 +1311,24 @@ impl<'s> Parser<'s> {
             out.push(c);
         }
         Ok(out)
+    }
+    /// Whether this is `in any order`, and not an `in` that looks into a list, as in
+    /// `first: Step = Step.Draft in any order`.
+    fn before_any_order(&self) -> bool {
+        fn after<'t>(r: &'t str, word: &str) -> Option<&'t str> {
+            r.trim_start().strip_prefix(word).filter(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        }
+        self.is("in") && after(self.rest(), "any").and_then(|r| after(r, "order")).is_some()
+    }
+    /// `in any order`, if it says so.
+    fn any_order(&mut self) -> P<Option<Span>> {
+        let from = self.at.0;
+        if !self.eat("in") {
+            return Ok(None);
+        }
+        self.expect("any")?;
+        self.expect("order")?;
+        Ok(Some((from, self.prev)))
     }
     /// What comes after `id:` in a table.
     fn key(&mut self, to: &mut Lines, s: Span) -> P<()> {
@@ -1726,6 +1932,7 @@ impl<'s> Parser<'s> {
     }
     fn op(&self, level: usize) -> Option<Op> {
         let ops: &[(&str, Op)] = match level {
+            2 if self.before_any_order() => &[],
             0 => &[("or", Op::Or)],
             1 => &[("and", Op::And)],
             2 => &[("==", Op::Eq), ("!=", Op::Ne), ("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt),

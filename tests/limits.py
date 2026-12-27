@@ -117,6 +117,49 @@ def clean_stop():
     code = s.p.wait(20)
     check("then the server stops", code == 0 and time.time() - start < 5, (code, time.time() - start))
 
+def jobs():
+    s = Server(FEATURES, OP_THREADS=1, OP_PROXIES=1); more = {"db": s.db, "OP_THREADS": 1, "OP_PROXIES": 1}
+    def start(s, path, ip=1, **f): return s.ask("POST", f"/jobs/{path}", f, headers={"X-Forwarded-For": f"198.51.100.{ip}"})[0]
+    def later(s, name, ip=1): return start(s, "later", ip, name=name, days=0)
+    ran = lambda like: int(s.sql(f"select count(*) from ran where name like '{like}'"))
+    rows = lambda what="count(*)", where="true": s.sql(f"select {what} from op_job where schedule is null and {where}")
+    # Six jobs of one visitor, which all have to wait for someone else.
+    busy = Holding(s.db, "insert into ran (name) select 'held ' || n from generate_series(1, 6) n"); began = time.time()
+    for i in range(1, 7): later(s, f"held {i}")
+    until(lambda: waiting(s.db, "Lock") == 3); later(s, "free", 2)
+    check("jobs of one visitor leave a place for others", until(lambda: ran("free") == 1) and waiting(s.db, "Lock") == 3, (ran("free"), waiting(s.db, "Lock")))
+    check("nobody else can take one that runs", s.sql("select count(*) from (select from op_job where schedule is null for update skip locked) x") == "3")
+    # A visitor would hear after 10 seconds that the server is busy.
+    until(lambda: time.time() - began > 11, 12)
+    check("a job may wait for longer than a visitor", waiting(s.db, "Lock") == 3 and rows("count(*)", "tries = 1") == "3" and "did not work" not in s.said(), s.said()[-500:])
+    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' limit 1")
+    check("one that loses its connection is tried again", until(lambda: s.said().count("did not work, and will run again in 1 minute") == 1) and until(lambda: waiting(s.db, "Lock") == 3) and rows() == "6", (rows(), s.said()[-500:]))
+    start_of_end = time.time(); end = s.stop(); took = time.time() - start_of_end
+    check("a server that stops does not wait forever for its jobs", end == 0 and 7 < took < 12 and "stops before 3 jobs are done" in s.said() and rows() == "6" and rows("string_agg(tries::text, '' order by tries)") == "001111", (end, took, rows(), rows("string_agg(tries::text, '')"), s.said()[-500:]))
+    busy.done(); s.sql("delete from ran; update op_job set due = now() where schedule is null")
+    # What another version of the program has left.
+    s.sql("insert into op_job (name, input) values ('old', '{}'), ('old', '{}'), ('note', '{\"title\": \"x\"}'); update op_job set name = 'nightly every day at 04:00:00 in Europe/Paris', due = '2090-01-01' where schedule = 'nightly'; insert into op_job (name, input, schedule) values ('gone every 5 minutes', '{}', 'gone')")
+    two = [Server(FEATURES, **more), Server(FEATURES, **more)]; said = lambda: "".join(t.said() for t in two)
+    check("the next server does them, each once", until(lambda: ran("held %") == 6 and rows("count(*)", "name <> 'old'") == "1"), (ran("held %"), rows(), said()[-900:]))
+    check("what another version started stays", rows("count(*)", "name = 'old'") == "2" and said().count("[note] 2 jobs wait that are called old,") == 2, said()[-900:])
+    check("or says why it does not work", until(lambda: "did not work, and will run again in 1 minute: another version of the program started it, with something else:" in said()), said()[-900:])
+    plans = s.sql("select string_agg(name || ' ' || (due < now() + interval '32 days'), ', ' order by name) from op_job where schedule is not null")
+    check("and its times do not count any more", plans == "every_ten every 10 minutes true, nightly every day at 03:30:00 in America/New_York true, report every month on day 28 at 06:15:30 in Asia/Tokyo true", plans)
+    with concurrent.futures.ThreadPoolExecutor(8) as ex: codes = list(ex.map(lambda i: start(two[i % 2], "many", i, name=f"m{i}", n=25), range(8)))
+    check("two servers share the work, and nothing happens twice", codes == [200] * 8 and until(lambda: ran("m%") == 400, 20) and until(lambda: rows("count(*)", "name = 'count_down'") == "0") and said().count("did not work") == 1, (ran("m%"), said()[-900:]))
+    # A loop that would end a request.
+    start(two[0], "think", name="long", seconds=7)
+    check("a job may think for longer", until(lambda: ran("long") == 1, 12), said()[-500:])
+    # Its connection breaks while it thinks, and somebody else is done with it before it notices.
+    start(two[0], "think", name="gone", seconds=2); idle = "from pg_stat_activity where datname = current_database() and state = 'idle in transaction'"
+    begun = until(lambda: s.sql(f"select count(*) {idle}") == "1"); s.sql(f"select pg_terminate_backend(pid) {idle}"); s.sql("delete from op_job where name = 'think'")
+    check("a job that nobody runs again says so", begun and until(lambda: "did not work, but it is done, or someone else has taken it since: " in said()) and ran("gone") == 0 and said().count("did not work") == 2, said()[-500:])
+    check("servers with jobs end in time", [t.stop() for t in two] == [0, 0] and "[later]" not in said(), said()[-500:])
+    none = Server(FEATURES, **more, OP_JOBS=0); later(none, "for another"); time.sleep(0.5); left = ran("for another"), rows("count(*)", "name = 'note' and tries = 0"); one = Server(FEATURES, **more, OP_JOBS=1)
+    check("a server can leave jobs to others", left == (0, "1") and "[note] OP_JOBS is 0" in none.said() and until(lambda: ran("for another") == 1), (left, none.said()[-500:], one.said()[-500:]))
+    # A visitor has a hundred, and one place is enough for all of them.
+    start(one, "many", name="n", n=50); check("one at a time is enough", until(lambda: ran("n %") == 100), ran("n %")); none.stop(); one.stop()
+
 def broken_thread():
     """The system says no to one of the threads, while it waits for visitors. It cannot go on after that."""
     with open("/tmp/broken.c", "w") as f: f.write(r"""
@@ -264,19 +307,20 @@ def nobody_there():
     s.stop()
 
 def few_database_connections():
-    psql("postgres", "create role few login password 'few' connection limit 8")
+    psql("postgres", "create role few login password 'few' connection limit 12")
     psql("postgres", "create database few owner few")
     subprocess.run([FEATURES, "migrate"], env={**os.environ, "DATABASE_URL": f"postgres://few:few@{PG}/few"}, check=True, stdout=subprocess.DEVNULL)
     def rush(versions, **env):
         all = [Server(FEATURES, user="few:few", db="few", **env) for _ in range(versions)]
-        with concurrent.futures.ThreadPoolExecutor(48) as ex:
-            seen = list(ex.map(lambda i: all[i // 2 % versions].ask(*(("GET", "/items/all") if i % 2 else ("POST", "/bump/1", {})))[0], range(400)))
+        def one(i): return all[i // 4 % versions].ask(*[("GET", "/items/all"), ("POST", "/bump/1", {}), ("GET", "/items/all"), ("POST", "/jobs/later", {"name": f"{versions} {i}", "days": 0})][i % 4])[0]
+        with concurrent.futures.ThreadPoolExecutor(48) as ex: seen = list(ex.map(one, range(400)))
+        done = until(lambda: psql("few", "select count(*) from op_job where schedule is null") == "0", 20)
         for s in all: s.stop()
-        return {x: seen.count(x) for x in set(seen)}, all[-1].said()
-    seen, said = rush(2)
-    check("during an update, both versions have enough connections", set(seen) == {200} and "with 2 threads" in said, (seen, said))
-    seen, said = rush(1, OP_THREADS=6)
-    check("too few connections is busy, not broken", set(seen) <= {200, 503} and "database allows 8" in said, (seen, said))
+        return {x: seen.count(x) for x in set(seen)}, done, "".join(s.said() for s in all)
+    seen, done, said = rush(2)
+    check("during an update, both versions have enough connections, also for jobs", set(seen) == {200} and done and said.count("with 2 threads") == 2 and "[later]" not in said and "did not work" not in said, (seen, done, said))
+    seen, done, said = rush(1, OP_THREADS=9)
+    check("too few connections is busy, not broken", set(seen) <= {200, 503} and "database allows 12" in said, (seen, said))
 
 def silent_visitors():
     s = Server(FEATURES, run="ulimit -Sn 256; exec", OP_THREADS=2)
@@ -445,7 +489,7 @@ def server_settings():
     r = start(APP_LINK_KEY="a key of enough letters")
     check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
     # What the server itself can be told. Too much of it used to crash, and nothing of it went unnoticed.
-    odd = {"PORT": "0", "OP_THREADS": "9223372036854775807", "OP_READERS": "18446744073709551615", "OP_WRITERS": "0", "OP_EXTRA_READERS": "-1", "OP_EXTRA_WRITERS": "1025", "OP_MEMORY_MB": "0", "OP_PROXIES": "17", "OP_STALL_SECONDS": "0"}
+    odd = {"PORT": "0", "OP_THREADS": "9223372036854775807", "OP_READERS": "18446744073709551615", "OP_WRITERS": "0", "OP_EXTRA_READERS": "-1", "OP_EXTRA_WRITERS": "1025", "OP_MEMORY_MB": "0", "OP_PROXIES": "17", "OP_STALL_SECONDS": "0", "OP_JOBS": "65"}
     seen = {k: start(**{k: v}).stderr for k, v in odd.items()}
     check("a setting of the server that makes no sense is refused, with what it can be", all(f"error: {k} has an invalid value. It is a whole number from " in said and "panicked" not in said for k, said in seen.items()), seen)
     # A deploy asks `check` before it changes the database, so that has to say the same.
@@ -456,7 +500,7 @@ def server_settings():
     check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

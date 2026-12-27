@@ -1,0 +1,101 @@
+// Jobs: started by a request, by another job, or by the clock. What they did is in
+// `Ran`. Driven by tests/live.py, which also makes them due and looks at their rows.
+enum Size { Small as "a 'small' one", Large }
+type Load { at: Time note: Text? max 50 parts: [Int] max 9 sizes: [Size] max 9 }
+table Ran { name: Text max 60 unique what: Text = "" times: Int = 0 }
+settings { report_at: TimeOfDay = time_of_day("06:15:30") report_zone: Zone = zone("Asia/Tokyo") }
+
+// ---- what a job can be given ----
+job everything(
+  a: Id<Item>, b: Int, c: Float, d: Decimal<2>, e: Bool, f: Text, g: Email, h: Date, i: Time, j: TimeOfDay, k: Zone, l: Language, m: Size,
+  n: Load, o: [Id<Item>], p: [Load], q: Int?, r: Text?, s: Load?, t: [Text]?, user_id: Id<User>?, order: Bool
+) uses db.write {
+  let first = "{a}|{b}|{c}|{d}|{yes(e)}|{f}|{g}|{h}|{i.date_in(k)} {i.time_in(k)}|{j}|{k}|{l}|{m}"
+  let load = "{n.at.date()} {n.note ?? "-"} {["{x}" for x in n.parts].join("+")} {["{x}" for x in n.sizes].join("+")}"
+  let last = "{["{x}" for x in o].join("+")}|{p.len()}|{q ?? -1}|{r ?? "-"}|{yes(s == none)}|{(t ?? ["-"]).join("+")}|{yes(user_id == none)}|{yes(order)}"
+  db.insert(Ran { name: "everything", what: "{first}|{load}|{last}" })?
+}
+fn yes(b: Bool) -> Text { return if b { "yes" } else { "no" } }
+route POST "/jobs/everything" access public form { item: Id<Item>, text: Text max 200, day: Date, mail: Email } uses jobs {
+  let load = Load { at: form.day.at(time_of_day("23:59:59"), zone("UTC")), note: "\"{form.text}\"", parts: [1, -2], sizes: [Size.Small, Size.Large] }
+  jobs.start(everything(form.item, -9223372036854775807, 0.1, 12345678901.25, true, form.text, form.mail, form.day, load.at, time_of_day("08:05"), zone("Asia/Tokyo"), language("pt"), Size.Small,
+    load, [form.item, form.item], [load, load], none, none, none, ["a", form.text], none, false))
+  return json("started")
+}
+
+// ---- how one can end ----
+job tries(name: Text, how: Text) uses db.read, db.write, jobs {
+  db.insert(Ran { name: name, what: how })?
+  jobs.start(note("{name} went on"))
+  if how == "later" { return try_later("not \"ready\"\nyet") }
+  if how == "nothing" {
+    let other = db.one(Ran where .name == "there is no such row")?
+    db.update(Ran where .name == name set .what = other.what)
+  }
+  if how == "crash" { return try_later("{9223372036854775807 + how.len()}") }
+  if how == "taken" { db.update(Ran where .name == name set .name = "taken") }
+  if how == "done" { return }
+}
+job note(name: Text) uses db.write {
+  if not once(name) { return try_later("it is there already") }
+}
+fn once(name: Text) -> Bool uses db.write { return db.insert(Ran { name: name }) != none }
+fn begin(name: Text, how: Text) uses jobs { jobs.start(tries(name, how)) }
+route POST "/jobs/tries" access public form { name: Text max 40, how: Text max 20 } uses jobs { begin(form.name, form.how) return json("started") }
+// Whatever undoes the request also undoes that it has started something.
+route POST "/jobs/undone" access public form { name: Text max 40, how: Text max 20 } uses db.write, jobs {
+  jobs.start(note(form.name))
+  if form.how == "refused" { return bad_request("no") }
+  if form.how == "crash" { return json(9223372036854775807 + form.how.len()) }
+  if form.how == "missing" { db.insert(Ran { name: "taken" })? }
+  return json("started")
+}
+
+// ---- later, again and again, and many ----
+route POST "/jobs/later" access public form { name: Text max 40, days: Int min -9 max 9 } uses jobs, clock {
+  jobs.start(note(form.name), time.now().plus_days(form.days))
+  return json("started")
+}
+job count_down(name: Text, left: Int) uses db.write, jobs {
+  db.insert(Ran { name: "{name} {left}" })?
+  if left > 0 { jobs.start(count_down(name, left - 1)) }
+}
+route POST "/jobs/many" access public form { name: Text max 40, n: Int min 1 max 100 } uses jobs {
+  for i in range(0, form.n) { jobs.start(count_down("{form.name} {i}", 1)) }
+  return json("started")
+}
+
+// A visitor may not wait for this long, and a job may. A loop has a limit of its own,
+// so each turn has something to do, or a fast server gets to the end of it too soon.
+job think(name: Text, seconds: Int) uses db.write, clock {
+  let end = time.now().plus_seconds(seconds)
+  let numbers = ["{n}" for n in range(0, 300)].join(" ")
+  var turns = 0
+  for i in range(0, 90_000_000) {
+    if numbers.matches("""([0-9]+ ?)+""") and time.now().seconds_until(end) <= 0 {
+      db.insert(Ran { name: name })?
+      return
+    }
+    turns = i
+  }
+  return try_later("not even after {turns}")
+}
+route POST "/jobs/think" access public form { name: Text max 40, seconds: Int min 0 max 100 } uses jobs { jobs.start(think(form.name, form.seconds)) return json("started") }
+
+// ---- for whoever has started it ----
+job greet(me: SignedIn, word: Text) uses db.read, db.write {
+  db.insert(Ran { name: "greet {me.id}", what: "{word} {me.email} {db.count(User for me where .confirmed == false)}" })?
+}
+route POST "/jobs/greet" access signed_in(user) form { word: Text max 20, days: Int min 0 max 9 } uses jobs, clock {
+  jobs.start(greet(user, form.word), time.now().plus_days(form.days))
+  return json("started")
+}
+
+// ---- by the clock ----
+job every_ten every 10 minutes uses db.write { db.update(Ran where .name == "every ten" set .times = .times + 1) }
+job nightly every day at time_of_day("03:30") in zone("America/New_York") uses db.write {
+  if db.update(Ran where .name == "nightly" set .times = .times + 1) == 0 { return try_later("no row for it") }
+}
+job report every month on day 28 at settings.report_at in settings.report_zone uses db.write { db.insert(Ran { name: "report" })? }
+route POST "/jobs/report" access public uses jobs { jobs.start(report()) return json("started") }
+route GET "/jobs/ran/{name: Text}" access public uses db.read { return json(db.one(Ran where .name == name)?.what) }

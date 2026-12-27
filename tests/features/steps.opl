@@ -1,0 +1,67 @@
+// Which choice may follow which, and what happens to everything else.
+// Driven by tests/live.py, like the rest of this folder.
+
+enum Stage {
+  Draft then Sent
+  Sent then Paid or Lost
+  Paid as "it's paid"
+  Lost then Sent
+}
+table Claim {
+  name: Text max 30
+  stage: Stage = Stage.Draft
+  second: Stage?
+  // Only notes what the other one had, so it can be anything.
+  before: Stage? in any order
+  // What someone asks for, which can be anything too.
+  wanted: Stage? in any order
+  paid: Int = 0
+  index .name, .stage
+}
+// What it had, and what it got. Nothing changes these later, so they can be anything.
+table ClaimNote { claim: Id<Claim> from: Stage to: Stage index .claim }
+
+route POST "/claims" access public form { name: Text max 30 } uses db.write { return json(db.insert(Claim { name: form.name }).id) }
+route GET "/claims/{id: Id<Claim>}" access public uses db.read {
+  let c = db.one(Claim where .id == id)?
+  return json({"stage": "{c.stage}", "second": if let s = c.second { "{s}" } else { "" }, "before": if let s = c.before { "{s}" } else { "" }, "paid": "{c.paid}", "name": c.name, "next": "{[s for s in c.stage.next()].len()}", "notes": "{db.count(ClaimNote where .claim == id)}"})
+}
+// Whoever pays says nothing about what it was before. The note comes first, and has to go too.
+route POST "/claims/{id: Id<Claim>}/pay" access public uses db.read, db.write {
+  let c = db.one(Claim where .id == id)?
+  db.insert(ClaimNote { claim: id, from: c.stage, to: Stage.Paid })
+  return json(db.update(Claim where .id == id set .stage = Stage.Paid, .paid = .paid + 1))
+}
+route POST "/claims/{id: Id<Claim>}/judge" access public form { ok: Bool } uses db.write {
+  return json(db.update(Claim where .id == id set .stage = if form.ok { Stage.Paid } else { Stage.Lost }, .paid = .paid + 1))
+}
+route POST "/claims/{id: Id<Claim>}" access public form { name: Text max 30, stage: Stage } uses db.write {
+  return json(db.update(Claim where .id == id set .name = form.name, .stage = form.stage))
+}
+route POST "/claims/{id: Id<Claim>}/second" access public form { stage: Stage? } uses db.write {
+  return json(db.update(Claim where .id == id set .second = form.stage))
+}
+route POST "/claims/{id: Id<Claim>}/second/begin" access public uses db.write {
+  return json(db.update(Claim where .id == id set .second = Stage.Sent))
+}
+// All of them at once: one that cannot follow keeps the others from changing too.
+route POST "/claims/{name: Text}/send" access public uses db.write {
+  return json(db.update(Claim where .name == name set .stage = Stage.Sent))
+}
+// Only those that it may follow, so the others are left alone.
+route POST "/claims/{name: Text}/send/drafts" access public uses db.write {
+  return json(db.update(Claim where .name == name and .stage in [Stage.Draft, Stage.Lost] set .before = .stage, .stage = Stage.Sent))
+}
+route POST "/claims/{id: Id<Claim>}/want" access public form { stage: Stage } uses db.write {
+  return json(db.update(Claim where .id == id set .wanted = form.stage))
+}
+route POST "/claims/{id: Id<Claim>}/want/yes" access public uses db.write {
+  return json(db.update(Claim where .id == id set .stage = .wanted ?? .stage, .wanted = none))
+}
+route POST "/claims/{id: Id<Claim>}/undo" access public uses db.write {
+  return json(db.update(Claim where .id == id set .stage = .before ?? .stage))
+}
+test "what may follow" {
+  assert Stage.Sent.next() == [Stage.Paid, Stage.Lost]
+  assert Stage.Paid.next().is_empty()
+}

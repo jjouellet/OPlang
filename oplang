@@ -29,6 +29,32 @@ kept_out_of_git() {
   line=$(basename "$1"); case $line in *.sql.gz) line='*.sql.gz' ;; esac
   echo "Note: git does not ignore $1, so the keys in it can end up in the repository. Add a line $line to .gitignore. If git has the file already, git rm --cached takes it out." >&2
 }
+# Compares a program with an older version of it, which git still has.
+compare() {
+  stop() { echo "error: $*" >&2; exit 1; }
+  for a; do case $a in -*) stop "Usage: ./oplang changes [folder] [commit]" ;; esac; done
+  at=${1:-.} since=${2:-}
+  # In the folder of the program, the commit alone is enough.
+  [ -n "$since" ] || [ -e "$at" ] || { since=$at; at=.; }
+  since=${since:-HEAD}
+  [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
+  [ -d "$at" ] || stop "there is no folder $at."
+  # What a repository says about itself can name programs that git should run. None of these do that.
+  ours() { git -C "$at" -c core.fsmonitor=false -c log.showSignature=false "$@"; }
+  ours rev-parse --git-dir >/dev/null 2>&1 || stop "git knows nothing about $at, so there is no older version to compare with."
+  commit=$(ours rev-parse -q --verify "$since^{commit}" 2>/dev/null) || stop "git has no commit $since here."
+  old=$(mktemp -d); trap 'rm -rf "$old"' EXIT
+  while IFS= read -r -d '' line; do
+    name=${line#*$'\t'} kind=${line%%$'\t'*}
+    case $kind-/$name/ in *-*/../*) continue ;; 100*.opl/ | 100*-/public/*) ;; *) continue ;; esac
+    case $name in */*) mkdir -p "$old/${name%/*}" ;; esac
+    ours cat-file blob "${kind##* }" >"$old/$name"
+  done < <(ours ls-tree -r -z "$commit")
+  [ -n "$(ls "$old")" ] || stop "there was no program in $at at that time, so all of it is new. ./oplang explain $at says what it does."
+  # What someone wrote there does not get to do anything to this terminal.
+  echo "Compared with $(ours log -1 --format='%h of %cs, "%s"' "$commit" | tr -d '[:cntrl:]')"; echo
+  "${run[@]}" -v "$old":/old:ro oplang changes /old "$at"
+}
 more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
 # The settings of the program itself.
 for name in $(compgen -e APP_); do more+=(-e "$name"); done
@@ -36,9 +62,10 @@ for name in $(compgen -e APP_); do more+=(-e "$name"); done
 # What came with a folder could be a ready-made build of something else.
 built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
 run=(docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
-  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
+  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_JOBS -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 case ${1:-} in
   deploy | backup | restore | move | remove) . "$here/deploy/send.sh" ;;
   run) folder "$@"; kept_out_of_git "$at/.env" ;;
+  changes) shift; compare "$@"; exit ;;
 esac
 exec "${run[@]}" oplang "$@"

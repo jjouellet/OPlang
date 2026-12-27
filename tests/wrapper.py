@@ -160,4 +160,43 @@ for does, args, last, first, then in (("restore", ["kept/one.sql.gz"], kept, ["s
 said, did = answer("shop.example\n", SAVE="5")
 check("what never ran has nothing to save", did == ["shut", "save before", "save last", "remove"] and "is not on me@server any more" in said, (said, did))
 check("nothing of all that stays here", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
+# ---- changes: the older version comes out of git. This is the real one, which has its settings from the repository ----
+OLD = f"{W}/old"
+put(f"{W}/real/docker", f"""#!/bin/bash
+for a; do case $a in *:/old:ro) rm -rf "{OLD}"; cp -r "${{a%:/old:ro}}" "{OLD}" ;; esac; done
+case "$1" in run) printf '%s\\0' "$@" >"{W}/run" ;; esac
+""", 0o755)
+def changes(*args, at="."):
+    """What it says, what the compiler gets, and the files of the older version."""
+    shutil.rmtree(OLD, ignore_errors=True)
+    if os.path.exists(f"{W}/run"): os.remove(f"{W}/run")
+    r = subprocess.run([f"{PROJECT}/oplang", "changes", *args], cwd=f"{WORK}/{at}", capture_output=True, text=True, input="", env={"PATH": f"{W}/real:{os.environ['PATH']}", "HOME": W, "TMPDIR": f"{W}/tmp"})
+    asked = open(f"{W}/run").read().split("\0")[:-1] if os.path.exists(f"{W}/run") else []
+    files = {os.path.relpath(f"{d}/{n}", OLD): open(f"{d}/{n}", "rb").read() for d, _, all in os.walk(OLD) for n in all}
+    return r.stdout + r.stderr, asked[asked.index("oplang") + 1:] if asked else None, files
+def git(*args, at=WORK, **more): return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "init.defaultBranch=main", *args], cwd=at, check=True, capture_output=True, text=True, **more).stdout.strip()
+check("changes needs git", "git knows nothing about shop" in changes("shop")[0] and changes("shop")[1] is None)
+git("init"); put(f"{WORK}/other/b.txt", "x"); git("add", "-f", "."); git("commit", "-m", "first \x1b[31mred")
+put(f"{WORK}/shop/a.opl", "second"); put(f"{WORK}/shop/in side/b.opl", "b"); put(f"{WORK}/shop/public/img/a\nb.png", "p"); os.symlink("/etc/passwd", f"{WORK}/shop/c.opl"); git("add", "-f", "."); git("commit", "-m", "second")
+put(f"{WORK}/shop/a.opl", "third")
+now, before = {"a.opl": b"second", "in side/b.opl": b"b", "public/img/a\nb.png": b"p"}, {"a.opl": b""}
+said, given, files = changes("shop")
+check("compared with the last commit, and only what is a part of the program", given == ["changes", "/old", "shop"] and files == now and re.match(r'Compared with [0-9a-f]+ of \d{4}-\d\d-\d\d, "second"\n', said), (said, given, files))
+for args, at, want in [(["shop", "HEAD~1"], ".", before), (["HEAD~1"], "shop", before), ([], "shop", now), (["shop/a.opl", "HEAD~1"], ".", before), ([".", "main"], "shop", now)]:
+    said, given, files = changes(*args, at=at)
+    check(f"changes {' '.join(args)} in {at}", files == want and given and given[:2] == ["changes", "/old"], (said, given, files))
+check("what a commit says is only text", "\x1b" not in changes("shop", "HEAD~1")[0] and "first [31mred" in changes("shop", "HEAD~1")[0])
+for args, why in [(["nowhere"], "no commit nowhere"), (["shop", "HEAD~9"], "no commit HEAD~9"), (["nowhere", "HEAD"], "no folder nowhere"), (["other"], "no program in other"), (["shop", "--json"], "Usage"), (["--output=x"], "Usage")]:
+    said, given, _ = changes(*args)
+    check(f"changes {' '.join(args)}, which cannot be", why in said and given is None, (said, given))
+# A folder can come with a repository, and that with settings.
+ran = f"{W}/ran"
+for name, value in [("core.fsmonitor", f"touch {ran}; false"), ("filter.x.smudge", f"touch {ran}; cat"), ("diff.x.textconv", f"touch {ran}; cat"), ("log.showSignature", "true"), ("gpg.program", f"touch {ran}")]: git("config", name, value)
+put(f"{WORK}/.gitattributes", "*.opl filter=x diff=x\n"); os.utime(f"{WORK}/shop/a.opl")
+file = git("hash-object", "-w", "--stdin", input="x"); inside = git("mktree", input=f"100644 blob {file}\tout.opl\n"); tree = git("mktree", input=f"040000 tree {inside}\t..\n100644 blob {file}\ta.opl\n")
+bad = git("commit-tree", tree, "-m", "x")
+said, given, files = changes("shop"); check("nothing of what a repository says is run", files == now and not os.path.exists(ran), (said, files))
+said, given, files = changes(".", bad); check("and nothing leads out of the folder", files == {"a.opl": b"x"} and not os.path.exists(f"{W}/tmp/out.opl"), (said, files, os.listdir(f"{W}/tmp")))
+check("nothing of it stays", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
+
 finish("checks of ./oplang")

@@ -22,6 +22,8 @@ bcrypt = ["dep:bcrypt"]
 pbkdf2 = ["dep:aws-lc-rs"]
 # Calls to other services, and mail.
 outside = ["tls", "hyper/client"]
+# Work that nobody waits for, or that runs by itself.
+jobs = ["tls"]
 # Tables that another program has in MySQL or MariaDB.
 mysql = ["tls", "dep:aws-lc-rs"]
 

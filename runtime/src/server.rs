@@ -33,7 +33,7 @@ use tokio::time::{sleep_until, timeout, timeout_at, Sleep};
 const MAX_BODY: usize = 1 << 20;
 /// Largest head of a request, and largest piece of an answer that goes out at once.
 const PIECE: usize = 32 << 10;
-const MAX_ARENA: usize = 64 << 20;
+pub(crate) const MAX_ARENA: usize = 64 << 20;
 const KEEP_ARENA: usize = 1 << 20;
 /// How long something may take to come in, and the speed in bytes a second that
 /// gives it more time. A phone on a weak network sends about this much. Whoever
@@ -57,10 +57,10 @@ const KEEP_ARENAS: usize = 64;
 const CONNECTIONS: usize = 8192;
 /// How long requests get to finish when the server stops. Docker waits 10 s, if
 /// nobody says otherwise.
-const STOP_TIME: Duration = Duration::from_secs(8);
+pub(crate) const STOP_TIME: Duration = Duration::from_secs(8);
 /// How much longer for those that told a service to do something. It is as much
 /// as any of them can have left.
-const LAST_TIME: Duration = Duration::from_secs(70);
+pub(crate) const LAST_TIME: Duration = Duration::from_secs(70);
 
 pub type Test = (&'static str, fn(&Ctx) -> Result<(), String>);
 
@@ -86,6 +86,18 @@ pub trait App: 'static {
     const MAIL: bool = false;
     /// Whether it calls services.
     const CALLS: bool = false;
+    /// The names of its jobs, when those run that run by themselves, and what runs
+    /// one of them. That gives why it should be tried again later, if it should.
+    #[cfg(feature = "jobs")]
+    const JOBS: &'static [&'static str] = &[];
+    #[cfg(feature = "jobs")]
+    fn schedules() -> Vec<(&'static str, crate::Every)> {
+        vec![]
+    }
+    #[cfg(feature = "jobs")]
+    fn job<'a>(_: &'a Ctx<'a>, _name: &str) -> impl Future<Output = Result<Option<&'a str>, Stop>> {
+        async { Ok(None) }
+    }
     /// Gives its settings their values.
     fn settings(_: &Settings) {}
     /// Gets the services that it calls ready.
@@ -227,6 +239,9 @@ pub(crate) struct Sure {
     all: Rc<Cell<usize>>,
 }
 impl Sure {
+    pub(crate) fn new(all: &Rc<Cell<usize>>) -> Rc<Sure> {
+        Rc::new(Sure { told: Cell::new(false), stays: Cell::new(false), all: all.clone() })
+    }
     pub(crate) fn get(&self) -> bool {
         self.told.get()
     }
@@ -398,8 +413,8 @@ fn deliver(f: Sending, private: bool) -> Out {
 
 /// Runs a handler. A panic (overflow, bad index, loop budget, memory limit)
 /// ends that request only.
-async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, f: impl Future<Output = Result<T, Stop>>) -> Result<T, Stop> {
-    cx.until.set(tokio::time::Instant::now() + REQUEST_TIME);
+pub(crate) async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, limit: Duration, f: impl Future<Output = Result<T, Stop>>) -> Result<T, Stop> {
+    cx.until.set(tokio::time::Instant::now() + limit);
     let (mut f, mut end) = (std::pin::pin!(f), std::pin::pin!(sleep_until(cx.until.get())));
     std::future::poll_fn(|c| {
         cx.paused();
@@ -426,10 +441,10 @@ const UNSEEN: Stop = Stop::Refused(500, "This is done, but the server cannot sho
 const SLOW: (u16, &str) = (408, "The request took too long.");
 /// How long the database gets to say that everything is saved. It gives up by
 /// itself after 10 seconds, and then says so.
-const COMMIT_TIME: Duration = Duration::from_secs(15);
+pub(crate) const COMMIT_TIME: Duration = Duration::from_secs(15);
 /// And from whoever told a service to do something: as long as anything of theirs
 /// can take, but with time left to ask what became of it.
-const LAST_COMMIT_TIME: Duration = LAST_TIME.saturating_sub(crate::db::ASK_TIME);
+pub(crate) const LAST_COMMIT_TIME: Duration = LAST_TIME.saturating_sub(crate::db::ASK_TIME);
 
 /// Reads what someone sends, up to `max` bytes. Fails with the status and text
 /// to answer. It takes memory for what is there, and not for what was announced,
@@ -541,7 +556,7 @@ async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Opt
 
 async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut held = Held::default();
-    let mut result = guarded(cx, &mut held, A::handle(cx)).await;
+    let mut result = guarded(cx, &mut held, REQUEST_TIME, A::handle(cx)).await;
     let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
     let (mut text, mut file) = (Bytes::new(), None);
     // Before the commit, so that refusing to answer also undoes the work.
@@ -549,7 +564,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => {
             outgoing(t, cx.sure(), || cx.req.visitor()).map(|b| text = b).ok_or(Stop::Busy)
         }
-        Ok(Reply { kind: Kind::File(n), .. }) => guarded(cx, &mut held, cx.start_file(*n)).await.map(|f| file = Some(f)),
+        Ok(Reply { kind: Kind::File(n), .. }) => guarded(cx, &mut held, REQUEST_TIME, cx.start_file(*n)).await.map(|f| file = Some(f)),
         _ => Ok(()),
     };
     if let Err(why) = refused {
@@ -563,7 +578,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     // Commit before answering, so success is never reported for lost work. Whoever
     // told a service to do something gets as long as anything of theirs can.
     match cx.end(ok, if cx.sure() { LAST_COMMIT_TIME } else { COMMIT_TIME }).await {
-        Ok(()) if ok && cx.mails.get() > 0 => MAILED.notify_one(),
+        Ok(()) if ok => cx.pass_on(),
         Ok(()) => {}
         Err(e) => {
             if matches!(e, Stop::Refused(_, m) if m == crate::db::UNSURE) {
@@ -829,7 +844,7 @@ async fn work<A: App>(door: Door, w: Rc<Worker>, places: usize, limit: Duration,
                 let (w, seat) = (w.clone(), lasting.then(|| seat.clone()));
                 async move {
                     let Some(seat) = seat else { return Ok::<_, Infallible>(answer::<A>(&w, r, from, None).await) };
-                    let sure = Rc::new(Sure { told: Cell::new(false), stays: Cell::new(false), all: w.sure.clone() });
+                    let sure = Sure::new(&w.sure);
                     let told = sure.clone();
                     let work = async move {
                         let _seat = seat;
@@ -934,7 +949,7 @@ const MOST: usize = 1024;
 /// has to leave room for everything else.
 const LEAST_MB: usize = MAX_ARENA >> 19;
 /// Every number that the server can be told, with the least and the most.
-const NUMBERS: [(&str, usize, usize); 9] = [
+const NUMBERS: [(&str, usize, usize); 10] = [
     ("PORT", 1, 65535),
     ("OP_MEMORY_MB", LEAST_MB, 1 << 24),
     ("OP_THREADS", 1, MOST),
@@ -942,6 +957,7 @@ const NUMBERS: [(&str, usize, usize); 9] = [
     ("OP_WRITERS", 1, MOST),
     ("OP_EXTRA_READERS", 0, MOST),
     ("OP_EXTRA_WRITERS", 0, MOST),
+    ("OP_JOBS", 0, 64),
     ("OP_STALL_SECONDS", 1, 3600),
     ("OP_PROXIES", 0, 16),
 ];
@@ -1000,6 +1016,8 @@ fn run<A: App>() -> Result<(), String> {
     // Database connections. Without a database there is nothing to divide.
     let mut allowed = usize::MAX;
     let mut database = Database::none();
+    #[cfg(feature = "jobs")]
+    let mut longer = Database::none();
     if !tables.is_empty() {
         database = Database::new(&std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?)?;
         crate::db::notice_silence(&mut database.config);
@@ -1029,7 +1047,13 @@ fn run<A: App>() -> Result<(), String> {
         config.connect_timeout(Duration::from_secs(5));
         // Ours first, so options in DATABASE_URL are kept and win.
         let theirs = config.get_options().unwrap_or("").to_string();
-        config.options(format!("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=30000 -c timezone=UTC -c standard_conforming_strings=on {theirs}").trim());
+        let options = |query: u32, pause: u32| format!("-c statement_timeout={query} -c idle_in_transaction_session_timeout={pause} -c timezone=UTC -c standard_conforming_strings=on {theirs}").trim().to_string();
+        config.options(options(10_000, 30_000));
+        #[cfg(feature = "jobs")]
+        {
+            longer = database.clone();
+            longer.config.options(options(crate::db::LONG_QUERY, crate::db::LONG_PAUSE));
+        }
         if let Some(new) = tables.iter().find_map(|t| t.user) {
             crate::password::prepare(new, &passwords);
         }
@@ -1056,6 +1080,16 @@ fn run<A: App>() -> Result<(), String> {
     MEMORY.store(number("OP_MEMORY_MB", memory() >> 20)? << 20, Relaxed);
     // During an update, the old version and the new one run side by side.
     let room = (allowed / 2).max(2);
+    // Each job has a connection of its own for as long as it runs, and can fill an
+    // arena. So on a small server, fewer of them run at the same time.
+    #[cfg(feature = "jobs")]
+    let jobs = number("OP_JOBS", 4.min(room / 4).min(there / 2).min(share(8) / MAX_ARENA).max(1))?;
+    #[cfg(not(feature = "jobs"))]
+    let jobs = 0;
+    // One more takes the next job, and says what became of those that failed.
+    let theirs = if jobs > 0 { jobs + 1 } else { 0 };
+    let room = room.saturating_sub(theirs).max(2);
+    let there = there.saturating_sub(jobs).max(1);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     // A request that waits for a service in the middle of saving, or for its turn
     // to hash a password, keeps a connection. So there are some just for that.
@@ -1063,7 +1097,7 @@ fn run<A: App>() -> Result<(), String> {
     // Each works on one request at a time, which may fill a whole arena.
     let threads = number("OP_THREADS", cores.min(room / least).min(there).min(share(4) / MAX_ARENA))?.max(1);
     #[cfg(feature = "mysql")]
-    crate::mysql::divide(&mut away, threads);
+    crate::mysql::divide(&mut away, threads, jobs);
     #[cfg(feature = "mysql")]
     let away = Arc::new(away);
     let (readers, writers, extra, waiting) = divide(room, threads, A::CALLS, crate::schema::signing_in(tables));
@@ -1076,7 +1110,7 @@ fn run<A: App>() -> Result<(), String> {
     #[cfg(feature = "patterns")]
     crate::pattern::divide(A::PATTERNS, threads);
     PROXIES.store(number("OP_PROXIES", 0)?, Relaxed);
-    let most = threads * (readers + writers) + extra + waiting;
+    let most = threads * (readers + writers) + extra + waiting + theirs;
     if most > allowed {
         log!("[note] This server may open {most} database connections, but the database allows {allowed}. Lower OP_THREADS, OP_READERS or OP_WRITERS.");
     }
@@ -1133,7 +1167,7 @@ fn run<A: App>() -> Result<(), String> {
             let _needed = Needed(stop.clone());
             let pool = Pool::new(database, readers, extra, writers, patient);
             #[cfg(feature = "mysql")]
-            let _ = pool.away.set(crate::mysql::Pool::all(&away));
+            let _ = pool.away.set(crate::mysql::Pool::all(&away, None));
             let w = Rc::new(Worker {
                 pool,
                 arenas: Default::default(),
@@ -1144,6 +1178,19 @@ fn run<A: App>() -> Result<(), String> {
                 sure: Rc::default(),
             });
             tokio::task::LocalSet::new().block_on(&rt, work::<A>(door, w, places, limit, stop))
+        });
+    }
+    #[cfg(feature = "jobs")]
+    if jobs == 0 {
+        log!("[note] OP_JOBS is 0, so this server runs no jobs. They wait for another one.");
+    } else {
+        let (rt, database, stop) = (one_thread()?, database.clone(), stopping.clone());
+        std::thread::spawn(move || {
+            let _needed = Needed(stop.clone());
+            let pool = Pool::new(longer, 1, 0, jobs, 0);
+            #[cfg(feature = "mysql")]
+            let _ = pool.away.set(crate::mysql::Pool::all(&away, Some(jobs)));
+            tokio::task::LocalSet::new().block_on(&rt, crate::jobs::work::<A>(database, pool, jobs, stop))
         });
     }
     say!("Listening on {at} with {threads} threads");
@@ -1193,7 +1240,8 @@ pub(crate) async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
 /// The work besides answering, until the server stops: sending mail, and
 /// removing what nobody needs any more. Neither waits for the other.
 async fn chores<A: App>(database: &Database, mut stop: watch::Receiver<bool>) {
-    let files = A::NEEDS.tables.iter().any(|t| t.name == crate::FILES_TABLE.name);
+    let has = |name| A::NEEDS.tables.iter().any(|t| t.name == name);
+    let (files, jobs) = (has(crate::FILES_TABLE.name), has("op_job"));
     let (one, two) = (stop.clone(), stop.clone());
     let mail = async {
         #[cfg(feature = "outside")]
@@ -1203,10 +1251,10 @@ async fn chores<A: App>(database: &Database, mut stop: watch::Receiver<bool>) {
         #[cfg(not(feature = "outside"))]
         drop(one);
     };
-    let _ = tokio::join!(mail, tidying(database, files, A::MAIL, two), stop.wait_for(|s| *s));
+    let _ = tokio::join!(mail, tidying(database, files, A::MAIL, jobs, two), stop.wait_for(|s| *s));
 }
-async fn tidying(database: &Database, files: bool, mail: bool, mut stop: watch::Receiver<bool>) {
-    if !files && !mail {
+async fn tidying(database: &Database, files: bool, mail: bool, jobs: bool, mut stop: watch::Receiver<bool>) {
+    if !files && !mail && !jobs {
         return;
     }
     loop {
@@ -1216,6 +1264,10 @@ async fn tidying(database: &Database, files: bool, mail: bool, mut stop: watch::
             #[cfg(feature = "outside")]
             if mail {
                 crate::mail::tidy(&db).await.map_err(|e| format!("old mail stays for now: {}", crate::why(&e)))?;
+            }
+            #[cfg(feature = "jobs")]
+            if jobs {
+                crate::jobs::tidy(&db).await.map_err(|e| format!("jobs that did not work stay for now: {}", crate::why(&e)))?;
             }
             if files {
                 crate::upload::tidy(&db, &stop).await.map_err(|e| format!("files that nobody needs stay for now: {}", crate::why(&e)))?;

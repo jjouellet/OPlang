@@ -4,7 +4,7 @@ import base64, concurrent.futures, email, email.policy, hashlib, hmac, http.clie
 from client import Holding, Server, check, finish, psql, someone, token, until, waiting
 
 APP = sys.argv[1]
-Server.ports = itertools.count(19360)
+Server.ports = itertools.count(19700)
 os.environ["APP_HUB_KEY"], os.environ["APP_HOOK_KEY"] = HUB_KEY, HOOK_KEY = "hub-key-for-the-tests", "hook-key-for-the-tests"
 os.environ.pop("OP_CA", None)
 
@@ -405,6 +405,46 @@ def much_mail():
     check("one that takes long does not hold up others either", seen == [1, 0] and len(mail_to(p, "slow@example.com")) == 1, seen)
     plan = s.sql("select indexdef from pg_indexes where tablename = 'op_mail'")
     check("the next one is found with an index", "(due, id)" in plan, plan)
+    s.stop()
+
+def mail_from_jobs():
+    h, p = hub(), post(); s = app(h.server_port, p.server_address[1])
+    def join(who):
+        v = Visitor(s); return v, token(v("POST", "/register", {"email": who, "password": "correct horse"})[2])
+    (v, eve), (w, boss) = join("eve@example.com"), join("boss@example.com")
+    w("POST", "/confirm", {"token": key_in(mail_to(p, "boss@example.com")[0])}, boss)
+    to = lambda name, n: {"to": [f"{name}{i}@example.com" for i in range(n)]}
+    got = lambda name: len([m for m in p.got if m[0].startswith(name)])
+    left = lambda: s.sql("select count(*) || ' ' || count(*) filter (where tries = 1 and starter like 'person %') from op_job where schedule is null")
+    codes = [v("POST", "/later/invite", to("a", n), eve)[0] for n in (97, 6)]
+    check("mail from jobs counts for whoever started them", codes == [200] * 2 and until(lambda: got("a") == 100 and left() == "3 3") and s.said().count("and will run again in 1 minute: This is a lot of mail.") == 3, (codes, got("a"), left(), s.said()[-900:]))
+    check("together with what they send themselves", v("POST", "/invite", to("b", 1), eve)[0] == 429)
+    codes = [w("POST", "/later/all", to(name, 100), boss)[0] for name in "cdh"]
+    check("whoever runs the site has no limit there either", codes == [200] * 3 and until(lambda: got("c") + got("d") + got("h") == 300, 20) and left() == "3 3", (codes, got("c"), got("d"), got("h")))
+    x = Visitor(s); codes = [x("POST", "/later/write", {"to": f"f{i}@example.com"})[0] for i in range(12)]
+    check("nor can a visitor ask for more with a job", codes == [200] * 10 + [429] * 2 and until(lambda: got("f") == 10), (codes, got("f")))
+    codes = [Visitor(s)("POST", "/later/write", {"to": "many@example.com"})[0] for _ in range(15)]
+    check("and no mailbox is filled", codes == [200] * 15 and until(lambda: s.said().count("already got 10") == 5 and left() == "3 3") and until(lambda: got("many") == 10) and got("many") == 10, (codes, got("many"), left()))
+    s.sql("insert into \"user\" (email, password) select 'g' || n || '@example.com', 'x' from generate_series(1, 150) n; update op_job set due = now() where schedule = 'news'")
+    x = Visitor(s)("POST", "/later/write", {"to": "wake@example.com"})[0]
+    check("what runs by itself writes to everyone", x == 200 and until(lambda: got("g") == 150, 20) and s.sql("select tries from op_job where schedule = 'news' and due > now()") == "0", (got("g"), s.said()[-600:]))
+    check("the server with jobs ends in time", s.stop() == 0 and "[later]" not in s.said() and "panicked" not in s.said(), s.said()[-900:])
+
+def paying_in_a_job():
+    h = hub(); s = app(h.server_port, 1); more = {k: v for k, v in s.env.items() if k.startswith(("OP_", "APP_"))}
+    def buy(item): return s.ask("POST", "/later/buy", {"item": item})[0]
+    told = lambda item: len([x for x in h.seen if x[1].endswith("/" + item)])
+    left = lambda: s.sql("select string_agg(tries || ' ' || (due > now()), ',') from op_job where schedule is null")
+    check("a job pays", buy("ok") == 200 and until(lambda: paid(s) == "ok"), s.said()[-600:])
+    buy("gone")
+    check("one that fails after that is in the log", until(lambda: left() == "1 true") and paid(s) == "ok" and until(lambda: "did not work, and will run again in 1 minute: the service says no" in s.said()) and s.said().count("it told a service to do something, and then it did not work. When it runs again, it tells the service again") == 1, (left(), s.said()[-900:]))
+    s.sql("delete from op_job where schedule is null"); buy("late"); until(lambda: told("late")); end = s.stop()
+    check("a server that stops waits for a job that has paid", end == 0 and paid(s) == "ok,late" and left() == "" and "stops when 1 more jobs are done" in s.said(), (end, paid(s), left(), s.said()[-600:]))
+    # The next one is killed while the service takes the money. So nobody knows whether it did.
+    s = Server(APP, db=s.db, **more); buy("hold"); until(lambda: told("hold")); s.p.kill(); s.p.wait(); h.go_on.set()
+    check("a job is still there when its server was killed", paid(s) == "ok,late" and left() == "1 true", (paid(s), left()))
+    s.sql("update op_job set due = now() where schedule is null"); s = Server(APP, db=s.db, **more)
+    check("and the next server does it", until(lambda: paid(s) == "ok,late,hold") and told("hold") == 2 and until(lambda: left() == ""), (paid(s), told("hold"), left(), s.said()[-600:]))
     s.stop()
 
 def mail_passwords():
@@ -825,7 +865,7 @@ def slow_lines():
 
 h, p = hub(), post()
 s, s2 = [app(h.server_port, p.server_address[1]) for _ in range(2)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: signing_in(s2, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, mail_passwords, much_mail, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s2, p), lambda: signing_in(s2, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, mail_passwords, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

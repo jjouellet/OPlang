@@ -15,7 +15,7 @@ ENV = {"PGHOST": "127.0.0.1", "PGPORT": "19438", "PGUSER": "postgres", "PGPASSWO
 HOME, WORKERS = "/tmp/random", 8
 
 # ---- writing programs ----
-HEAD = r"""enum Color { Red, Green, Blue }
+HEAD = r"""enum Color in any order { Red, Green, Blue }
 type Line { name: Text price: Decimal<2> as "the price" tags: [Text] note: Text? as "note\"s" color: Color day: Date? lang: Language? }
 type Saved { sku: Text max 20 price: Decimal<2> count: Int? }
 type Deep { kind: Color some: Saved more: Saved? langs: [Language] min 1 max 9 day: Date? min_: Int min 0 }
@@ -35,13 +35,13 @@ table Given owned by mine { mine: Id<Mine> cascade person: Id<User> cascade all:
 table Word owned by mine { mine: Id<Mine> cascade by: Id<User>? text: Text max 900 n: Int = 0 read, change .text, .n, add, delete by .mine read by .by read by signed_in where .n in [1, 2] }
 table Team owned by nobody { who: Id<User> cascade boss: Id<User>? n: Int unique .who, .n index .boss }
 table Letter { sender: Id<User> cascade to: Id<User> cascade text: Text max 900 read, add, delete by .sender read by .to }
-enum Stage { Fresh as "fresh", Old as "long ago; it's", Gone }
-table Owner existing "crm.owners" { id: Int as "owner_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" tags: [Text] index .name, .stage }
+enum Stage { Fresh as "fresh" then Old or Gone, Old as "long ago; it's" then Gone or Fresh, Gone }
+table Owner existing "crm.owners" { id: Int as "owner_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" later: Stage? as "later stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" tags: [Text] index .name, .stage }
 table Asset existing "assets" { id: Uuid owner: Id<Owner> as "owner_id" second: Id<Owner>? as "second owner" name: Text n: Int day: Date? item: Id<Item>? index .owner, .n }
 table Land existing "lands" { id: Text max 3 as "code" name: Text max 90 n: Int f: Float }
 table Trip existing "trips" { id: none land: Id<Land> as "land_code" asset: Id<Asset>? n: Int day: Date index .n }
 table Label { id: Text max 20 title: Text max 90 n: Int = 0 }
-table Box as "the boxes" { id: Uuid item: Id<Item> cascade as "item_id" asset: Id<Asset>? land: Id<Land>? upper: Id<Box>? label: Id<Label>? text: Text max 900 as "body" stage: Stage = Stage.Fresh n: Int = 0 price: Decimal<2> = 1 days: [Date] max 9 = [] index .n drop .old, .older as "very old" }
+table Box as "the boxes" { id: Uuid item: Id<Item> cascade as "item_id" asset: Id<Asset>? land: Id<Land>? upper: Id<Box>? label: Id<Label>? text: Text max 900 as "body" stage: Stage = Stage.Fresh later: Stage? noted: Stage? in any order n: Int = 0 price: Decimal<2> = 1 days: [Date] max 9 = [] index .n drop .old, .older as "very old" }
 database far mysql settings.far_db
 table Thing existing "things" in far {
   id: Int name: Text max 90 note: Text? max 900 n: Int m: Int? f: Float g: Float? price: Decimal<2> rate: Decimal<4>? day: Date due: Date? at: Time seen: Time? as "last seen"
@@ -49,7 +49,7 @@ table Thing existing "things" in far {
   tags: [Text] more: [Text] colors: [Color] nums: [Int] prices: [Decimal<2>] days: [Date] lines: [Saved] one: Saved? lang: Language spoken: Language? langs: [Language] deep: Deep deeper: Deep?
 }
 table Piece existing "pieces" in far { id: Int name: Text unique note: Text? price: Decimal<2> kind: Color = Color.Red days: [Date] = [] lines: [Saved] = [] zone: Zone? at: Time = now lang: Language = language("pt-PT") }
-table Shop existing "shops" in far { id: Int as "shop_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" town: Id<Town>? as "town_code" index .name, .stage }
+table Shop existing "shops" in far { id: Int as "shop_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" later: Stage? as "later stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" town: Id<Town>? as "town_code" index .name, .stage }
 table Town existing "towns" in far { id: Text max 3 as "code" name: Text max 90 n: Int f: Float kind: Color? upper: Id<Town>? }
 table Sale existing "sales" in far { id: Uuid shop: Id<Shop> as "shop_id" second: Id<Shop>? as "second shop" name: Text n: Int = 0 day: Date? item: Id<Item>? box: Id<Box>? index .shop, .n }
 table Visit existing "visits" in far { id: none town: Id<Town> as "town_code" sale: Id<Sale>? n: Int day: Date at: Time = now index .n }
@@ -79,7 +79,9 @@ route GET "/find" access public query Find { return json(query.q) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
 route GET "/docs/{n: Int min -5 max 9_999}" access public { return json(n) }
 route POST "/sheets" access signed_in(user) uses db.write, random { return json(db.insert(Sheet { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
+route POST "/boxes/{id: Id<Box>}/begin" access public uses db.write { return json(db.update(Box where .id == id and .later == none set .later = Stage.Fresh, .stage = Stage.Old)) }
 route POST "/clubs" access signed_in(user) uses db.write, random { return json(db.insert(Club { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
+job tidy_up every hour uses db.write { db.delete(Part where .name == "") }
 fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{if message.matches("[A-Z].*") { message } else { "x" }}</p>) }"""
 COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float", "g": "Float?", "price": "Decimal<2>", "rate": "Decimal<4>?", "day": "Date", "due": "Date?",
            "at": "Time", "seen": "Time?", "open": "TimeOfDay", "shut": "TimeOfDay?", "zone": "Zone", "kind": "Color", "other": "Color?", "flag": "Bool",
@@ -499,6 +501,33 @@ class Writer:
         writing = any(w in does for w in ["db.insert(", "db.update(", "db.delete(", " lock)"])
         form = "item: Id<Item>, asset: Id<Asset>, land: Id<Land>, label: Id<Label>, owner: Id<Owner>, lands: [Id<Land>] max 9, shop: Id<Shop>, sale: Id<Sale>, town: Id<Town>, thing: Id<Thing>, towns: [Id<Town>] max 9"
         return "\n".join([*types, f'route POST "/linked/{n}/{{id: Id<Box>}}" access public form {{ {form} }} uses db.read{", db.write" * writing} {{\n  {does}\n}}'])
+    def stepped(s, n):
+        """Changes from one choice to another, where the enum lets it follow."""
+        r, after = s.r, {"Fresh": ["Old", "Gone"], "Old": ["Gone", "Fresh"], "Gone": []}
+        def change():
+            table, id = r.choice([("Box", "id"), ("Owner", "form.owner"), ("Shop", "form.shop")])
+            def of(c):
+                """What it gets, and which rows that is for. What a visitor sends can be anything, and so can those rows."""
+                to, stage, fixed = r.sample(sorted(after), r.choice([1, 1, 1, 2, 3])), [f"{c} {r.choice(['==', '!='])} Stage.{r.choice([*after])}", f"{c} in [Stage.Old, form.stage]"], r.random() < .7
+                a, b, z = [f"Stage.{x}" for x in to * 3][:3]
+                value = [a, f"(if form.ok {{ {a} }} else {{ {b} }})", f"match form.stage {{ Stage.Fresh => {a}, Stage.Old => {b}, else => {z} }}"][len(to) - 1] if fixed else r.choice(["form.stage", "form.later ?? form.stage", ".later ?? form.stage", *["form.later"] * (c == ".later"), *[".noted ?? .stage", f".noted ?? {a}"] * (table == "Box")])
+                before = [x for x in after if fixed and {*after[x]} & {*to}]
+                some = r.sample(before, r.randrange(len(before) + 1))
+                if some:
+                    each = [r.choice([f"{c} == Stage.{x}", f"Stage.{x} == {c}"]) for x in some] + [f"{c} == none"] * (c == ".later" and r.random() < .3)
+                    stage = [f"({' or '.join(each)})", f"{c} in [{', '.join(f'Stage.{x}' for x in some)}]"]
+                elif fixed: stage = [f"{c} != Stage.{to[0]}", f"not ({c} == Stage.Gone)", f"(.id != {id} or {c} == Stage.Old)", *[f"{c} == none"] * (c == ".later")]
+                return f"{c} = {value}", stage
+            made = [of(c) for c in r.sample([".stage", ".later"], r.choice([1, 1, 2]))]
+            if table == "Box" and r.random() < .3: made.append((f".noted = {r.choice(['.stage', '.later', '.later ?? .stage', 'form.stage', 'form.later', 'none', 'Stage.Fresh'])}", [f".noted == Stage.{r.choice([*after])}"]))
+            where = [r.choice([f".id == {id}", f"{id} == .id"])] + [r.choice(ways) for _, ways in made if r.random() < .6] + r.sample([".n / 2 > 3" if table == "Box" else ".score * 2 > 3", f".{'text' if table == 'Box' else 'name'} contains {s.e('Text', 1)}"], r.choice([0, 0, 1, 2]))
+            r.shuffle(where)
+            return f"db.update({table} where {' and '.join(where)} set {', '.join(v for v, _ in made)})"
+        ways = [change] * 3 + [lambda: "form.stage.next().len()", lambda: f"[x for x in Stage.{r.choice([*after])}.next() if x != form.stage].len()", lambda: "db.insert(Label2 { staged: Staged { stage: form.stage, stages: Stage.all() }, stage: form.stage }).stage == form.stage",
+                               lambda: f"db.insert(Box {{ text: \"x\", item: form.item, stage: if form.ok {{ Stage.Fresh }} else {{ Stage.Old }}{r.choice(['', ', later: none', ', later: Stage.Gone'])}{r.choice(['', ', noted: form.later', ', noted: form.stage'])} }}).id == id"]
+        does = "\n  ".join(f"let v{i} = {r.choice(ways)()}" for i in range(4)) + "\n  return json([v0 == v0])"
+        form = "stage: Stage, later: Stage?, ok: Bool, owner: Id<Owner>, shop: Id<Shop>, item: Id<Item>"
+        return f'route POST "/stepped/{n}/{{id: Id<Box>}}" access public form {{ {form} }}{" uses db.write" * ("db." in does)} {{\n  {does}\n}}'
     def shown(s, n):
         """What people see of others, by columns, by what their account is like, and by a code."""
         r, open = s.r, s.r.random() < .4
@@ -507,7 +536,7 @@ class Writer:
         types = [f"type Shown{n} {{ title: Text n: Int nick: Text? }}", f"type Nick{n} {{ nick: Text n: Int }}"]
         line, nick = f"into Shown{n} {{ title: .title, n: .n, nick: .who.nick }}", f"into Nick{n} {{ nick: .nick, n: .points }}"
         code = lambda: r.choice(["", "", " with form.code"])
-        some = lambda: r.choice(["", f" where .n > {number()}", f" where .title contains {text()}", " where .box.item.flag == true", f" where .who.nick == {text()}", f" where .n * {number()} > 3 and .box.land.name != none"])
+        some = lambda: r.choice(["", f" where .n > {number()}", f" where .title contains {text()}", " where .box.item.flag == true", f" where .who.nick == {text()}", f" where .n * {number()} > 3 and .box.land.name != none", f" where (.n == {number()} or .title == {text()}) and .n / 2 > {number()}"])
         reads = [lambda: f"db.count(Sheet for {me}{code()}{some()})", lambda: f"db.all(Sheet for {me}{code()} {line}{some()} order .title, .n desc limit 9).len()", lambda: f"db.one(Sheet for {me} with form.code {line} where .see == form.code).is_some()",
                  lambda: f"db.one(Sheet with form.code where .edit == form.code).is_some()", lambda: f"db.count(Row for {me}{code()} where .sheet == id)", lambda: f"db.all(Row for {me} with form.code where .sheet == id order .id limit 9).len()",
                  lambda: f"db.count(Row for {me} where .who.nick == {text()} and .sheet == id)", lambda: f"db.all(User for {me} {nick}{r.choice(['', f' where .points > {number()}'])} order .nick limit 9).len()", lambda: f"db.one(User for {me} where .id == form.who).is_some()",
@@ -527,7 +556,7 @@ class Writer:
         me = "visitor" if open else "me"
         number, text = lambda: s.e("Int", 1), lambda: s.e("Text", 1)
         line, code = f"into Club{n} {{ title: .title, n: .n, town: .town.name }}", lambda: r.choice(["", "", " with form.code"])
-        some = lambda: r.choice(["", f" where .n > {number()}", f" where .title contains {text()}", " where .town.upper.kind == Color.Red", f" where .n * {number()} > 3 and .town.name != none", " where .n == 1 or .title == \"x\""])
+        some = lambda: r.choice(["", f" where .n > {number()}", f" where .title contains {text()}", " where .town.upper.kind == Color.Red", f" where .n * {number()} > 3 and .town.name != none", " where .n == 1 or .title == \"x\"", f" where (.n == {number()} or .title == \"x\") and .n / 2 > 3"])
         reads = [lambda: f"db.count(Club for {me}{code()}{some()})", lambda: f"db.all(Club for {me}{code()} {line}{some()} order .title, .n desc limit 9).len()", lambda: f"db.one(Club for {me} with form.code {line} where .see == form.code).is_some()", lambda: "db.one(Club with form.code where .edit == form.code).is_some()",
                  lambda: f"db.count(Talk for {me}{code()} where .club == id)", lambda: f"db.all(Talk for {me} with form.code where .club == id order .id limit 9).len()", lambda: f"db.count(Talk for {me} where .club.title == {text()} and .club == id)", lambda: f"db.count(Guest for {me} where .club == id and .may)",
                  lambda: f"(if let club = db.one(Club for {me} {line} where .id == id) {{ club.n }} else {{ 0 }})", lambda: f"db.sum(Talk for {me} .n where .club == id)", lambda: f"[p.n for p in db.group(Talk for {me} into PerWord {{ text: .text, n: count() }} where .club == id limit 9)].sum()"]
@@ -537,6 +566,54 @@ class Writer:
         does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, writes]), 4))) + "\n  return json(1)"
         uses = ["db.read", *["db.write"] * any(w in does for w in ["db.insert(", "db.update(", "db.delete("]), *["random"] * ("random." in does)]
         return f'type Club{n} {{ title: Text n: Int town: Text? }}\nroute POST "/clubs/{n}/{{id: Id<Club>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60 }} uses {", ".join(uses)} {{\n  {does}\n}}'
+
+    def jobs(s, n):
+        """Jobs that people start, that start others or themselves, and one that runs by itself."""
+        r, word = s.r, lambda t: "Id<" in t or "Email" in t or t == "SignedIn"  # these come from somewhere, nobody writes them
+        def takes():
+            some = r.sample(["Id<Item>", "[Id<Item>]", "Email", "[Email]", "Email?", "Line", "[Line]", "Line?", *BASE, *(f"[{t}]" for t in BASE), *(f"{t}?" for t in BASE)], r.randrange(5))
+            return [(s.name(), t) for t in some] + [("me", "SignedIn")] * (r.random() < .3)
+        jobs = [(f"job{n}{i}", takes()) for i in range(3)]
+        def start(otherwise="return", rests=False):
+            fit = [j for j in jobs if all(s.having(t) for _, t in j[1] if word(t))]
+            if not fit: return otherwise
+            (name, given), when = r.choice(fit), r.choice(["", ", " + s.e("Time", 1)])
+            text = f"jobs.start({name}({', '.join(r.choice(s.having(t)) if word(t) else s.e(t, 2, True) for _, t in given)}){when})"
+            # A job that always starts itself, and at once, would never rest.
+            return f"if {s.condition(1)} {{ {text} }}" if rests and not when else text
+        # What a route saves and then answers is only saved here.
+        def here(text):
+            text, own = re.sub(r"return json\(", lambda _: f"let {s.name()} = (", text), s.name()
+            return re.sub(r"(?<![.\w])(item|found)\b", rf"\1_{own}", text)
+        def body():
+            out, before = [], len(s.scope)
+            def new(t, value): v = s.name(); s.scope.append((v, t)); out.append(f"let {v}: {t} = {value}")
+            kept = lambda value: f"let {s.name()} = {value}"
+            t = r.choice(BASE)
+            ways = [lambda: out.append(f"if {s.condition(1)} {{ return }}"), lambda: out.append(f"if {s.condition(1)} {{ return try_later({s.e('Text', 1)}) }}"), lambda: new(t, s.e(t, 2, True)), lambda: new(t, s.e(t + "?", 1) + "?"),
+                    lambda: out.append(kept(s.read())), lambda: out.append(here(s.write())), lambda: out.append(here(s.locked())), lambda: out.append(here(s.there(s.write)())), lambda: out.append(start(rests=True)),
+                    lambda: out.append(f"log.info({s.e('Text', 1)})"), lambda: out.append(f"mail.send({r.choice(['settings.mail', *s.having('Email')])}, {s.e('Text', 1)}, <p>{{{s.e('Text', 1)}}}</p>)"),
+                    lambda: out.append(f"if not near.post(\"/a\", {s.e(r.choice(TYPES), 1)}).ok() {{ return try_later({s.e('Text', 1)}) }}"),
+                    *[lambda: out.append(kept(f"db.count({r.choice(['Mine', 'Word', 'Letter', 'Sheet'])} for me)")), lambda: out.append(f"mail.send(me.email, me.nick, <p>{{{s.e('Text', 1)}}}</p>)")] * bool(s.having("SignedIn"))]
+            for _ in range(r.randrange(1, 6)): r.choice(ways)()
+            del s.scope[before:]
+            return out[:out.index("return")] or ["return"] if "return" in out else out
+        def uses(text):
+            all = {"db.read": r"\bdb\.(one|all|count|sum|avg|min|max|group)\(", "db.write": r"\bdb\.(insert|update|delete)\(| lock\)", "jobs": r"\bjobs\.start\(", "mail": r"\bmail\.send\(", "log": r"\blog\.info\(", "http.write": r"\bnear\.post\("}
+            found = [e for e, looks in all.items() if re.search(looks, text)]
+            return f" uses {', '.join(found)}" if found else ""
+        def code(new, start): text = "\n  ".join(s.within(new, body) if new else body()); return f"{start}{uses(text)} {{\n  {text}\n}}"
+        at = lambda: f"at {r.choice(['settings.noon', *PLAIN['TimeOfDay']])} in {r.choice(['settings.home', *PLAIN['Zone']])}"
+        often = r.choice([lambda: r.choice(["minute", "hour"]), lambda: f"{r.randrange(1, 1441)} minutes", lambda: f"{r.randrange(1, 25)} hours", lambda: f"month on day {r.randrange(1, 29)} {at()}", lambda: f"{r.choice(['day', 'weekday', 'monday', 'sunday'])} {at()}"])()
+        made = [code(new, f"job {name}" + (f"({', '.join(f'{v}: {t}' for v, t in new)})" if new else r.choice(["", "()"]))) for name, new in jobs] + [code([], f"job by_itself{n} every {often}")]
+        form = [("l", "Id<Item>"), ("m", "[Id<Item>]"), ("o", "Email"), ("q", "[Email]"), ("r", "Email?"), ("b", "Text")]
+        signed = r.random() < .6
+        there = [(f"form.{i}", t) for i, t in form] + [("me", "SignedIn")] * signed
+        alone = f"jobs.start(by_itself{n}())"
+        one = lambda: start(alone)
+        many = lambda: f"{(loop := s.loops(1))[0]} {{ {s.within(loop[1], one)} }}"
+        begin = "\n  ".join(s.within(there, lambda: [f"if {s.condition(1)} {{ {one()} }}", many(), one(), one(), alone]))
+        return "\n".join(made) + f'\nroute POST "/start/{n}" access {"signed_in(me)" if signed else "public"} form {{ {", ".join(f"{i}: {INPUTS[i]}" for i, _ in form)} }} uses jobs {{\n  {begin}\n  return json(1)\n}}'
 
     # ---- whole programs
     # The statements of a function that returns a t.
@@ -677,9 +754,9 @@ class Writer:
         first = "let words = db.all(Word for me where .mine == id order .id limit 9 lock)\n  " if "words" in does and writing else "let words = db.all(Word for me where .mine == id order .id limit 9)\n  " if "words" in does else ""
         return f"fn given{n}(id: Id<Mine>, who: SignedIn?) -> Int uses db.read {{ return db.count(Given for who where .mine == id) }}\nroute POST \"/shared/{n}/{{id: Id<Mine>}}\" {start}{first}{does}\n}}"
     def program(s):
-        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "query", "db.read", s.several) for n in (5, 6)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3)), *map(s.allowed, range(3)), *map(s.linked, range(3)), *map(s.shown, range(2)),
+        return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "query", "db.read", s.several) for n in (5, 6)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3)), *map(s.allowed, range(3)), *map(s.linked, range(3)), *map(s.stepped, range(2)), *map(s.shown, range(2)),
             *[s.route(n, "query", "db.read", s.there(lambda: f"return json({s.read()})")) for n in range(10, 14)], s.route(14, "query", "db.read", s.there(s.several)), *[s.route(n, "form", "db.write", s.there(s.write)) for n in (10, 11)],
-            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2))]
+            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2)), *map(s.jobs, range(2))]
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
@@ -700,10 +777,11 @@ def judge(dir, text, public=None, indexes=False):
         if r.returncode not in (0, 1): return "The compiler crashed: " + r.stderr[:900]
         problems = json.loads(r.stdout)["problems"]
         # No index helps with an `or` over several tables. With `and`, one of them is enough.
-        lines = text.split("\n")
+        lines, before = text.split("\n"), text.split("\n")
         for p in problems:
-            # With a text over several lines in it, the `or` is on one of the next.
-            i = next((i for i in range(p["start"]["line"] - 1, len(lines)) if " or " in lines[i]), 0)
+            # With a text over several lines in it, the `or` is on one of the next, up to where something else starts.
+            first = p["start"]["line"] - 1
+            i = next((i for i in range(first, len(before)) if " or " in before[i] or i > first and re.match(r"\s*(?:(?:let|return|if|for|route|job|fn)\b|\})", before[i])), 0)
             if indexes and "knows what is in" in p["message"]: lines[i] = lines[i].replace(" or ", " and ")
         if "\n".join(lines) == text: break
         with open(dir + "/main.opl", "w", encoding="utf-8") as f: f.write("\n".join(lines))
@@ -746,6 +824,9 @@ def tables(code):
             name, says, kind, null, unique, default, rule, choices, to, id, other, cascade = [x and read(x) for x in c.groups()]
             sql = kind if kind != "text" or other == "true" else 'text COLLATE "C"'
             if theirs: sql = THEIRS[kind][(len(name) + len(table)) % len(THEIRS[kind])] if kind in THEIRS else kind
+            if theirs and choices and kind == "text" and len(name) % 2:
+                sql = f'"{len(out)} of {name}"'
+                out.append(f"CREATE TYPE {sql} AS ENUM ({', '.join(chr(39) + read(x).replace(chr(39), chr(39) * 2) + chr(39) for x in re.findall(TEXT, c[8]))});")
             out.append(f'ALTER TABLE {table} ADD COLUMN "{name}" {sql}{"" if null == "true" else " NOT NULL"}{f" DEFAULT {default}" if default and not theirs else ""};')
             if unique == "true": later.append(f'CREATE UNIQUE INDEX ON {table} ("{name}");')
             if theirs:
@@ -766,7 +847,8 @@ def tables(code):
     out[:0] = [f"CREATE FUNCTION {f}(v {kind}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';" for f in sorted(takes) if f in code for kind in takes[f]]
     # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
     out[:0] = [f"CREATE TABLE op_session (token bytea, user_id {person}, expires timestamptz, password bytea);", f"CREATE TABLE op_token (id bigint, hash bytea, user_id {person}, purpose text, expires timestamptz, account bytea);",
-                "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);"]
+                "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);",
+                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);"]
     return out, later
 
 # What a table in MySQL or MariaDB can have where a program has this.

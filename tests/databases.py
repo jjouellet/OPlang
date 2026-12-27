@@ -8,6 +8,10 @@ Server.ports = itertools.count(19500)
 # What tests/live.sh sets for its other programs, these have no setting for.
 for name in [n for n in os.environ if n.startswith("APP_")]: del os.environ[name]
 
+def at_once(n, f):
+    """What each of them gets."""
+    with concurrent.futures.ThreadPoolExecutor(n) as pool: return list(pool.map(lambda _: f(), range(n)))
+
 # ---- small programs ----
 PAPERS = """
 enum State { Open, Done }
@@ -54,10 +58,10 @@ route GET "/papers" access public uses db.read { return json([[p.heading, "{p.st
 # Made by another program, the way many of them do it.
 SHOP_SQL = """
 create extension citext; create schema billing;
-create type billing.state as enum ('pending', 'paid', 'it''s off');
+create type billing.state as enum ('pending', 'paid', 'it''s off'); create domain billing.word as text check (value <> '') not null;
 create domain billing.money as numeric(12,2) check (value >= 0);
 create table customers (id serial primary key, email citext not null unique, full_name varchar(80) not null, "created at" timestamp not null default now(), plan char(4), labels text[] not null default '{}', secret text);
-create table billing.invoices (id uuid primary key default gen_random_uuid(), customer_id integer not null references customers(id) on delete cascade, state billing.state not null default 'pending', total billing.money not null, data json, due date, note varchar(10));
+create table billing.invoices (id uuid primary key default gen_random_uuid(), customer_id integer not null references customers(id) on delete cascade, state billing.state not null default 'pending', total billing.money not null, data json, due date, note varchar(10), was billing.state, word billing.word default 'w');
 create index on billing.invoices (customer_id);
 create table settings (key varchar(40) primary key, value text not null);
 create table log (at timestamptz not null default now(), line text not null);
@@ -67,7 +71,7 @@ insert into billing.invoices (customer_id, state, total, due, data) values (1, '
 insert into settings values ('theme', 'dark');
 """
 SHOP = """
-enum Stage { Pending as "pending", Paid as "paid", Off as "it's off" }
+enum Stage { Pending as "pending" then Off, Paid as "paid", Off as "it's off" then Paid }
 table Customer existing "customers" {
   id: Int
   mail: Email as "email" unique
@@ -84,6 +88,7 @@ table Invoice existing "billing.invoices" {
   due: Date?
   note: Text? max 10
   more: Extra? as "data"
+  was: Stage? in any order
   index .customer
   index .total
 }
@@ -109,6 +114,8 @@ route POST "/invoices" access public form { customer: Id<Customer>, total: Decim
   return json(db.insert(Invoice { customer: form.customer, total: form.total, more: Extra { vip: form.vip } }).id)
 }
 route POST "/invoices/{id: Id<Invoice>}" access public form { stage: Stage, note: Text max 20 } uses db.write { return json(db.update(Invoice where .id == id set .stage = form.stage, .note = form.note)) }
+route POST "/invoices/{id: Id<Invoice>}/pay" access public uses db.write { return json(db.update(Invoice where .id == id set .was = .stage, .stage = Stage.Paid)) }
+route POST "/invoices/{id: Id<Invoice>}/undo" access public uses db.write { return json(db.update(Invoice where .id == id set .stage = .was ?? .stage, .was = none)) }
 route POST "/invoices/{id: Id<Invoice>}/delete" access public uses db.write { return json(db.delete(Invoice where .id == id)) }
 route GET "/settings/{id: Id<Setting>}" access public uses db.read { return json(db.one(Setting where .id == id)?.value) }
 route POST "/settings" access public form { name: Text min 1 max 40, value: Text max 99 } uses db.write { return json(db.insert(Setting { id: form.name, value: form.value }) != none) }
@@ -149,7 +156,7 @@ insert into words values ('theme', 'dark');
 MARKET = """
 settings { market_db: SecretKey }
 database market mysql settings.market_db
-enum Stage { Pending as "pending", Paid as "paid", Off as "it's off" }
+enum Stage { Pending as "pending" then Off, Paid as "paid", Off as "it's off" then Paid }
 table Customer existing "customers" in market {
   id: Int
   mail: Email as "email" unique
@@ -229,6 +236,7 @@ route POST "/bills" access public body { customer: Id<Customer>, total: Decimal<
   return json(db.insert(Bill { customer: body.customer, total: body.total, more: body.more }).id)
 }
 route POST "/bills/{id: Id<Bill>}" access public form { stage: Stage, note: Text max 20 } uses db.write { return json(db.update(Bill where .id == id set .stage = form.stage, .note = form.note)) }
+route POST "/bills/{id: Id<Bill>}/pay" access public uses db.write { return json(db.update(Bill where .id == id set .stage = Stage.Paid)) }
 route POST "/bills/{id: Id<Bill>}/delete" access public uses db.write { return json(db.delete(Bill where .id == id)) }
 route GET "/words/{id: Id<Word>}" access public uses db.read { return json(db.one(Word where .id == id)?.value) }
 route POST "/words" access public form { name: Text min 1 max 40, value: Text max 200 } uses db.write { return json(db.insert(Word { id: form.name, value: form.value }) != none) }
@@ -413,7 +421,7 @@ create table paid (id serial primary key, customer int not null references custo
 DESK = """
 settings { desk_db: SecretKey }
 database desk mysql settings.desk_db
-enum State { New as "new", Paid as "paid" }
+enum State { New as "new" then Paid, Paid as "paid" }
 table Order existing "orders" in desk { code: Text max 40 state: State = State.New note: Text? max 40 index .note index .code }
 table Slow existing "slow" in desk { id: none code: Text max 40 }
 table Customer existing "customer" { id: Int name: Text max 40 }
@@ -424,6 +432,15 @@ type PerState { state: State note: Text? n: Int }
 route POST "/buy" access public form { customer: Id<Customer>, code: Text max 40 } uses db.write {
   db.insert(Paid { customer: form.customer, code: form.code })
   db.insert(Order { code: form.code })
+  return json(true)
+}
+job buy_later(customer: Id<Customer>, code: Text, again: Bool) uses db.write {
+  db.insert(Paid { customer: customer, code: code })
+  db.insert(Order { code: code })
+  if again { return try_later("not yet") }
+}
+route POST "/buy/later" access public form { customer: Id<Customer>, code: Text max 40, again: Bool } uses jobs {
+  jobs.start(buy_later(form.customer, form.code, form.again))
   return json(true)
 }
 route POST "/pay" access public form { id: Id<Order> } uses db.read, db.write {
@@ -681,6 +698,11 @@ def theirs():
     check("changing one", [post(f"/invoices/{new}", stage="it's off", note="ok"), psql(db, "select state, note from billing.invoices where total = 12.30")] == [1, "it's off|ok"], s.said())
     # What does not fit there is refused, and never cut off.
     check("a text that is too long there", post(f"/invoices/{new}", stage="it's off", note="x" * 11) == 400 and psql(db, "select note from billing.invoices where total = 12.30") == "ok", s.said())
+    # The type of that column is one of its own there, which only a value on its own takes over.
+    state = lambda: psql(db, "select state, note, was, word from billing.invoices where total = 12.30")
+    check("what may not follow there", [post(f"/invoices/{new}", stage="pending", note="back"), state(), post(f"/invoices/{'00000000' + '-0000' * 4 + '0' * 8}/pay")] == [409, "it's off|ok||w", 0], (state(), s.said()))
+    check("what may, only once, and a note of what it was", sorted(at_once(8, lambda: post(f"/invoices/{new}/pay"))) == [1] + [409] * 7 and state() == "paid|ok|it's off|w", (state(), s.said()))
+    check("no way back from the end", post(f"/invoices/{new}/undo") == 409 and state() == "paid|ok|it's off|w", (state(), s.said()))
     check("and taking it out", [post(f"/invoices/{new}/delete"), post(f"/invoices/{new}/delete")] == [1, 0], s.said())
     check("ids that are texts", [get("/settings/theme"), get("/settings/no"), post("/settings", name="size", value="9"), post("/settings", name="size", value="8"), get("/settings/size")] == ["dark", 404, True, False, "9"], s.said())
     check("a view, and rows without an id", get("/busy") == [{"customer": 1, "n": 2}, {"customer": 2, "n": 1}] and post("/log", text="hello") == 1, (get("/busy"), s.said()))
@@ -741,6 +763,9 @@ def market(which):
     check(f"{which}: ids that are none", [get(f"/bills/{i}") for i in ("1", "x", "0" * 36, "00000000-0000-0000-0000-000000000000")] == [404] * 4, s.said())
     check(f"{which}: changing one", [post(f"/bills/{new}", stage="it's off", note="ok") for _ in range(2)] == [1, 1] and my(f"select state, note from bills where id = '{new}'") == "it's off\tok", s.said())
     check(f"{which}: a text that is too long there", post(f"/bills/{new}", stage="paid", note="x" * 11) == 400 and my(f"select state, note from bills where id = '{new}'") == "it's off\tok", s.said())
+    state = lambda: my(f"select state, note from bills where id = '{new}'")
+    check(f"{which}: what may not follow", [post(f"/bills/{new}", stage="pending", note="back"), state(), post(f"/bills/{'00000000' + '-0000' * 4 + '0' * 8}/pay")] == [409, "it's off\tok", 0], (state(), s.said()))
+    check(f"{which}: and what may, only once", sorted(at_once(8, lambda: post(f"/bills/{new}/pay"))) == [1] + [409] * 7 and state() == "paid\tok", (state(), s.said()))
     check(f"{which}: and taking it out", [post(f"/bills/{new}/delete"), post(f"/bills/{new}/delete")] == [1, 0], s.said())
     # Each column gets what it says about the row as it was, in whatever order they are written.
     check(f"{which}: working with what is there", [post("/customers/1/points", by=7), post("/customers/1/points", by=-2), my("select points, before_that from customers where id = 1")] == [1, 1, "10\t12"], (my("select points, before_that from customers where id = 1"), s.said()))
@@ -919,6 +944,8 @@ def desk(which):
     c = buys("left"); committing.wait(10); c.close()
     check(f"{which}: whoever leaves between the two has both", until(lambda: both("left") == "1/1"), (both("left"), s.said())); committing.clear()
     check(f"{which}: what only the end would refuse", got(s.ask("POST", "/buy", {"customer": 99, "code": "no"})) == 400 and both("no") == "0/0", (both("no"), s.said())); committing.clear()
+    begun = [got(s.ask("POST", "/buy/later", {"customer": 1, "code": code, "again": again})) for code, again in (("job", ""), ("undone", "on"))]
+    check(f"{which}: a job saves in both of them, or in none", begun == [True] * 2 and until(lambda: both("job") == "1/1") and until(lambda: "will run again in 1 minute: not yet" in s.said()) and both("undone") == "0/0", (begun, both("job"), both("undone"), s.said())); committing.clear()
     # Lists of all lengths, one after the other. It would remember a query for each two of them.
     remembered = lambda: int(my("show global status like 'Prepared_stmt_count'").split("\t")[1]); before = remembered()
     sizes = [0, 1, 2, 4, 8, 16, 32, 64]

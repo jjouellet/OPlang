@@ -154,10 +154,10 @@ impl<'p> Gen<'p> {
         for r in &p.routes {
             all.body(|me| me.block(&r.body));
         }
-        // Pages start at the routes, and at functions that nothing calls.
+        // Pages start at the routes and jobs, and at functions that nothing calls.
         let mut called = vec![false; all.bodies.len()];
         all.calls.iter().for_each(|c| called[c.0] = true);
-        let starts: Vec<usize> = (0..called.len()).filter(|b| *b >= functions.len() || !called[*b]).collect();
+        let starts: Vec<usize> = (0..called.len()).filter(|b| functions.get(*b).is_none_or(|f| f.job.is_some()) || !called[*b]).collect();
         let bare = |b: usize| all.bodies[b].fields.iter().filter(|f| all.ends(f.at) & NONE != 0);
         let named = |about: &[Id], f: &Field| f.id.as_ref().is_some_and(|id| about.iter().any(|a| may_match(a, id)));
         let mut found = vec![];

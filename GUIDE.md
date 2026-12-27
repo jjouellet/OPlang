@@ -53,7 +53,7 @@ route POST "/tasks"
 
 - All `.opl` files in the folder are one program. There are no imports. Names are global. Every file is whole on its own: nothing starts in one file and ends in the next. A file that is a link to somewhere outside the folder is refused.
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
-- Top-level items: `table`, `type`, `enum`, `settings`, `database`, `service`, `fn`, `route`, `style`, `test`, and `drop table`. Order does not matter.
+- Top-level items: `table`, `type`, `enum`, `settings`, `database`, `service`, `fn`, `route`, `job`, `style`, `test`, and `drop table`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
 - Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`. Emoji and languages that are written with a joiner (U+200C, U+200D) or a variation selector stay as they are, because there it follows a character that English is not written with: `"❤️"` is fine, and a joiner after `admin` is not.
 
@@ -84,7 +84,7 @@ route POST "/tasks"
 
 `type Card { title: Text, note: Text? }` declares a record. Make one with `Card { title: "x" }` (optional fields may be left out).
 When others call a field something else, or something that cannot be a name here, say so: `kind: Text max 50 as "type"`. JSON, forms and addresses then have `type`, and the program has `kind`. This is for `type`, `form`, `query` and `body`, and not for a `type` that a column keeps. In a table, `as` says what the database calls a column, see Tables that are in use.
-`enum Status { Open, Done }` declares choices, written `Status.Open`. `Status.all()` is the list of all of them. Everywhere outside the code (pages, `"{s}"`, JSON, form values, addresses, the database) a choice is its exact name, `Open`, or another text: `enum Status { Open as "open", Done as "it is done" }`. Form and query fields can be enums, so do not parse them from Text.
+`enum Status { Open, Done }` declares choices, written `Status.Open`. `Status.all()` is the list of all of them. Everywhere outside the code (pages, `"{s}"`, JSON, form values, addresses, the database) a choice is its exact name, `Open`, or another text: `enum Status { Open as "open", Done as "it is done" }`. Form and query fields can be enums, so do not parse them from Text. For a column that changes later, an enum also says which choice may follow which, see Database.
 
 ## Statements
 
@@ -193,6 +193,7 @@ fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task for use
 | `http.read` | `get` of a service |
 | `http.write` | `post` `post_form` `put` `patch` `delete` of a service |
 | `mail` | `mail.send` |
+| `jobs` | `jobs.start`, see Jobs. What the job itself does counts there, and not here |
 
 ## Tables
 
@@ -207,7 +208,7 @@ table Post owned by author {
 }
 ```
 
-Field words: `max n`, `min n`, `unique`, `cascade`, `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `date("2027-01-31")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
+Field words: `max n`, `min n`, `unique`, `cascade`, `in any order` (see "Which choice may follow which"), `= default` (a fixed value like `0`, `"x"`, `[]`, `Status.Open`, `time_of_day("09:00")`, `date("2027-01-31")`, `zone("UTC")` or `language("en")`, `now` for Time, `today` for Date in UTC). Only columns and settings have defaults. A changed default counts for new rows, and rows that are there stay as they are. Without `cascade`, a row cannot be deleted while another one refers to it: that ends in an error.
 
 A column can also hold a list, a `type`, or a list of a `type`, which is stored as JSON: `tags: [Text max 20] max 9 = []`, `address: Address?`, `lines: [Line] max 50`. They are loaded as a whole, but an update can change one value in there (see Database). A list that something is added to needs a `max`, because without one it grows until the row is too large to load. Ids do not go in there, so use a table with a row for each link. When a `type` that is already stored gets another field, make it optional, or `migrate` refuses the rows that lack it.
 
@@ -409,7 +410,7 @@ route GET "/come" access public query { code: Text max 40 } uses db.read {
 ```
 
 - **Some columns:** once a line has columns after `read`, nobody but the owner reads more of a row than the lines say, also not who may change or delete it. Then a query has to load just those, with `into`. Only `id` is always free. Without `into`, a query asks for the whole row, and finds the rows of which someone may read everything.
-- **Some accounts:** `by User where` compares columns of `User` with fixed values. Whoever can set such a column in their own account gives themselves that right, so no route for everyone may do that.
+- **Some accounts:** `by User where` compares columns of `User` with fixed values. Whoever can set such a column in their own account gives themselves that right. For `.confirmed`, that is what you want, so nothing refuses it. Look at what `explain` says there: with a route that gives it to everyone, it is a right `which anyone can get with POST /...`.
 - **A secret link:** in `by .code`, the column has a text that nobody can guess. So a program only ever fills it with `random.token()`, or with `none` to end the link, and it is `unique`. Whoever may read that column has what it opens, so other lines name the columns without it. The one who asks brings it along: `Event with query.code` without an account, `Event for user with query.code` for what either of the two lets them do. It also opens what goes by that row, like the guests here. For a link that people can also write with, take a second code: `change .title by .edit_code`. In a table of another program, that one can fill it. Then you have to know that it makes them by chance: a name or a number there would let anybody in. A code with fewer than 16 characters never opens anything.
 - **Accounts:** a line in `User` is about the accounts of others, for `User for user`. Everyone works with their own by `.id == user.id`, without `for`. `User any_owner` looks up anyone, for what the app does itself. `db.insert(User { ... })` needs neither.
 - **Ids that a visitor sends:** a row can only point to what someone may see. Where a column gets an id from a form or an address, like `folder: form.folder`, and `Folder` says who may see its rows, the compiler asks for `for user` in that insert or update. Then it only happens when they may read something of that folder. Where a line goes by that column, like `change .text, .folder by .folder`, moving a row takes the same right in the new folder.
@@ -464,6 +465,27 @@ db.update(Post for user where .id == id set .address.city = city, .address.note 
 - When a new value needs more than that, load the row with `lock`, the last word in the query: `let p = db.one(Post for user to change where .id == id lock)?`. Then calculate and save. Until this request is done, others wait before they change or lock that row. It works on `db.one` and `db.all`, and needs `uses db.read, db.write`. Use it in every route that calculates this value. The compiler asks for it where a row is saved with something that was worked out from what it had, also when functions lie in between, and when it is only the next state: `if task.state == State.Open { State.Busy } else { State.Done }`. When a route locks several rows, load them with one `db.all` that has an `order`. Two requests that wait for each other's rows cannot both go on, and one of them is answered with 409.
 - Looking first and then saving has the same problem: two people can both see that there is one place left, and both take it. So load the row that they share with `lock` before you look: `let course = db.one(Course where .id == id lock)?`, then `if db.count(Booking where .course == id) >= course.places { return bad_request("Full.") }`, and then `db.insert(...)`. The same goes for spending what is left, and for a new number, like `db.max(Invoice .number)` plus 1. An update can also ask for it itself: `db.update(Course where .id == id and .taken < .places set .taken = .taken + 1)` gives 0 when it is full. Where there can only be one, `unique` in the table is enough. The compiler asks for one of these.
 - While someone has a form open, nothing can be locked. Give the table `version: Int = 1`, send that along in the form, and count it up: `db.update(Page where .id == id and .version == form.version set .text = form.text, .version = .version + 1)` gives 0 if someone else was faster. A `Bool` or an enum cannot do that, because it can be the same again.
+
+### Which choice may follow which
+
+```
+enum Stage { Draft then Sent, Sent then Paid or Draft, Paid }
+enum Size in any order { Small, Large }
+table Bill owned by owner { owner: Id<User> cascade, title: Text max 99, stage: Stage = Stage.Draft, size: Size = Size.Small }
+
+route POST "/bills/{id: Id<Bill>}/paid" access signed_in(user) uses db.write {
+  if db.update(Bill for user where .id == id set .stage = Stage.Paid) == 0 { return not_found() }
+  return redirect("/bills")
+}
+```
+
+- As soon as a `db.update` changes a column with an enum in it, that enum has to say which choice may follow which. A choice without `then` is an end. Where people may go from each to every other one, like for a size or a color, write `in any order`. Ask yourself first what goes wrong when something that is paid becomes a draft again, or goes out twice.
+- `set .stage = Stage.Paid` is always a step: a row that is not in a choice which leads there ends the request with 409, and nothing is saved. That goes for a bill that is paid already too, unless you write `Paid then Paid`. So when two people press that button, only one of them pays. To answer that yourself, put the choice into the `where`, like `and .stage == Stage.Sent`. Then the update gives 0.
+- With a value that is only known later, like `form.stage`, a row may also keep the choice that it has. So when two people press the same button, the update gives 1 for both. If a mail or a job goes with that, add `and .stage != form.stage`. Then it gives 0 for the second one.
+- A new row starts with the default, or with a choice that is written in the insert. In an optional column, that also goes for the first choice after `none`, and nothing goes back to `none`.
+- `bill.stage.next()` is the list of all choices that may follow, for the buttons of a page: `{for s in bill.stage.next() { <button name="stage" value={s}>{s}</button> }}`.
+- A column that only notes something, like what was there before, says so: `before: Stage? in any order`. Then nothing of this counts for it. `set .before = .stage, .stage = form.stage` notes what was there until now.
+- Nothing looks at the choices inside of a `type` that a column keeps. So give a status a column of its own. Where an update changes a choice in there, it says `in any order` too, for the whole enum or only in the `type`.
 
 ### Searching, and one condition for several queries
 
@@ -531,7 +553,7 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 - Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs a `max`, and a number both a `min` and a `max`. Otherwise someone orders -5 pieces, or so many that nothing can add them up. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`, and so is an `Upload?` when no file was chosen.
 - JSON can be nested: `type Line { sku: Text max 20, count: Int min 1 max 99 }` and `body { lines: [Line] min 1 max 50 }`. Every number, Text and list in it needs its limits. A field that is not optional must be there, with the right kind of value. Fields that are not declared are ignored.
 - In JSON, an Id is a number, a Time is a number (whole seconds since 1970, only the key of a lookup table keeps its fraction), and a Decimal is sent as text (`"19.99"`), because many programs read numbers as Float. What comes in can have an Id and a Decimal as a number or as text. Dates, choices and languages look as they do everywhere.
-- GET routes cannot use `db.write`, `auth`, `cookies`, `http.write` or `mail`, because browsers and mail programs open links by themselves. Use a POST route and a form. A form needs no secret token, because the server refuses what other sites make a browser send. Other programs can post to the same routes.
+- GET routes cannot use `db.write`, `auth`, `cookies`, `http.write`, `mail` or `jobs`, because browsers and mail programs open links by themselves. Use a POST route and a form. A form needs no secret token, because the server refuses what other sites make a browser send. Other programs can post to the same routes.
 - Every way through a route ends in a reply:
 
 | Reply | |
@@ -789,7 +811,7 @@ route POST "/email/confirm" access signed_in(me) form { token: Text max 100, ema
 - Answer the same whether or not there is an account, as `/forgot` does.
 - Someone who comes back by a link on another site, such as after paying there, is still signed in.
 
-For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`.
+For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`. Where nobody can sign up, put the address of the first one into the settings, and let `/forgot` add that account if it is not there yet, with `password: password.none()`. Only who reads that mail can choose its password.
 
 ## Settings and secret keys
 
@@ -863,10 +885,10 @@ route GET "/repos/{owner: Text}/{name: Text}" access public uses http.read {
 - After it come the headers that every call has. The values are fixed text and settings, and this is the only place where a `SecretKey` goes out. A header for a key, like `authorization`, `x-api-key` or `cookie`, needs a `SecretKey` in it. If what goes there is no secret, let the name of its setting say so, like `public_user`. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
 - `github.get(path)` and `github.delete(path)` send nothing else. `github.post(path, value)`, `put` and `patch` send JSON, and `github.post_form(path, {"name": form.name})` sends a form. The path is written in place, and every value in it is encoded.
 - An answer has a `status()`, which is 0 if there was none, `ok()` for 200 to 299, and `text()`, a `Text?`. `answer.read(Repo)` reads JSON as a `type`, and `answer.read([Repo])` a list of them. Both give an optional: `none` when the answer is not `ok()`, or does not have what the type says, and then the log says what is missing. `answer.read_error(Problem)` reads what comes with an error. Declare only the fields that you need. A Text in such a type can do without `max`.
-- A call takes at most 10 seconds and an answer has at most 5 MB. A redirect is an answer like any other. The visitor waits, so keep what you need often in a table, and renew it in a route like `/jobs/report` above, which something outside calls every hour.
+- A call takes at most 10 seconds and an answer has at most 5 MB. A redirect is an answer like any other. The visitor waits, so keep what you need often in a table, and renew it in a job that runs `every hour`.
 - What a service did stays done when the route fails later. So call it last, and give it an id of your own to recognize the same order twice, if it takes one in what you send. Headers are the same in every call.
 - After such a call, other than a `get`, the route goes on to its end so that it can save what came out of it, also when the visitor leaves or the server is busy. Then there may be no time or room for a further call. That one is left out, and its `status()` is 0. So save what the first one did before you make the next.
-- A row that a route changes stays locked until the route ends, so also during every call after that. When many people change the same row, like the one that says how many of a product are left, they would all wait for each other's calls. So make no further call after changing it: save what is left to do, and let a route like `/jobs/report` do it.
+- A row that a route changes stays locked until the route ends, so also during every call after that. When many people change the same row, like the one that says how many of a product are left, they would all wait for each other's calls. So make no further call after changing it, and start a job that does the rest.
 
 ## What other services send
 
@@ -905,8 +927,42 @@ route POST "/contact" access public form { from: Email, text: Text max 2000 } us
 - The server needs `OP_MAIL=smtps://name:password@smtp.example.com`, `OP_MAIL_FROM="Shop <hello@example.com>"` and `OP_URL`. While trying things out, `OP_MAIL=log` writes mail to the log instead.
 - When a `public` route sends mail, the server limits it: 10 times in 5 minutes for each visitor, and 10 messages for each address. Such a route also always takes about the same time, so that nobody can tell from that who has an account. With `signed_in`, each person can send 10 messages in 5 minutes to the same address, and 100 in all. What goes to an address from `settings` does not count, and neither does what a service asks for with `signed_by`.
 - When there are too many for one address, that mail is left out and the route goes on. `mail.send` gives `false` then, so `if not mail.send(...) { ... }` can say so. `true` means that it goes out, and not that it arrived. In a `public` route it always gives `true`, because the answer would tell who has an account.
-- With more than 100 in all, the whole request ends with status 429, and nothing of it is saved or sent. So a loop over 200 people sends nothing. Only after a call to a service, which nobody can take back, a mail that is too much is left out instead, with `false`.
+- With more than 100 in all, the whole request ends with status 429, and nothing of it is saved or sent. So a loop over 200 people sends nothing. A job is undone then too, and tried again later. Only after a call to a service, which nobody can take back, a mail that is too much is left out instead, with `false`.
 - Only a route for people that someone picked can write to everyone: `when user.admin` for a `Bool` that is not on from the start, `when user.role == Role.Editor` for a choice that nobody starts with, `when user.confirmed and user.email == settings.owner`, or the same with `user.email.ends_with("@example.com")`. What everyone can get picks nobody: when a `public` route, or one for every signed-in person, sets `.confirmed = true` or makes accounts with `role: Role.Editor`, then `when user.confirmed` and `when user.role == Role.Editor` keep the limit. Such a route may set it after it has asked for someone who was picked, like `if not user.admin { return forbidden() }`. `explain` says which routes send any number of mails.
+
+## Jobs
+
+Work that nobody waits for, and work that happens by itself.
+
+```
+table Visit owned by guest { guest: Id<User> cascade, starts: Time, cancelled: Bool = false index .starts }
+
+job remind(id: Id<Visit>) uses db.read, mail {
+  let v = db.one(Visit any_owner where .id == id)?
+  if v.cancelled { return }
+  let guest = db.one(User any_owner where .id == v.guest)?
+  mail.send(guest.email, "See you soon", <p>We expect you at {v.starts.time_in(zone("Europe/Paris"))}.</p>)
+}
+job clean_up every day at time_of_day("03:00") in zone("Europe/Paris") uses db.write, clock {
+  db.delete(Visit any_owner where .starts < time.now().plus_days(-365))
+}
+
+route POST "/visits" access signed_in(user) form { day: Date, at: TimeOfDay } uses db.write, jobs {
+  let v = db.insert(Visit { guest: user.id, starts: form.day.at(form.at, zone("Europe/Paris")) })
+  jobs.start(remind(v.id), v.starts.plus_days(-1))
+  return redirect("/visits")
+}
+```
+
+- A job looks like a function, but it is only started: `jobs.start(remind(v.id))` runs it as soon as the request has ended well, and a second value says from when on it may run. A request that fails starts nothing. A job gives nothing back, so save what comes out of it. Functions and jobs can start jobs too, also themselves.
+- What it is given waits in the database: ids, numbers, texts, dates, choices, a `type`, and lists of those, but no secrets and no files. Give it the id of a row, not what was in the row, because that can change until then. With a parameter `me: SignedIn`, a job acts for the person who gets it started: `jobs.start(sum_up(user))`, and in the job `for me`. All other queries on rows of people need `any_owner`, which is right in a job that looks after everyone.
+- `every` lets it run by itself: `every minute`, `every 15 minutes`, `every hour`, `every 6 hours`, `every day`, `every weekday` (Monday to Friday), `every monday` or `every month on day 1` (up to 28). Those with days need `at` and `in`, which are written in place, or come from `settings`. Such a job is given nothing. If the server was off at that time, it runs once when it is back.
+- All that a job saves is one transaction. `return` ends it well. `return try_later("the bank is closed")` undoes it, and the job runs again: after a minute, and then after longer and longer, for two days. The same happens by itself after a crash or a conflict, and when the server ends in the middle of it. The log says why. One with `every` just waits for its next time at the latest. What has to work one day, however long that takes, starts itself again instead: `jobs.start(label(id), time.now().plus_seconds(3600))`.
+- `x?` without a value ends a job for good, because then there is nothing to do. So it does not go after what a service answers. Write `if let made = answer.read(Made) { ... return }`, and after that `return try_later("no answer")`.
+- So what a job saves in the tables of the app itself is there once. But if the server breaks off at a bad moment, a service has been called twice, or something is twice in a table in MySQL. Make one call in a job, save what came out of it, and give the service an id that is the same each time.
+- A server runs 4 of them at the same time. Each may run for 10 minutes, and its loops for one. For more, take 100 rows at a time, and let the job start itself again when there were 100. To do something for each of many people, start one job for each. Then one that does not work is tried again alone.
+- A job has no visitor, so `request`, `cookies` and signing someone in do not work there. Mail from it counts for whoever started it, see Mail. A job with `every` can write to everyone.
+- When you give a job another parameter, let that be optional, or what waits from before cannot be read any more.
 
 ## Habits from other languages that do not work here
 
@@ -976,7 +1032,7 @@ A test holds nothing but `assert` lines. They can only call functions without ef
 `{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
 
 ```ebnf
-program   = { table | type | enum | settings | database | service | fn | route | style | test | "drop" "table" Name [ "as" string ] } ;
+program   = { table | type | enum | settings | database | service | fn | route | job | style | test | "drop" "table" Name [ "as" string ] } ;
 table     = "table" Name [ "as" string | "existing" string [ "in" name ] ] [ "owned" "by" ( name | "nobody" ) ]
             "{" { id | field | ( "index" | "unique" ) columns | line | "drop" "." name [ "as" string ] { "," "." name [ "as" string ] } } "}" ;
 id        = "id" ":" ( "Int" | "Uuid" | "Text" | "none" ) { limit } [ "as" string ] ;    (* only when it is not a number called `id` *)
@@ -985,15 +1041,18 @@ who       = "everyone" | "signed_in" | "User" | Name "." name | "." name [ "to" 
 may       = "read" [ names ] | "change" names | "add" | "delete" ;
 names     = "." name { "," "." name } ;
 type      = "type" Name "{" { field } "}" ;
-enum      = "enum" Name "{" { Name [ "as" string ] } "}" ;
+enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "then" Name { "or" Name } ] } "}" ;
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
-field     = name ":" kind { limit | "unique" | "cascade" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
+field     = name ":" kind { limit | "unique" | "cascade" | "in" "any" "order" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
 limit     = ( "min" | "max" ) [ "-" ] ( int | float ) ;
 kind      = ( Name | "Id" "<" Name ">" | "Decimal" "<" int ">" | "Map" "<" kind "," kind ">" | "[" kind { limit } "]" ) [ "?" ] ;
 columns   = "." name [ "desc" ] { "," "." name [ "desc" ] } ;
 fn        = "fn" name "(" [ name ":" kind { "," name ":" kind } ] ")" [ "->" kind ] [ uses ] block ;
+job       = "job" name [ "(" [ name ":" kind { "," name ":" kind } ] ")" ] [ "every" often ] [ uses ] block ;
+often     = "minute" | "hour" | int ( "minutes" | "hours" )
+          | ( "day" | "weekday" | "monday" | ... | "sunday" | "month" "on" "day" int ) "at" expr "in" expr ;
 uses      = "uses" effect { "," effect } ;
 route     = "route" METHOD path { access | input | uses } block ;
 path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
@@ -1055,4 +1114,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Browser scripts, background jobs, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.
+Browser scripts, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.

@@ -122,13 +122,16 @@ impl<'p> Gen<'p> {
             calls.iter().filter_map(|c| funcs.get(c.as_str())).for_each(|f| body.add(f));
             body
         };
+        // Nobody calls a job. It runs by itself, like a route.
+        let mut jobs = vec![];
         for f in &self.ordered {
             if let Some(body) = bodies.remove(&Place::Func(f.name.clone())) {
-                funcs.insert(&f.name, with(body, &funcs));
+                let body = with(body, &funcs);
+                if f.job.is_some() { jobs.push(body) } else { _ = funcs.insert(&f.name, body) }
             }
         }
         let mut needs: HashMap<usize, (BTreeSet<String>, bool)> = HashMap::new();
-        for body in bodies.into_values().map(|b| with(b, &funcs)) {
+        for body in bodies.into_values().map(|b| with(b, &funcs)).chain(jobs) {
             for n in &body.loads {
                 let Some((t, _)) = &self.queries[*n].rows else { continue };
                 let need = needs.entry(*n).or_default();
@@ -149,6 +152,7 @@ impl<'p> Gen<'p> {
                 let (reader, _) = readers.entry((t.name.as_str(), used)).or_insert((made, t));
                 _ = writeln!(out, "use self::row_{}_{reader} as R{i};", t.name);
             }
+            debug_assert!(!sql.contains(sql::MARKS), "What stands for something else is still in here: {sql}");
             let id = first.entry((*away, sql.clone())).or_insert(i);
             _ = match away {
                 None => writeln!(out, "static Q{i}: Query = Query {{ id: {id}, sql: {sql:?} }};"),

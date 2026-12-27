@@ -7,7 +7,8 @@ table User {
   read .name by everyone    // it is above each post
 }
 
-enum Status { Draft, Published }
+// A post can be taken back, to work on it
+enum Status { Draft then Published, Published then Draft }
 
 table Post owned by author {
   author: Id<User> cascade

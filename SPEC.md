@@ -77,7 +77,9 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 ### Pages and input
 
 - **Forms, addresses and JSON are read into declared types.** A wrong kind, a missing or repeated field, or too much of anything is refused before the route runs. A text, a list or a number without a limit does not compile. So nobody has to remember to check.
-- **Pages are made on the server.** That is fast, and made a smaller first version. Scripts in the browser come later.
+- **Pages are made on the server.** That is fast, and there is one place that decides who sees what.
+- **A page can change by itself, without a script of its own.** `live` stands on the part that changes, or on the form. OPlang brings one small script, always the same, and the policy of the page lets a browser run that text and nothing else. We looked at generating JavaScript or WebAssembly instead. Then every app would have code of its own in the browser, with its own mistakes, and a second place that has to keep the rules. The price is that a page can only do what that script can: no maps, no editors, no games.
+- **An open page only hears that something changed, never what.** It keeps a connection open at its own address, so its access rule has let it in, and then asks for the page again like anyone else. So nothing has to decide a second time who may see a row, and someone who lost that right gets nothing more. The compiler knows which tables each query reads and changes. The servers of one database tell each other with `LISTEN` and `NOTIFY`. Such a connection has no memory of a request, only the numbers of a few tables.
 - **A field, button, link or picture without a text for people who cannot see it does not compile.** Whoever makes the page can see it, and does not notice that something is missing.
 - **What went wrong is one message**, as a page for people, which a program can design itself, and as JSON for other programs.
 - **Fixed files become part of the program**, from the folder `public`. Every address in a page or style is checked, and gets the version of its file. So there is one file to put on a server, no path leads elsewhere, and browsers can keep everything until it changes.
@@ -223,6 +225,13 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - A read that shares a connection with one that turns slow within the same 20 ms still waits for it, and so do reads while a connection is being opened.
 - The rules for time zones are as old as the build, so an app has to be built again when a country changes its clocks. `.date_in(zone)` in a query goes by the rules that Postgres has, which can be older or newer. `.without(zone)` on a stored list does not find an older name for the same zone that another program wrote.
 
+**Pages that change by themselves**
+
+- They notice what OPlang programs save, not what another program changes in the tables, nor that time goes by.
+- Whoever has such a page open can tell when something changes in one of its tables, also when that is a row they may not see. They do not hear what, or whose.
+- Every change to a table lets everyone who has a page with it open ask for that page again, also when nothing on theirs is different. With thousands of them and a change every second, that is most of what the server does.
+- `LISTEN` does not work through a connection pooler that gives each transaction another connection. There, changes by other servers do not show up.
+
 **On a server**
 
 - The program speaks plain HTTP and needs a proxy for HTTPS, which `deploy` sets up. Elsewhere, `OP_PROXIES` has to say so, or the login limit sees every visitor as one address, and an attacker could briefly lock someone out.
@@ -234,10 +243,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 
 ## Left out so far
 
-Scripts in the browser, packages, mobile and desktop apps, a program's own tables in another database than Postgres, and calling Rust libraries. Two questions are open:
-
-- How browser interactivity works: generated JavaScript, WebAssembly or both.
-- How long-lived connections fit with giving each request its own memory.
+Scripts of your own in the browser, packages, mobile and desktop apps, a program's own tables in another database than Postgres, and calling Rust libraries.
 
 ## The test
 

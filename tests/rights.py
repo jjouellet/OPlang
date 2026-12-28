@@ -751,7 +751,7 @@ def compare(dir, r, which=None):
         if ("every route may add one" in lines, "nobody may add one" in lines) != (w.starts(t), not w.starts(t)): wrong.append(f"This is not true about adding a row to {t.name}:\n{lines}\n{tables}")
     if bad := make(dir): return tried, wrong + [bad]
     with open(dir + "/.oplang/src/main.rs", encoding="utf-8") as f: code = f.read()
-    made, queries = abroad(code) if which else (tables_in(code), {int(q): read(sql) for q, sql in re.findall(rf"static Q(\d+): Query = Query {{ id: \d+, sql: {TEXT} }};", code)})
+    made, queries = abroad(code) if which else (tables_in(code), {int(q): read(sql) for q, sql in re.findall(rf"static Q(\d+): Query = Query {{ id: \d+, sql: {TEXT}, reads: &\[[^\]]*\], writes: &\[[^\]]*\] }};", code)})
     if isinstance(made, str): return tried, wrong + [made]
     name = f"rights{os.getpid()}"
     out = ["BEGIN;", f"CREATE SCHEMA {name}; SET LOCAL search_path = {name};", *made[0], *[l for l in made[1] if "FOREIGN KEY" not in l]] if not which else [f"DROP DATABASE IF EXISTS {name};", f"CREATE DATABASE {name};", f"USE {name};", *[m + ";" for m in made], "CREATE TABLE touched (id bigint);"]

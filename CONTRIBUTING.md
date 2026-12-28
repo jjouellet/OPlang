@@ -29,7 +29,7 @@ You need Linux and Docker, nothing else.
 ```sh
 ./test                    # everything
 ./test code               # only the own tests of the compiler, the runtime and ./oplang, and ./demo
-./test live               # only the test programs, attacked while they run
+./test live               # only the test programs, attacked while they run, and opened in Chrome
 ./test programs           # only random programs, which have to be accepted, and random rights
 ./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
 ./test servers fedora:43  # or with another system. .github/needed.sh has all 13
@@ -43,6 +43,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **A new rule:** a case in `tests/cases.opl`, once accepted and once refused.
 - **The language:** also `GUIDE.md`, with its grammar, and `Writer` in `tests/random_programs.py`, which writes programs that have to be accepted. Lines like `read by .paper` go into `tests/rights.py` too. Then run `./test random` a few times. When it finds something, the guide decides who is right.
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
+- **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. It needs Chrome and Node 22 on your computer, and is left out without them. After a change to `live.js` or `reload.js`, their fingerprints in `runtime/src/*.print` have to change too: `./test code` says what to.
 - **`./oplang` itself, and `./demo`:** a check in `tests/wrapper.py`. `tests/demo.sh` starts a demo for real. What it does on a server: one in `tests/deploy.py`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
 

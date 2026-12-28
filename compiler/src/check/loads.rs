@@ -112,6 +112,27 @@ impl<'p> Gen<'p> {
         *body = Body { whole, ..Body::read(rust) };
     }
 
+    /// The tables that pages which change by themselves can show, by their names. None
+    /// if there is no such page.
+    pub(super) fn watched(&self) -> Vec<&'p Table> {
+        self.p.tables.iter().filter(|t| self.live && t.stored && t.place.is_none()).collect()
+    }
+    /// Which of those a query reads and changes, as Rust. Better one too many than one
+    /// too few, or a page would go on showing what is gone.
+    fn touches(&self, sql: &str, all: &[&'p Table]) -> String {
+        let has = |t: &Table, before: &str| sql.contains(&format!("{before}{}", t.sql()));
+        let mut writes: BTreeSet<usize> = (0..all.len()).filter(|n| ["INSERT INTO ", "UPDATE ", "DELETE FROM "].iter().any(|w| has(all[*n], w))).collect();
+        // Rows that belong to one that is deleted go too. In tables of other programs,
+        // only the database knows whether they do.
+        let mut gone: Vec<usize> = (0..all.len()).filter(|n| has(all[*n], "DELETE FROM ")).collect();
+        while let Some(n) = gone.pop() {
+            let points = |t: &Table| t.cols.iter().any(|c| (c.cascade || t.theirs) && *bare(&c.ty) == Ty::Id(all[n].name.clone()));
+            gone.extend((0..all.len()).filter(|i| points(all[*i])).filter(|i| writes.insert(*i)));
+        }
+        let reads: Vec<usize> = (0..all.len()).filter(|n| has(all[*n], "")).collect();
+        format!("reads: &{reads:?}, writes: &{writes:?}").replace('{', "[").replace('}', "]")
+    }
+
     /// Writes the queries, and what reads their rows.
     pub(super) fn loads(&mut self, out: &mut String) {
         let mut bodies = std::mem::take(&mut self.bodies);
@@ -141,7 +162,7 @@ impl<'p> Gen<'p> {
         }
         // Where something has the same text, it is the same query for the database.
         let (mut first, mut readers) = (HashMap::new(), BTreeMap::new());
-        let none = (BTreeSet::new(), false);
+        let (none, watched) = ((BTreeSet::new(), false), self.watched());
         for (i, Asked { sql, rows, away }) in self.queries.iter().enumerate() {
             let mut sql = sql.clone();
             if let Some((t, before)) = rows {
@@ -155,7 +176,7 @@ impl<'p> Gen<'p> {
             debug_assert!(!sql.contains(sql::MARKS), "What stands for something else is still in here: {sql}");
             let id = first.entry((*away, sql.clone())).or_insert(i);
             _ = match away {
-                None => writeln!(out, "static Q{i}: Query = Query {{ id: {id}, sql: {sql:?} }};"),
+                None => writeln!(out, "static Q{i}: Query = Query {{ id: {id}, sql: {sql:?}, {} }};", self.touches(&sql, &watched)),
                 Some(_) => writeln!(out, "static Q{i}: Ask = Ask {{ id: {id}, parts: &[{}] }};", sql::parts(&sql)),
             };
         }

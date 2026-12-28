@@ -66,6 +66,28 @@ class Holding:
     def done(self): self.p.communicate("commit;\n")
 
 PG = f"127.0.0.1:{os.environ.get('PGPORT')}"
+class Line:
+    """Someone who has a page open, and hears when it changes."""
+    def __init__(self, port, path, cookie=None):
+        self.c = socket.create_connection(("127.0.0.1", port), 10)
+        self.c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n{f'Cookie: __Host-session={cookie}' + chr(13) + chr(10) if cookie else ''}\r\n".encode())
+        self.got = b""; self.until(b"\r\n\r\n"); self.head = self.got.decode().lower()
+        self.open = " 200 " in self.head[:15] and "text/event-stream" in self.head
+    def until(self, what, wait=5):
+        end = time.time() + wait
+        while what not in self.got and (left := end - time.time()) > 0:
+            self.c.settimeout(left)
+            try: more = self.c.recv(4096)
+            except TimeoutError: break
+            if not more: break
+            self.got += more
+        return what in self.got
+    def news(self, wait=5):
+        """Whether something has changed since this was last asked."""
+        ok = self.until(b"data: \n\n", wait); self.got = b""; return ok
+    def ended(self, wait=5): self.until(b"\0", wait); self.c.settimeout(.1); return self.c.recv(1) == b""
+    def close(self): self.c.close()
+
 class Server:
     """A server of its own for one check, with a database of its own."""
     ports = itertools.count(19300)

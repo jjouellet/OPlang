@@ -5861,3 +5861,44 @@ job some(left: Int) uses jobs { if left == 0 { return } jobs.start(some(left - 1
 job more() uses jobs, db.read, db.write { if db.delete(Line where .id in [x.id for x in db.all(Line order .id limit 100)]) == 100 { jobs.start(more()) } }
 job while_there(id: Id<Line>) uses jobs, db.read { jobs.start(while_there(id)) let n = db.one(Line where .id == id)? if n.text == "" { return } }
 job tick every minute uses jobs { jobs.start(later()) }
+//# ok parts that change by themselves
+route POST "/order" access public form { a: [Id<Tag>] max 99, b: [Id<Tag>] max 99 } uses db.write { db.update(Tag where .id in form.a set .name = "x") return redirect("/live") }
+fn items(all: [Tag], name: Text) -> Html { return <>{for t in all { <li>{t.name}<input type="hidden" name={name} value={t.id}/></li> }}</> }
+route GET "/live" access public query { q: Text? max 9 } uses db.read {
+  let all = db.all(Tag where .name contains (query.q ?? "") order .name limit 9)
+  return page("x", <main><form action="/live" live><input name="q" aria-label="Search"/></form>
+    <form method="post" action="/order" live><ol id="a" live sortable="a">{items(all, "a")}</ol><ol sortable="b"></ol></form>
+    <button popovertarget="m">More</button><div id="m" popover="auto">x</div><button commandfor="d" command="show-modal">Sure?</button><dialog id="d">x</dialog></main>)
+}
+//# OP507 a part that nothing can find again
+fn f() -> Html { return <ul live><li>a</li></ul> }
+//# OP507 `live` with a value
+fn f() -> Html { return <ul id="a" live="yes"><li>a</li></ul> }
+//# OP507 a list to sort without the name of a field
+fn f() -> Html { return <ol sortable><li>a</li></ol> }
+//# OP507 an order that the route does not take
+route POST "/order" access public form { a: Int min 0 max 9 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/order" live><input name="a" type="hidden" value={1}/><ol sortable="b"></ol></form> }
+//# OP507 an order in a form that only a button sends
+route POST "/order" access public form { a: [Id<Tag>] max 9 } { return redirect("/login") }
+fn f() -> Html { return <form method="post" action="/order"><ol sortable="a"><li><input name="a" type="hidden" value={1}/></li></ol></form> }
+//# ok a test that opens pages
+test "pages" {
+  as ann get "/notes/1"
+  assert status == 404 and text contains "" and not (html contains "<b>")
+  as bob post "/save" { title: "a", pin: "b" }
+  assert leads_to == "/login"
+  as bob get leads_to
+}
+//# OP503 a test that opens a page which is not there
+test "pages" { as ann get "/nope" }
+//# OP503 a test with an id that is none
+test "pages" { as ann get "/notes/first" }
+//# OP506 a test that sends too little
+test "pages" { as ann post "/save" { title: "a" } }
+//# OP506 a test that sends too much
+test "pages" { as ann post "/save" { title: "a", pin: "b", more: 1 } }
+//# OP001 a test that does something else
+test "pages" { as ann look "/login" }
+//# OP101 what a page says, before one is open
+test "pages" { assert status == 200 }

@@ -505,6 +505,15 @@ const SHOWN: usize = 50;
 type Touched<'p> = BTreeSet<(usize, &'p str)>;
 const TOUCHES: [&str; 5] = ["reads", "adds", "changes", "deletes", "starts"];
 /// What these statements do with rows and jobs, and the functions that they call.
+/// Whether something in here changes by itself.
+fn moves(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Elem { attrs, kids, .. } => ["live", "id"].iter().all(|w| attrs.iter().any(|a| a.0 == *w)) || moves(kids),
+        Node::For(_, kids) => moves(kids),
+        Node::If(all, no) => all.iter().any(|(_, yes)| moves(yes)) || moves(no),
+        Node::Text(_) | Node::Ex(_) => false,
+    })
+}
 fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p str>) {
     /// The type of a path in a query on `t`. On its way, that gets to rows of other tables.
     fn way<'p>(p: &'p Program, t: &'p Table, e: &'p Expr, all: &mut Touched<'p>) -> Option<&'p Ty> {
@@ -528,6 +537,7 @@ fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p s
                     crate::walk::expr(e, &mut |e| _ = way(p, t, e, &mut all));
                 }
             }
+            E::Html(nodes) if moves(nodes) => _ = all.insert((TOUCHES.len(), "")),
             E::Call(f, _) => if let E::Name(n) = &f.k {
                 // Nobody waits for what a job does, so that is said where the job is.
                 match p.funcs.iter().find(|f| f.name == *n && f.job.is_some()) {
@@ -552,7 +562,7 @@ fn touches<'p>(p: &'p Program, uses: &'p Uses, body: &'p [Stmt], funcs: &HashMap
             next.extend(calls);
         }
     }
-    let does = (0..TOUCHES.len()).filter_map(|n| {
+    let mut does: Vec<String> = (0..TOUCHES.len()).filter_map(|n| {
         let of: Vec<String> = all.iter().filter(|t| t.0 == n).map(|t| t.1.to_string()).collect();
         let what = match (n, of.len()) {
             (4, 1) => "the job ",
@@ -561,6 +571,9 @@ fn touches<'p>(p: &'p Program, uses: &'p Uses, body: &'p [Stmt], funcs: &HashMap
         };
         (!of.is_empty()).then(|| format!("{} {what}{}", TOUCHES[n], listed(&of)))
     }).collect();
+    if all.contains(&(TOUCHES.len(), "")) {
+        does.push("keeps parts of the page up to date".into());
+    }
     // One job can start others.
     let (mut next, mut seen): (Vec<&str>, HashSet<_>) = (all.iter().filter(|t| t.0 == 4).map(|t| t.1).collect(), HashSet::new());
     let mut later = false;

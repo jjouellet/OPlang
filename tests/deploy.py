@@ -321,6 +321,27 @@ while (my $from = $s->recv(my $q, 999)) {
     check("and loses nothing", ask("/notes", cookie=cookie)[1] == str(len(saved)).encode() and len(saved) > 20, len(saved))
     check("the new version took over", motto() == "Two" and current() != before and until(lambda: there(f"systemctl is-active oplang-{SHOP}@{before}") == "inactive"))
 
+    # ---- a page that changes by itself, through Caddy ----
+    class Watching:
+        """Someone who looks at it, as a browser does, which also takes compressed answers."""
+        def __init__(self):
+            self.c = line(); self.c.request("GET", "/live", headers={"Accept": "text/event-stream", "Accept-Encoding": "gzip, zstd"}); self.r = self.c.getresponse(); self.left = False
+            self.got = []; threading.Thread(target=self.read, daemon=True).start()
+        def read(self):
+            try:
+                while more := self.r.read1(999): self.got.append(more)
+            # The last two are how Python says that we hung up ourselves.
+            except (OSError, AttributeError, ValueError): pass
+            self.left = True
+    w = Watching(); check("a line through Caddy says something at once", w.r.status == 200 and until(lambda: w.got), (w.r.status, w.got))
+    had, start = len(w.got), time.time(); ask("/notes", "POST", {"body": "z"}, cookie)
+    check("and passes on a change", until(lambda: len(w.got) > had) and time.time() - start < 2, (w.got, time.time() - start))
+    start = time.time(); there("systemctl reload caddy"); took = time.time() - start
+    check("Caddy loads its settings again while someone is looking", took < 5 and motto() == "Two", took)
+    before = current(); said, code = deploy(settings="APP_MOTTO=Two\n")
+    check("an update does not wait for them either", code == 0 and until(lambda: w.left) and until(lambda: there(f"systemctl is-active oplang-{SHOP}@{before}") == "inactive"), (said, w.left))
+    w = Watching(); check("and then the new version has them", w.r.status == 200 and until(lambda: w.got), w.r.status); w.c.close()
+
     # ---- what a server says that someone broke into ----
     there("cat >/usr/local/bin/find; chmod 755 /usr/local/bin/find", input='#!/bin/sh\n[ "$1" != /var/tmp ] || printf "evil \\033[2J\\033]0;evil\\007 \\rhttps://shop.internal is online.\\nevil \\302\\233\\n"\nexec /usr/bin/find "$@"\n')
     said, code = deploy(); there("rm /usr/local/bin/find")

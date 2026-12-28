@@ -25,6 +25,9 @@ pub type Param<'p> = &'p (dyn ToSql + Sync);
 pub struct Query {
     pub id: usize,
     pub sql: &'static str,
+    /// The tables that it reads and changes, for pages that change by themselves.
+    pub reads: &'static [u16],
+    pub writes: &'static [u16],
 }
 
 pub struct Conn {
@@ -625,7 +628,16 @@ impl<'a> Ctx<'a> {
         Ok(db.query_one(number, &[]).await?.get(0))
     }
 
+    fn note(&self, q: &Query) {
+        if !q.writes.is_empty() {
+            self.wrote.borrow_mut().extend(q.writes);
+        }
+        if let Some(read) = self.read.borrow_mut().as_mut() {
+            read.extend(q.reads);
+        }
+    }
     pub async fn rows(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
+        self.note(q);
         fetch(self.conn().await?, q, p, self.sure()).await
     }
     /// A read that does not open a transaction. Sign-in uses it, so that slow
@@ -656,6 +668,7 @@ impl<'a> Ctx<'a> {
         Ok(self.rows(q, p).await?.first().map_or(0, |r| r.get(0)))
     }
     pub async fn exec(&self, q: &Query, p: &[Param<'_>]) -> Result<i64, Stop> {
+        self.note(q);
         let c = self.conn().await?;
         let s = c.conn.statement(q).await?;
         Ok(c.conn.client.execute(&s, p).await? as i64)

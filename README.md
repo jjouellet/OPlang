@@ -95,7 +95,7 @@ The first time takes a few minutes, because it builds the compiler and then the 
 
 In a chat app that cannot run commands, attach `GUIDE.md`, save what it writes, and give it back what `check` says. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to ask, what to look at yourself, and what to do before a site goes online.
 
-While you try a site out, `oplang run` and `demo` read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
+While you try a site out, `oplang run` and `demo` start it again after every change to a file, and the pages that you have open then show the new version. They read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
 
 With Docker Desktop, a site in `demo` gets to a database on your own computer at `host.docker.internal`, not at `localhost`. And `oplang run` needs a setting there: Settings → Resources → Network → **Enable host networking**.
 
@@ -148,7 +148,8 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 ## What it cannot do yet
 
-- **Run scripts in the browser.** Pages are made on the server, and a form loads the next page. So there is no chat, no map, nothing to drag, and no page that changes by itself.
+- **Run scripts of your own in the browser.** With the word `live`, parts of a page change by themselves, forms are sent without loading a new page, and lists can be sorted by dragging, so a chat or a board works. Maps, editors for text with markup, and games do not.
+- **Take over a React or Vue app as it is.** It has to be written again, page by page. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to go about that.
 - **Use packages.** An app has what OPlang has, and can call other services over HTTPS.
 - **Make mobile or desktop apps.** It can be the server for one, with a JSON API.
 - **Keep its own tables anywhere but in Postgres.** It works with tables of other programs in MySQL and MariaDB too, but not in SQL Server, Oracle or SQLite.

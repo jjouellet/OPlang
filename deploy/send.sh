@@ -92,6 +92,7 @@ otherwise=
 finish() {
   local n busy
   $otherwise || true
+  no_db
   for n in "${!to[@]}"; do
     # After Ctrl-C, the server's half goes on to its end, and still needs its folder.
     busy=; [ -z "${sent[n]:-}" ] || busy=$(on $n "sh -c 'for d in${sent[n]}; do if [ -e \$d/busy ]; then touch \$d/gone; echo yes; else rm -rf \$d; fi; done'" 2>/dev/null </dev/null) || true
@@ -189,7 +190,8 @@ make() {
   esac
   echo "Checking, testing and building the program..."
   (umask 077; mkdir "$tmp/out")
-  "${run[@]}" -v "$tmp/out":/out $with deploy "$at" --site "$domain" ${other[@]+"${other[@]}"} -o /out || exit 1
+  local mounts=(-v "$tmp/out":/out) args=(deploy "$at" --site "$domain" ${other[@]+"${other[@]}"} -o /out)
+  if opens_pages; then with_db "${args[@]}" || exit 1; else "${run[@]}" "${mounts[@]}" $with "${args[@]}" || exit 1; fi
 }
 missing() { echo "Put it in the file $at/.env.$domain, with one line for each, like APP_NAME=value. Then run this again." >&2; exit 1; }
 # The address of server $1, as this computer knows it.

@@ -1,0 +1,220 @@
+//! For tests that open pages: a real server with an empty database of its own, and
+//! visitors who each have their own cookies.
+use crate::server::App;
+use crate::tls::Database;
+use crate::Ctx;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Where such databases can be made. Never `DATABASE_URL`, because that can be one that
+/// people use.
+const PLACE: &str = "OP_TEST_DATABASE";
+const WAIT: Duration = Duration::from_secs(30);
+
+pub struct World {
+    server: Child,
+    port: u16,
+    /// The cookies of each visitor.
+    all: BTreeMap<&'static str, BTreeMap<String, String>>,
+    database: Option<(String, String)>,
+    log: PathBuf,
+}
+/// What came back.
+pub struct Seen<'a> {
+    pub status: i64,
+    /// What a person can read, and all of it.
+    pub text: &'a str,
+    pub html: &'a str,
+    /// Where a redirect goes, or nothing.
+    pub leads_to: &'a str,
+}
+
+fn asks(url: &str, sql: &str) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let database = Database::new(url)?;
+    rt.block_on(async { crate::connect(&database).await?.batch_execute(sql).await.map_err(|e| crate::why(&e)) })
+}
+/// The same address with another database.
+fn within(url: &str, name: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (server, more) = rest.split_once('/').unwrap_or((rest, ""));
+    let options = more.split_once('?').map_or(String::new(), |o| format!("?{}", o.1));
+    Some(format!("{scheme}://{server}/{name}{options}"))
+}
+
+impl World {
+    pub fn new<A: App>() -> Result<World, String> {
+        let port = TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+        let name = format!("op_test_{}_{port}", std::process::id());
+        let log = std::env::temp_dir().join(&name);
+        let mut database = None;
+        if !A::NEEDS.tables.is_empty() {
+            let place = std::env::var(PLACE).map_err(|_| format!("this test opens pages, so it needs an empty database. `./oplang test` starts one. Without that, put the address of a Postgres for tests in {PLACE}"))?;
+            asks(&place, &format!("CREATE DATABASE {name}"))?;
+            database = Some((within(&place, &name).ok_or_else(|| format!("{PLACE} is not an address of a database"))?, place));
+        }
+        let own = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = |what: &str| -> Result<Command, String> {
+            let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| e.to_string())?;
+            let mut c = Command::new(&own);
+            // Nothing of a real site, so that a test says the same everywhere.
+            c.arg(what).env_clear().envs(A::MADE_UP.iter().copied());
+            c.envs([("HOST", "127.0.0.1"), ("OP_THREADS", "1"), ("OP_MAIL", "log")]).env("PORT", port.to_string()).env("OP_URL", format!("http://127.0.0.1:{port}"));
+            if let Some((url, _)) = &database {
+                c.env("DATABASE_URL", url);
+            }
+            c.stdin(Stdio::null()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+            Ok(c)
+        };
+        let said = || std::fs::read_to_string(&log).unwrap_or_default().trim().to_string();
+        let ready = || -> Result<Child, String> {
+            if database.is_some() && !command("migrate")?.status().map_err(|e| e.to_string())?.success() {
+                return Err(said());
+            }
+            let mut server = command("serve")?.spawn().map_err(|e| e.to_string())?;
+            let end = Instant::now() + WAIT;
+            while TcpStream::connect(("127.0.0.1", port)).is_err() {
+                if server.try_wait().map_err(|e| e.to_string())?.is_some() || Instant::now() > end {
+                    let _ = server.kill();
+                    let _ = server.wait();
+                    return Err(said());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(server)
+        };
+        match ready() {
+            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log }),
+            Err(why) => {
+                clear(&database, &log);
+                Err(format!("the program does not start: {why}"))
+            }
+        }
+    }
+
+    /// Someone asks for a page, or sends a form.
+    pub fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, String> {
+        let to = to.split('#').next().unwrap_or("");
+        let own = format!("http://127.0.0.1:{}", self.port);
+        let to = to.strip_prefix(&own).unwrap_or(to);
+        if !to.starts_with('/') || to.contains(|c: char| c.is_control() || c == ' ') {
+            return Err(format!("`{to}` is not an address of this site"));
+        }
+        let mut form = crate::Buf::new_in(cx.arena);
+        for (name, value) in fields {
+            if !form.is_empty() {
+                form.push('&');
+            }
+            crate::value::percent(&mut form, name);
+            form.push('=');
+            crate::value::percent(&mut form, value);
+        }
+        let mine = self.all.entry(who).or_default();
+        let cookies: Vec<String> = mine.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        let mut ask = format!("{method} {to} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: text/html\r\n", self.port);
+        if !cookies.is_empty() {
+            ask += &format!("Cookie: {}\r\n", cookies.join("; "));
+        }
+        if method != "GET" {
+            ask += &format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len());
+        }
+        ask += &format!("\r\n{form}");
+        let answer = (|| {
+            let mut s = TcpStream::connect(("127.0.0.1", self.port))?;
+            s.set_read_timeout(Some(WAIT))?;
+            s.write_all(ask.as_bytes())?;
+            let mut out = vec![];
+            s.read_to_end(&mut out).map(|_| out)
+        })();
+        let answer = answer.map_err(|e: std::io::Error| format!("{method} {to}: no answer: {e}"))?;
+        let at = answer.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| format!("{method} {to}: no answer"))?;
+        let head = String::from_utf8_lossy(&answer[..at]).into_owned();
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let (mut leads_to, mut page) = ("", false);
+        for (name, value) in head.lines().skip(1).filter_map(|l| l.split_once(": ")) {
+            match name.to_ascii_lowercase().as_str() {
+                "location" => leads_to = cx.arena.alloc_str(value),
+                "content-type" => page = value.starts_with("text/html"),
+                "set-cookie" => {
+                    let (cookie, more) = value.split_once(';').unwrap_or((value, ""));
+                    let Some((n, v)) = cookie.split_once('=') else { continue };
+                    if v.is_empty() || more.to_ascii_lowercase().replace(' ', "").split(';').any(|m| m == "max-age=0") {
+                        mine.remove(n);
+                    } else {
+                        mine.insert(n.into(), v.into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if status == 500 {
+            let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+            if let Some(why) = log.lines().rev().find(|l| l.starts_with("[error]")) {
+                say!("      {why}");
+            }
+        }
+        let html = &*cx.arena.alloc_str(&String::from_utf8_lossy(&answer[at + 4..]));
+        let text = if page { cx.arena.alloc_str(&readable(html)) } else { html };
+        Ok(Seen { status, text, html, leads_to })
+    }
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        clear(&self.database, &self.log);
+    }
+}
+fn clear(database: &Option<(String, String)>, log: &PathBuf) {
+    if let Some((url, place)) = database {
+        let name = url.rsplit('/').next().and_then(|n| n.split('?').next()).unwrap_or_default();
+        if name.starts_with("op_test_") {
+            let _ = asks(place, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+        }
+    }
+    let _ = std::fs::remove_file(log);
+}
+
+/// What someone reads on a page: without the elements, and with one space where there
+/// are some.
+fn readable(html: &str) -> String {
+    let (mut out, mut rest) = (String::new(), html);
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // What is in a script is for the browser.
+        let end = if rest.starts_with("<script") { rest.find("</script>").map(|n| n + 8) } else { rest.find('>') };
+        let Some(end) = end else { break };
+        // Only elements that stand in the middle of a line leave words together.
+        let name = rest[1..].trim_start_matches('/').split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+        if !["a", "abbr", "b", "code", "em", "i", "mark", "q", "s", "small", "span", "strong", "sub", "sup", "time", "u", "wbr"].contains(&name) {
+            out.push(' ');
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    let out = out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&nbsp;", " ").replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_person_reads() {
+        let page = "<title>A &amp; B</title><script type=\"module\">if (a < b) x()</script><h1>Hello, <b>Ann</b>!</h1><p>1 &lt; 2</p>\n <p>&amp;lt;</p>";
+        assert_eq!(readable(page), "A & B Hello, Ann! 1 < 2 &lt;");
+    }
+
+    #[test]
+    fn another_database() {
+        for (from, to) in [("postgres://a:b@c:1/d?sslmode=disable", "postgres://a:b@c:1/x?sslmode=disable"), ("postgres://c", "postgres://c/x"), ("postgresql://c/d", "postgresql://c/x")] {
+            assert_eq!(within(from, "x").as_deref(), Some(to));
+        }
+    }
+}

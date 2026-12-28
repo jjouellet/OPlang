@@ -1,0 +1,21 @@
+// Pages that change by themselves.
+table Wall { name: Text max 20 index .name }
+table Brick { wall: Id<Wall> cascade text: Text max 40 }
+fn bricks(all: [Brick]) -> Html { return <ul id="bricks" live>{for b in all { <li id="b{b.id}">{b.text}</li> }}</ul> }
+route GET "/wall" access public uses db.read { return page("Wall", bricks(db.all(Brick order .id desc limit 20))) }
+route GET "/wall/mine" access signed_in(user) uses db.read { return page("Mine", <>{user.id} {bricks(db.all(Brick order .id desc limit 20))}</>) }
+route GET "/wall/count" access public uses db.read { return page("Count", <p>{db.count(Brick)}</p>) }
+route POST "/wall" access public form { text: Text max 40 } uses db.write {
+  let wall = db.insert(Wall { name: "one" })
+  db.insert(Brick { wall: wall.id, text: form.text })
+  if form.text == "no" { return redirect("/wall/count") }
+  return redirect("/wall")
+}
+route POST "/wall/clear" access public uses db.write { db.delete(Wall where .name == "one") return redirect("/wall") }
+test "a wall" {
+  as ann post "/wall" { text: "a <b>" }
+  as bob get leads_to
+  assert text contains "a <b>" and html contains "a &lt;b>" or html contains "a &lt;b&gt;"
+  as bob get "/wall/mine"
+  assert not (text contains "a <b>")
+}

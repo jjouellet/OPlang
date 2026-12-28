@@ -67,6 +67,23 @@ for name in $(compgen -e APP_); do more+=(-e "$name"); done
 built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
 run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
   -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
+# Whether a test of the program in $at opens a page. Those need an empty database.
+opens_pages() { grep -rqzsE --include='*.opl' '(^|[[:space:]{])as[[:space:]]+[a-z][a-z0-9_]*[[:space:]]+(get|post|put|patch|delete)[[:space:]"]' "$at"; }
+db=
+no_db() { [ -z "$db" ] || docker rm -fv "$db" >/dev/null 2>&1 || true; db=; }
+# Runs our toolchain ($with) next to a database of its own, in a network that leads nowhere.
+# So no test can send real mail, or call a real service.
+with_db() {
+  local i code=0 inside=("${run[@]}")
+  db=oplang-pages-$$
+  docker run -d --name "$db" --network none -m 1g -e POSTGRES_PASSWORD=test postgres:17-alpine -c fsync=off >/dev/null
+  timeout 60 bash -c "until docker exec $db psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 0.2; done" ||
+    { echo "error: the database for the tests did not start." >&2; no_db; return 1; }
+  for i in "${!inside[@]}"; do [ "${inside[i]}" != --network ] || inside[i + 1]=container:$db; done
+  "${inside[@]}" -e OP_TEST_DATABASE='postgres://postgres:test@127.0.0.1/postgres?sslmode=disable' ${mounts[@]+"${mounts[@]}"} "${with:-oplang}" "$@" || code=$?
+  no_db
+  return $code
+}
 case ${1:-} in
   deploy | backup | restore | move | remove) . "$here/deploy/send.sh" ;;
   run)
@@ -74,6 +91,7 @@ case ${1:-} in
     # That has a machine of its own, and "host" is its network, not the one of this computer.
     [ -n "${OPLANG_NETWORK:-}" ] || [ "$(docker info -f '{{.OperatingSystem}}' 2>/dev/null)" != 'Docker Desktop' ] ||
       echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. demo works without it, and brings a database of its own." >&2 ;;
+  test) folder "$@"; if opens_pages; then trap no_db EXIT; with_db "$@"; exit; fi ;;
   changes) shift; compare "$@"; exit ;;
 esac
 exec "${run[@]}" oplang "$@"

@@ -1,4 +1,5 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
+use crate::live::Line;
 use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
 use crate::tls::Database;
@@ -74,6 +75,12 @@ pub trait App: 'static {
     const STYLE: File = File { path: "/_op/style.css", kind: "text/css; charset=utf-8", version: "", data: b"" };
     /// Where to send people who need to sign in, if the app has such a page.
     const LOGIN: Option<&'static str>;
+    /// The settings that have to be given, with a value for tests.
+    const MADE_UP: &'static [(&'static str, &'static str)] = &[];
+    /// The tables that can change on pages that do so by themselves, if it has any.
+    const LIVE: &'static [&'static str] = &[];
+    /// The same for pages with our own script.
+    const LIVE_POLICY: &'static str = "";
     /// The files in the folder `public`, in the order of their paths.
     const FILES: &'static [File] = &[];
     /// What browsers may do on a page of this site.
@@ -198,12 +205,17 @@ struct Answer {
     now: Bytes,
     /// What comes after that, if it is a large file.
     rest: Option<Box<Rest>>,
+    /// What comes for as long as someone looks at a page.
+    line: Option<Box<Line>>,
 }
 impl Body for Answer {
     type Data = Bytes;
     type Error = std::io::Error;
     fn poll_frame(mut self: Pin<&mut Self>, c: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
-        let Answer { now, rest } = &mut *self;
+        let Answer { now, rest, line } = &mut *self;
+        if let Some(l) = line {
+            return l.poll(c).map(|said| said.map(|s| Ok(Frame::data(s))));
+        }
         if let Some(r) = rest.as_mut().filter(|_| now.is_empty()) {
             match ready!(r.poll(c)) {
                 Ok(piece) => *now = piece,
@@ -222,9 +234,12 @@ impl Body for Answer {
         Poll::Ready((n > 0).then(|| Ok(Frame::data(now.split_to(n)))))
     }
     fn is_end_stream(&self) -> bool {
-        self.now.is_empty() && self.rest.is_none()
+        self.now.is_empty() && self.rest.is_none() && self.line.is_none()
     }
     fn size_hint(&self) -> SizeHint {
+        if self.line.is_some() {
+            return SizeHint::default();
+        }
         SizeHint::with_exact((self.now.len() + self.rest.as_ref().map_or(0, |r| r.left.len())) as u64)
     }
 }
@@ -297,11 +312,11 @@ const SECURITY: [(HeaderName, &str); 3] = [
 const NEVER: HeaderValue = HeaderValue::from_static("private, no-store");
 
 fn respond(status: u16, kind: &'static str, policy: &'static str, body: Bytes) -> Out {
-    let mut r = Response::new(Answer { now: body, rest: None });
+    let mut r = Response::new(Answer { now: body, rest: None, line: None });
     *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(if kind == HTML { crate::live::policy(policy, false) } else { policy }));
     for (k, v) in SECURITY {
         h.insert(k, HeaderValue::from_static(v));
     }
@@ -310,6 +325,15 @@ fn respond(status: u16, kind: &'static str, policy: &'static str, body: Bytes) -
 
 const HTML: &str = "text/html; charset=utf-8";
 const JSON: &str = "application/json";
+const EVENTS: &str = "text/event-stream";
+
+/// Keeps a connection open for what will change.
+fn listening<A: App>(line: Line) -> Out {
+    let mut out = respond(200, EVENTS, A::POLICY, Bytes::new());
+    out.body_mut().line = Some(Box::new(line));
+    out.headers_mut().insert(header::CACHE_CONTROL, NEVER);
+    out
+}
 
 /// Says what went wrong: to programs as JSON, and to people as a page, which
 /// the program can have written itself.
@@ -344,7 +368,15 @@ fn own_page<A: App>(req: &Req, pool: &Rc<Pool>, status: u16, message: &str) -> O
     let message = arena.alloc_str(message);
     let page = catch_unwind(AssertUnwindSafe(|| A::error_page(&cx, status.into(), message))).ok()??;
     let text = outgoing(page.text, false, || req.visitor()).filter(|_| page.kind == Kind::Page)?;
-    Some(respond(status, HTML, A::POLICY, text))
+    let mut out = respond(status, HTML, A::POLICY, text);
+    if cx.live.get() {
+        may_run::<A>(&mut out);
+    }
+    Some(out)
+}
+/// Lets our own script run on this page.
+fn may_run<A: App>(out: &mut Out) {
+    out.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(crate::live::policy(A::LIVE_POLICY, true)));
 }
 
 fn redirect<A: App>(status: u16, to: &str) -> Option<Out> {
@@ -514,6 +546,11 @@ async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Opt
         return send::<A>(f, &parts);
     }
     let mut req = Req::new(parts, ip, sure);
+    if req.parts.uri.path() == "/_op/reload" {
+        if let Some(line) = Line::version(req.visitor()) {
+            return listening::<A>(line);
+        }
+    }
     // Memory for what came in is counted until there is an answer.
     let (mut _room, mut later) = (None, None);
     if writes && req.cross_site() {
@@ -543,6 +580,9 @@ async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Opt
     let out = {
         let cx = Ctx::new(&arena, &req, &w.pool);
         *cx.incoming.borrow_mut() = later;
+        if !A::LIVE.is_empty() && !writes && req.header("accept") == Some(EVENTS) {
+            *cx.read.borrow_mut() = Some(vec![]);
+        }
         finish::<A>(&cx).await
     };
     let mut spare = w.arenas.borrow_mut();
@@ -610,14 +650,38 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         }
         _ => respond(status, kind, A::POLICY, text),
     };
+    let read = cx.read.take();
+    // Our own script follows a redirect itself. If the browser did, nobody would know
+    // where it led, and one to another site would look as if nothing was done.
+    let by_script = !A::LIVE.is_empty() && cx.req.header("op-live").is_some();
+    let redirect = |status: u16, to: &str| {
+        let mut out = redirect::<A>(status, to)?;
+        if by_script {
+            let to = out.headers_mut().remove(header::LOCATION)?;
+            *out.status_mut() = hyper::StatusCode::NO_CONTENT;
+            out.headers_mut().insert(HeaderName::from_static("op-to"), to);
+        }
+        Some(out)
+    };
     let mut out = match result {
+        Ok(Reply { status: 200, kind: Kind::Page, .. }) if read.is_some() && cx.live.get() => {
+            match Line::new(cx.req.visitor(), &read.unwrap_or_default(), cx.print.get()) {
+                Some(line) => listening::<A>(line),
+                None => failed(503, BUSY),
+            }
+        }
         Ok(Reply { status, kind, text: t }) => match kind {
+            Kind::Page if cx.live.get() => {
+                let mut out = page(status, HTML);
+                may_run::<A>(&mut out);
+                out
+            }
             Kind::Page => page(status, HTML),
             Kind::Json => page(status, JSON),
             Kind::Text => page(status, "text/plain; charset=utf-8"),
             Kind::Xml => page(status, "application/xml; charset=utf-8"),
             Kind::File(_) => file.map_or_else(|| failed(500, WRONG), |f| deliver(f, cx.private.get())),
-            Kind::Redirect => redirect::<A>(status, t).unwrap_or_else(|| failed(500, WRONG)),
+            Kind::Redirect => redirect(status, t).unwrap_or_else(|| failed(500, WRONG)),
             Kind::Error => failed(status, t),
         },
         Err(Stop::NotFound) => failed(404, "Not found."),
@@ -639,7 +703,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         }
         Err(Stop::SignIn) => {
             let login = A::LOGIN.filter(|_| *cx.method() == Method::GET && cx.req.person());
-            login.and_then(|to| redirect::<A>(303, to)).unwrap_or_else(|| failed(401, "You need to sign in."))
+            login.and_then(|to| redirect(303, to)).unwrap_or_else(|| failed(401, "You need to sign in."))
         }
         Err(Stop::Internal(m)) => {
             log!("[error] {} {}: {}", cx.method(), cx.req.parts.uri.path().escape_debug(), m.escape_debug());
@@ -1097,7 +1161,7 @@ fn run<A: App>() -> Result<(), String> {
     // connections on which someone is just about to ask something.
     let (begin, begins) = watch::channel(number("OP_JOBS_LATER", 0)? == 0);
     // One more takes the next job, and says what became of those that failed.
-    let theirs = if jobs > 0 { jobs + 1 } else { 0 };
+    let theirs = if jobs > 0 { jobs + 1 } else { 0 } + usize::from(!A::LIVE.is_empty());
     let room = room.saturating_sub(theirs).max(2);
     let there = there.saturating_sub(jobs).max(1);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -1151,6 +1215,11 @@ fn run<A: App>() -> Result<(), String> {
     }
     if places < wanted {
         log!("[note] Only {} visitors can be connected at a time, because {files} files may be open. Raise that limit (ulimit -n) for more.", places * threads);
+    }
+    // The other half is for people who ask for something.
+    crate::live::start(A::LIVE, (places * threads / 2).max(1));
+    if std::env::var_os("OP_WRITING").is_some() {
+        crate::live::writing(A::POLICY, A::LIVE_POLICY);
     }
     let socket = socket();
     let at = match socket.as_ref().and_then(|s| s.local_addr().ok()) {
@@ -1222,7 +1291,8 @@ fn run<A: App>() -> Result<(), String> {
             }
             std::future::pending::<()>().await
         };
-        let broken = tokio::select! { _ = told() => false, _ = &mut chores => false, _ = calls => false, _ = BROKEN.notified() => true };
+        let broken = tokio::select! { _ = told() => false, _ = crate::live::LEFT.notified() => false, _ = &mut chores => false, _ = calls => false, _ = BROKEN.notified() => true };
+        crate::live::stop();
         stop.send_replace(true);
         // Until every thread is done, or someone insists. `chores` moves in here,
         // because `stop` waits for it too, until its time is up and it is dropped.
@@ -1261,7 +1331,7 @@ pub(crate) async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
 
 /// The work besides answering, until the server stops: sending mail, and
 /// removing what nobody needs any more. Neither waits for the other.
-async fn chores<A: App>(database: &Database, mut stop: watch::Receiver<bool>) {
+async fn chores<A: App>(database: &Database, stop: watch::Receiver<bool>) {
     let has = |name| A::NEEDS.tables.iter().any(|t| t.name == name);
     let (files, jobs) = (has(crate::FILES_TABLE.name), has("op_job"));
     let (one, two) = (stop.clone(), stop.clone());
@@ -1273,7 +1343,14 @@ async fn chores<A: App>(database: &Database, mut stop: watch::Receiver<bool>) {
         #[cfg(not(feature = "outside"))]
         drop(one);
     };
-    let _ = tokio::join!(mail, tidying(database, files, A::MAIL, jobs, two), stop.wait_for(|s| *s));
+    let live = async {
+        if !A::LIVE.is_empty() {
+            let mut stop = stop.clone();
+            tokio::select! { _ = crate::live::work(database) => {}, _ = stop.wait_for(|s| *s) => {} }
+        }
+    };
+    let mut end = stop.clone();
+    let _ = tokio::join!(mail, live, tidying(database, files, A::MAIL, jobs, two), end.wait_for(|s| *s));
 }
 async fn tidying(database: &Database, files: bool, mail: bool, jobs: bool, mut stop: watch::Receiver<bool>) {
     if !files && !mail && !jobs {

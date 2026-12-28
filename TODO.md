@@ -100,8 +100,10 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 ## 6. Bigger apps
 - [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found three mistakes, which are repaired: every update on relatives of Red Hat shut visitors out for a moment, someone who saved something just when a move ended could get an error, and a program that was stopped while people used it could stand still, and once kept them waiting for 30 seconds
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
-- [ ] Browser interactivity
-- [ ] Live updates (server-sent events or WebSockets)
+- [x] Browser interactivity, without scripts of one's own: `live` forms and searches, `sortable` lists, menus and dialogs
+- [x] Live updates (server-sent events): `live` on a part of a page
+- [ ] More that people do in a browser: maps, an editor for text with markup, charts. Each would be a part of OPlang, not a script of the app
+- [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Database joins, by following a link: `.author.name`
 - [x] Migrations that rename or remove a column or a table (`as "old_name"`, `drop .column`, `drop table`)
@@ -135,10 +137,12 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
 
 ## 7. Tools
-- [ ] Tests that request whole pages
+- [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
+- [ ] Send files and JSON in such tests
+- [ ] Try the script for browsers in Firefox and Safari too. The tests only have Chrome
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database, like the first pages of a site
-- [ ] Live reload while writing
+- [x] Live reload while writing (`./oplang run`)
 - [x] Say in plain words what a change did: what the program can do now that it could not do before, for people who do not read the code (`./oplang changes`, an idea from Brass)
 - [ ] `explain` says how someone gets a right: every place that sets a column of an account that an `access` or a line asks for, like `.admin`. Now it only does that when anyone can get it. An AI that built a site with nothing but the README missed that most
 - [ ] An outline of a program in one call: every table, function and page with its place, without the code in it, and where each is used. In Brass's own test, that made the work of AI cheaper. Measure with `bench/ai` whether it does here
@@ -157,6 +161,7 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] The headers of an answer, such as where the next page of a list is, and services that want every call signed, such as AWS
 
 ## Project
+- [ ] Test whether AI can change an app that is there already, as most work is that. Until now it only built new ones. The same change, such as folders for papers that can be shared as a whole, in the OPlang app and in the TypeScript one of `bench/ai/base`, by two models, three times each: 12 runs. Count what works, what broke, who sees what they should not, and minutes and tokens. It needs a new task and new hidden checks
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] A speed recording for ARM too, and for programs that are built on one kind of processor for the other. It knows functions by names that Rust makes from both, so the one from x86-64 fits none of those programs
 - [ ] The same for programs with MySQL, with passwords of another program, or with patterns in text. They are built from other parts, so no recording fits them yet

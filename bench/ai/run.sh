@@ -42,7 +42,7 @@ case ${1:-} in
   check) folder=$2; shift 2; export here folder; export -f kit check; printf '%s\n' "$@" | xargs -P 2 -I{} bash -c 'check "$folder" {}' ;;
   plant) python3 -I "$here/plant.py" "${@:2}" ;;
   clean)
-    docker ps -aq --filter name=^oplang-ai- | xargs -r docker rm -f >/dev/null
+    docker ps -aq --filter name=^oplang-ai- | xargs -r docker rm -fv >/dev/null
     docker network rm oplang-ai >/dev/null; docker volume rm oplang-ai-build >/dev/null ;;
   *) sed -n '2,8s/^# \?//p' "$0"; exit 1 ;;
 esac

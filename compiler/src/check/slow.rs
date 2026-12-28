@@ -21,12 +21,14 @@ pub(super) struct Need<'p> {
     /// What it looks for in the rows that these columns lead to.
     beyond: Vec<(&'p str, Need<'p>)>,
     order: Vec<(&'p str, bool)>,
+    /// What keeps every index from sorting them: a column that can be `none`, in MySQL.
+    never: Option<(&'p str, Span)>,
     /// Whether this is one of those, and not a whole query.
     side: bool,
 }
 impl<'p> Need<'p> {
     fn new(table: &'p Table, s: Span, side: bool) -> Self {
-        Need { table, s, same: vec![], range: vec![], lists: vec![], days: vec![], either: vec![], beyond: vec![], order: vec![], side }
+        Need { table, s, same: vec![], range: vec![], lists: vec![], days: vec![], either: vec![], beyond: vec![], order: vec![], never: None, side }
     }
     /// What `range` would be with the times in the place of their days. A column
     /// that has a value on both sides is there twice.
@@ -175,6 +177,13 @@ impl<'p> Gen<'p> {
             if op == "one" || op == "all" {
                 // No index of this table has the columns of another one.
                 need.order = q.order.iter().map_while(|o| if let E::Col(c) = &o.0.k { Some((c.as_str(), o.1)) } else { None }).collect();
+                // There, an index has `none` at the other end.
+                let ends = need.order.iter().position(|o| self.unlike(t, o.0)).map_or(need.order.len(), |i| i + 1);
+                need.never = q.order[..ends].iter().filter(|_| self.p.away(t).is_some()).find_map(|(e, _)| {
+                    let E::Col(c) = &e.k else { return None };
+                    let empty = self.col(t, c).is_some_and(|c| matches!(c.ty, Ty::Opt(_)));
+                    (empty && !self.leaves_out_none(q, e)).then_some((c.as_str(), e.s))
+                });
             }
             for d in need.days.iter_mut().chain(need.either.iter_mut().flatten().flat_map(|n| &mut n.days)) {
                 d.sure = self.quiet(|g| g.expr(d.day, None)).0 == Ty::Date;
@@ -229,11 +238,20 @@ impl<'p> Gen<'p> {
     fn vague(&self, t: &Table, c: &str) -> bool {
         self.col(t, c).is_some_and(|c| few_values(&c.ty))
     }
+    /// Whether no two rows have the same in this column.
+    pub fn unlike(&self, t: &Table, c: &str) -> bool {
+        c == "id" || self.col(t, c).is_some_and(|c| c.unique && !matches!(c.ty, Ty::Opt(_)))
+    }
     /// How far a query has to be sorted by an index: up to the first column that
-    /// tells most rows apart. What is equal in all of them needs no sorting.
+    /// tells most rows apart. What is equal in all of them needs no sorting. MySQL sorts
+    /// all rows again if anything is left to sort.
     fn sorted_by(&self, n: &Need<'p>) -> Line<'p> {
+        if n.never.is_some() {
+            return vec![];
+        }
+        let away = self.p.away(n.table).is_some();
         let order: Line = n.order.iter().copied().filter(|o| !n.same.contains(&o.0)).collect();
-        let far = order.iter().position(|o| !self.vague(n.table, o.0)).map_or(order.len(), |i| i + 1);
+        let far = order.iter().position(|o| if away { self.unlike(n.table, o.0) } else { !self.vague(n.table, o.0) }).map_or(order.len(), |i| i + 1);
         order[..far].to_vec()
     }
     /// Whether an index on these columns finds the rows of a query.
@@ -252,9 +270,12 @@ impl<'p> Gen<'p> {
             return false;
         }
         let by = self.sorted_by(n);
-        let same_way = by.len() <= rest.len() && {
-            let turned: Vec<bool> = rest.iter().zip(&by).map(|(a, b)| a.1 != b.1).collect();
-            rest.iter().zip(&by).all(|(a, b)| a.0 == b.0) && turned.windows(2).all(|w| w[0] == w[1])
+        // There, each index has the id at its end.
+        let id = [("id", false)].into_iter().filter(|id| self.p.away(n.table).is_some() && !rest.contains(id));
+        let line: Vec<_> = rest.iter().copied().chain(id).collect();
+        let same_way = by.len() <= line.len() && {
+            let turned: Vec<bool> = line.iter().zip(&by).map(|(a, b)| a.1 != b.1).collect();
+            line.iter().zip(&by).all(|(a, b)| a.0 == b.0) && turned.windows(2).all(|w| w[0] == w[1])
         };
         rest.first().is_some_and(|c| n.range.contains(&c.0)) || !by.is_empty() && same_way
     }
@@ -375,10 +396,17 @@ impl<'p> Gen<'p> {
         let mut all: Vec<Need> = all.into_iter().map(|n| self.where_it_looks(n)).collect();
         all.retain(|n| !self.found(&ready, n));
         for n in all {
+            if let Some((c, s)) = n.never.filter(|_| !self.looks_up(&n) && n.range.is_empty()) {
+                let (name, id) = (&n.table.name, if n.table.key.kind == Kind::None { "" } else { " order .id" });
+                self.err("OP406", format!("This reads all of {name}. An index of MySQL does not help to sort by `.{c}`, because that can be `none`."), s).help =
+                    Some(format!("Leave out those rows with `.{c} != none` in the `where`. If the table stays small, sort its rows here, like `[x for x in db.all({name}{id} limit 1_000) order x.{c}]`."));
+                continue;
+            }
             // What has to be true in any case is the best to go by.
             let plain = n.either.is_empty() && n.days.is_empty();
             if plain || self.by_value(&n) || !self.looks_up(&n) && !n.order.is_empty() {
-                lines.extend(self.best(&n).map(|line| (n, line)));
+                // With long texts, not all that it is sorted by fits.
+                lines.extend(self.best(&n).filter(|l| !n.lists.is_empty() || self.helps(l, &n)).map(|line| (n, line)));
                 continue;
             }
             let sides = n.either.iter().find_map(|sides| {
@@ -415,6 +443,13 @@ impl<'p> Gen<'p> {
             let mut help = format!("Add `{text}` to the table.");
             if t.theirs {
                 help += " That only says that the database has it. If it does not, `migrate` tells how to make it.";
+                // An index can be read from its end as well. Then all of it runs the other way.
+                let way = n.order.first().is_some_and(|o| o.1);
+                let turned = Need { order: n.order.iter().map(|o| (o.0, way)).collect(), ..n.clone() };
+                if self.found(&ready, &turned) {
+                    let order: Vec<_> = turned.order.iter().map(|o| format!(".{}{}", o.0, if o.1 { " desc" } else { "" })).collect();
+                    help += &format!(" For `order {}`, there is one already.", order.join(", "));
+                }
             } else if let Some(c) = open {
                 help += &format!(" `.{}` also needs a `max` then, because a long text does not fit in an index.", c.name);
             } else if let ([(c, _)], false) = (&line[..], list) {

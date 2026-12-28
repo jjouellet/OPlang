@@ -87,7 +87,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
 - [x] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else
 - [x] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link (`read by .code`)
-- [ ] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. Now only `GUIDE.md` says it
+- [ ] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. Now only `GUIDE.md` and `explain` say it
 - [x] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it no longer ask whether this person may see that paper
 - [ ] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
 - [x] The visitor's real address behind a proxy, for the login limit

@@ -460,7 +460,6 @@ class Writer:
             types.append(f"type Linked{n}{len(types)} {{ {' '.join(f'{f}: {t}' for f, t, _ in fields)} }}")
             return f"into Linked{n}{len(types) - 1} {{ {', '.join(f'{f}: {path}' for f, _, path in fields)} }}"
         where = lambda t: f" where {s.far(t)}" if r.random() < .7 else ""
-        order = lambda t: r.choice(["", " order " + ", ".join({s.way(t, [*ORDERED, "Color", "Stage"])[0]: 1 for _ in range(2)}) + r.choice(["", " desc"])])
         table = lambda: r.choice(some)
         def total():
             t, k = table(), r.choice(["Int", "Decimal<2>", "Float"])
@@ -469,7 +468,12 @@ class Writer:
             return f"db.{r.choice(['sum', 'avg', 'min', 'max'])}({t} {path}{where(t)})"
         def rows():
             t = table()
-            return f"db.all({t} {into(t)}{where(t)}{order(t)} limit {number()}{r.choice(['', ' offset 3'])}).len()"
+            by = {path: empty for path, _, empty in (s.way(t, [*ORDERED, "Color", "Stage"]) for _ in range(r.choice([0, 2])))}
+            # No index of MySQL has `none` at the end.
+            tests = [f"{path} != none" for path, empty in by.items() if empty and there] + [s.far(t)] * (r.random() < .7)
+            where = " where " + " and ".join(tests) if tests else ""
+            order = " order " + ", ".join(by) + r.choice(["", " desc"]) if by else ""
+            return f"db.all({t} {into(t)}{where}{order} limit {number()}{r.choice(['', ' offset 3'])}).len()"
         def one():
             t = r.choice([*ones])
             return f"db.one({t} {into(t)} where .id == {ones[t]}{f' and {s.far(t)}' if r.random() < .5 else ''}).is_some()"
@@ -1017,7 +1021,8 @@ if __name__ == "__main__":
     rustc = prepare()
     ready()
     bad = plant()
-    with Pool(WORKERS) as pool:
+    # Each of them has databases of its own, and those are empty.
+    with Pool(WORKERS, MADE.clear) as pool:
         programs = [] if bad else list(good())
         bad += [f"{name}\n{wrong}" for name, wrong in pool.imap_unordered(check_good, programs) if wrong]
         found, count = {}, 0

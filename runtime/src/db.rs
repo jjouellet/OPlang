@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, timeout_at};
+use tokio_postgres::error::{DbError, Severity};
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, Row, SimpleQueryMessage, Statement};
 
@@ -355,6 +356,14 @@ impl Fate {
     }
 }
 
+/// Whether an error in answer to a commit says that nothing was saved. One that also
+/// ends the connection does not: a pool of connections in between says that too when
+/// it has lost the database, and then nobody knows how far that was.
+fn sure(e: &DbError) -> bool {
+    let ends = !matches!(e.parsed_severity(), Some(Severity::Error)) && e.severity() != "ERROR";
+    !ends && !e.code().code().starts_with("08")
+}
+
 struct Spare(bool);
 impl Drop for Spare {
     fn drop(&mut self) {
@@ -392,7 +401,7 @@ impl Tx {
                 return Ok(());
             }
             // It says so itself.
-            Ok(Err(e)) if e.as_db_error().is_some() => return Err(e.into()),
+            Ok(Err(e)) if e.as_db_error().is_some_and(sure) => return Err(e.into()),
             Ok(Err(e)) => why(&e),
             Err(_) => format!("no answer within {} seconds", limit.as_secs()),
         };

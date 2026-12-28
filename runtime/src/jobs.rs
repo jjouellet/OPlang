@@ -7,12 +7,14 @@
 //! in one transaction, which locks its row at the start and removes it at the end. So
 //! nobody else takes it meanwhile, whatever it saves happens once, and if the server
 //! ends in the middle of it, all of that is undone and the row is still there.
+use crate::auth::first_time;
 use crate::limits::Held;
 use crate::schema::{OURS, PLAIN};
 use crate::server::{caught, guarded, App, Sure, COMMIT_TIME, LAST_COMMIT_TIME, LAST_TIME, MAX_ARENA, STOP_TIME};
 use crate::tls::Database;
 use crate::{Bad, Bump, Column, Ctx, Date, FromRow, Json, Key, Pool, Query, Req, Someone, Stop, Table, Time, TimeOfDay, Zone};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex, Notify};
@@ -39,7 +41,9 @@ pub const JOBS_TABLE: Table = Table {
         Column { name: "due", ..TIME },
         Column { name: "tries", sql: "bigint", default: Some("0"), ..PLAIN },
     ],
-    indexes: &["(\"due\", \"id\")"],
+    // What the program itself has started waits apart from what people have, so that
+    // however much waits of one, the first of the other is found at once.
+    indexes: &["(\"due\", \"id\") WHERE \"starter\" IS NULL", "(\"due\", \"id\") WHERE \"starter\" IS NOT NULL", "(\"starter\", \"due\") WHERE \"starter\" IS NOT NULL"],
     ..OURS
 };
 
@@ -56,18 +60,48 @@ const LONGEST: i64 = 720;
 /// by hand, and whether all that runs by itself has its row.
 const LOOK_AGAIN: Duration = Duration::from_secs(20);
 const PLAN_AGAIN: Duration = Duration::from_secs(60);
+/// So many seconds after its time, nobody else looks after a job that runs by itself.
+const LEFT_ALONE: i64 = 300;
+/// So many seconds a clock may have been wrong without anyone noticing.
+const WRONG_CLOCK: i64 = 3600;
+/// How long a server that stops still waits to hear which job it has just taken.
+const LAST_TAKE: Duration = Duration::from_secs(1);
 /// The first wait after something failed.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// Those of the program itself have no starter.
+macro_rules! first {
+    ($whose:literal) => {
+        concat!("(SELECT id FROM op_job WHERE due <= now() AND name = ANY($1) AND ", $whose, " ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED)")
+    };
+}
 /// Takes the next one that is due. The time it gets here only matters if this server
 /// ends before the job does: whoever runs one keeps its row locked until it is done.
-const TAKE: &str = "UPDATE op_job SET tries = least(tries, 1000) + 1, \
+///
+/// Nobody holds up everyone else, however many they have started. `$2` are those who
+/// have enough that run, and `$3` those who had a turn lately, so they come after the
+/// others. The program itself comes first with `$4`, last with `$5`, and else not at all.
+///
+/// This does not wait for the disk. What the job saves does, and that comes later, so
+/// then this is there too. If the database crashes before that, nobody has counted this
+/// try, and that is all.
+const TAKE: &str = concat!(
+    "UPDATE op_job SET tries = least(tries, 1000) + 1, \
      due = now() + CASE WHEN schedule IS NULL THEN least(4 ^ least(tries, 9), 720) ELSE 1 END * interval '1 minute' \
-     WHERE id = (SELECT id FROM op_job WHERE due <= now() AND name = ANY($1) AND coalesce(starter, '') <> ALL($2) \
-                 ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
-     RETURNING id, name, schedule, input::text, starter, tries, now()";
+     WHERE id = coalesce(CASE WHEN $4 THEN ", first!("starter IS NULL"), " END, ",
+    first!("starter IS NOT NULL AND starter <> ALL($2) AND starter <> ALL($3)"), ", ",
+    first!("starter IS NOT NULL AND starter <> ALL($2)"), ", CASE WHEN $5 THEN ", first!("starter IS NULL"), " END) \
+     RETURNING id, name, schedule, input::text, starter, tries, now(), set_config('synchronous_commit', 'off', true)"
+);
+/// Of so many people it is known that they had a turn. After that, it starts again.
+const MOST_TURNS: usize = 100;
+macro_rules! soon {
+    ($whose:literal) => {
+        concat!("(SELECT min(due) FROM op_job WHERE due > now() AND due < now() + interval '1 minute' AND name = ANY($1) AND ", $whose, ")")
+    };
+}
 /// In how many seconds the next one is due, if that is soon.
-const SOON: &str = "SELECT extract(epoch FROM min(due) - now())::float8 FROM op_job WHERE due > now() AND due < now() + interval '1 minute' AND name = ANY($1)";
+const SOON: &str = concat!("SELECT extract(epoch FROM least(", soon!("starter IS NULL"), ", ", soon!("starter IS NOT NULL"), ") - now())::float8");
 const HOLD: &str = "SELECT id FROM op_job WHERE id = $1 AND tries = $2 FOR UPDATE";
 const DONE: &str = "DELETE FROM op_job WHERE id = $1 AND tries = $2";
 const NEXT: &str = "UPDATE op_job SET due = $3, since = $3, tries = 0 WHERE id = $1 AND tries = $2";
@@ -128,6 +162,32 @@ impl std::fmt::Display for Every {
     }
 }
 
+/// What has to happen to the row of a job that runs by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fix {
+    Nothing,
+    Add,
+    Take,
+    /// It was planned with a clock that was wrong.
+    Early,
+}
+/// That, and when the job is due next. A new version of the program can have other
+/// times. While it starts, the old one still runs, so whoever starts decides. If the new
+/// one turns out not to work, it is gone again, and the old one goes on with its times.
+///
+/// `there` says of the row whether this version has made it, and when it is due.
+/// `known` is when the job was due the last time that this one looked.
+fn fix(there: Option<(bool, Time)>, known: Option<Time>, every: &Every, now: Time) -> (Fix, Time) {
+    match (there, known) {
+        (None, _) => (Fix::Add, known.unwrap_or_else(|| every.next(now))),
+        (Some((true, due)), _) if due > every.next(now.plus_seconds(WRONG_CLOCK)) => (Fix::Early, every.next(now)),
+        (Some((true, due)), _) => (Fix::Nothing, due),
+        (Some(_), None) => (Fix::Take, every.next(now)),
+        (Some((_, due)), Some(known)) if due.min(known).plus_seconds(LEFT_ALONE) < now => (Fix::Take, due.min(known)),
+        (Some(_), Some(known)) => (Fix::Nothing, known),
+    }
+}
+
 /// One that this server has taken.
 pub(crate) struct Taken {
     id: i64,
@@ -164,7 +224,13 @@ impl<'a> Ctx<'a> {
         // Whom a service or the program trusts has no limits, so nobody has to know who
         // it was. In a job, that is about whoever started this one.
         let free = self.signed.get() || self.chosen.get();
-        self.exec(add, &[&name, &input, &(!free).then(|| self.sender()), &when]).await?;
+        // Nobody can take back what a service has done, so after that nothing is refused.
+        if self.exec(add, &[&name, &input, &(!free).then(|| self.sender()), &when, &self.sure()]).await? == 0 {
+            if first_time(("jobs of", self.sender())) {
+                log!("[job] refused to start more, because 1000 of the same visitor wait already");
+            }
+            return Err(Stop::Refused(429, "A lot of what you have started still has to be done. Try again in a few minutes."));
+        }
         self.started.set(true);
         Ok(())
     }
@@ -192,6 +258,7 @@ struct Boss {
     /// How many may run at the same time, and whom each counts for that does.
     places: usize,
     busy: RefCell<Vec<Option<String>>>,
+    turns: RefCell<Turns>,
     /// How many of them have told a service to do something.
     sure: Rc<Cell<usize>>,
     all: &'static [&'static str],
@@ -200,6 +267,27 @@ struct Boss {
     /// All names of rows that are for this program.
     names: Vec<String>,
     planned: Cell<Option<Instant>>,
+    /// When each job that runs by itself is due next, as far as this version knows.
+    known: RefCell<HashMap<&'static str, Time>>,
+}
+/// Whose turn it is.
+#[derive(Default)]
+struct Turns {
+    /// The people who had one since everyone else had.
+    had: Vec<String>,
+    /// Whether the last one was of the program itself.
+    own: bool,
+}
+impl Turns {
+    fn took(&mut self, who: &Option<String>) {
+        self.own = who.is_none();
+        let Some(who) = who else { return };
+        // Then nobody else was waiting, and all of them may go again.
+        if self.had.contains(who) || self.had.len() >= MOST_TURNS {
+            self.had.clear();
+        }
+        self.had.push(who.clone());
+    }
 }
 /// Whoever runs has one of these places.
 struct Seat(Rc<Boss>, Option<String>);
@@ -220,7 +308,8 @@ pub(crate) async fn work<A: App>(at: Database, pool: Rc<Pool>, places: usize, mu
     let plans: Vec<_> = A::schedules().into_iter().map(|(job, every)| (job, every, format!("{job} {every}"))).collect();
     let names = A::JOBS.iter().map(|n| n.to_string()).chain(plans.iter().map(|p| p.2.clone())).collect();
     let boss = Rc::new(Boss {
-        at, pool, places, plans, names, all: A::JOBS, db: Mutex::default(), busy: RefCell::default(), sure: Rc::default(), planned: Cell::new(None),
+        at, pool, places, plans, names, all: A::JOBS, db: Mutex::default(), busy: RefCell::default(), turns: RefCell::default(), sure: Rc::default(),
+        planned: Cell::new(None), known: RefCell::default(),
     });
     let resting = boss.pool.clone();
     tokio::task::spawn_local(async move { resting.rest().await });
@@ -228,7 +317,13 @@ pub(crate) async fn work<A: App>(at: Database, pool: Rc<Pool>, places: usize, mu
     while !*stop.borrow() {
         let (mut rest, mut fine) = (LOOK_AGAIN, true);
         if running.len() < places {
-            match caught(boss.next()).await.unwrap_or(Err("jobs: this work crashed".into())) {
+            // A database that says nothing does not keep the server from stopping.
+            let late = async {
+                _ = stop.wait_for(|s| *s).await;
+                sleep(LAST_TAKE).await;
+            };
+            let next = tokio::select! { biased; n = caught(boss.next()) => n, _ = late => break };
+            match next.unwrap_or(Err("jobs: this work crashed".into())) {
                 Ok(Ok(job)) => {
                     boss.busy.borrow_mut().push(job.starter.clone());
                     let seat = Seat(boss.clone(), job.starter.clone());
@@ -292,8 +387,14 @@ impl Boss {
             self.plan(&db).await.map_err(trouble)?;
             self.planned.set(Some(Instant::now()));
         }
-        while let Some(r) = db.query_opt(TAKE, &[&self.names, &self.enough()]).await.map_err(trouble)? {
+        loop {
+            let (enough, own) = self.enough();
+            let (had, last) = (self.turns.borrow().had.clone(), self.turns.borrow().own);
+            let Some(r) = db.query_opt(TAKE, &[&self.names, &enough, &had, &(own && !last), &(own && last)]).await.map_err(trouble)? else { break };
             if let Some(job) = self.taken(&r) {
+                self.turns.borrow_mut().took(&job.starter);
+                // If its row is gone after that, it has not missed this time.
+                job.every.into_iter().for_each(|e| _ = self.known.borrow_mut().insert(job.name, e.next(job.now)));
                 if job.tries <= MAX_TRIES {
                     return Ok(Ok(job));
                 }
@@ -304,11 +405,15 @@ impl Boss {
         let soon: Option<f64> = db.query_one(SOON, &[&self.names]).await.map_err(trouble)?.get(0);
         Ok(Err(soon.map_or(LOOK_AGAIN, |s| Duration::from_secs_f64(s.max(0.0)))))
     }
-    /// Those who have so many jobs that run that the last place is for someone else.
-    fn enough(&self) -> Vec<String> {
+    /// Those who have so many jobs that run that the last place is for someone else,
+    /// and whether the program itself may start another one.
+    fn enough(&self) -> (Vec<String>, bool) {
         let busy = self.busy.borrow();
         let many = |s: &&Option<String>| self.places > 1 && busy.iter().filter(|b| b == s).count() >= self.places - 1;
-        busy.iter().find(many).map(|s| s.clone().unwrap_or_default()).into_iter().collect()
+        match busy.iter().find(many) {
+            Some(None) => (vec![], false),
+            who => (who.cloned().flatten().into_iter().collect(), true),
+        }
     }
     fn taken(&self, r: &Row) -> Option<Taken> {
         let (name, schedule): (&str, Option<&str>) = (r.get(1), r.get(2));
@@ -319,39 +424,44 @@ impl Boss {
         })
     }
 
-    /// Sees to it that each job that runs by itself has its row. A new version of the
-    /// program can have other times. While it starts, the old one still runs, and has to
-    /// go on if the new one does not work. So whoever starts decides, and from then on
-    /// each only takes over what nobody looks after.
+    /// Sees to it that each job that runs by itself has its row, see `fix`.
     async fn plan(&self, db: &Client) -> Result<(), tokio_postgres::Error> {
-        let first = self.planned.get().is_none();
-        let jobs: Vec<&str> = self.plans.iter().map(|p| p.0).collect();
-        if first {
-            db.execute("DELETE FROM op_job WHERE id IN (SELECT id FROM op_job WHERE schedule <> ALL($1) FOR UPDATE SKIP LOCKED)", &[&jobs]).await?;
+        if self.planned.get().is_none() {
+            let jobs: Vec<&str> = self.plans.iter().map(|p| p.0).collect();
+            // All that was started and waits has no `schedule`.
+            db.execute("DELETE FROM op_job WHERE id IN (SELECT id FROM op_job WHERE schedule IS NOT NULL AND schedule <> ALL($1) FOR UPDATE SKIP LOCKED)", &[&jobs]).await?;
             let unknown = "SELECT name, count(*) FROM op_job WHERE schedule IS NULL AND due < 'infinity' AND name <> ALL($1) GROUP BY 1 ORDER BY 1 LIMIT 20";
             for r in db.query(unknown, &[&self.names]).await? {
                 log!("[note] {} jobs wait that are called {}, and the program has no such job. They stay in the table op_job until it has one, or until someone deletes them.", r.get::<_, i64>(1), r.get::<_, &str>(0).escape_debug());
             }
         }
-        if jobs.is_empty() {
+        if self.plans.is_empty() {
             return Ok(());
         }
-        let there = db.query("SELECT schedule, name, due < now() - interval '5 minutes' FROM op_job WHERE schedule IS NOT NULL", &[]).await?;
+        let there = db.query("SELECT schedule, name, due FROM op_job WHERE schedule IS NOT NULL AND due < 'infinity'", &[]).await?;
         let now: Time = db.query_one("SELECT now()", &[]).await?.get(0);
         for (job, every, name) in &self.plans {
-            let due = every.next(now);
-            match there.iter().find(|r| r.get::<_, &str>(0) == *job) {
-                None => {
-                    let add = "INSERT INTO op_job (name, input, schedule, since, due) VALUES ($1, '{}', $2, $3, $3) ON CONFLICT (schedule) DO NOTHING";
-                    db.execute(add, &[name, job, &due]).await?;
-                }
+            let row = there.iter().find(|r| r.get::<_, &str>(0) == *job).map(|r| (r.get::<_, &str>(1) == name, r.get(2)));
+            let (what, due) = fix(row, self.known.borrow().get(job).copied(), every, now);
+            let query = match what {
+                Fix::Nothing => None,
+                Fix::Add => Some("INSERT INTO op_job (name, input, schedule, since, due) VALUES ($1, '{}', $2, $3, $3) ON CONFLICT (schedule) DO NOTHING"),
                 // Whoever runs it now has locked it, and that can take long.
-                Some(r) if r.get::<_, &str>(1) != name && (first || r.get(2)) => {
-                    let take = "UPDATE op_job SET name = $1, due = CASE WHEN $4 THEN $3 ELSE due END, tries = 0 WHERE id = (SELECT id FROM op_job WHERE schedule = $2 FOR UPDATE SKIP LOCKED)";
-                    db.execute(take, &[name, job, &due, &first]).await?;
-                }
-                _ => {}
+                Fix::Take | Fix::Early => Some(
+                    "UPDATE op_job SET name = $1, due = $3, tries = 0 \
+                     WHERE id = (SELECT id FROM op_job WHERE schedule = $2 AND (name <> $1 OR due > $3) FOR UPDATE SKIP LOCKED)",
+                ),
+            };
+            let changed = if let Some(q) = query { db.execute(q, &[name, job, &due]).await? } else { 0 };
+            if let (Fix::Take | Fix::Early, 0) = (what, changed) {
+                // It runs, or another server was first. So this looks again in a while.
+                continue;
             }
+            if let (Fix::Early, Some((_, was))) = (what, row) {
+                let days = (was.0 - now.0) / 86_400_000_000;
+                log!("[note] The job {job} would only have run again in {days} days. That cannot be right, as after a clock that was wrong, so now it runs at its next time.");
+            }
+            self.known.borrow_mut().insert(job, due);
         }
         Ok(())
     }
@@ -432,7 +542,11 @@ async fn one<A: App>(boss: &Boss, job: Taken) {
     }
     if cx.sure() && !matches!(end, Ok(None)) {
         // Someone may have to look at what the service did.
-        log!("[error] job {}: it told a service to do something, and then it did not work. When it runs again, it tells the service again.", job.call());
+        let then = match end {
+            Err(Stop::NotFound) => "something was not there that it asks for with `?`. So it is over, and what it did here is undone",
+            _ => "it did not work. When it runs again, it tells the service again",
+        };
+        log!("[error] job {}: it told a service to do something, and then {then}.", job.call());
     }
     let why = match end {
         Ok(None) => return cx.pass_on(),
@@ -467,6 +581,31 @@ mod tests {
 
     fn at(day: &str, time: &str, zone: &str) -> Time {
         crate::parse_date(day).unwrap().at(crate::parse_time_of_day(time).unwrap(), parse_zone(zone).unwrap())
+    }
+
+    /// What the old version and the new one do with the time of a job, one after the other.
+    #[test]
+    fn times_of_another_version() {
+        let at = |time| at("2026-12-24", time, "UTC");
+        let every = |time| Every::Days { on: Days::All, at: crate::parse_time_of_day(time).unwrap(), zone: parse_zone("UTC").unwrap() };
+        let (old, new) = (every("04:00"), every("23:00"));
+        assert_eq!(fix(None, None, &old, at("01:00")), (Fix::Add, at("04:00")));
+        assert_eq!(fix(Some((true, at("04:00"))), None, &old, at("01:00")), (Fix::Nothing, at("04:00")));
+        // The new one decides as soon as it starts, and the old one leaves it alone.
+        assert_eq!(fix(Some((false, at("04:00"))), None, &new, at("03:00")), (Fix::Take, at("23:00")));
+        assert_eq!(fix(Some((false, at("23:00"))), Some(at("04:00")), &old, at("04:04")), (Fix::Nothing, at("04:00")));
+        // If that still runs a while after its own time, the new one is gone.
+        assert_eq!(fix(Some((false, at("23:00"))), Some(at("04:00")), &old, at("04:06")), (Fix::Take, at("04:00")));
+        assert_eq!(fix(Some((false, at("02:00"))), Some(at("04:00")), &old, at("02:06")), (Fix::Take, at("02:00")));
+        // One that has no such job any more has removed it.
+        assert_eq!(fix(None, Some(at("04:00")), &old, at("04:01")), (Fix::Add, at("04:00")));
+        // It can be late, as when the server was off, but not planned for some other day.
+        assert_eq!(fix(Some((true, at("04:00"))), None, &old, at("20:00")), (Fix::Nothing, at("04:00")));
+        let tomorrow = |days| at("04:00").plus_days(days);
+        assert_eq!(fix(Some((true, tomorrow(1))), Some(at("04:00")), &old, at("04:01")), (Fix::Nothing, tomorrow(1)));
+        assert_eq!(fix(Some((true, tomorrow(1))), None, &old, at("03:30")), (Fix::Nothing, tomorrow(1)));
+        assert_eq!(fix(Some((true, tomorrow(2))), None, &old, at("04:01")), (Fix::Early, tomorrow(1)));
+        assert_eq!(fix(Some((true, tomorrow(1))), None, &old, at("01:00")), (Fix::Early, at("04:00")));
     }
 
     #[test]

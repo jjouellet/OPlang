@@ -4,7 +4,7 @@
 set -eu
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # Rebuild whenever the compiler's sources differ from the ones in the image.
-want=$(cd "$here" && find Dockerfile GUIDE.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32)
+want=$(cd "$here" && find Dockerfile GUIDE.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32)
 # Builds stage $1 of the Dockerfile as $2, unless that is there.
 image() {
   [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' "$2" 2>/dev/null)" != "$want" ] || return 0
@@ -19,6 +19,9 @@ folder() {
   # A file of the program stands for its folder. A name that is not there stays, to be refused.
   [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
 }
+# A folder can be from someone else, with a .git that names a program for getting what is
+# missing in there. So git gets nothing from anywhere here. Older ones only know the second.
+export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none
 # Keys in these files must not end up in the repository. Only git knows about that.
 kept_out_of_git() {
   [ -f "$1" ] || return 0
@@ -48,11 +51,12 @@ compare() {
     name=${line#*$'\t'} kind=${line%%$'\t'*}
     case $kind-/$name/ in *-*/../*) continue ;; 100*.opl/ | 100*-/public/*) ;; *) continue ;; esac
     case $name in */*) mkdir -p "$old/${name%/*}" ;; esac
-    ours cat-file blob "${kind##* }" >"$old/$name"
+    ours cat-file blob "${kind##* }" >"$old/$name" || stop "git does not have all of that version on this computer. If this copy of the repository is your own, this gets the rest: git fetch --refetch --no-filter"
   done < <(ours ls-tree -r -z "$commit")
   [ -n "$(ls "$old")" ] || stop "there was no program in $at at that time, so all of it is new. ./oplang explain $at says what it does."
-  # What someone wrote there does not get to do anything to this terminal.
-  echo "Compared with $(ours log -1 --format='%h of %cs, "%s"' "$commit" | tr -d '[:cntrl:]')"; echo
+  # What someone wrote there does not get to do anything to this terminal. The newer control
+  # characters are two bytes, and go all at once, or two halves could meet after that.
+  echo "Compared with $(ours log -1 --format='%h of %cs, "%s"' "$commit" | LC_ALL=C tr -d '[:cntrl:]' | LC_ALL=C sed -E $'s/\xc2+[\x80-\x9f]+//g')"; echo
   "${run[@]}" -v "$old":/old:ro oplang changes /old "$at"
 }
 more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)

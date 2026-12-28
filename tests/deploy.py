@@ -67,6 +67,9 @@ def wait_at(name, what):
     """This command on the server now waits for `go` when it is about that."""
     there("rm -f /root/go"); there(f"cat >/usr/local/bin/{name}; chmod 755 /usr/local/bin/{name}", input=f"#!/bin/sh\ncase $* in *'{what}'*) for n in $(seq 200); do [ ! -e /root/go ] || break; sleep 0.1; done ;; esac\nexec /usr/bin/{name} \"$@\"\n")
 def go(name): there(f"touch /root/go; rm /usr/local/bin/{name}")
+def cut(name, what):
+    """This command on the server fails when it is about that, and what it was for breaks off there."""
+    there(f"cat >/usr/local/bin/{name}; chmod 755 /usr/local/bin/{name}", input=f"#!/bin/sh\ncase $* in *'{what}'*) echo cut off >&2; exit 1 ;; esac\nPATH=/usr/sbin:/usr/bin; exec {name} \"$@\"\n")
 def half(*args, files={}, more=[], at=SERVER, deaf=False):
     """The server's half, with these files next to it. What it says, and its code. With `deaf`, nobody listens, as when the line broke."""
     d = there("mktemp -d /var/tmp/oplang.XXXXXXXXXX", at=at)
@@ -112,6 +115,13 @@ def guess(whose, headers={}, **k):
     """Someone who tries a password. Each visitor can do that 10 times for the same account."""
     return ask("/login", "POST", {"email": f"{whose}@example.com", "password": "wrong horse"}, headers=headers, **k)[0]
 def current(site=SHOP): return there(f"readlink /opt/oplang/{site}/current")
+def remains(site):
+    """All that is there of a site, and of others whose names begin like that."""
+    name = site.replace(".", "_")
+    return there(f"getent passwd | grep -E '^op[ab]?_{name}'; ls -d /opt/oplang/{site} /etc/caddy/oplang/{site} /etc/systemd/system/*oplang-{site}* /etc/systemd/system/*/oplang-{site}* /etc/systemd/system/oplang-{{backup,open}}* /var/cache/oplang/{site} /var/lib/caddy/.local/share/caddy/certificates/*/{site} /var/tmp/oplang.* 2>/dev/null; systemctl list-units --all --plain --no-legend 'oplang-{site}*' 'oplang-backup-{site}*'; cd /; runuser -u postgres -- psql -tAc \"select datname from pg_database where datname ~ '^op_{name}' union all select rolname from pg_roles where rolname ~ '^op_{name}'\"; for each in ident_file hba_file; do grep -h op_{name} $(runuser -u postgres -- psql -tAc \"show $each\"); done")
+def saved(site, when="last"):
+    """What the copies have in them that `remove` or `restore` made here."""
+    return [gzip.open(f"{W}/{n}", "rt", encoding="utf-8").read() for n in sorted(os.listdir(W)) if n.startswith(f"{site}-") and n.endswith(f"-{when}.sql.gz")]
 def readme(about):
     """Does what README.md says there, with the names of this site."""
     row = next(l for l in open("README.md", encoding="utf-8") if l.startswith(f"| {about}"))
@@ -240,6 +250,30 @@ def new():
     said, code = oplang("remove", root, SHOP, typed=f"{SHOP}\n")
     check("and the one with www. goes on", motto(f"www.{SHOP}") == "Three" and code == 0 and gone() and "there is no" in oplang("backup", root, SHOP)[0], said)
 
+    # ---- which breaks off, again and again ----
+    off = lambda site: oplang("remove", root, site, typed=f"{site}\n")
+    def small(site, id="1", settings=""): half("put", site, id, files={"app": SERVES.replace("ALSO", ""), "settings": settings, "stores": ""})
+    # Their owner makes the rows, or could not save them.
+    fill = lambda name: sql(f"set role {name}; create table kept as select generate_series(1, 500) n", db=name)
+    whole = lambda site: [t.count("\n499\n500\n\\.\n") for t in saved(site)]
+    small("part.internal"); fill("op_part_internal"); ends = []
+    # Someone is looking into its database, and that does not end with the database.
+    there("systemd-run -q --uid op_part_internal sh -c 'sleep 999 | psql'")
+    for command, what in (("runuser", "drop database"), ("runuser", "drop role"), ("mv", "pg_ident.conf"), ("rm", "part.internal/current"), ("rm", "-rf /var/cache"), ("userdel", "opa_part")):
+        cut(command, what); said, code = off("part.internal"); there(f"rm /usr/local/bin/{command}")
+        if code != 1 or "cut off" not in said or "some of part.internal can still be on the server, so run this again." not in said or "any more" in said: ends.append((command, what, said))
+    said, code = off("part.internal")
+    check("taking a site off can break off anywhere, and gets to its end the next time", ends == [] and code == 0 and remains("part.internal") == "", (ends[:1], said, remains("part.internal")))
+    check("with a copy of all that it had, from before the first time", whole("part.internal")[:1] == [1], whole("part.internal"))
+    # Older versions left this when a site had got a DATABASE_URL, and took the program off.
+    sql("create role op_kept_internal login", db="postgres"); sql("create database op_kept_internal owner op_kept_internal", db="postgres"); fill("op_kept_internal")
+    there("systemctl stop postgresql"); told = half("save", "kept.internal", "before"); said, code = off("kept.internal"); there("systemctl start postgresql")
+    check("a Postgres that does not answer is not one that has nothing", told.endswith("code 1") and code == 1 and "does not say whether there is a database op_kept_internal" in said and "any more" not in said and sql("select count(*) from kept", db="op_kept_internal") == "500", (told, said))
+    said, code = off("kept.internal")
+    check("a database that no program uses only goes with a copy, and not in silence", code == 0 and "no program uses the database op_kept_internal any more" in said and whole("kept.internal") == [1] and remains("kept.internal") == "", (said, remains("kept.internal")))
+    small("far.internal"); fill("op_far_internal"); small("far.internal", "2", 'DATABASE_URL="postgres://x@192.0.2.1/x"\n'); said, code = off("far.internal")
+    check("nor does one from before a site had another", code == 0 and "in a DATABASE_URL, that one stays" in said and whole("far.internal") == [1] and remains("far.internal") == "", (said, remains("far.internal")))
+
 def used():
     # ---- what is there already stays ----
     # A firewall that speaks Dutch to who does, as with the language packs of Ubuntu.
@@ -285,6 +319,24 @@ while (my $from = $s->recv(my $q, 999)) {
     names("evil.internal www.evil.internal")
     evil = [half("put", "evil.internal", n, files={"app": stays, "settings": "", "stores": ""}) for n in "12"]
     evil.append(there("systemctl is-active oplang-evil.internal@a oplang-evil.internal@b"))
+    # This one goes when it is told to, and another one goes on, which nobody but systemd is the parent of by then.
+    heir = SERVES.replace("ALSO", """pipe my $r, my $w; if (!fork) {
+  if (my $p = fork) { syswrite $w, "$p\\n"; exit } $SIG{TERM} = "IGNORE"; while (1) { sleep 1; wants("EXTEND_TIMEOUT_USEC=60000000") }
+}
+wait; chomp(my $heir = <$r>); $SIG{TERM} = sub { wants("MAINPID=$heir"); select undef, undef, undef, 0.3; exit }""")
+    leaves = lambda id: half("put", "heir.internal", id, files={"app": heir, "settings": "", "stores": ""}); names("heir.internal www.heir.internal"); leaves("1"); leaves("2")
+    check("an update also ends whoever such a program leaves behind", until(lambda: there("systemctl is-active oplang-heir.internal@a; pgrep -u opa_heir_internal") == "failed", 10), there("systemctl status oplang-heir.internal@a"))
+
+    # ---- who gets into Postgres. Older versions had one line for all sites, for a group that they were in ----
+    rules, each = lambda: there("cd /; grep map=oplang $(runuser -u postgres -- psql -tAc 'show hba_file')"), [f"op_{n}_internal" for n in ("evil", "heir", "shop")]
+    there(f"""cd /; at=$(runuser -u postgres -- psql -tAc 'show hba_file'); runuser -u postgres -- psql -qc 'create role oplang_sites' -c 'grant oplang_sites to {", ".join(each)}'
+{{ printf '# Made by `oplang deploy`: which users are which site is in pg_ident.conf.\nlocal all +oplang_sites peer map=oplang\n'; grep -v 'map=oplang$\\|^# Made by `oplang deploy`' $at; }} >/root/rules; cat /root/rules >$at; runuser -u postgres -- psql -qc 'select pg_reload_conf()'""")
+    knocks = ThreadPoolExecutor().submit(there, "cd /; until [ -e /root/enough ]; do runuser -u opb_evil_internal -- psql -d 'user=op_evil_internal dbname=op_evil_internal' -qtAc 'select 1' 2>&1; done | sort | uniq -c"); old = rules(); leaves("3"); there("touch /root/enough")
+    check("each site gets a line of its own for that, and nobody waits outside meanwhile", "+oplang_sites" in old and rules() == "\n".join(f"local {n},{n}.new,{n}.before {n} peer map=oplang" for n in each) and re.fullmatch(r"\d\d+ 1", knocks.result()), (old, rules(), knocks.result()))
+    # Before version 15, Postgres lets a site do this itself.
+    there("cd /; for who in op_heir_internal postgres; do runuser -u $who -- psql -d op_heir_internal -qc 'grant op_heir_internal to postgres' && break; done")
+    check("so no site can keep root out", sql("select 1") == "1" and there("cd /; runuser -u postgres -- psql -tAc \"select count(*) from pg_auth_members where member = 'postgres'::regrole and roleid = 'op_heir_internal'::regrole\"") == "1", sql("select 1"))
+    sql("revoke op_heir_internal from postgres")
 
     # ---- who a visitor is, with another proxy in front ----
     me = ask("/", headers={"Oplang-Deploy": there(f"cat /opt/oplang/{SHOP}/current/id")})[2].getheader("oplang-visitor")
@@ -311,7 +363,7 @@ while (my $from = $s->recv(my $q, 999)) {
     said, kept = broken("#!/bin/sh\n[ $1 != serve ] || { echo out of order >&2; exit 1; }\n")
     check("it stops right away", kept and "out of order" in said and "does not start" in said, said)
     page = lambda does: broken("""#!/usr/bin/perl
-use Socket; exit if $ARGV[0] ne "serve"; $| = 1; print "\\e[31mfalling \\x{c2}\\x{9b}over\\n"; open my $s, "+<&=0" or die;
+use Socket; exit if $ARGV[0] ne "serve"; $| = 1; print "\\e[31mfalling \\x{c2}\\x{c2}\\x{9b}\\x{9b}over\\n"; open my $s, "+<&=0" or die;
 socket my $n, PF_UNIX, SOCK_DGRAM, 0; send $n, "READY=1", 0, sockaddr_un($ENV{NOTIFY_SOCKET}) or die;
 while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
 """.replace("DOES", does))
@@ -427,7 +479,7 @@ def backups():
     check("a site", code in (0, 1) and motto() == "One" and ask("/notes", "POST", {"body": "x"}, cookie)[1] == b"1" and (not folder or theirs() == b"near"), said)
     name, user = "op_shop_internal", f"op{current()}_shop_internal"
     root, notes, fine = f"root@{SERVER}", lambda: ask("/notes", cookie=cookie)[1], lambda: (motto(), ask("/notes", "POST", {"body": "y"}, cookie)[0]) == ("One", 200)
-    sql("create table op_mail (id int); insert into op_mail values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who=name)
+    sql("create table op_mail (id int); insert into op_mail values (1); create table op_token (id int); insert into op_token values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who=name)
     said, code = oplang("backup", root, SHOP, "one.sql.gz")
     text = gzip.open(f"{W}/one.sql.gz", "rt", encoding="utf-8").read()
     check("a backup has all of it, and is only for who made it", code == 0 and os.stat(f"{W}/one.sql.gz").st_mode & 0o777 == 0o600 and f'\n--   APP_LINK_KEY="{KEY}"\n' in text and "\nCOPY public.note " in text and "keep it safe" in said, said)
@@ -436,7 +488,7 @@ def backups():
         with gzip.open(f"{W}/saved", "wt", encoding="utf-8") as f: f.write(change(text))
         return "saved"
     restore = lambda what, typed=SHOP: oplang("restore", root, SHOP, what, typed=typed + "\n")
-    before = lambda: [gzip.open(f"{W}/{n}", "rt").read() for n in sorted(os.listdir(W)) if n.endswith("-before.sql.gz")]
+    before = lambda: saved(SHOP, "before")
     there_is = lambda db: sql(f"select count(*) from pg_database where datname = '{db}'", db="postgres") == "1"
     said, code = restore(changed(lambda t: t[:-2500]))
     check("half a one is none", code == 1 and "there is no whole backup" in said, said)
@@ -454,6 +506,7 @@ def backups():
     check("a backup brings everything back", code == 0 and motto() == "One" and ask("/notes", cookie=cookie)[0] != 200, said)
     cookie = back()
     check("but nobody is signed in, and no mail goes out again", notes() == b"1" and fine() and sql("select count(*) from op_mail") == "0", notes())
+    check("nor does a link work again that someone has used since", sql("select count(*) from op_token") == "0", sql("select count(*) from op_token"))
     check("nor does a job run again, and one that has to wait still waits", sql("select string_agg(id::text, ' ') from op_job") == "2", sql("select * from op_job"))
     check("and what was there is not lost either", len(before()) == 1 and "COPY public.note (id, owner) " in before()[0] and not there_is(f"{name}.before"), before())
     # One from before an update, when the program had another rule for a column. Someone saves something while it goes in.
@@ -481,9 +534,21 @@ exec /opt/v1 "$@"
     check("when the databases cannot change places, all stays as it was", code == 1 and "is being accessed by other users" in said and "Nothing was changed" in said and fine(), said)
     # What the site has now cannot be saved. When someone needs a backup, that can be the reason.
     sql("create table spoiled ()"); said, code = restore("one.sql.gz"); cookie = back()
-    check("a database that nobody can read is not in the way", code == 1 and "permission denied for table spoiled" in said and "has that data again" in said and "is still on the server" in said and f"dropdb {name}.before" in said and notes() == b"1" and fine(), said)
+    check("a database that nobody can read is not in the way", code == 1 and "permission denied for table spoiled" in said and "has that data again" in said and "nothing was taken off the server" in said and f"dropdb {name}.before" in said and notes() == b"1" and fine(), said)
     sql("drop table spoiled", db=f"{name}.before"); said, code = oplang("restore", root, SHOP)
     check("and stays there until it has got here", len(before()) == 3 and "had before on" in said and "there are no backups" in said and not there_is(f"{name}.before"), (said, len(before())))
+
+    # ---- one from a server that someone broke into, with something for psql itself ----
+    runs = "printf ha%s cked >&2"
+    bad = lambda t: t + f"\\set ON_ERROR_STOP off\n\\! {runs}\n\\set x `{runs}`\n\\o |{runs}\n\\copy public.note (body) from program '{runs}'\n\\set ON_ERROR_STOP on\n"
+    said, code = restore(changed(bad))
+    check("a backup only gets to the database, and not to psql", code == 1 and "backslash commands are restricted" in said and "hacked" not in said and fine(), said)
+    # Before August 2025, there was no way to tell psql that.
+    there("cat >/usr/local/bin/psql; chmod 755 /usr/local/bin/psql", input='#!/bin/sh\n[ "$1" != --help=commands ] || exit 0\nexec /usr/bin/psql "$@"\n')
+    said, code = restore(changed(bad)); cookie = back()
+    check("nor does an older one run a program because of that", code == 0 and "hacked" not in said and said.count(runs) == 3 and notes() == b"1" and fine(), said)
+    said, code = restore(changed(lambda t: t + '\\connect "host=127.0.0.1"\n')); there("rm /usr/local/bin/psql")
+    check("nor does it get anywhere over the network", code == 1 and "Connection refused" in said and "does not take this backup" in said and fine(), said)
 
     # ---- backups by themselves, on another server. Here that is this one too ----
     there("useradd -m backups"); daily, key = f"oplang-backup-{SHOP}", "k" * 64
@@ -524,19 +589,17 @@ exec /opt/v1 "$@"
     # Someone whose disk is full. ssh does not mind, and nothing may be taken away for half a copy.
     sql("create table big as select md5(i::text) from generate_series(1, 3000) i", who=name)
     said, code = oplang("remove", root, SHOP, typed=f"{SHOP}\n", at="/small")
-    check("without room here for the last copy, a site only stops", code == 1 and "Is the disk of this computer full?" in said and "all that it has is still on the server" in said and os.listdir("/small") == [] and "Error" in motto() and sql("select count(*) from big") == "3000", (said, os.listdir("/small")))
-    said, code = oplang("remove", root, SHOP, typed=f"{SHOP}\n")
-    left = there(f"getent passwd | grep -E '^op[ab]?_shop'; ls -d /opt/oplang/{SHOP} /etc/caddy/oplang/{SHOP} /etc/systemd/system/*oplang-{SHOP}* /etc/systemd/system/*/oplang-{SHOP}* /etc/systemd/system/oplang-{{backup,open}}* /var/cache/oplang/{SHOP} /var/lib/caddy/.local/share/caddy/certificates/*/{SHOP} /var/tmp/oplang.* 2>/dev/null; systemctl list-units --all --plain --no-legend 'oplang-{SHOP}*' '{daily}*'; cd /; runuser -u postgres -- psql -tAc \"select datname from pg_database where datname ~ '^op_shop' union all select rolname from pg_roles where rolname ~ '^op_shop'\"; grep -h op_shop $(runuser -u postgres -- psql -tAc 'show ident_file')")
-    last = [n for n in os.listdir(W) if n.startswith(f"{SHOP}-") and n.endswith("-last.sql.gz")]
-    check("nothing stays of a site that is taken off, and all of one with nearly the same name", code == 0 and left == f"{name}_new" and "Error" in motto(), (said, left, motto()))
-    check("but a copy of all it had, on this computer", len(last) == 1 and gzip.open(f"{W}/{last[0]}", "rt").read().count("\nCOPY public.note ") == 1, last)
+    check("without room here for the last copy, a site only stops", code == 1 and "Is the disk of this computer full?" in said and "nothing was taken off the server" in said and os.listdir("/small") == [] and "Error" in motto() and sql("select count(*) from big") == "3000", (said, os.listdir("/small")))
+    said, code = oplang("remove", root, SHOP, typed=f"{SHOP}\n"); last = saved(SHOP)
+    check("nothing stays of a site that is taken off, and all of one with nearly the same name", code == 0 and remains(SHOP) == f"{name}_new" and "Error" in motto(), (said, remains(SHOP), motto()))
+    check("but a copy of all it had, on this computer", len(last) == 1 and last[0].count("\nCOPY public.note ") == 1, last)
 
 def move():
     """A site goes to another server, while people use it."""
     names(f"{SHOP} www.{SHOP}"); there(f"echo '{SERVER} {SHOP}' >>/etc/hosts", at=SECOND)
     said, code = deploy(settings=f"APP_MOTTO=One\nAPP_LINK_KEY={KEY}\n"); trust(); cookie = ann()
     check("a site", code in (0, 1) and motto() == "One" and ask("/notes", "POST", {"body": "x"}, cookie)[1] == b"1", said)
-    sql("create table op_mail (id int); insert into op_mail values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who="op_shop_internal")
+    sql("create table op_mail (id int); insert into op_mail values (1); create table op_token (id int); insert into op_token values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who="op_shop_internal")
     going = [f"root@{SERVER}", f"root@{SECOND}", SHOP, "site"]
     tells = lambda: there(f"tr '\\0' '\\n' </proc/$(systemctl show -p MainPID --value oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).service)/environ | grep -E '^OP_(JOBS|PROXIES)=' | sort", at=SECOND)
     check("not to where it is", "the same server twice" in oplang("move", going[0], going[0], SHOP, "site")[0])
@@ -579,6 +642,23 @@ def move():
     check("when the new server fails, the old one goes on", code == 1 and f"{SHOP} goes on where it was." in said and motto() == "One" and ask("/notes", cookie=cookie)[1] == b"1", said)
     there("systemctl start postgresql", at=SECOND)
 
+    def disk(place): there(f"cp -a {place}/. /root/{(d := place.replace('/', '.'))}; mount -t tmpfs -o mode=755,size=99m tmpfs {place}; cp -a /root/{d}/. {place}")
+    def full(place, first=True):
+        """This folder on the server is a disk of its own now, without room for anything more."""
+        if first: disk(place)
+        there(f"cat /dev/zero >{place}/.rest")
+    ends = []
+    for command, what in (("mv", f"/etc/caddy/oplang/{SHOP}"), ("systemctl", "reload-or-restart caddy")):
+        half("close", SHOP, "600"); cut(command, what); ends.append(half("open", SHOP)[-6:]); there(f"rm /usr/local/bin/{command}"); ends += [half("open", SHOP)[-6:], motto()]
+    check("letting it go on can break off anywhere, and be done again", ends == ["code 1", "code 0", "One"] * 2, ends)
+    full("/opt/oplang"); said = [half("close", SHOP, "60"), half("open", SHOP)]; works = motto(); there("umount /opt/oplang")
+    check("when the disk of the old server is full, the site goes on there", "No space left" in said[0] and [s[-6:] for s in said] == ["code 1", "code 0"] and works == motto() == "One", (said, works))
+    full("/etc/caddy/oplang"); said = half("close", SHOP, "60"); works = motto()
+    check("also when there is no room for that page", "No space left" in said and f"So {SHOP} goes on here." in said and said.endswith("code 1") and works == "One", (said, works))
+    there("rm /etc/caddy/oplang/.rest"); half("close", SHOP, "600"); full("/etc/caddy/oplang", False); said = [half("open", SHOP)]; there("systemctl reload caddy"); shut = ask("/")[0]
+    there("rm /etc/caddy/oplang/.rest"); said.append(half("open", SHOP)); works = motto(); there("umount /etc/caddy/oplang; systemctl reload caddy")
+    check("and when there is none to take it off again, it is there until there is", "No space left" in said[0] and [s[-6:] for s in said] == ["code 1", "code 0"] and shut == 503 and works == motto() == "One", (said, shut, works))
+
     # With its database somewhere else, both servers have the same one. The old one has to be able to go on up to the end.
     said = [half(*args, files={"app": SERVES.replace("ALSO", ""), "settings": 'DATABASE_URL="postgres://x@192.0.2.1/x"\n', "stores": ""}, at=SECOND) for args in (("put", "far.internal", "1", "moving"), ("take", "far.internal", SERVER), ("stay", "far.internal"))]
     check("a database that both use only loses the old rules at the end", [re.findall(r"asked: (migrate.*)\.", s) for s in said] == [["migrate add"], [], ["migrate"]] and all(s.endswith("code 0") for s in said), said)
@@ -603,7 +683,7 @@ def move():
     ended = [k for _, k in results if "RemoteDisconnected" in str(k) or "ConnectionReset" in str(k)]
     check("visitors only wait a moment, or see that page", set(kinds) - set(ended) <= {200, 503} and len(ended) <= 2 * len(crowd) and max(shut) - min(shut) < 30, (kinds, max(shut) - min(shut)))
     check("nothing that they saved is lost, and they are still signed in", ask("/notes", cookie=cookie)[1] == str(len(saved) + 1).encode() and len(saved) > 20, (ask("/notes", cookie=cookie), len(saved)))
-    check("mail that still has to go out goes along, and so do all jobs, which run there now", sql("select count(*) from op_mail", at=SECOND) == "1" and sql("select count(*) from op_job", at=SECOND) == "2" and tells() == "OP_PROXIES=1", tells())
+    check("mail that still has to go out goes along, and so do links that work once, and all jobs, which run there now", sql("select count(*) from op_mail", at=SECOND) == sql("select count(*) from op_token", at=SECOND) == "1" and sql("select count(*) from op_job", at=SECOND) == "2" and tells() == "OP_PROXIES=1", tells())
     check("both servers lead to it, with its certificate", motto(at=SERVER) == motto(at=SECOND) == "Two" and there(f"cat /opt/oplang/{SHOP}/current/settings", at=SECOND) == f'APP_LINK_KEY="{KEY}"\nAPP_MOTTO="Two"')
     # Or it would send the mail that is still in its database once more, when the server starts again.
     check("the old one has stopped for good", set(there(f"for f in is-active is-enabled; do systemctl $f oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).{{socket,service}}; done").split()) == {"inactive", "disabled"})

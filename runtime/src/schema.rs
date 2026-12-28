@@ -261,13 +261,15 @@ impl Found {
 }
 
 /// Our indexes and constraints that exist: (table, name, is a constraint, holds
-/// for every row). The whole pattern has to fit, because other people's names can
-/// start with `op_`.
-const EXISTING: &str = "SELECT t.relname::text, k.conname::text, true, k.convalidated FROM pg_constraint k \
-     JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
+/// for every row, the column whose files it keeps). The whole pattern has to fit,
+/// because other people's names can start with `op_`.
+const EXISTING: &str = "SELECT t.relname::text, k.conname::text, true, k.convalidated, \
+     CASE WHEN k.confrelid = to_regclass(quote_ident(current_schema()) || '.op_file') THEN (SELECT attname::text FROM pg_attribute WHERE attrelid = t.oid AND attnum = k.conkey[1]) END \
+     FROM pg_constraint k JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
      WHERE n.nspname = current_schema() AND k.contype IN ('c', 'f') AND k.conname ~ '^op_(ck|fk)_[0-9a-f]{16}_' \
-     UNION ALL SELECT t.relname::text, i.relname::text, false, x.indisvalid FROM pg_index x \
-     JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid \
+     UNION ALL SELECT t.relname::text, i.relname::text, false, x.indisvalid, \
+     CASE WHEN x.indnatts = 1 AND NOT x.indisunique THEN (SELECT attname::text FROM pg_attribute WHERE attrelid = t.oid AND attnum = x.indkey[0]) END \
+     FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid \
      JOIN pg_namespace n ON n.oid = t.relnamespace \
      WHERE n.nspname = current_schema() AND NOT x.indisprimary AND i.relname ~ '^op_(uq|ix)_[0-9a-f]{16}_'";
 /// One of those.
@@ -276,14 +278,24 @@ struct Made {
     name: String,
     constraint: bool,
     sure: bool,
+    /// The column that it is about, if that is one with files, or an index of only that.
+    files: Option<String>,
 }
 async fn made(client: &impl GenericClient) -> Result<Vec<Made>, tokio_postgres::Error> {
     let rows = client.query(EXISTING, &[]).await?;
-    Ok(rows.iter().map(|r| Made { table: r.get(0), name: r.get(1), constraint: r.get(2), sure: r.get(3) }).collect())
+    Ok(rows.iter().map(|r| Made { table: r.get(0), name: r.get(1), constraint: r.get(2), sure: r.get(3), files: r.get(4) }).collect())
 }
 impl Made {
     fn is(&self, r: &Rule) -> bool {
         self.table == r.table && self.name == r.name
+    }
+    /// Whether it says that files are in use that are in a column which the program
+    /// does not mention. What is in there stays, so its files do too, and the program can
+    /// have the column back. See `tidy`, which asks these rules what is in use.
+    fn keeps_files(&self, all: &[Made], tables: &[Table]) -> bool {
+        let Some(column) = &self.files else { return false };
+        let forgotten = |t: &Table| !t.columns.iter().any(|c| c.name == column) && !t.gone.contains(&column.as_str());
+        all.iter().any(|m| m.constraint && m.table == self.table && m.files == self.files) && tables.iter().any(|t| !t.theirs && t.name == self.table && forgotten(t))
     }
 }
 
@@ -413,10 +425,11 @@ fn written(f: &Found) -> Option<String> {
     Some(if f.null { one + "?" } else { one })
 }
 /// Indexes of other programs: (table, whether it keeps each value apart, what it is
-/// made of).
+/// made of, and its name if Postgres may only look at it when a transaction ends).
 const INDEXES: &str = "SELECT w.name, x.indisunique AND x.indpred IS NULL, ARRAY(SELECT coalesce(a.attname::text, pg_get_indexdef(x.indexrelid, k, true)) \
-     FROM generate_series(1, x.indnkeyatts) k LEFT JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[k - 1] ORDER BY k) \
-     FROM w JOIN pg_index x ON x.indrelid = w.oid WHERE x.indisvalid";
+     FROM generate_series(1, x.indnkeyatts) k LEFT JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[k - 1] ORDER BY k), \
+     CASE WHEN NOT x.indimmediate THEN i.relname::text END \
+     FROM w JOIN pg_index x ON x.indrelid = w.oid JOIN pg_class i ON i.oid = x.indexrelid WHERE x.indisvalid";
 
 /// What another program has made in another way than this one says, and what would
 /// only be better in another way.
@@ -425,7 +438,9 @@ async fn strangers(client: &impl GenericClient, all: &[Found], tables: &[Table])
     if !tables.iter().any(|t| t.theirs) {
         return Ok((problems, notes));
     }
-    let indexes: Vec<(String, bool, Vec<String>)> = ask(client, tables, INDEXES).await?.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let rows = ask(client, tables, INDEXES).await?;
+    let indexes: Vec<(String, bool, Vec<String>)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let deferred: Vec<(&str, &str)> = rows.iter().filter_map(|r| Some((r.get(0), r.get::<_, Option<&str>>(3)?))).collect();
     let left_out = left_out(client, tables).await?;
     for t in tables.iter().filter(|t| t.theirs) {
         let (table, sql) = (t.name, sql_name(t.name));
@@ -434,6 +449,15 @@ async fn strangers(client: &impl GenericClient, all: &[Found], tables: &[Table])
             problems.push(format!("there is no table {table}, or this user of the database may not use any of its columns"));
             continue;
         };
+        // An insert asks whether there is a row like it already, which Postgres refuses then.
+        let own = t.columns.iter().any(|c| c.unique) || !t.uniques.is_empty();
+        if let Some((_, rule)) = deferred.iter().find(|d| t.inserts && (own || t.key.sql == "text") && d.0 == t.name) {
+            let instead = match t.key.sql {
+                "text" => "Make that rule again without DEFERRABLE",
+                _ => "Leave out `unique` in this table of the program. When there is one already, the visitor gets 409 then",
+            };
+            problems.push(format!("{table} has the rule {rule}, which is DEFERRABLE, so an insert cannot find out whether there is such a row already. {instead}"));
+        }
         let missing = |name: &str| format!("{table} has no column {name}. It has {}", of.iter().take(60).map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "));
         // One that takes `Ann` and `ann` for the same is stricter than we need.
         let plain = |c: &str| c.strip_prefix("lower(").and_then(|c| c.strip_suffix(')')).map_or(c.to_string(), |c| c.trim_start_matches('(').trim_end_matches("::text").trim_end_matches(')').replace('"', ""));
@@ -454,6 +478,8 @@ async fn strangers(client: &impl GenericClient, all: &[Found], tables: &[Table])
                     };
                     if !fits {
                         problems.push(format!("{table}.{} is {}, so {how}", f.name, f.sql));
+                    } else if let (Some(loose), "text") = (&f.loose, t.key.sql) {
+                        problems.push(format!("{table}.{} takes different texts for the same, like `A` and `a` ({loose}), so for the program, one row would have many ids. Write `id: none`", f.name));
                     } else if f.kind == "r" && !unique([t.key.name].into()) {
                         problems.push(format!("two rows of {table} can have the same {}, so it is no id. Write `id: none`", f.name));
                     }
@@ -482,6 +508,8 @@ async fn strangers(client: &impl GenericClient, all: &[Found], tables: &[Table])
             let id = c.refs.and_then(|to| find(all, to.table, to.id));
             if let Some(loose) = f.loose.as_ref().filter(|l| c.refs.is_some() && c.sql == "text" && id.is_none_or(|id| id.loose.as_ref() != Some(*l))) {
                 problems.push(looser(table, c, loose));
+            } else if let Some(loose) = f.loose.as_ref().filter(|_| c.refs.is_none() && c.sql == "text" && !c.email && !secret) {
+                notes.push(format!("{table}.{} takes different texts for the same, like `A` and `a` ({loose}), and there, `==` does too. So to keep which one it was, take that from the row, and not from what someone typed", c.name));
             }
             if !f.labels.is_empty() && !c.choices.is_empty() {
                 let more: Vec<_> = f.labels.iter().filter(|l| !c.choices.contains(&l.as_str())).map(|l| format!("`{l}`")).collect();
@@ -614,6 +642,8 @@ const BUSY: &str = "migration refused: other programs kept a table busy. Try aga
 fn refused(e: tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(d) if d.code().code() == "55P03" => BUSY.into(),
+        // Something else needs what should go, and only the details say what.
+        Some(d) if d.code().code() == "2BP01" => format!("migration refused: {}: {}", d.message(), d.detail().unwrap_or("").replace('\n', ", ")),
         Some(d) => format!("migration refused: {}", d.message()),
         None => why(&e),
     }
@@ -819,7 +849,11 @@ async fn build(client: &Client, r: &Rule) -> Result<(), String> {
     done.map_err(refused)
 }
 async fn remove(client: &Client, index: &str) -> Result<(), String> {
-    client.batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {}", exact(index))).await.map_err(refused)
+    // This waits for everyone too, and someone may never be done.
+    client.batch_execute("SET lock_timeout = '10min'").await.map_err(refused)?;
+    let done = client.batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {}", exact(index))).await.map_err(refused);
+    client.batch_execute("RESET lock_timeout").await.map_err(refused)?;
+    done
 }
 
 /// Adds what is missing, and replaces our own indexes and constraints that
@@ -896,7 +930,8 @@ async fn work(client: &mut Client, needs: &Needs, only_add: bool) -> Result<(), 
     // one step with a new column they could not: that keeps everyone out.
     let large = large(client, tables).await?;
     for m in there.iter().filter(|m| !m.constraint && !m.sure && ours().any(|t| t.name == m.table)) {
-        // One that was not finished, because something ended the program that made it.
+        // Something ended the program that made it.
+        log!("[note] The index {} on {} was never finished, so it is made again. That waits until everyone is done who is busy with the table.", m.name, m.table);
         remove(client, &m.name).await?;
     }
     let early = rules.iter().filter(|r| r.about.is_none() && !there.iter().any(|m| m.is(r) && m.sure)).filter(|r| {
@@ -1025,31 +1060,68 @@ fn quoted(text: &str) -> String {
 const FILLING: &str = "SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = quote_ident(current_schema())::regnamespace AND p.proname ~ '^op_fill_[0-9a-f]{16}_'";
 async fn no_filling(client: &mut Client, tables: &[Table]) -> Result<(), String> {
     let all = client.query(FILLING, &[]).await.map_err(refused)?;
-    let mut sql: String = all.iter().map(|r| format!("DROP FUNCTION {} CASCADE;\n", r.get::<_, &str>(0))).collect();
-    if yes(client, "SELECT to_regclass(quote_ident(current_schema()) || '.op_filled') IS NOT NULL").await? {
-        // Where this version has nothing for some rows, the update that filled them in
-        // was given up.
-        for r in client.query("SELECT DISTINCT place, name FROM op_filled", &[]).await.map_err(refused)? {
-            let (table, column): (&str, &str) = (r.get(0), r.get(1));
-            if tables.iter().any(|t| !t.theirs && t.name == table && t.columns.iter().any(|c| c.name == column && c.null)) {
-                let (c, of) = (exact(column), format!("f.place = {} AND f.name = {}", quoted(table), quoted(column)));
-                _ = writeln!(sql, "UPDATE \"{table}\" t SET {c} = NULL FROM op_filled f WHERE {of} AND f.row = t.id::text AND f.was = t.{c}::text;");
-            }
-        }
-        sql.push_str("DROP TABLE op_filled;\n");
+    // First of all, or they would fill in again what is taken back here.
+    run(client, &all.iter().map(|r| format!("DROP FUNCTION {} CASCADE;\n", r.get::<_, &str>(0))).collect::<String>()).await?;
+    if !yes(client, "SELECT to_regclass(quote_ident(current_schema()) || '.op_filled') IS NOT NULL").await? {
+        return Ok(());
     }
-    run(client, &sql).await
+    // Where this version has nothing for some rows, the update that filled them in was
+    // given up.
+    for r in client.query("SELECT DISTINCT place, name FROM op_filled", &[]).await.map_err(refused)? {
+        let (table, column): (&str, &str) = (r.get(0), r.get(1));
+        let Some(t) = tables.iter().find(|t| !t.theirs && t.name == table && t.columns.iter().any(|c| c.name == column && c.null)) else { continue };
+        let (c, id, of) = (exact(column), t.key.sql, format!("place = {} AND name = {}", quoted(table), quoted(column)));
+        in_parts(client, "op_filled", &format!(
+            "WITH f AS (DELETE FROM op_filled WHERE {of} AND {PART} RETURNING op_filled.row AS id, was) \
+             UPDATE \"{table}\" t SET {c} = NULL FROM f WHERE t.id = f.id::{id} AND t.{c}::text = f.was"
+        )).await?;
+    }
+    run(client, "DROP TABLE op_filled").await
+}
+/// What takes one part of a table at a time, by where the rows are. Whoever wants to
+/// save something in one of them never has to wait for longer than a part takes.
+const PART: &str = "ctid = ANY(ARRAY(SELECT format('(%s,%s)', page, line)::tid FROM generate_series($1::bigint, $1 + 63) page, generate_series(1, current_setting('block_size')::int / 28) line))";
+/// Does that with all that are there, and says with how many rows. `sql` has `PART` in it.
+async fn in_parts(client: &Client, table: &str, sql: &str) -> Result<u64, String> {
+    let pages = format!("SELECT pg_relation_size({}::regclass) / current_setting('block_size')::int", quoted(&exact(table)));
+    let pages: i64 = client.query_one(&pages, &[]).await.map_err(refused)?.get(0);
+    let (sql, mut rows) = (client.prepare(sql).await.map_err(refused)?, 0);
+    for page in (0..pages).step_by(64) {
+        rows += client.execute(&sql, &[&page]).await.map_err(refused)?;
+    }
+    Ok(rows)
 }
 /// A column that could be empty and no longer can. While the version from before
 /// still has the visitors, it may leave some empty. So the rule only comes after it.
 async fn never_empty(client: &mut Client, e: &Emptier, only_add: bool) -> Result<(), String> {
+    let alter = format!("ALTER TABLE \"{}\" ALTER COLUMN {}", e.table, exact(&e.column));
+    let default = e.is.and_then(|c| c.default).filter(|_| !only_add);
+    if let Some(default) = default {
+        run(client, &format!("{alter} SET DEFAULT {default}")).await?;
+    }
+    let done = fill_in(client, e, only_add).await;
+    if done.is_err() && default.is_some() && !e.filled {
+        // Then the version from before goes on, and what it leaves out has to be empty.
+        let _ = run(client, &format!("{alter} DROP DEFAULT")).await;
+    }
+    done
+}
+async fn fill_in(client: &mut Client, e: &Emptier, only_add: bool) -> Result<(), String> {
     let (table, column) = (e.table, &e.column);
     if let Some(default) = e.is.and_then(|c| c.default) {
-        let mut fill = format!("UPDATE \"{table}\" SET \"{column}\" = {default} WHERE \"{column}\" IS NULL");
-        if only_add {
-            fill = format!("WITH filled AS ({fill} RETURNING id::text, \"{column}\"::text) INSERT INTO op_filled SELECT {}, * FROM filled", e.place());
+        let fill = |which: &str| {
+            let fill = format!("UPDATE \"{table}\" SET \"{column}\" = {default} WHERE \"{column}\" IS NULL{which}");
+            match only_add {
+                true => format!("WITH filled AS ({fill} RETURNING id::text, \"{column}\"::text) INSERT INTO op_filled SELECT {}, * FROM filled", e.place()),
+                false => fill,
+            }
+        };
+        let mut n = 0;
+        if yes(client, &e.some()).await? {
+            n = in_parts(client, table, &fill(&format!(" AND {PART}"))).await?;
+            // Someone may have changed a row meanwhile, which moves it.
+            n += client.execute(&fill(""), &[]).await.map_err(refused)?;
         }
-        let n = client.execute(&fill, &[]).await.map_err(refused)?;
         if n > 0 {
             log!("[note] {table}.{column} was empty in {n} {}. There it has its default now.", if n == 1 { "row" } else { "rows" });
         }
@@ -1071,12 +1143,21 @@ async fn never_empty(client: &mut Client, e: &Emptier, only_add: bool) -> Result
 /// Takes out what the program says can go, and marks what it only does not use.
 async fn take_out(client: &mut Client, needs: &Needs, others: &[Other]) -> Result<(), String> {
     let not = |what: String, e: String| if e == BUSY { e } else { format!("{what} cannot go: {}", e.trim_start_matches("migration refused: ")) };
+    let (mut going, mut names) = (vec![], vec![]);
     for t in needs.gone {
         // Only one in our own place, or this could be the table of someone else.
         let own = format!("quote_ident(current_schema()) || '.' || quote_ident('{t}')");
-        let Some(name) = client.query_one(&format!("SELECT to_regclass({own})::oid, {own}"), &[]).await.map(|r| r.get::<_, Option<u32>>(0).map(|_| r.get::<_, String>(1))).map_err(refused)? else { continue };
-        run(client, &format!("DROP TABLE {name}")).await.map_err(|e| not(format!("the table {t}"), e))?;
-        log!("[note] The table {t} is gone, as the program says.");
+        let r = client.query_one(&format!("SELECT to_regclass({own}) IS NOT NULL, {own}"), &[]).await.map_err(refused)?;
+        if r.get(0) {
+            going.push(*t);
+            names.push(r.get::<_, String>(1));
+        }
+    }
+    if !going.is_empty() {
+        // All at once, because they can point to each other.
+        let what = format!("the table{} {}", if going.len() > 1 { "s" } else { "" }, going.join(" and "));
+        run(client, &format!("DROP TABLE {}", names.join(", "))).await.map_err(|e| not(what, e))?;
+        going.iter().for_each(|t| log!("[note] The table {t} is gone, as the program says."));
     }
     let mut marks: Vec<(String, String)> = others.iter().filter(|o| o.made).filter_map(|o| Some((format!("TABLE {}", exact(&o.name)), remark(&o.note, false)?))).collect();
     let known = "SELECT relname::text, obj_description(oid, 'pg_class') FROM pg_class WHERE relnamespace = quote_ident(current_schema())::regnamespace AND relkind = 'r' AND relname = ANY($1)";
@@ -1196,14 +1277,12 @@ async fn change(client: &mut Client, tables: &[Table], rules: &[Rule], emptier: 
     }
     for e in emptier {
         let (alter, n) = (format!("ALTER TABLE \"{}\"", e.table), exact(&e.column));
-        let _ = match (e.never, e.is.and_then(|c| c.default)) {
-            // The version from before may leave it out for a while. Then `filling` fills
-            // it in, and notes that.
-            (true, Some(default)) if !only_add => writeln!(sql, "{alter} ALTER COLUMN {n} SET DEFAULT {default};"),
+        let _ = match (e.never, e.is) {
+            // That comes later, see `filling` and `never_empty`.
             (true, _) => continue,
             // With a default, what the program leaves out would not be empty.
-            (false, _) if e.is.is_some() => writeln!(sql, "{alter} ALTER COLUMN {n} DROP NOT NULL, ALTER COLUMN {n} DROP DEFAULT;"),
-            (false, _) => writeln!(sql, "{alter} ALTER COLUMN {n} DROP NOT NULL;"),
+            (false, Some(_)) => writeln!(sql, "{alter} ALTER COLUMN {n} DROP NOT NULL, ALTER COLUMN {n} DROP DEFAULT;"),
+            (false, None) => writeln!(sql, "{alter} ALTER COLUMN {n} DROP NOT NULL;"),
         };
     }
     if only_add {
@@ -1266,7 +1345,8 @@ async fn change(client: &mut Client, tables: &[Table], rules: &[Rule], emptier: 
         let _ = writeln!(sql, "{}{};", r.sql, if filled(r.table) { " NOT VALID" } else { "" });
     }
     if !only_add {
-        for m in old.iter().filter(|m| ours().any(|t| t.name == m.table) && !rules.iter().any(|r| r.name == m.name)) {
+        let of_ours = |m: &&Made| ours().any(|t| t.name == m.table) && !rules.iter().any(|r| r.name == m.name);
+        for m in old.iter().filter(of_ours).filter(|m| !m.keeps_files(&old, tables)) {
             let _ = match m.constraint {
                 true => writeln!(sql, "ALTER TABLE {} DROP CONSTRAINT {};", exact(&m.table), exact(&m.name)),
                 false => writeln!(sql, "DROP INDEX {};", exact(&m.name)),

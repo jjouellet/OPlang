@@ -236,6 +236,7 @@ def climbs(every, t, line):
             if any(all(w[1]({**x, **y}) for w in after if w) for y in differ(there, cols & sets)): return True
         return False
     joins = [row for l, row, _, less in loose if "add" in l.verbs and not less and isinstance(l.by, str)]
+    selves = [*joins]
     for l, row, named, less in loose:
         sets = set(l.cols)
         if less:
@@ -250,6 +251,23 @@ def climbs(every, t, line):
         # They may say yes when others have asked them, and not when they asked themselves.
         if any(can(set(l.cols), [kept, row], [gives] if c in decides else []) for c in set(l.cols) & used for kept in joins): return True
         if "add" in l.verbs and any(not part & named for part in parts): return True
+    # Whoever leaves and adds themselves again, or is in there twice, has a row in which nothing is left of what others decided.
+    if role or not gives or not selves: return False
+    others = any(set(l.cols) & decides for l in there.rules)
+    def again(when):
+        """Whether someone can be in there with less than what they get by adding themselves, because of others, while this is true of the row."""
+        rows = differ(there, decides.union(*[w[2] for w in [*selves, when] if w]))
+        can, chosen = [x for x in rows if any(not w or w[1](x) for w in selves)], lambda x: [x[c] for c in sorted(decides)]
+        if not any(gives[1](x) for x in can): return False
+        free = [chosen(x) for x in can]
+        return any(not gives[1](x) and (not when or when[1](x)) and (others or chosen(x) not in free) for x in rows)
+    if not (there.unique and {*there.unique} <= {person, link}) and again(None): return True
+    for l in there.rules:
+        if "delete" not in l.verbs and person not in l.cols or l.by == "User": continue
+        if isinstance(l.by, tuple): theirs = l.by[:2] == line.by[:2]
+        elif there.thing(l.by): theirs = lacks(every, t, line, at, [x for x in those(every, there, l, "change", (), []) if x[0] != "person" or x[1] not in own])
+        else: theirs = l.by in ("everyone", "signed_in", person) or l.by in there.codes()
+        if theirs and again(l.where): return True
     return False
 
 def gains(r, every):
@@ -298,6 +316,24 @@ def gains(r, every):
                 if more: return f"{u} made of {x} this row of {there.name}: {w.rows[there.name][x['id']]}. So now {p} can {sorted(more)[0]}, and {u} cannot."
             if adds: del w.rows[there.name][99]
             else: w.rows[there.name][x["id"]] = x
+        # What others took from someone does not come back when that person leaves the list and adds themselves again, or once more.
+        for _ in range(0 if there.name == "User" else 12):
+            x, link = r.choice([*w.rows[there.name].values()] or [None]), line.by[2]
+            cols = [c for c in {c for l in there.rules for c in l.cols} if c not in (person, link) and r.random() < .6]
+            if x is None or not cols: continue
+            p, now, but = x[person], {**x, **{c: w.value(r, there, c) for c in cols}}, (there.name, x["id"])
+            if not any(u != p and w.changes(u, there, x, {c: now[c] for c in cols}) for u in USERS): continue
+            before = all_of(p, but, True)
+            w.rows[there.name][x["id"]] = now
+            if lost := before - all_of(p, but, True):
+                new_one, leaves = {**new(there), person: p, link: x[link]}, w.deletes(p, there, now) or any(w.changes(p, there, now, {person: u}) for u in USERS if u != p)
+                may = w.adds(p, anyone, new_one) and (leaves or not there.unique or any(now[c] != new_one[c] for c in there.unique))
+                # Others can point to that row, so it stays, with someone else in it.
+                if leaves: w.rows[there.name][x["id"]] = {**now, person: next(u for u in USERS if u != p)}
+                if may: w.rows[there.name][99] = new_one
+                if back := may and lost & all_of(p, but, True): return f"Others made of {x} this row of {there.name}: {now}. Then {p} {'left and ' * leaves}added {new_one}, and has this back: {sorted(back, key=str)[0]}."
+                w.rows[there.name].pop(99, None)
+            w.rows[there.name][x["id"]] = x
     return None
 
 class World:
@@ -691,6 +727,8 @@ def compare(dir, r, which=None):
             if refused and "no code that nobody can guess" in p["message"]: useless = True; break
             # MySQL cannot do this in one query, and the compiler tells how to do it in two.
             if n >= 0 and "while it looks at others of that table" in p["message"]: refused.setdefault(asks[n].n, ""); found = True; continue
+            # The owner of a list may change everything in there. Where a route does that, a line is wrong with which people get rid of it.
+            if n < 0 and "with another one" in p["message"] and (more := [a.n for a in asks if a.op == "update" and f"people in {a.t.name} " in p["message"]]): refused.update(dict.fromkeys(more, "")); found = True; continue
             if n < 0 or p["code"] not in ("OP301", "OP406"): return tried, [f"Refused, {p['code']}: {p['message']} {p.get('help', '')}\n{tables}\n{asks[n].text if n >= 0 else ''}"]
             # What only the rows of another table can find is slow, so that is not taken.
             refused.setdefault(asks[n].n, p["message"] if p["code"] == "OP301" else ""); found = True

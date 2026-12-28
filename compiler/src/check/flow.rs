@@ -4,7 +4,8 @@
 //! - A route loads a row, works out a new value from what was in it, and saves
 //!   that. What someone else saved in the meantime is gone then, and nobody
 //!   notices. Or it looks whether there is still a place, and takes it, while
-//!   someone else does the same.
+//!   someone else does the same. Or whether a code was used already, and gives
+//!   something for it.
 //! - A list that gets longer each time grows without end.
 //! - A secret does not come in a path, because that is written to the log.
 //!
@@ -43,6 +44,8 @@ enum Kind<'p> {
     OneOf(usize),
     /// What the path of a request has there, under this name.
     Path(&'p str),
+    /// How many rows a query has changed or deleted.
+    Wrote,
 }
 #[derive(Clone)]
 struct Source<'p> {
@@ -55,6 +58,9 @@ struct Source<'p> {
     locked: Option<bool>,
     /// Whether another row was locked or changed before that, in the same way.
     held: Option<bool>,
+    /// The id of an account that was locked or changed before that. When it is that of
+    /// whoever asks, nobody else waits for it.
+    own: Option<Key<'p>>,
     many: bool,
     /// What was asked for.
     q: Option<&'p Query>,
@@ -100,6 +106,11 @@ impl<'p> Val<'p> {
     }
 }
 
+/// Columns that have to be equal to something.
+type At<'p> = Rc<[(&'p str, Val<'p>)]>;
+/// Columns that no two rows have the same in, all of a line together.
+type Lines<'p> = Rc<[Vec<&'p str>]>;
+
 /// A value that an update saves.
 #[derive(Clone)]
 struct Save<'p> {
@@ -109,9 +120,8 @@ struct Save<'p> {
     e: &'p Expr,
     path: Option<&'p Path>,
     from: Origins<'p>,
-    /// Which rows it changes: columns that have to be equal to something, and
-    /// whether it asks for nothing else.
-    at: Rc<[(&'p str, Val<'p>)]>,
+    /// Which rows it changes, and whether it asks for nothing else.
+    at: At<'p>,
     only: bool,
     /// What decided that it gets here.
     gate: Origins<'p>,
@@ -123,27 +133,88 @@ struct Save<'p> {
     /// locked there is free again by then.
     later: bool,
 }
-/// A row that is added, and what went into it or decided that.
+/// A row that is added, and what went into it or decided that. Or one that is changed, and
+/// then belongs to those that were counted.
 #[derive(Clone)]
 struct Add<'p> {
     t: &'p Table,
     s: Span,
     from: Origins<'p>,
+    new: bool,
     later: bool,
 }
 /// The column of an `Origin` that says whether there is such a row, or how many.
 const ANY: &str = "";
+/// And whether this one is there, which was found by something that no other row has.
+const THIS: &str = "?";
+
+/// A change that says from then on that something was done: it sets `.used`, or the row
+/// is gone, or there.
+#[derive(Clone)]
+struct Mark<'p> {
+    t: &'p Table,
+    q: &'p Query,
+    s: Span,
+    does: Marks,
+    /// The columns that it sets.
+    cols: Vec<&'p str>,
+    /// Which rows that are, as in `Save`, and with `in` instead of `==`.
+    at: At<'p>,
+    only: bool,
+    among: At<'p>,
+    /// Whether it changes nothing when someone else was faster, and says so.
+    asks: bool,
+    /// Or whether the whole request ends then.
+    steps: bool,
+    /// What keeps the database from taking this new row twice.
+    unlike: Lines<'p>,
+    ways: Ways,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Marks {
+    Sets,
+    Deletes,
+    Adds,
+}
+/// A change that is made twice when two requests do the same: `.points = .points + 10`,
+/// or a new row.
+#[derive(Clone)]
+struct Twice<'p> {
+    s: Span,
+    /// What someone finds twice there.
+    what: String,
+    /// Of a new row, what is in it, and what keeps the database from taking it twice.
+    at: At<'p>,
+    unlike: Lines<'p>,
+    gate: Origins<'p>,
+    ways: Ways,
+}
+/// Through which part of each `if` it gets to a place, by the number of that, or past
+/// which part, because that one returns.
+type Ways = Rc<[(usize, usize, bool)]>;
+/// Whether no request gets to both of these places.
+fn apart(a: &Ways, b: &Ways) -> bool {
+    a.iter().any(|a| b.iter().any(|b| a.0 == b.0 && match (a.2, b.2) {
+        (true, true) => a.1 != b.1,
+        (false, false) => false,
+        _ => a.1 == b.1,
+    }))
+}
 /// What a function does with what it is given.
 #[derive(Clone, Default)]
 struct Does<'p> {
     gives: Option<Val<'p>>,
     saves: Vec<Save<'p>>,
     adds: Vec<Add<'p>>,
+    marks: Vec<Mark<'p>>,
+    twice: Vec<Twice<'p>>,
     /// What has to be a secret.
     secrets: Vec<Origins<'p>>,
-    /// Whether it changes any rows, and whether others wait for one from then on.
+    /// Whether it changes any rows, and whether others wait for one from then on. `own` is
+    /// as in `Source`.
     writes: bool,
     holds: bool,
+    own: Option<Key<'p>>,
 }
 /// What a route calls the input that it reads.
 const INPUTS: [&str; 3] = ["form", "query", "body"];
@@ -178,6 +249,12 @@ struct Flow<'a, 'p> {
     /// changes any rows.
     saved: Vec<(&'p str, &'p str, Span)>,
     handed: bool,
+    ways: Vec<(usize, usize, bool)>,
+    /// What each part of an `if` asks for, and what that comes from.
+    tests: HashMap<(usize, usize), (&'p Cond, Origins<'p>)>,
+    /// The changes after which it ends with an error where someone else was faster, and
+    /// then nothing of all this happens.
+    undone: HashSet<Span>,
     /// Whether this is a route, and not a function that others call.
     route: bool,
     /// Whether nothing can be locked when it starts. That also goes for a job.
@@ -208,6 +285,91 @@ fn adds_to(e: &Expr, col: &str) -> bool {
         at = on;
     }
     adds && matches!(&at.k, E::Col(c) if c == col)
+}
+/// Whether a reply is an error, which undoes all that the route has changed.
+fn undoes(e: &Expr) -> bool {
+    matches!(&e.k, E::Call(f, args) if matches!(&f.k, E::Name(n) if match n.as_str() {
+        "bad_request" | "not_found" | "forbidden" | "try_later" => true,
+        "with_status" => matches!(args.first(), Some(Expr { k: E::Int(400..), .. })),
+        _ => false,
+    }))
+}
+/// What stands in a condition when these columns have these values: `.used`, or `gift.used`.
+fn after<'a>(e: &'a Expr, set: &[(&str, &'a Expr)]) -> &'a Expr {
+    let col = match &e.k {
+        E::Col(c) => c,
+        E::Field(on, c, _) if matches!(on.k, E::Name(_)) => c,
+        _ => return e,
+    };
+    set.iter().find(|s| s.0 == col).map_or(e, |s| s.1)
+}
+fn looks_at<'a>(e: &'a Expr, set: &[(&str, &'a Expr)]) -> bool {
+    let mut any = false;
+    crate::walk::expr(e, &mut |e| any |= !std::ptr::eq(after(e, set), e));
+    any
+}
+/// Whether a condition that was true, or was not, is that then as well. Each part does
+/// it that has nothing to do with these columns.
+fn stays<'a>(e: &'a Expr, is: bool, set: &[(&str, &'a Expr)]) -> bool {
+    holds(e, set) == Some(is) || match &e.k {
+        E::Not(x) => stays(x, !is, set),
+        E::Bin(Op::And | Op::Or, a, b) => stays(a, is, set) && stays(b, is, set),
+        _ => !looks_at(e, set),
+    }
+}
+/// Whether a condition is true then, if the program says enough about that.
+fn holds<'a>(e: &'a Expr, set: &[(&str, &'a Expr)]) -> Option<bool> {
+    let to = |e: &'a Expr| after(e, set);
+    match &e.k {
+        E::Not(x) => holds(x, set).map(|is| !is),
+        E::Bin(op @ (Op::And | Op::Or), a, b) => {
+            let (a, b, enough) = (holds(a, set), holds(b, set), Some(*op == Op::Or));
+            if a == enough || b == enough { enough } else { a.and(b) }
+        }
+        E::Bin(op @ (Op::Eq | Op::Ne), a, b) => same_value(to(a), to(b)).map(|same| same == (*op == Op::Eq)),
+        E::Bin(op, a, b) => match (op, &to(a).k, &to(b).k) {
+            (Op::Lt, E::Int(a), E::Int(b)) => Some(a < b),
+            (Op::Le, E::Int(a), E::Int(b)) => Some(a <= b),
+            (Op::Gt, E::Int(a), E::Int(b)) => Some(a > b),
+            (Op::Ge, E::Int(a), E::Int(b)) => Some(a >= b),
+            (Op::In, _, E::List(all)) => {
+                let same: Option<Vec<_>> = all.iter().map(|b| same_value(to(a), b)).collect();
+                same.map(|all| all.contains(&true))
+            }
+            _ => None,
+        },
+        _ => if let E::Bool(is) = to(e).k { Some(is) } else { None },
+    }
+}
+fn same_value(a: &Expr, b: &Expr) -> Option<bool> {
+    let choice = |e: &'_ Expr| if let E::Field(on, n, _) = &e.k { is_type(on).then(|| n.clone()) } else { None };
+    Some(match (&a.k, &b.k) {
+        (E::None, _) => return is_none(b),
+        (_, E::None) => return is_none(a),
+        (E::Int(a), E::Int(b)) => a == b,
+        (E::Bool(a), E::Bool(b)) => a == b,
+        (E::Str(_), E::Str(_)) => literal(a)? == literal(b)?,
+        _ => choice(a)? == choice(b)?,
+    })
+}
+/// Whether a value is `none`, if that is certain. The id of a row is not, and no moment.
+fn is_none(e: &Expr) -> Option<bool> {
+    match &e.k {
+        E::None => Some(true),
+        E::Int(_) | E::Bool(_) | E::Str(_) => Some(false),
+        E::Field(on, n, _) if is_type(on) || n == "id" && matches!(&on.k, E::Name(on) if !INPUTS.contains(&on.as_str())) => Some(false),
+        E::Call(f, _) if matches!(&f.k, E::Field(on, n, _) if n == "now" && matches!(&on.k, E::Name(on) if on == "time")) => Some(false),
+        _ => None,
+    }
+}
+/// Whether that is the name of an enum, as in `State.Open`.
+fn is_type(e: &Expr) -> bool {
+    matches!(&e.k, E::Name(n) if n.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+fn mentions(e: &Expr, col: &str) -> bool {
+    let mut has = false;
+    crate::walk::expr(e, &mut |e| has |= matches!(&e.k, E::Col(c) if c == col));
+    has
 }
 /// `note.views` in `e`, if an update could say `.views` in its place.
 fn own_column<'p>(e: &'p Expr, col: &str) -> Option<&'p Expr> {
@@ -241,6 +403,9 @@ impl<'p> Gen<'p> {
             decides: Origins::default(),
             saved: vec![],
             handed: false,
+            ways: vec![],
+            tests: HashMap::new(),
+            undone: HashSet::new(),
             route: false,
             fresh: false,
             does: Does::default(),
@@ -329,7 +494,7 @@ impl<'p> Flow<'_, 'p> {
     }
     /// The person who makes the request, or whom a token was for.
     fn person(&mut self, s: Span) -> Val<'p> {
-        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Loaded, s, table: Some("User"), locked: Some(false), held: None, many: false, q: None, by: vec![], link: None });
+        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Loaded, s, table: Some("User"), locked: Some(false), held: None, own: None, many: false, q: None, by: vec![], link: None });
         self.row(of)
     }
     /// Whether others wait for this request already, because of a row that it has
@@ -375,6 +540,7 @@ impl<'p> Flow<'_, 'p> {
                         table: None,
                         locked: Some(false),
                         held: None,
+                        own: None,
                         many: matches!(ty, Ty::List(_)),
                         q: None,
                         by: vec![],
@@ -390,6 +556,7 @@ impl<'p> Flow<'_, 'p> {
             }
             r.body.iter().for_each(|s| f.stmt(s));
         });
+        self.once(None);
         self.done_with();
     }
     /// What a route or a function does, before the next one starts.
@@ -401,6 +568,8 @@ impl<'p> Flow<'_, 'p> {
             v.from = self.made([v.from.clone(), decides], How::Same);
         }
         self.saved.clear();
+        self.ways.clear();
+        self.undone.clear();
         self.handed = false;
         does
     }
@@ -420,17 +589,33 @@ impl<'p> Flow<'_, 'p> {
                 };
                 // Whoever is signed in did not come from a query with `lock`.
                 let locked = (*ty == Ty::SignedIn).then_some(false);
-                let of = me.source((*s, 0, 0), |_| Source { kind: Kind::Given(i), s: *s, table, locked, held: None, many, q: None, by: vec![], link: None });
+                let of = me.source((*s, 0, 0), |_| Source { kind: Kind::Given(i), s: *s, table, locked, held: None, own: None, many, q: None, by: vec![], link: None });
                 let v = Val { key: Some(vec![Word::Given(i)]), ..me.row(of) };
                 me.bind(n, *s, v, false);
             }
             f.body.iter().for_each(|s| me.stmt(s));
         });
+        if self.fresh {
+            self.once(Some(f).filter(|f| f.every().is_some()));
+        }
         let does = self.done_with();
         self.known.insert(&f.name, Rc::new(does));
     }
     fn block(&mut self, body: &'p [Stmt]) {
+        let ways = self.ways.len();
         self.scoped(|f| body.iter().for_each(|s| f.stmt(s)));
+        self.ways.truncate(ways);
+    }
+    /// If one of these did not work, the request ends with an error.
+    fn undone(&mut self, from: &Origins<'p>) {
+        self.undone.extend(from.iter().map(|o| self.sources[o.of].s));
+    }
+    /// Runs what only happens in this part of an `if`.
+    fn way<X>(&mut self, way: (usize, usize, bool), f: impl FnOnce(&mut Self) -> X) -> X {
+        self.ways.push(way);
+        let x = f(self);
+        self.ways.pop();
+        x
     }
     fn stmt(&mut self, s: &'p Stmt) {
         match s {
@@ -452,13 +637,22 @@ impl<'p> Flow<'_, 'p> {
             Stmt::If(all, no) => {
                 let (asked, returns, saved) = (self.asked.len(), self.returns, self.saved.len());
                 let mut after = vec![];
-                for (c, yes) in all {
-                    let v = self.cond(c, |f| f.block(yes)).0;
+                let of = self.number((all.first().map_or((0, 0), |a| a.0.value().s), usize::MAX - 1));
+                let ways = self.ways.len();
+                for (i, (c, yes)) in all.iter().enumerate() {
+                    let v = self.cond(c, |f| f.way((of, i, true), |f| f.block(yes))).0;
+                    self.tests.insert((of, i), (c, v.from.clone()));
+                    self.ways.push((of, i, false));
+                    if yes.iter().any(|s| matches!(s, Stmt::Return(_, Some(e)) if undoes(e))) {
+                        self.undone(&v.from);
+                    }
                     self.ask(&v.from);
                     // Only one of these happens.
                     after.extend(self.saved.drain(saved..));
                 }
                 self.block(no);
+                self.ways.truncate(ways);
+                self.ways.extend(all.iter().enumerate().filter(|a| Gen::returns(&a.1 .1)).map(|(i, _)| (of, i, false)));
                 self.saved.append(&mut after);
                 if self.returns > returns {
                     self.decides = self.made([self.decides.clone()].into_iter().chain(self.asked[asked..].iter().cloned()), How::Worked);
@@ -473,8 +667,10 @@ impl<'p> Flow<'_, 'p> {
                     let made = self.scoped(|f| {
                         let made = f.turn(l, &over);
                         // It only gets here for rows that the query asks for.
-                        let rows = made.iter().map(|m| Origin { of: m.0, col: None, how: How::Same }).collect();
-                        f.under(f.tested(&Rc::new(rows)), |f| f.block(body));
+                        let row = |col, how| made.iter().map(move |m| Origin { of: m.0, col, how });
+                        let mut asks = f.tested(&Rc::new(row(None, How::Same).collect()));
+                        asks.extend(row(Some(THIS), How::Worked).filter(|o| f.sources[o.of].table.is_some()));
+                        f.under(asks, |f| f.block(body));
                         made
                     });
                     self.passed(&made);
@@ -544,9 +740,9 @@ impl<'p> Flow<'_, 'p> {
     fn asks(&self, from: &Origins<'p>) -> BTreeSet<Origin<'p>> {
         let any = |o: &Origin| self.sources[o.of].q.is_some() && !self.only_there(o.of);
         let mut cols = self.tested(from);
-        cols.extend(from.iter().filter_map(|o| match o.col {
-            None if self.whole(o) => any(o).then_some(Origin { col: Some(ANY), how: How::Worked, ..*o }),
-            _ => Some(*o),
+        cols.extend(from.iter().map(|o| match o.col {
+            None if self.whole(o) => Origin { col: Some(if any(o) { ANY } else { THIS }), how: How::Worked, ..*o },
+            _ => *o,
         }));
         cols
     }
@@ -642,8 +838,13 @@ impl<'p> Flow<'_, 'p> {
                 // `none` because of something. Not because of what the value is.
                 let mut asks = self.tested(&v.from);
                 asks.extend(v.from.iter().filter(|o| !self.whole(o) && o.how != How::Same));
+                asks.extend(v.from.iter().filter(|o| self.whole(o)).map(|o| Origin { col: Some(THIS), how: How::Worked, ..*o }));
                 if !asks.is_empty() {
                     self.decides = self.made([self.decides.clone(), Rc::new(asks)], How::Worked);
+                }
+                // In a function, it goes on where that was called.
+                if self.route {
+                    self.undone(&v.from);
                 }
                 v
             }
@@ -693,8 +894,11 @@ impl<'p> Flow<'_, 'p> {
             }
             E::If(all, no) => {
                 let (mut out, mut asked, before) = (None, vec![], self.asked.len());
-                for (c, yes) in all {
-                    let (asks, v) = self.cond(c, |f| f.value(yes));
+                let (of, ways) = (self.number((e.s, usize::MAX)), self.ways.len());
+                for (i, (c, yes)) in all.iter().enumerate() {
+                    let (asks, v) = self.cond(c, |f| f.way((of, i, true), |f| f.value(yes)));
+                    self.tests.insert((of, i), (c, asks.from.clone()));
+                    self.ways.push((of, i, false));
                     self.ask(&asks.from);
                     out = Some(out.map_or(v.clone(), |o| self.either(&o, &v)));
                     // What decides it is in it too.
@@ -703,13 +907,15 @@ impl<'p> Flow<'_, 'p> {
                     }
                 }
                 let no = self.value(no);
+                self.ways.truncate(ways);
                 self.asked.truncate(before);
                 let out = out.map_or(no.clone(), |o| self.either(&o, &no));
                 Val { from: self.made([out.from.clone(), self.worked(asked).from], How::Same), ..out }
             }
             E::Match(on, arms) => {
                 let on = self.value(on);
-                let all = self.under(self.asks(&on.from), |f| f.values(arms.iter().map(|a| &a.2)));
+                let of = self.number((e.s, usize::MAX));
+                let all: Vec<_> = self.under(self.asks(&on.from), |f| arms.iter().enumerate().map(|(i, a)| f.way((of, i, true), |f| f.value(&a.2))).collect());
                 Val::of(self.made([self.made(all.into_iter().map(|v| v.from), How::Same), self.worked([on]).from], How::Same))
             }
             // A page is shown, and not saved.
@@ -753,7 +959,7 @@ impl<'p> Flow<'_, 'p> {
 
     /// Whether that has such a column, as far as anyone knows.
     fn has(&self, of: usize, n: &str) -> bool {
-        self.sources[of].table.is_none_or(|t| n == "id" || n == ANY || self.g.by_column.contains_key(&(t, n)))
+        self.sources[of].table.is_none_or(|t| n == "id" || n == ANY || n == THIS || self.g.by_column.contains_key(&(t, n)))
     }
     /// Whether there can only be one row like the ones that were asked for.
     fn only_there(&self, of: usize) -> bool {
@@ -807,6 +1013,8 @@ impl<'p> Flow<'_, 'p> {
                 let one = self.out_of(row, (at.0, row, at.2), &[]);
                 vec![("id", self.at(one, c).key)]
             }
+            // What was asked for all of them goes for this one.
+            None if by.is_empty() => self.sources[of].by.clone(),
             None => by.to_vec(),
         };
         self.source(at, |f| Source { kind: Kind::OneOf(of), many: false, by, ..f.sources[of].clone() })
@@ -824,7 +1032,7 @@ impl<'p> Flow<'_, 'p> {
             let Some(to) = self.g.leads(t, link) else { return Val::default() };
             let id = self.at(of, link).key;
             // With `lock`, others do not wait for that one.
-            of = self.source((*s, of, 0), |f| Source { kind: Kind::Loaded, s: *s, table: Some(&to.name), locked: Some(false), held: f.sources[of].held, many: f.sources[of].many, q: None, by: vec![("id", id)], link: Some((of, link)) });
+            of = self.source((*s, of, 0), |f| Source { kind: Kind::Loaded, s: *s, table: Some(&to.name), locked: Some(false), q: None, by: vec![("id", id)], link: Some((of, link)), ..f.sources[of].clone() });
             t = to;
         }
         self.at(of, end)
@@ -850,6 +1058,7 @@ impl<'p> Flow<'_, 'p> {
                 let over = f.value(&l.over);
                 turns.extend(f.turn(l, &over));
             }
+            let found = c.cond.as_ref().map_or(vec![], |e| f.found_by(e));
             let value = f.value(&c.value);
             let key = c.key.as_ref().map(|k| f.value(k).from);
             let rest = f.values(c.cond.iter().chain(&c.group).chain(c.order.iter().map(|o| &o.0)));
@@ -862,10 +1071,16 @@ impl<'p> Flow<'_, 'p> {
             // One value for each turn is no more than there were.
             let how = if c.turns.len() > 1 { How::Grown } else { How::Same };
             let from = f.made([f.made([value.from], how), f.worked(rest).from, f.made(key, How::Worked)], How::Same);
-            // It has all of them in it, and no longer one.
+            // It has all of them in it, and no longer one. Or all with this id.
+            let mut some: Vec<(usize, usize)> = vec![];
+            for (one, all) in turns.iter().filter(|t| found.contains(&t.0) && !turns.iter().any(|x| x.0 == t.1)) {
+                let by = f.sources[*one].by.clone();
+                some.push((*one, f.source((c.value.s, *all, usize::MAX), |f| Source { kind: Kind::OneOf(*all), many: true, by, ..f.sources[*all].clone() })));
+            }
+            found.into_iter().for_each(|of| _ = f.sources[of].by.pop());
             let from = from.iter().map(|o| {
                 let mut of = o.of;
-                while let Some((_, all)) = turns.iter().find(|t| t.0 == of) {
+                while let Some((_, all)) = some.iter().chain(&turns).find(|t| t.0 == of) {
                     of = *all;
                 }
                 Origin { of, ..*o }
@@ -945,6 +1160,8 @@ impl<'p> Flow<'_, 'p> {
         let later = Does {
             saves: does.saves.iter().map(|x| Save { later: true, better: None, ..x.clone() }).collect(),
             adds: does.adds.iter().map(|x| Add { later: true, ..x.clone() }).collect(),
+            marks: does.marks.clone(),
+            twice: does.twice.clone(),
             secrets: does.secrets.clone(),
             ..Does::default()
         };
@@ -966,15 +1183,45 @@ impl<'p> Flow<'_, 'p> {
         }
         for add in &does.adds {
             let from = self.moved(&add.from, args, s);
-            self.added(Add { from: self.made([from, here.clone()], How::Worked), ..*add });
+            let from = if add.new { self.made([from, here.clone()], How::Worked) } else { from };
+            self.added(Add { from, ..*add });
         }
         for from in &does.secrets {
             let from = self.moved(from, args, s);
             self.secret(&from);
         }
+        for m in &does.marks {
+            let mut all = |of: &At<'p>| of.iter().map(|(c, v)| (*c, self.moved_val(v, args, s))).collect();
+            let (at, among) = (all(&m.at), all(&m.among));
+            let ways = self.moved_ways(&m.ways, args, s);
+            self.mark(Mark { at, among, ways, ..m.clone() });
+        }
+        for x in &does.twice {
+            let gate = self.moved(&x.gate, args, s);
+            let (gate, ways) = (self.made([gate, here.clone()], How::Worked), self.moved_ways(&x.ways, args, s));
+            let at = x.at.iter().map(|(c, v)| (*c, self.moved_val(v, args, s))).collect();
+            self.twice(Twice { gate, ways, at, ..x.clone() });
+        }
         let gives = does.gives.as_ref().map_or(Val::default(), |v| self.moved_val(v, args, s));
         self.does.holds |= does.holds;
+        if let Some(own) = &does.own {
+            let own = self.moved_key(own, args, s);
+            self.hold(own);
+        }
         gives
+    }
+    /// Each call is another way there.
+    fn moved_ways(&mut self, ways: &Ways, args: &[Val<'p>], s: Span) -> Ways {
+        let mut all = self.ways.clone();
+        for w in ways.iter() {
+            let of = self.number((s, w.0 + 1));
+            if let Some((c, from)) = self.tests.get(&(w.0, w.1)).cloned() {
+                let from = self.moved(&from, args, s);
+                self.tests.insert((of, w.1), (c, from));
+            }
+            all.push((of, w.1, w.2));
+        }
+        all.into()
     }
     fn moved_val(&mut self, v: &Val<'p>, args: &[Val<'p>], s: Span) -> Val<'p> {
         if let Some([Word::Given(i)]) = v.key.as_deref() {
@@ -1017,12 +1264,21 @@ impl<'p> Flow<'_, 'p> {
             Kind::Given(i) => args.get(i).map_or(vec![], |a| a.from.iter().copied().collect()),
             Kind::OneOf(all) => {
                 let by = by(self);
-                self.moved_source(all, args, s).into_iter().map(|o| Origin { of: self.out_of(o.of, (s, o.of, of + 1), &by), ..o }).collect()
+                let all = self.moved_source(all, args, s);
+                all.into_iter().map(|o| {
+                    let one = self.out_of(o.of, (s, o.of, of + 1), &by);
+                    // All with one id are still many. A row that is not one out of them stays as it is.
+                    if one != o.of {
+                        self.sources[one].many |= source.many;
+                    }
+                    Origin { of: one, ..o }
+                }).collect()
             }
-            Kind::Loaded | Kind::Path(_) => {
+            Kind::Loaded | Kind::Path(_) | Kind::Wrote => {
                 // Each call loads a row of its own.
                 let by = by(self);
-                let of = self.source((s, of, usize::MAX), |f| Source { by, held: source.held.or(f.held()), ..source });
+                let own = source.own.as_ref().and_then(|k| self.moved_key(k, args, s)).or(self.does.own.clone());
+                let of = self.source((s, of, usize::MAX), |f| Source { by, held: source.held.or(f.held()), own, ..source });
                 vec![Origin { of, col: None, how: How::Same }]
             }
         }
@@ -1051,7 +1307,7 @@ impl<'p> Flow<'_, 'p> {
 
     fn query(&mut self, op: &str, q: &'p Query, s: Span) -> Val<'p> {
         let col = |e: &'p Expr| if let E::Col(c) = &e.k { Some(c.as_str()) } else { None };
-        let (mut at, mut only) = (vec![], true);
+        let (mut at, mut only, mut among) = (vec![], true, vec![]);
         for e in q.filter.iter().flat_map(|e| crate::walk::row(Op::And, e)) {
             let asks = match &e.k {
                 E::Bin(Op::Eq, a, b) => col(a).map(|c| (c, self.value(b))).or_else(|| Some((col(b)?, self.value(a)))),
@@ -1062,7 +1318,13 @@ impl<'p> Flow<'_, 'p> {
             };
             match asks {
                 Some(asks) => at.push(asks),
-                None => (_, only) = (self.value(e), false),
+                None => {
+                    let v = if let E::Bin(Op::In, _, all) = &e.k { self.value(all) } else { self.value(e) };
+                    if let E::Bin(Op::In, a, _) = &e.k {
+                        among.extend(col(a).map(|c| (c, v)));
+                    }
+                    only = false;
+                }
             }
         }
         self.values(q.of.iter().chain(&q.limit).chain(&q.offset));
@@ -1071,6 +1333,20 @@ impl<'p> Flow<'_, 'p> {
             self.secret(&code.from);
         }
         let t = self.g.table(&q.table).filter(|t| t.stored);
+        // `for user`, where nobody else sees any of them.
+        if let (Some(Whom { who: Some(who), code: None, .. }), Some((c, true))) = (&q.whom, t.and_then(|t| self.g.person_of(t))) {
+            let who = self.value(who);
+            let asks = (c, self.field(who, "id"));
+            if !at.contains(&asks) {
+                at.push(asks);
+            }
+        }
+        // The account of whoever asks, if it is that one.
+        let own = at.iter().find(|a| q.table == "User" && a.0 == "id").and_then(|a| a.1.key.clone());
+        if let (Some(t), "delete") = (t, op) {
+            self.changed(t, q, s, Marks::Deletes, (at.into(), only, among.into()), None);
+            return self.wrote(s);
+        }
         if op == "update" {
             let at: Rc<[_]> = at.into();
             self.does.writes = true;
@@ -1079,8 +1355,10 @@ impl<'p> Flow<'_, 'p> {
             let rows = |from: &Origins<'p>| from.iter().filter(|o| o.col != Some(ANY)).copied().collect::<Vec<_>>();
             let sure = t.is_some_and(|t| at.iter().all(|(c, v)| rows(&v.from).len() < 2 || !self.g.only_one(&t.name, c)));
             let fields = q.fields.iter().map(|(n, _, e)| (n, e, None));
+            let mut set = vec![];
             for (col, e, path) in fields.chain(q.paths.iter().map(|p| (&p.names[0].0, &p.value, Some(p)))) {
                 let v = self.value(e);
+                set.extend(path.is_none().then(|| (col.as_str(), v.clone())));
                 let Some(t) = t else { continue };
                 let again = self.saved.iter().any(|x| x.0 == t.name && x.1 == *col && x.2 != s);
                 self.saved.push((&t.name, col, s));
@@ -1090,8 +1368,16 @@ impl<'p> Flow<'_, 'p> {
                 });
                 self.judge(Save { t, q, col, e, path, from: v.from, at: at.clone(), only, gate: self.gate(), better: better.map(|e| e.s), again, later: false });
             }
-            self.does.holds = true;
-            return Val::default();
+            if let Some(t) = t {
+                // `.state = State.Accepted`, after a look at how many are.
+                let one_more = |o: &&Origin| o.col == Some(ANY) && self.sources[o.of].by.iter().any(|(c, k)| k.is_some() && set.iter().any(|(n, v)| n == c && v.key == *k));
+                let from = Rc::new(self.gate().iter().filter(one_more).copied().collect());
+                self.added(Add { t, s, from, new: false, later: false });
+                let taken = set.iter().find(|(_, v)| self.mine(v)).map(|x| x.0);
+                self.changed(t, q, s, Marks::Sets, (at, only, among.into()), taken);
+            }
+            self.hold(own);
+            return self.wrote(s);
         }
         let new = self.values(q.fields.iter().map(|f| &f.2));
         let Some(t) = t else { return Val::default() };
@@ -1099,8 +1385,16 @@ impl<'p> Flow<'_, 'p> {
             // `total: last.total + form.amount` counts on from the row before.
             let on = q.fields.iter().zip(&new).flat_map(|((c, ..), v)| v.from.iter().filter(move |o| o.how == How::Worked && o.col == Some(c)));
             let on = on.filter(|o| o.col.is_some_and(|c| self.counted(&t.name, c) && !self.refused(t, c))).map(|o| Origin { col: Some(ANY), ..*o }).collect();
-            let from = self.made(new.iter().map(|v| Rc::new(self.asks(&v.from))).chain([Rc::new(on), self.gate()]), How::Worked);
-            self.added(Add { t, s, from, later: false });
+            let asks = q.fields.iter().zip(&new).map(|((c, ..), v)| {
+                let mut asks = self.asks(&v.from);
+                // Two with the same number are refused, also when that comes from how many there are.
+                asks.retain(|o| o.col != Some(ANY) || !self.counted(&t.name, c) || !self.refused(t, c));
+                Rc::new(asks)
+            });
+            let from = self.made(asks.chain([Rc::new(on), self.gate()]), How::Worked);
+            self.added(Add { t, s, from, new: true, later: false });
+            let at = q.fields.iter().zip(&new).map(|(f, v)| (f.0.as_str(), v.clone())).collect();
+            self.changed(t, q, s, Marks::Adds, (at, false, Rc::default()), None);
         }
         let one = at.iter().any(|(c, _)| self.g.only_one(&t.name, c));
         // What a total was made of.
@@ -1119,12 +1413,15 @@ impl<'p> Flow<'_, 'p> {
             // Nobody else sees a new row before this request is done.
             locked: Some(q.lock.is_some() || op == "insert"),
             held: f.held(),
+            own: f.does.own.clone(),
             many: !one && op != "one" && op != "insert",
             q: (op != "insert").then_some(q),
-            by: at.into_iter().map(|(c, v)| (c, v.key)).collect(),
+            by: if op == "insert" { q.fields.iter().zip(&new).map(|(f, v)| (f.0.as_str(), v.key.clone())).collect() } else { at.into_iter().map(|(c, v)| (c, v.key)).collect() },
             link: None,
         });
-        self.does.holds |= q.lock.is_some();
+        if q.lock.is_some() {
+            self.hold(own);
+        }
         if whole {
             let row = self.row(of);
             let Some(to) = q.into.as_ref().and_then(|i| self.g.table(&i.0)) else { return row };
@@ -1140,12 +1437,48 @@ impl<'p> Flow<'_, 'p> {
         Val::of(Rc::new(&*from | &tested))
     }
 
+    /// From here on, others wait for this request. `own` is the id of the account that they
+    /// wait for, if it is one.
+    fn hold(&mut self, own: Option<Key<'p>>) {
+        // Of two accounts, one is that of someone else.
+        let one = |own: &Key<'p>| self.does.own.as_ref().is_none_or(|o| o == own);
+        match own {
+            Some(own) if one(&own) && (self.is_me(&own) || matches!(own[..], [Word::Given(_), ..])) => self.does.own = Some(own),
+            _ => self.does.holds = true,
+        }
+    }
+    /// Whether that is the id of whoever makes the request.
+    fn is_me(&self, key: &Key<'p>) -> bool {
+        matches!(key[..], [Word::Row(of), Word::Field("id")] if matches!(&self.sources[of], Source { kind: Kind::Loaded, table: Some("User"), q: None, link: None, .. }))
+    }
+    /// Whether a value is the id of whoever makes the request, also in a function that
+    /// is given that as `SignedIn`.
+    fn mine(&self, v: &Val<'p>) -> bool {
+        let is = |o: &Origin| o.col == Some("id") && o.how == How::Same && matches!(&self.sources[o.of], Source { table: Some("User"), locked: Some(false), q: None, link: None, .. });
+        v.from.len() == 1 && v.from.iter().all(is)
+    }
+    /// Whether others already waited for this request when it loaded this row.
+    fn waited(&self, of: usize) -> bool {
+        // Only for the rows of someone, the account of that person is enough.
+        fn theirs(f: &Flow, of: usize, deep: u8) -> bool {
+            f.sources[of].by.iter().filter_map(|b| b.1.as_ref()).any(|k| f.is_me(k) || matches!(k[..], [Word::Row(r), _] if deep > 0 && theirs(f, r, deep - 1)))
+        }
+        let row = &self.sources[of];
+        row.held == Some(true) || row.own.as_ref().is_some_and(|k| !self.is_me(k) || theirs(self, of, 4))
+    }
+    /// How many rows a query has changed.
+    fn wrote(&mut self, s: Span) -> Val<'p> {
+        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Wrote, s, table: None, locked: None, held: None, own: None, many: false, q: None, by: vec![], link: None });
+        self.row(of)
+    }
+
     /// Whether an update changes the row that `of` is. Only if that is certain:
     /// it can be about another row, that gets a value from this one.
     fn same_row(&self, t: &Table, at: &[(&'p str, Val<'p>)], only: bool, of: usize) -> bool {
         let row = &self.sources[of];
         // `.id == note.id`
-        if at.iter().any(|(c, v)| self.g.only_one(&t.name, c) && v.from.contains(&Origin { of, col: Some(c), how: How::Same })) {
+        let its = |o: &Origin, c: &str| o.col == Some(c) && o.how == How::Same && self.once_more(o.of, of);
+        if at.iter().any(|(c, v)| self.g.only_one(&t.name, c) && v.from.iter().any(|o| its(o, c))) {
             return true;
         }
         let same = |c: &str| row.by.iter().any(|(n, k)| *n == c && k.is_some() && at.iter().any(|(m, v)| m == n && v.key == *k));
@@ -1153,6 +1486,25 @@ impl<'p> Flow<'_, 'p> {
         let one = row.by.iter().any(|b| self.g.only_one(&t.name, b.0) && same(b.0)) || t.uniques.iter().any(|l| l.iter().all(|c| same(&c.0)));
         // Or the update asks for just what the row was found by.
         one || !row.many && only && at.len() == row.by.len() && at.iter().all(|a| same(a.0))
+    }
+
+    /// Whether `x` is the row `of`, or that one loaded once more: with `.id == gift.id`,
+    /// or by the same thing, which only one row has.
+    fn once_more(&self, mut x: usize, of: usize) -> bool {
+        for _ in 0..4 {
+            let (now, row) = (&self.sources[x], &self.sources[of]);
+            let one = |c: &str| now.table.is_some_and(|t| self.g.only_one(t, c));
+            if x == of || now.table == row.table && now.by.iter().any(|b| b.1.is_some() && one(b.0) && row.by.contains(b)) {
+                return true;
+            }
+            let from = now.by.iter().find_map(|(c, k)| match k.as_deref() {
+                Some([Word::Row(r), Word::Field(f)]) if f == c && one(c) && self.sources[*r].table == now.table => Some(*r),
+                _ => None,
+            });
+            let Some(from) = from else { return false };
+            x = from;
+        }
+        false
     }
 
     /// Looks at what an update saves: whether something gets lost by it, and
@@ -1185,18 +1537,16 @@ impl<'p> Flow<'_, 'p> {
             None => false,
         };
         let free = |o: &&Origin| open(o.of) && self.same_row(t, &save.at, save.only, o.of);
-        let looked = save.gate.iter().find(|o| o.col == Some(save.col) && self.sources[o.of].table == Some(&t.name) && free(o)).map(|o| o.of);
+        // Unless it has looked again, after it has locked the row.
+        let sure = |of: usize| save.gate.iter().any(|x| x.col == Some(save.col) && !open(x.of) && self.once_more(x.of, of));
+        let looked = save.gate.iter().find(|o| o.col == Some(save.col) && self.sources[o.of].table == Some(&t.name) && free(o) && !sure(o.of)).map(|o| o.of);
         if let Some(o) = ours.iter().find(free) {
             // It is not enough that the update works it out, if this has asked for it before.
             return self.lost(&Save { better: save.better.filter(|_| looked.is_none()), again: save.again || looked.is_some(), ..save }, o.of);
         }
         // `if course.taken >= course.places { return full() }`, and then
         // `.taken = .taken + 1`, unless the update asks for that itself.
-        let has = |e: &Expr| {
-            let mut has = false;
-            crate::walk::expr(e, &mut |e| has |= matches!(&e.k, E::Col(c) if c == save.col));
-            has
-        };
+        let has = |e: &Expr| mentions(e, save.col);
         let counts = save.path.is_none() && self.counted(&t.name, save.col) && has(save.e) && !q.filter.as_ref().is_some_and(has);
         if let Some(of) = looked.filter(|_| counts) {
             return self.overtaken(&save, of);
@@ -1210,14 +1560,14 @@ impl<'p> Flow<'_, 'p> {
         }
     }
     /// The query that loads this row, with `lock`.
-    fn with_lock(&self, save: &Save<'p>, of: usize) -> String {
+    fn with_lock(&self, (t, q): (&Table, &Query), of: usize) -> String {
         let line = |s: Span| one_line(self.g.src, &self.g.p.comments, s);
         let load = line(self.sources[of].s);
-        match (load.strip_suffix(')'), &save.q.filter) {
+        match (load.strip_suffix(')'), &q.filter) {
             (Some(start), _) if load.len() < 160 && ["db.one(", "db.all("].iter().any(|x| load.starts_with(x)) => format!("{start} lock)"),
             // The update knows how to find it too.
-            (_, Some(e)) => format!("db.one({} where {} lock)", save.t.name, line(e.s)),
-            _ => format!("db.one({} where .id == id lock)", save.t.name),
+            (_, Some(e)) => format!("db.one({} where {} lock)", t.name, line(e.s)),
+            _ => format!("db.one({} where .id == id lock)", t.name),
         }
     }
     /// The same, when a job does it: by then, others have changed the row.
@@ -1232,7 +1582,7 @@ impl<'p> Flow<'_, 'p> {
                 Some("Load the row in the job with `lock`, and look again there. Or ask for that in the `where` of the update too, which gives 0 when someone else was faster.".into());
             return;
         }
-        let load = self.with_lock(save, of);
+        let load = self.with_lock((save.t, save.q), of);
         self.g.err("OP407", format!("Two requests at once can both see the same `.{}` before this, and then both change it.", save.col), save.e.s).help =
             Some(format!("Load the row with `lock`, and others wait until this is done: `{load}`. Or ask for that in the `where` of the update too, which gives 0 when someone else was faster."));
     }
@@ -1247,7 +1597,7 @@ impl<'p> Flow<'_, 'p> {
         let seen = add.from.iter().find(|o| {
             let row = &self.sources[o.of];
             let asks = o.col.is_some_and(|c| c == ANY || row.many && !self.refused(add.t, c));
-            asks && row.table == Some(&add.t.name) && (row.held == Some(false) || add.later && row.held.is_some()) && !self.only_there(o.of)
+            asks && row.table == Some(&add.t.name) && row.held.is_some() && (add.later || !self.waited(o.of)) && !self.only_there(o.of)
         });
         if let Some(o) = seen {
             if add.later {
@@ -1255,14 +1605,14 @@ impl<'p> Flow<'_, 'p> {
                     Some("Look at that in the job, after it has loaded a row that they share with `lock`. If there can only be one, say so in the table with `unique`.".into());
                 return;
             }
-            return self.crowded(add.t, o.of);
+            return self.crowded(add.t, o.of, add.new);
         }
         let same = |a: &Add<'p>| a.s == add.s && a.from == add.from;
-        if !self.route && self.does.adds.len() < MOST && !self.does.adds.iter().any(same) {
+        if !self.route && (add.new || !add.from.is_empty()) && self.does.adds.len() < MOST && !self.does.adds.iter().any(same) {
             self.does.adds.push(add);
         }
     }
-    fn crowded(&mut self, t: &'p Table, of: usize) {
+    fn crowded(&mut self, t: &'p Table, of: usize, new: bool) {
         let row = &self.sources[of];
         let line = |s: Span| one_line(self.g.src, &self.g.p.comments, s);
         // A row that all of them belong to: `db.count(Booking where .course == id)`.
@@ -1279,18 +1629,36 @@ impl<'p> Flow<'_, 'p> {
             Some(Ty::Id(t)) => Some(format!("like `db.one({t} where .id == {} lock)?`", line(e.s))),
             _ => None,
         });
-        let shared = shared.unwrap_or("for example one in a table of its own".into());
+        // All of them are of the one who asks.
+        let own = || Some(format!("like `db.one(User where .id == {}.id lock)?`", spelled(row.q?.whom.as_ref()?.who.as_ref().filter(|_| self.g.person_of(t).is_some_and(|p| p.1))?)?));
+        let shared = shared.or_else(own).unwrap_or("for example one in a table of its own".into());
         let lock = format!("oad a row that they share with `lock` before this, {shared}, and others wait until this is done.");
         // `db.sum` says nothing about whether there is one, and neither does the last one.
-        let one = row.q.is_some_and(|q| q.of.is_none() && q.fields.is_empty() && q.order.is_empty());
-        let help = if one && !asks.is_empty() && asks.len() == all.len() {
-            let names: Vec<_> = asks.iter().map(|a| format!(".{}", a.0)).collect();
-            format!("If there can only be one, say so in the table: `unique {}`. Otherwise l{lock}", names.join(", "))
+        let one = new && row.q.is_some_and(|q| q.of.is_none() && q.fields.is_empty() && q.order.is_empty());
+        // `for user` means that each person can have one, and not that there is one in all.
+        let whom = row.q.and_then(|q| q.whom.as_ref()).filter(|_| !asks.iter().any(|a| self.g.person_of(t).is_some_and(|p| p.0 == a.0)));
+        let each = whom.map(|w| Some((self.g.person_of(t).filter(|_| w.code.is_none())?, spelled(w.who.as_ref()?)?)));
+        let help = if one && !asks.is_empty() && asks.len() == all.len() && each != Some(None) {
+            let each = each.flatten();
+            let names: Vec<_> = each.iter().map(|(p, _)| p.0).chain(asks.iter().map(|a| a.0)).map(|c| format!(".{c}")).collect();
+            let say = match each {
+                None => "If there can only be one".into(),
+                Some(((_, true), _)) => "If each person can only have one".into(),
+                // Without that, it also finds what others have.
+                Some(((c, _), who)) => format!("If each person can only have one, ask for `.{c} == {who}.id` too, and"),
+            };
+            let how = match &names[..] {
+                [one] => format!("write `unique` after the type of `{one}` in the table"),
+                all => format!("say so in the table: `unique {}`", all.join(", ")),
+            };
+            let comma = if say.ends_with("and") { "" } else { "," };
+            format!("{say}{comma} {how}. Otherwise l{lock}")
         } else {
             format!("L{lock}")
         };
         let s = row.s;
-        self.g.err("OP407", format!("Two requests at once can both see the same here, and then both add to `{}`.", t.name), s).help = Some(help);
+        let then = if new { format!("add to `{}`", t.name) } else { "make it one more".into() };
+        self.g.err("OP407", format!("Two requests at once can both see the same here, and then both {then}."), s).help = Some(help);
     }
     fn lost(&mut self, save: &Save<'p>, of: usize) {
         let (col, e) = (save.col, save.e);
@@ -1298,7 +1666,7 @@ impl<'p> Flow<'_, 'p> {
             return self.outrun(col, e.s);
         }
         let at = |s: Span| self.g.src.get(s.0..s.1).unwrap_or("");
-        let load = self.with_lock(save, of);
+        let load = self.with_lock((save.t, save.q), of);
         // Written like that, the database takes what is there at that moment.
         let help = match save.better {
             Some(x) => format!("Let the update work it out: `.{col} = {}.{col}{}`. Otherwise load the row with `lock`, and others wait until this is done: `{load}`.", at((e.s.0, x.0)), at((x.1, e.s.1))),
@@ -1309,6 +1677,208 @@ impl<'p> Flow<'_, 'p> {
         let d = self.g.err("OP407", format!("What someone else saved in `.{col}` since this row was loaded gets lost here."), e.s);
         d.help = Some(help);
         d.edit = save.better.map(|s| (s, format!(".{col}")));
+    }
+
+    /// Keeps what a query says about what was done, and what is there twice if two
+    /// requests do it. `taken` is a column that now has whoever asks.
+    fn changed(&mut self, t: &'p Table, q: &'p Query, s: Span, does: Marks, (at, only, among): (At<'p>, bool, At<'p>), taken: Option<&'p str>) {
+        let ways: Ways = self.ways.clone().into();
+        let unlike = if does == Marks::Adds { self.refuses(t, q) } else { Rc::default() };
+        // `.used = true`, or `.status = Status.Paid`. Not a title that someone typed.
+        let says = |f: &&'p (String, Span, Expr)| {
+            let flag = self.g.col(t, &f.0).is_some_and(|c| matches!(c.ty, Ty::Bool | Ty::Enum(_) | Ty::Opt(_)));
+            flag || matches!(f.2.k, E::Int(_)) || literal(&f.2).is_some()
+        };
+        let cols: Vec<_> = if does == Marks::Sets { q.fields.iter().filter(says).map(|f| f.0.as_str()).collect() } else { vec![] };
+        // A row that has this choice already ends the second request.
+        let steps = does == Marks::Sets && q.fields.iter().any(|f| self.g.steps_once(t, &f.0, &f.2, q));
+        let counts = |c: &str, e: &Expr| (self.counted(&t.name, c) && mentions(e, c) || adds_to(e, c)) && !(!cols.is_empty() && matches!(&e.k, E::Bin(Op::Add, _, n) if matches!(n.k, E::Int(1))));
+        let what = match does {
+            Marks::Sets => {
+                let inside = q.paths.iter().find(|p| mentions(&p.value, &p.names[0].0)).map(|p| &p.names[0].0);
+                let twice = q.fields.iter().find(|f| counts(&f.0, &f.2)).map(|f| &f.0).or(inside).map(|c| format!("`.{c}` changes twice"));
+                twice.or(taken.map(|c| format!("`.{c}` is whoever came later")))
+            }
+            Marks::Adds => Some(format!("{} gets two rows", t.name)),
+            Marks::Deletes => None,
+        };
+        if let Some(what) = what {
+            let at = if does == Marks::Adds { at.clone() } else { Rc::default() };
+            self.twice(Twice { s, what, at, unlike: unlike.clone(), gate: self.gate(), ways: ways.clone() });
+        }
+        if does == Marks::Deletes || !unlike.is_empty() || !cols.is_empty() {
+            let asks = does != Marks::Sets || q.filter.as_ref().is_some_and(|e| cols.iter().any(|c| mentions(e, c)));
+            self.mark(Mark { t, q, s, does, cols, at, only, among, asks, steps, unlike, ways });
+        }
+    }
+    fn mark(&mut self, m: Mark<'p>) {
+        let same = |x: &Mark<'p>| x.s == m.s && x.ways == m.ways && x.at == m.at;
+        if self.does.marks.len() < MOST && !self.does.marks.iter().any(same) {
+            self.does.marks.push(m);
+        }
+    }
+    fn twice(&mut self, x: Twice<'p>) {
+        let same = |y: &Twice<'p>| x.s == y.s && x.ways == y.ways && x.gate == y.gate && x.at == y.at;
+        if self.does.twice.len() < MOST && !self.does.twice.iter().any(same) {
+            self.does.twice.push(x);
+        }
+    }
+    /// What makes the database refuse this row when someone adds it a second time. A code
+    /// or a time is another one then.
+    fn refuses(&mut self, t: &'p Table, q: &'p Query) -> Lines<'p> {
+        let p = self.g.p;
+        let picks = self.g.picks.get_or_insert_with(|| Picks::new(p));
+        let same = |c: &str| {
+            let e = q.fields.iter().find(|f| f.0 == c).map(|f| &f.2).or_else(|| t.cols.iter().find(|x| x.name == c)?.default.as_ref());
+            let mut new = false;
+            e.into_iter().for_each(|e| crate::walk::expr(e, &mut |e| {
+                new |= matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if matches!(&on.k, E::Name(n) if n == "random" || n == "time" && m == "now")));
+            }));
+            e.is_some_and(|e| !matches!(e.k, E::None)) && !new && !picks.is_code(t, c)
+        };
+        let id = (t.key.kind == crate::syntax::Kind::Text).then(|| vec!["id"]);
+        let one = t.cols.iter().filter(|c| c.unique).map(|c| vec![c.name.as_str()]).chain(id);
+        one.chain(t.uniques.iter().map(|l| l.iter().map(|c| c.0.as_str()).collect())).filter(|l: &Vec<_>| l.iter().all(|c| same(c))).collect()
+    }
+    /// Whether it also refuses the one of everybody else who finds the row `of`. Two people
+    /// with the same code can each add a row with their own name in it.
+    fn again(&self, unlike: &Lines<'p>, at: &At<'p>, of: usize) -> bool {
+        // What is not given is the default.
+        let same = |c: &str| at.iter().find(|x| x.0 == c).is_none_or(|x| self.settled(x.1.key.as_ref(), of, 4));
+        unlike.iter().any(|l| l.iter().all(|c| same(c)))
+    }
+    /// Whether something is the same for all who find the row `of`: it is in there, or
+    /// this was found by it.
+    fn settled(&self, key: Option<&Key<'p>>, of: usize, deep: u8) -> bool {
+        let by = |r: usize| self.sources[r].by.iter().map(|b| b.1.as_ref());
+        let Some((first, key)) = key.and_then(|k| Some((k.first()?, k))) else { return false };
+        match *first {
+            _ if by(of).any(|k| k == Some(key)) => true,
+            Word::Fixed(_) => true,
+            Word::Field(n) => n == "settings" || n.starts_with(|c: char| c.is_ascii_uppercase()),
+            Word::Row(r) if r == of => true,
+            Word::Row(r) => {
+                // By something that only this other row has, like the address of someone.
+                let is = |k: &Key<'p>| matches!(k[..], [Word::Row(x), Word::Field(c)] if x == r && self.sources[r].table.is_some_and(|t| self.g.only_one(t, c)));
+                let one = self.only_there(r) || self.root(r) == self.root(of);
+                by(of).flatten().any(is) || deep > 0 && one && by(r).all(|k| self.settled(k, of, deep - 1))
+            }
+            Word::Given(i) => by(of).flatten().any(|k| matches!(k[..], [Word::Given(x), Word::Field("id")] if x == i)),
+            Word::Name(_) => false,
+        }
+    }
+    /// Looks for what happens twice when two requests do the same at once. Both find a row
+    /// as it was, both say that it is done, and then both do what comes with it. What runs
+    /// `by_itself` never does so twice at once.
+    fn once(&mut self, by_itself: Option<&'p Func>) {
+        let (marks, twice) = (self.does.marks.clone(), self.does.twice.clone());
+        let others = by_itself.filter(|_| !marks.is_empty() && !twice.is_empty()).map(|f| self.others(f));
+        for m in &marks {
+            // Then someone else has to say that it is done.
+            let too = |&(op, q): &(&str, &Query)| q.table == m.t.name && match m.does {
+                Marks::Sets => op == "update" && q.fields.iter().any(|f| m.cols.contains(&f.0.as_str())),
+                Marks::Deletes => op == "delete",
+                Marks::Adds => false,
+            };
+            if others.as_ref().is_some_and(|all| !all.iter().any(too)) {
+                continue;
+            }
+            let found = twice.iter().find_map(|x| Some((x, self.both(m, x, &marks)?)));
+            let Some((x, of)) = found else { continue };
+            // One problem at a time.
+            let inside = |s: Span| [m.s, x.s].iter().any(|a| a.0 <= s.0 && s.1 <= a.1);
+            if !self.g.diags.iter().any(|d| ["OP107", "OP407"].contains(&d.code) && inside(d.span)) {
+                self.repeated(m, x, of);
+            }
+        }
+    }
+    /// The queries of all others: of routes, and of functions that not only this job calls.
+    fn others(&self, job: &'p Func) -> Vec<(&'p str, &'p Query)> {
+        let p = self.g.p;
+        let bodies = p.routes.iter().map(|r| ("", &r.body)).chain(p.funcs.iter().map(|f| (f.name.as_str(), &f.body)));
+        let (mut all, mut calls) = (vec![], HashMap::<&str, HashSet<&str>>::new());
+        for (by, body) in bodies {
+            body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| match &e.k {
+                E::Db(op, q) => all.push((by, op.as_str(), &**q)),
+                E::Call(f, _) => if let E::Name(n) = &f.k {
+                    calls.entry(n).or_default().insert(by);
+                },
+                _ => {}
+            }));
+        }
+        let mut own = HashSet::from([job.name.as_str()]);
+        while let Some((f, _)) = calls.iter().find(|(f, by)| !own.contains(*f) && by.iter().all(|f| own.contains(f))) {
+            own.insert(f);
+        }
+        all.into_iter().filter(|x| !own.contains(x.0)).map(|(_, op, q)| (op, q)).collect()
+    }
+    /// The row that decides about both, and that others can still change.
+    fn both(&self, m: &Mark<'p>, x: &Twice<'p>, marks: &[Mark<'p>]) -> Option<usize> {
+        let row = |o: &Origin| &self.sources[o.of];
+        // It stops where someone else was faster.
+        let told = |s: Span| self.undone.contains(&s) || x.gate.iter().any(|o| row(o).s == s);
+        if m.steps || apart(&m.ways, &x.ways) || m.asks && (m.s == x.s || told(m.s)) {
+            return None;
+        }
+        let about = |m: &Mark<'p>, of: usize| {
+            let row = &self.sources[of];
+            let all = m.only && m.at.len() == row.by.len() && m.at.iter().all(|(c, v)| row.by.iter().any(|(n, k)| n == c && k.is_some() && *k == v.key));
+            row.table == Some(&m.t.name) && (all || self.same_row(m.t, &m.at, m.only, of) || m.among.iter().any(|(c, v)| v.from.iter().any(|o| o.col == Some(c) && self.root(o.of) == self.root(of))))
+        };
+        let asked = |o: &&Origin| match m.does {
+            Marks::Sets => o.col.is_some_and(|c| m.cols.contains(&c)) || row(o).q.and_then(|q| q.filter.as_ref()).is_some_and(|e| m.cols.iter().any(|c| mentions(e, c))),
+            Marks::Deletes => true,
+            Marks::Adds => o.col == Some(ANY) || o.col == Some(THIS),
+        };
+        let found: Vec<_> = x.gate.iter().filter(asked).filter(|o| about(m, o.of)).map(|o| o.of).collect();
+        // Also when it looks again, after it has locked the row.
+        let sure = |of: &usize| self.sources[*of].locked != Some(false) || self.waited(*of);
+        // So does the second one that wants to add a row for this one.
+        let once = |n: &Mark<'p>, of: usize| n.does == Marks::Adds && told(n.s) && self.again(&n.unlike, &n.at, of);
+        let ends = |of: &usize| marks.iter().any(|n| !apart(&n.ways, &x.ways) && (n.steps && about(n, *of) || once(n, *of)));
+        if found.iter().any(|of| sure(of) || ends(of)) { None } else { found.into_iter().find(|of| !self.again(&x.unlike, &x.at, *of) && !self.goes_on(m, x, *of)) }
+    }
+    /// Whether the next one gets there as well after this change. `.state = State.Waiting`
+    /// stops nobody who only looks whether it is closed.
+    fn goes_on(&self, m: &Mark<'p>, x: &Twice<'p>, of: usize) -> bool {
+        let set: Vec<_> = m.q.fields.iter().filter(|f| m.does == Marks::Sets && m.cols.contains(&f.0.as_str())).map(|f| (f.0.as_str(), &f.2)).collect();
+        let looks = |from: &Origins| from.iter().any(|o| self.root(o.of) == self.root(of) && o.col.is_some_and(|c| m.cols.contains(&c)));
+        let ifs = x.ways.iter().filter_map(|w| self.tests.get(&(w.0, w.1)).filter(|t| looks(&t.1)).map(|t| match t.0 {
+            // Or it has a name of its own there.
+            Cond::If(e) => looks_at(e, &set) && stays(e, w.2, &set),
+            Cond::Let(_, _, e) => is_none(after(e, &set)) == Some(!w.2),
+        }));
+        let asks = self.sources[of].q.and_then(|q| q.filter.as_ref()).filter(|e| looks_at(e, &set));
+        let all: Vec<_> = ifs.chain(asks.map(|e| stays(e, true, &set))).collect();
+        !all.is_empty() && all.iter().all(|goes| *goes)
+    }
+    /// The list that a row is one out of.
+    fn root(&self, mut of: usize) -> usize {
+        while let Kind::OneOf(all) = self.sources[of].kind {
+            of = all;
+        }
+        of
+    }
+    fn repeated(&mut self, m: &Mark<'p>, x: &Twice<'p>, of: usize) {
+        let line = one_line(self.g.src, &self.g.p.comments, m.s);
+        let load = self.with_lock((m.t, m.q), of);
+        let (msg, help) = match m.does {
+            Marks::Sets => {
+                let cols: Vec<_> = m.cols.iter().map(|c| format!("`.{c}`")).collect();
+                let msg = format!("Two requests at once can both see the same {} before this, and then {}.", cols.join(" and "), x.what);
+                let or = if m.asks { "Or stop when this update gives 0, because someone else was faster." } else { "Or ask for that in the `where` of this update too, and stop when it gives 0, because someone else was faster." };
+                (msg, format!("Load the row with `lock`, and others wait until this is done: `{load}`. {or}"))
+            }
+            Marks::Deletes => (
+                format!("Two requests at once can both find this before one of them deletes it, and then {}.", x.what),
+                format!("Stop when it is gone already, because someone else was faster: `if {line} == 0 {{ return not_found() }}`. Or load it with `lock`, and others wait until this is done: `{load}`."),
+            ),
+            Marks::Adds => (
+                format!("Two requests at once can both see that this is not there yet. Then one of them adds it, and {}.", x.what),
+                "Stop when it is there already, because someone else was faster: this gives `none` then, so write `?` after it, or ask for that with `if`.".into(),
+            ),
+        };
+        self.g.err("OP407", msg, m.s).help = Some(help);
     }
 
     /// Says so if a secret came in the path of a request.

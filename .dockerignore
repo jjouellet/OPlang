@@ -8,3 +8,4 @@
 **/target
 **/.oplang
 **/.env*
+**/*.sql.gz

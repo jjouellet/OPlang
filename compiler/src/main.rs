@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(codes(accounts.clone() + office), Vec::<String>::new());
         let less = accounts.replace("  if not user.confirmed { db.update(User where .id == user.id set .confirmed = true, .password = password.none()) }\n", "").replace("  if user.id != me.id { return forbidden() }\n", "");
         let who = |text: String| codes(text).into_iter().filter(|c| c.starts_with("OP300: ")).count();
-        assert_eq!((who(less.clone()), who(less + office)), (1, 2));
+        assert_eq!((who(less.clone()), who(less + office)), (2, 3));
         // Who may do what: the tables, a route that starts a team, and every query in a route of its own.
         let tables = accounts_start.to_string() + whole("table Paper owned") + whole("table Team {") + "\nroute GET \"/teams\" access public { return not_found() }\n";
         assert_eq!(codes(tables.clone()), Vec::<String>::new());
@@ -1260,7 +1260,7 @@ route POST \"/x/{id: Id<User>}\" access signed_in(user) form { password: Secret 
         let add = "db.insert(Booking { who: user.id, course: id })";
         let course = "oad a row that they share with `lock` before this, like `db.one(Course where .id == id lock)?`, and others wait until this is done.";
         for (look, want) in [
-            ("if db.count(Booking where .course == id) < 5", format!("If there can only be one, say so in the table: `unique .course`. Otherwise l{course}")),
+            ("if db.count(Booking where .course == id) < 5", format!("If there can only be one, write `unique` after the type of `.course` in the table. Otherwise l{course}")),
             ("if db.one(Booking where .day == 1 and .course == id) == none", format!("If there can only be one, say so in the table: `unique .day, .course`. Otherwise l{course}")),
             // That is never about only one.
             ("if db.count(Booking where .course == id and .day > 5) < 5", format!("L{course}")),
@@ -1275,6 +1275,43 @@ route POST \"/x/{id: Id<User>}\" access signed_in(user) form { password: Secret 
         assert_eq!(help(&format!("{load} db.update(Course where .id == id set .taken = .taken + 1)")), format!("L{lock} Or ask for that in the `where` of the update too, which gives 0 when someone else was faster."));
         // The update cannot work it out itself, after a look at what was there.
         assert_eq!(help(&format!("{load} db.update(Course where .id == id set .taken = course.taken + 1)")), format!("L{lock}"));
+    }
+
+    /// What only happens once, and one for each person: whoever does what the help says is done.
+    #[test]
+    fn advice_for_doing_something_once() {
+        let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0;
+        let gift = "let gift = db.one(Gift where .code == form.code)? if gift.used { return bad_request(\"Used.\") }";
+        let paid = "db.insert(Order { points: gift.points })";
+        let set = "db.update(Gift where .id == gift.id set .used = true)";
+        let vote = "if db.count(Vote for user where .course == id) > 0 { return bad_request(\"You voted already.\") } db.insert(Vote { who: user.id, course: id })";
+        let liked = "if db.one(Like for user where .course == id) == none { let new = db.insert(Like { who: user.id, course: id }) db.insert(Order { points: 1 }) return json(new != none) }";
+        for (body, said, steps) in [
+            (format!("{gift} {set} {paid}"), "`db.one(Gift where .code == form.code lock)`", vec![("form.code)?", "form.code lock)?")]),
+            (format!("{gift} {set} {paid}"), "ask for that in the `where` of this update too, and stop when it gives 0", vec![(set, "if db.update(Gift where .id == gift.id and not .used set .used = true) == 0 { return bad_request(\"Used.\") }")]),
+            (format!("{gift} db.delete(Gift where .id == gift.id) {paid}"), "`if db.delete(Gift where .id == gift.id) == 0 { return not_found() }`", vec![("db.delete(Gift where .id == gift.id)", "if db.delete(Gift where .id == gift.id) == 0 { return not_found() }")]),
+            (liked.into(), "write `?` after it", vec![("course: id }) db", "course: id })? db"), ("return json(new != none)", "return json(new.id)")]),
+            (liked.into(), "or ask for that with `if`", vec![("let new = db.insert(Like { who: user.id, course: id }) db.insert(Order { points: 1 }) return json(new != none)", "if db.insert(Like { who: user.id, course: id }) != none { db.insert(Order { points: 1 }) }")]),
+            (vote.into(), "If each person can only have one, say so in the table: `unique .who, .course`.", vec![("/* one */", "unique .who, .course"), ("course: id })", "course: id })?")]),
+            (vote.replace("Vote", "Star"), "If each person can only have one, ask for `.who == user.id` too, and say so in the table: `unique .who, .course`.", vec![("/* two */", "unique .who, .course"), ("where .course == id", "where .who == user.id and .course == id"), ("course: id })", "course: id })?")]),
+        ] {
+            let code = format!("{shared}table Course {{ places: Int = 5 }}
+table Gift {{ code: Text max 40 unique points: Int = 10 used: Bool = false }}
+table Order {{ points: Int }}
+table Like owned by who {{ who: Id<User> cascade course: Id<Course> cascade unique .who, .course }}
+table Vote owned by who {{ who: Id<User> cascade course: Id<Course> cascade index .who, .course /* one */ }}
+table Star owned by who {{ who: Id<User> cascade course: Id<Course> cascade index .who, .course read by everyone /* two */ }}
+route POST \"/x/{{id: Id<Course>}}\" access signed_in(user) form {{ code: Text max 40 }} uses db.read, db.write {{ {body} return redirect(\"/login\") }}");
+            let clean = |code: &str| code.replace("/* one */", "").replace("/* two */", "");
+            let all = problems(clean(&code));
+            assert!(matches!(&all[..], [d] if d.code == "OP407" && d.help.as_ref().is_some_and(|h| h.contains(said))), "{body}: {all:?}");
+            let after = steps.iter().fold(code.clone(), |code, (old, new)| {
+                assert!(code.contains(old), "{old}");
+                code.replace(old, new)
+            });
+            let left = problems(clean(&after));
+            assert!(left.is_empty(), "{after}: {left:?}");
+        }
     }
 
     /// Changes a program the way all suggestions together say.
@@ -1428,6 +1465,17 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
                 "Say what they cannot choose, like `add by .person where not .edit`. Or say who may add one, like `add by In.person where .edit`.", None),
             (table("change .t by In.person where .n > 2") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int add by signed_in }", "`.n` decides what people in In may do, and with this line they can add themselves with any `.n`.",
                 "Say what they cannot choose, like `add by signed_in where not (.n > 2)`. Or say who may add one, like `add by In.person where .n > 2`.", None),
+            (table("read by In.person") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade change .person by In.person }", "`.person` decides what people in In may do, and with this line they can change it themselves.",
+                "Leave `.person` out of this line, or let people give away only their own place: `change .person by .person`.", None),
+            (table("read by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool change .person by signed_in }", "`.person` decides what people in In may do, and with this line they can change it themselves.",
+                "Leave `.person` out of this line, or let people give away only their own place: `change .person by .person where .edit`.", None),
+            // Who leaves a list and joins again is new there.
+            (table("read by In.person where not .out") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade out: Bool = false unique .a, .person read, delete by .person add by .person where not .out }", "`.out` decides what people in In may do, and with this line they can leave and add themselves again, with another one.",
+                "Let them do that only while it changes nothing, in a line of its own: `delete by .person where not .out`.", None),
+            (table("read by In.person where not .out") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade out: Bool = false n: Int unique .a, .person change .person by .person where .n == 1 or .n == 2 add by .person where not .out }", "`.out` decides what people in In may do, and with this line they can give their place away and add themselves again, with another one.",
+                "Let them do that only while it changes nothing, in a line of its own: `change .person by .person where (.n == 1 or .n == 2) and not .out`.", None),
+            (table("read by In.person where not .out") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade out: Bool = false add by .person where not .out }", "`.out` decides what people in In may do, and whoever is in there already can add themselves once more, with another one.",
+                "Let nobody be in there twice: `unique .a, .person`.", None),
             // Someone else decides, who may not do that either.
             (table("read by In.person change .t by In.person where .edit") + " table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool change .edit by .a to read }", "This lets people decide who may change `.t` of an A, and some of them may not do that themselves.",
                 "Leave `.edit` out of this line, or let only those change it who may do that too, like `change .edit by In.person where .edit`.", None),
@@ -1516,7 +1564,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
         }
         const JOIN: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write { db.update(User any_owner where .email == form.email set .email = form.email) return json(1) }\n";
         const ASK: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }\nroute POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) return json(1) }\nroute GET \"/admin\" access signed_in(user) when user.confirmed and user.email == settings.owner { return json(1) }\n";
-        let all: [Kind; 66] = [
+        let all: [Kind; 69] = [
             ("some of everything", 100, |_| 0, |n| "table User { email: Email unique password: Password }\nroute GET \"/\" access public { return page(\"a\", <a href=\"/t0\">x</a>) }\n".to_string() + &many(n, |i| format!(
                 "enum E{i} {{ A, B }}\ntable T{i} owned by owner {{ owner: Id<User> cascade name: Text max 20 kind: E{i} index .owner, .name desc }}\n\
                  type B{i} {{ name: Text max 20 }}\nfn list{i}(all: [T{i}]) -> Html {{ return <ul>{{for t in all {{ <li>{{t.name}}</li> }}}}</ul> }}\n\
@@ -1558,6 +1606,10 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             // An expression has at most 500 of them in a row.
             ("queries with many sides", 60, |_| 0, |n| "table T { a: Int b: Int c: Int index .a index .b }\n".to_string() + &many(20, |k| format!("fn f{k}() -> Int uses db.read {{ return db.count(T where .a == 0{}) }}\n", many(n, |i| format!(" or .c == {i} and .b == {i}"))))),
             ("queries with many choices", 60, |_| 0, |n| "table T { a: Int b: Int c: Int index .a index .b }\n".to_string() + &many(20, |k| format!("fn f{k}() -> Int uses db.read {{ return db.count(T where .a == 0{}) }}\n", many(n, |i| format!(" and (.c == {i} or .b == {i})"))))),
+            ("names for rows", 100, |_| 0, |n| "table T { a: Int b: Int index .a }\n".to_string() + &many(n, |i| format!("fn f{i}() -> Int uses db.read {{ let a = T where .a == {i} let b = a where .b != 1 let c = b where .b != 2 return db.count(b) + db.count(c) }}\n"))),
+            // Of which one can go by the next, and so on, for 100 of them.
+            ("names for rows that build on each other", 99, |n| usize::from(n > 99), |n| format!("table T {{ a: Int b: Int index .a }}\nfn f() uses db.read, log {{ let r0 = T where .a == 1 {} }}\n", many(n, |i| format!("let r{} = r{i} where .b != {i} log.info(\"{{db.count(r{0})}}\")\n", i + 1)))),
+            ("questions about a list in questions about a list", 12, |_| 0, |n| format!("fn f(a: [Int]) -> Bool {{ return {}true{} }}\n", many(n, |i| if i % 2 == 0 { "any(".into() } else { "all(".into() }), many(n, |i| format!(" for x{i} in a)")))),
             ("rows that change places", 300, |_| 0, |n| format!("table T {{ a: Int }}\nfn f(x: T, y: T) -> Int {{\nvar a = x\nvar b = y\n{}return a.a }}\n", many(n, |i| format!("if a.a > {i} {{ a = b b = a }}\n")))),
             ("rows that go from function to function", 500, |_| 0, |n| "table T { a: Int }\nfn f0(t: T) -> Int { return t.a }\n".to_string() + &many(n, |i| format!("fn f{}(t: T) -> Int {{ return f{i}(t) + 1 }}\n", i + 1))),
             ("parts of a page that go from function to function", 500, |_| 0, |n| "fn f0(x: Html) -> Html { return <p>{x}</p> }\n".to_string() + &many(n, |i| format!("fn f{}(x: Html) -> Html {{ return <b>{{f{i}(x)}}</b> }}\n", i + 1)) + &format!("fn all() -> Html {{ return <label>A {{f{n}(<input name=\"a\"/>)}}</label> }}\n")),
@@ -1737,7 +1789,7 @@ type Going { to: Text max 9 }";
   Shop
     name: Text, at least 1, at most 20, no duplicates
     lines: [Line], at most 9
-    tags: [Text], at most 3, each at least 2, each at most 5
+    tags: [Text], at most 3, each at least 2, each at most 5, [] unless given
   Line (inside a column or a request)
     sku: Text, at most 8
     parts: [Part]
@@ -1885,6 +1937,12 @@ CROSSES ACCOUNTS (worth a human look)
     new: db.delete(Bill any_owner where .id == id and .paid) (a.opl:14)
   new: job never
     db.delete(Bill any_owner where .paid) (a.opl:25)
+
+OTHER CODE
+  changed: POST /bills/{id: Id<Bill>} (a.opl:5), see also above
+  changed: job pay (a.opl:11), see also above
+  changed: job nightly (a.opl:22), see also above
+  changed: job never (a.opl:25), see also above
 ");
     }
 
@@ -1924,8 +1982,8 @@ test \"never less\" { assert price(0) == 0 }
             .replace("test \"never less\" { assert price(0) == 0 }\n", "fn less(n: Int) -> Int { return n - 1 }\ntest \"less\" { assert less(1) == 0 }\n");
         assert_eq!(explain::changes(&of(old, "a.opl"), &of(&new, "a.opl")), "DATA
   changed: Bill (each belongs to its `owner`)
-    new: note: Text, at most 5
-    gone: old: Text
+    new: note: Text, at most 5, \"\" unless given
+    gone: old: Text, \"\" unless given
   gone: Gone
 
 WHAT CAN BECOME WHAT
@@ -1964,7 +2022,11 @@ CROSSES ACCOUNTS (worth a human look)
     db.count(User any_owner) (a.opl:6)
 
 OTHER CODE
+  changed: settings (a.opl:1), see also above
   changed: enum Status (a.opl:2)
+  changed: table Bill (a.opl:4), see also above
+  changed: GET /bills (a.opl:6), see also above
+  changed: POST /bills/{id: Id<Bill>}/send (a.opl:7), see also above
   new: function less (a.opl:12)
   new: test \"less\" (a.opl:13)
   gone: test \"never less\"
@@ -1974,6 +2036,66 @@ OTHER CODE
         assert_eq!(explain::changes(&of(old, "a.opl"), &of(&two, "a.opl")), "SENDS MAIL
   changed: POST /bills/{id: Id<Bill>}/send
     new: mail.send(user.email, \"b\", <p>b</p>) (a.opl:10)
+
+OTHER CODE
+  changed: POST /bills/{id: Id<Bill>}/send (a.opl:8), see also above
+");
+    }
+
+    /// What is said about a part of something does not hide that the rest is different too.
+    #[test]
+    fn tells_all_that_changed() {
+        let of = |text: &str| {
+            let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{:?}", wrong.iter().map(|d| s.show(d)).collect::<Vec<_>>());
+            s.explain(&p)
+        };
+        let old = "settings { office: Email = \"a@example.com\" limit: Int = 5 }
+table User { email: Email unique password: Password trusted: Bool = false }
+table Paper owned by owner { owner: Id<User> cascade title: Text max 80 = \"\" public: Bool = false made: Time = now read by everyone where .public }
+route GET \"/login\" access public { return not_found() }
+route GET \"/p/{id: Id<Paper>}\" access signed_in(user) uses db.read {
+  let p = db.one(Paper for user where .id == id)?
+  if p.title == \"\" and p.owner != user.id { return forbidden() }
+  return json(p.title)
+}
+";
+        let said = of(old).to_string();
+        assert!(said.contains("
+  Paper (each belongs to its `owner`)
+    owner: Id<User>, deleted together
+    title: Text, at most 80, \"\" unless given
+    public: Bool, false unless given
+    made: Time, now unless given
+"), "{said}");
+        // The guard is gone, and so is the reason to say that nothing else is different.
+        let new = old.replace("  if p.title == \"\" and p.owner != user.id { return forbidden() }\n", "  log.info(\"shown\")\n").replace("uses db.read {", "uses db.read, log {")
+            .replace("public: Bool = false", "public: Bool = true note: Text max 9 = \"\"").replace("trusted: Bool = false", "trusted: Bool = true")
+            .replace("\"a@example.com\" limit: Int = 5", "\"b@example.com\" limit: Int = 5");
+        assert_eq!(explain::changes(&of(old), &of(&new)), "DATA
+  changed: User
+    trusted: Bool, true unless given
+      was: Bool, false unless given
+  changed: Paper (each belongs to its `owner`)
+    public: Bool, true unless given
+      was: Bool, false unless given
+    new: note: Text, at most 9, \"\" unless given
+
+PAGES AND ACTIONS
+  changed: GET /p/{id: Id<Paper>}
+    does:  reads Paper, writes to the log
+      was: reads Paper
+
+SETTINGS OF THE SERVER
+  changed: APP_OFFICE: Email, \"b@example.com\" if not set
+    was: APP_OFFICE: Email, \"a@example.com\" if not set
+
+OTHER CODE
+  changed: settings (a.opl:1), see also above
+  changed: table User (a.opl:2), see also above
+  changed: table Paper (a.opl:3), see also above
+  changed: GET /p/{id: Id<Paper>} (a.opl:5), see also above
 ");
     }
 
@@ -2743,10 +2865,12 @@ route POST \"/confirm\" access {access} form {{ email: Email, sig: Text max 64{t
         ] {
             assert_eq!(said(&[JOIN, &route, &office]).is_empty(), fine, "{route}");
         }
-        for (moved, fine) in [(MOVE.to_string(), true), (MOVE.replace(SAME, ""), false), (MOVE.replace(SAME, "").replace(".email = form.email", ".email = form.email, .confirmed = false"), true)] {
+        // Another address is as good as another password, whatever it says about that one.
+        const GIVES: [&str; 2] = ["Whoever opens a mail gives this account another address here, and gets into it with that. There, only take who is signed in to that account", "because `POST /moved` gives an account its address for whoever opens a mail, and someone else can have asked for that. There, only take who is signed in"];
+        let login = MOVE.replace("signed_in(me)", "public").replace("email: Email } uses db.write", "email: Email, password: Secret } uses db.write").replace(SAME, "if not auth.login(user.email, form.password) { return forbidden() }");
+        for (moved, why) in [(MOVE.to_string(), &GIVES[..0]), (login, &[]), (MOVE.replace(SAME, ""), &GIVES), (MOVE.replace(SAME, "").replace(".email = form.email", ".email = form.email, .confirmed = false"), &GIVES[..1])] {
             let all = said(&[JOIN, CONFIRM, &moved, &office]);
-            assert_eq!(all.is_empty(), fine, "{moved}: {all:?}");
-            assert!(fine || all[0].contains("because `POST /moved` gives an account its address for whoever opens a mail, and someone else can have asked for that. There, only take who is signed in"), "{all:?}");
+            assert!(all.len() == why.len() && all.iter().zip(why).all(|(a, w)| a.contains(w)), "{moved}: {all:?}");
         }
         // Whom that is for depends on how people sign up. Nobody knows a password that
         // fits nothing, or one of whoever had a code from a mail.
@@ -2999,12 +3123,14 @@ route POST \"/a\" access signed_in(user) uses db.write, random { return json(db.
 database shop mysql settings.shop_db
 table User { email: Email unique password: Password }
 table Team existing \"teams\" in shop owned by boss { boss: Id<User> name: Text max 80 open: Bool as \"is_open\" read .name, .open by everyone where .open index .boss index .name, .open }
-table Item existing \"stock.items\" in shop { name: Text? max 80 as \"title\" a: Int b: Int cost: Decimal<2> rate: Float on: Time = now due: Date? index .name index .due }
+table Item existing \"stock.items\" in shop { name: Text? max 80 as \"title\" a: Int b: Int cost: Decimal<2> rate: Float on: Time = now due: Date? mail: Email? index .name index .due index .mail }
+table Part existing \"parts\" in shop { id: Text max 40 of: Id<Part>? n: Int }
+type PerDay { day: Date? n: Int }
 route GET \"/login\" access public { return not_found() }\n";
         let query = |value: &str| {
             let put = value.contains("db.update") || value.contains("db.insert");
             let (way, input, uses) = if put { ("POST", "form", "db.write") } else { ("GET", "query", "db.read") };
-            let text = format!("{table}route {way} \"/a\" access signed_in(user) {input} {{ n: Int min 1 max 1_000_000, t: Text max 80, none_or: Text? max 80, all: [Text max 80] max 9, id: Id<Item> }} uses {uses} {{ return json({}) }}", value.replace("query.", &format!("{input}.")));
+            let text = format!("{table}route {way} \"/a\" access signed_in(user) {input} {{ n: Int min 1 max 1_000_000, t: Text max 80, none_or: Text? max 80, all: [Text max 80] max 9, id: Id<Item>, mail: Email, part: Id<Part> }} uses {uses} {{ return json({}) }}", value.replace("query.", &format!("{input}.")));
             let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
             let (_, made, diags) = analyze(&s);
             assert!(diags.is_empty(), "{value}: {diags:?}");
@@ -3012,30 +3138,44 @@ route GET \"/login\" access public { return not_found() }\n";
             found.unwrap_or_else(|| panic!("no query in {}", made.rust)).split_once("parts: &[").unwrap().1.replace('\\', "")
         };
         for (value, sql) in [
-            ("db.count(Item where .name == query.t)", r#"Part::Sql("SELECT count(*) FROM "stock"."items" WHERE ("title" = "), Part::Value(0), Part::Sql(")")"#),
-            ("db.count(Item where .name == query.none_or)", r#"("title" <=> "), Part::Value(0)"#),
-            ("db.count(Item where .name != query.t)", r#"(NOT ("title" <=> "), Part::Value(0), Part::Sql("))""#),
-            ("db.count(Item where .name in query.all)", r#""title" IN ("), Part::List(0), Part::Sql(")"#),
+            // An index helps with the first half, and only the second one says that it is the same.
+            ("db.count(Item where .name == query.t)", r#"Part::Sql("SELECT count(*) FROM "stock"."items" WHERE ("title" = "), Part::Value(0), Part::Sql(" AND CAST(CONVERT("title" USING utf8mb4) AS BINARY) <=> "), Part::Value(0), Part::Sql(")")"#),
+            ("db.count(Item where .name == query.none_or)", r#"("title" <=> "), Part::Value(0), Part::Sql(" AND CAST(CONVERT("title" USING utf8mb4) AS BINARY) <=> "), Part::Value(0)"#),
+            ("db.count(Item where .name != query.t)", r#"(NOT ("title" <=> "), Part::Value(0), Part::Sql(" AND CAST(CONVERT("title" USING utf8mb4) AS BINARY) <=> "), Part::Value(0), Part::Sql("))""#),
+            ("db.count(Item where .name in query.all)", r#"("title" IN ("), Part::List(0), Part::Sql(") AND CAST(CONVERT("title" USING utf8mb4) AS BINARY) IN ("), Part::List(0), Part::Sql("))"#),
+            ("db.count(Item where .mail == query.mail)", r#"("mail" = "), Part::Value(0), Part::Sql(" AND CASE WHEN CHAR_LENGTH("mail") = LENGTH(CONVERT("mail" USING utf8mb4)) THEN CAST(LOWER(CONVERT("mail" USING utf8mb4)) AS BINARY) END <=> "), Part::Value(1)"#),
+            // To go on after a row, both go by the rules of the database. Anything else is still exact.
+            ("db.count(Item where .name > query.t or .name == query.t and .id > query.id)", r#"WHERE (("title" > "), Part::Value(0), Part::Sql(") OR (("title" = "), Part::Value(1), Part::Sql(") AND ("id" > "#),
+            ("db.count(Item where .a > 1 and .name < query.t or .id < query.id and query.t == .name and .a > 1)", r#"Part::Sql(" = "title")) AND ("a" > "#),
+            ("db.count(Item where .name == query.t or .name > query.t and .a > 1)", r#"WHERE (("title" = "), Part::Value(0), Part::Sql(" AND CAST(CONVERT("title" USING utf8mb4) AS BINARY) <=> "#),
+            ("db.count(Item where .name == query.t or .name > \"x\")", r#"WHERE (("title" = "), Part::Value(0), Part::Sql(" AND CAST(CONVERT("title" USING utf8mb4) AS BINARY) <=> "#),
+            ("db.count(Part where .of.n > 1)", r#"LEFT JOIN "parts" op_1 ON op_1.id = "parts"."of" AND CAST(CONVERT(op_1.id USING utf8mb4) AS BINARY) = CAST(CONVERT("parts"."of" USING utf8mb4) AS BINARY) WHERE"#),
+            ("db.update(Part where .id == query.part set .n = 1)", r#"WHERE ("id" = "), Part::Value(1), Part::Sql(" AND CAST(CONVERT("id" USING utf8mb4) AS BINARY) <=> "), Part::Value(1)"#),
+            ("db.update(Part where .id == query.part set .of = query.part)", r#""of" = CASE WHEN EXISTS (SELECT 1 FROM (SELECT "id" FROM "parts" WHERE "id" = "), Part::Value(0), Part::Sql(" LIMIT 1) op_row WHERE NOT (CAST(CONVERT("id" USING utf8mb4) AS BINARY) <=> "), Part::Value(0), Part::Sql(")) THEN CAST(CAST('op_link ' AS SIGNED) AS CHAR) ELSE "), Part::Value(0), Part::Sql(" END"#),
             ("db.count(Item where .name contains query.t)", r#"LOCATE(LOWER("), Part::Value(0), Part::Sql("), LOWER("title")) > 0"#),
             ("db.count(Item where any(.name contains w for w in query.all))", r#"Part::Each { list: 0, any: true, parts: &[Part::Sql("#),
             ("db.count(Item where all(.name contains w for w in query.all))", r#"Part::Each { list: 0, any: false, parts: &[Part::Sql("#),
-            ("db.count(Item where .a / 2 == query.n)", r#"("a" DIV "#),
+            ("db.count(Item where .a / 2 == query.n)", r#"(CAST("a" AS DECIMAL(20, 0)) DIV CAST("), Part::Value(0), Part::Sql(" AS SIGNED))"#),
             ("db.sum(Item .a)", r#"coalesce(sum("a"), 0)"#),
             ("db.count(Item where .on.date() == date(\"2026-01-31\") and .name == \"x\")", r#"DATE("on")"#),
-            ("db.count(Team for everyone where .name == \"x\")", r#"WHERE ("name" = "), Part::Value(0), Part::Sql(") AND "teams"."is_open""#),
+            ("db.count(Team for everyone where .name == \"x\")", r#" <=> "), Part::Value(0), Part::Sql(") AND "teams"."is_open""#),
             // Zeros are no day, and an index still helps.
             ("db.count(Item where .due == none)", r#"WHERE ("due" IS NULL OR "due" = '0000-00-00')"#),
             ("db.count(Item where .due <= date(\"2026-01-31\"))", r#"WHERE ("due" <= "), Part::Value(0), Part::Sql(" AND "due" > '0000-00-00')"#),
             ("db.count(Item where date(\"2026-01-31\") > .due)", r#"), Part::Value(0), Part::Sql(" > "due" AND "due" > '0000-00-00')"#),
             ("db.count(Item where .due > date(\"2026-01-31\"))", r#"WHERE ("due" > "), Part::Value(0), Part::Sql(")")"#),
-            ("db.max(Item .due)", r#"max(CASE WHEN "due" > '0000-00-00' THEN "due" END)"#),
+            ("db.max(Item .due)", r#"SELECT max("due") FROM "stock"."items" WHERE "due" > '0000-00-00'"#),
+            // Nor does it help to sort `none`, or by more than what tells all rows apart.
+            ("db.all(Item where .due != none order .due desc, .id desc, .a limit 9)", r#"WHERE ("due" > '0000-00-00') ORDER BY "due" DESC, "id" DESC LIMIT 9"#),
+            ("db.all(Item where .name == \"x\" order .due desc, .a limit 9)", r#"ORDER BY CASE WHEN "due" > '0000-00-00' THEN "due" END IS NULL DESC, CASE WHEN "due" > '0000-00-00' THEN "due" END DESC, "a" LIMIT 9"#),
+            ("db.group(Item into PerDay { day: .due, n: count() } order .day limit 9)", r#"GROUP BY 1 ORDER BY CASE WHEN "due" > '0000-00-00' THEN "due" END IS NULL, "day" LIMIT 9"#),
             // Anything but 0 is true.
             ("db.count(Team any_owner where .open == true)", r#"WHERE ("is_open" <> 0)"#),
             ("db.count(Team any_owner where .open != true)", r#"WHERE ("is_open" = 0)"#),
             ("db.count(Team any_owner where .open == (query.n > 1))", r#"WHERE (("is_open" <> 0) = "), Part::Value(0)"#),
             // What reads a column comes before what sets it, in whatever order they are written.
-            ("db.update(Item where .id == query.id set .a = .b + 1, .b = 3)", r#"SET "a" = ("b" + "#),
-            ("db.update(Item where .id == query.id set .b = 3, .a = .b + 1)", r#"SET "a" = ("b" + "#),
+            ("db.update(Item where .id == query.id set .a = .b + 1, .b = 3)", r#"SET "a" = (CAST("b" AS DECIMAL(20, 0)) + "#),
+            ("db.update(Item where .id == query.id set .b = 3, .a = .b + 1)", r#"SET "a" = (CAST("b" AS DECIMAL(20, 0)) + "#),
             ("db.insert(Item { a: query.n, b: 1, cost: 1.50, rate: 0.5 }).id", r#"INSERT INTO "stock"."items" ("a", "b", "cost", "rate", "on") VALUES ("#),
         ] {
             let got = query(value);

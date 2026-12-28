@@ -191,6 +191,18 @@ fn with_zeros<'s>(t: &Ty, sql: &'s str) -> Option<(&'s str, &'static str)> {
     (no_zeros(t, column.into()) == sql).then_some((column, z))
 }
 
+/// A text there letter by letter. What that database calls equal can have other capitals,
+/// other accents or a space at the end, so `=` alone finds one row in many ways. An index
+/// still goes by the `=` next to this. In an address (`mail`), capitals mean nothing, but some
+/// letters that no address has turn into one of ours when they are made small.
+fn letters(mail: bool, sql: &str) -> String {
+    let text = format!("CONVERT({sql} USING utf8mb4)");
+    match mail {
+        false => format!("CAST({text} AS BINARY)"),
+        true => format!("CASE WHEN CHAR_LENGTH({sql}) = LENGTH({text}) THEN CAST(LOWER({text}) AS BINARY) END"),
+    }
+}
+
 /// Turns a value into something the driver can send.
 fn bind(t: &Ty, c: &str) -> String {
     match t {
@@ -656,12 +668,14 @@ pub struct Params<'p> {
     pub roles: Vec<Role>,
     /// Which of the other databases it is for, if it is not for ours.
     pub away: Option<usize>,
+    /// Each `==` that only says that a row is at the same place in the order.
+    level: Vec<Span>,
 }
 impl<'p> Params<'p> {
     /// For a query on this table.
     pub fn new(p: &'p Program, t: &Table) -> Params<'p> {
         let away = p.away(t);
-        Params { p, all: vec![], tables: 0, loose: false, spare: false, asks: None, open: false, hidden: vec![], joined: vec![], ways: HashSet::new(), sides: vec![], splits: false, apart: false, roles: vec![], away }
+        Params { p, all: vec![], tables: 0, loose: false, spare: false, asks: None, open: false, hidden: vec![], joined: vec![], ways: HashSet::new(), sides: vec![], splits: false, apart: false, roles: vec![], away, level: vec![] }
     }
     /// Adds what the driver sends, and gives its number.
     fn push(&mut self, code: String) -> usize {
@@ -692,10 +706,39 @@ impl<'p> Params<'p> {
     pub fn says(&self, t: &Ty) -> String {
         if self.away.is_some() { String::new() } else { format!("::{}", cast(self.p, t)) }
     }
-    /// Whether `x` is one of those that a query finds. An array of them is what
-    /// lets our own database go by an index next to an `OR`.
-    pub fn among(&self, x: &str, query: &str) -> String {
-        if self.away.is_some() { format!("{x} IN ({query})") } else { format!("{x} = ANY(ARRAY({query}))") }
+    /// See `letters`. A value from here is a text like that already.
+    fn exact(&mut self, mail: bool, sql: &str) -> String {
+        let given = sql.strip_prefix('$').and_then(|n| n.trim_end_matches(LIST).parse::<usize>().ok());
+        match given {
+            Some(_) if !mail => sql.into(),
+            Some(n) => {
+                let code = format!("rt::small(cx, p{n})");
+                let small = self.all.iter().position(|p| *p == code).map_or_else(|| self.push(code), |i| i + 1);
+                sql.replacen(&n.to_string(), &small.to_string(), 1)
+            }
+            None if sql.starts_with(IT) => if mail { format!("LOWER({sql})") } else { sql.into() },
+            None => letters(mail, sql),
+        }
+    }
+    /// Whether the column `c` of `t`, or its id, is a text in another database.
+    fn is_text(&self, t: &Table, c: &str) -> bool {
+        let text = |c: &Column| texty(self.p, &c.ty);
+        self.away.is_some() && if c == "id" { t.key.kind == Kind::Text } else { t.cols.iter().any(|x| x.name == c && text(x)) }
+    }
+    /// That `a` is the same as `b`, where one of them is the column `c` of `t`.
+    pub fn same(&self, (t, c): (&Table, &str), a: &str, b: &str) -> String {
+        let exact = |x: &str| if is_param(x) { x.into() } else { letters(false, x) };
+        if self.is_text(t, c) { format!("{a} = {b} AND {} = {}", exact(a), exact(b)) } else { format!("{a} = {b}") }
+    }
+    /// Whether `x`, which is the column `c` of `t`, is one of the ids that a query finds:
+    /// `SELECT {id} {from}`. An array of them is what lets our own database go by an index
+    /// next to an `OR`.
+    pub fn among(&self, (t, c): (&Table, &str), x: &str, id: &str, from: &str) -> String {
+        match self.away {
+            None => format!("{x} = ANY(ARRAY(SELECT {id} {from}))"),
+            Some(_) if self.is_text(t, c) => format!("{x} IN (SELECT {id} {from} AND {})", self.same((t, c), id, x)),
+            Some(_) => format!("{x} IN (SELECT {id} {from})"),
+        }
     }
     /// What follows `EXISTS (SELECT`.
     pub fn one(&self) -> &'static str {
@@ -845,6 +888,19 @@ pub fn parts(sql: &str) -> String {
     }
     flush(&mut text, &mut out);
     out
+}
+
+/// The value for a link to a row that has a text as its id. That database also takes one that
+/// is written in another way, and then the same row has two ids for the program: what it knows
+/// about one of them, it does not know about the other. Ours never has that.
+fn linked(p: &Program, t: &Table, c: &Column, v: &str) -> String {
+    let to = if let Ty::Id(to) = bare(&c.ty) { p.tables.iter().find(|x| x.name == *to) } else { None };
+    let Some(to) = to.filter(|to| t.place.is_some() && p.away(to) == p.away(t) && to.key.kind == Kind::Text && is_param(v)) else { return v.into() };
+    let id = format!("\"{}\"", to.key.name);
+    // In a table of its own, because MySQL does not look into the one that it changes. And it
+    // takes the type of the new value from what else can be there, so that is a text too.
+    let row = format!("SELECT {id} FROM {} WHERE {id} = {v} LIMIT 1", to.sql());
+    format!("CASE WHEN EXISTS (SELECT 1 FROM ({row}) op_row WHERE NOT ({} <=> {v})) THEN CAST(CAST('op_link ' AS SIGNED) AS CHAR) ELSE {v} END", letters(false, &id))
 }
 
 /// Whether a column of type `to` can take what the database has as `from`.
@@ -1077,7 +1133,7 @@ impl<'p> Gen<'p> {
         }
         let on = |n: &usize| {
             let j = &ps.joined[*n];
-            (format!("{} {}", j.t.sql(), j.name), format!("{} = {}{RIGHT}{n}{RIGHT}", id_of(j.t, &j.name), j.link))
+            (format!("{} {}", j.t.sql(), j.name), format!("{}{RIGHT}{n}{RIGHT}", ps.same((j.t, "id"), &id_of(j.t, &j.name), &j.link)))
         };
         let (from, first) = on(&way[0]);
         let more: String = way[1..].iter().map(on).map(|(t, on)| format!(" JOIN {t} ON {on}")).collect();
@@ -1127,7 +1183,7 @@ impl<'p> Gen<'p> {
         if ps.joined.is_empty() {
             return sql.replace(JOINS, "");
         }
-        let all: String = ps.joined.iter().enumerate().map(|(n, j)| format!(" LEFT JOIN {} {} ON {} = {}{RIGHT}{n}{RIGHT}", j.t.sql(), j.name, id_of(j.t, &j.name), j.link)).collect();
+        let all: String = ps.joined.iter().enumerate().map(|(n, j)| format!(" LEFT JOIN {} {} ON {}{RIGHT}{n}{RIGHT}", j.t.sql(), j.name, ps.same((j.t, "id"), &id_of(j.t, &j.name), &j.link))).collect();
         let mut sql = sql.replace(JOINS, &all);
         for n in 0..ps.joined.len() {
             let mut right = String::new();
@@ -1196,6 +1252,9 @@ impl<'p> Gen<'p> {
             }
             E::Bin(Op::Else, a, b) => self.instead(t, a, b, ps),
             E::Bin(op @ (Op::And | Op::Or), a, b) => {
+                if *op == Op::Or && ps.away.is_some() {
+                    ps.level.extend(self.level(e));
+                }
                 let (x, y) = (self.truth(t, a, ps, not), self.truth(t, b, ps, not));
                 (Ty::Bool, format!("({x} {} {y})", if *op == Op::And { "AND" } else { "OR" }))
             }
@@ -1400,6 +1459,21 @@ impl<'p> Gen<'p> {
         c
     }
 
+    /// The `==` in `.name > last or .name == last and .id > id`, which goes on after a row.
+    /// There, `>` goes by the rules of that database, to which `Ann` and `ann` can be the
+    /// same. So this one does too, or nobody would get to see the second of them.
+    fn level(&self, e: &Expr) -> Vec<Span> {
+        let text = |e: &Expr| crate::syntax::one_line(self.src, &self.p.comments, e.s);
+        let sides: Vec<Vec<&Expr>> = crate::walk::row(Op::Or, e).into_iter().map(|e| crate::walk::row(Op::And, e)).collect();
+        let onward = |side: &[&Expr], x: &Expr| {
+            let E::Bin(Op::Eq, a, b) = &x.k else { return false };
+            let (a, b) = (text(a), text(b));
+            let after = |y: &Expr| matches!(&y.k, E::Bin(Op::Lt | Op::Gt, c, d) if [(&a, &b), (&b, &a)].contains(&(&text(c), &text(d))));
+            // All else that is asked there is asked here too, so this lets in nobody else.
+            sides.iter().any(|other| other.iter().any(|y| after(y)) && other.iter().all(|y| after(y) || side.iter().any(|z| text(z) == text(y))))
+        };
+        sides.iter().flat_map(|side| side.iter().filter(|x| onward(side, x)).map(|x| x.s)).collect()
+    }
     #[allow(clippy::too_many_arguments)]
     fn compare(&mut self, t: &'p Table, op: Op, a: &'p Expr, b: &'p Expr, ps: &mut Params<'p>, not: bool, s: Span) -> (Ty, String) {
         let (in_a, in_b) = (self.has_col(a), self.has_col(b));
@@ -1425,6 +1499,8 @@ impl<'p> Gen<'p> {
                 }
                 return (Ty::Bool, match with_zeros(&ta, &x) {
                     Some((column, zeros)) if op == Op::Eq => format!("({column} IS NULL OR {column} = {zeros})"),
+                    // Where unknown is as good as false, an index helps with this one.
+                    Some((column, zeros)) if !not => format!("({column} > {zeros})"),
                     _ => format!("({x} IS {}NULL)", if op == Op::Ne { "NOT " } else { "" }),
                 });
             }
@@ -1471,6 +1547,9 @@ impl<'p> Gen<'p> {
         }
         let nullable = matches!(ta, Ty::Opt(_)) || matches!(tb, Ty::Opt(_));
         let away = ps.away.is_some();
+        // The choices of an enum are known, so nobody can write one in another way.
+        let exact = away && matches!(op, Op::Eq | Op::Ne | Op::In) && texty(self.p, base) && !matches!(base, Ty::Enum(_)) && !ps.level.contains(&s);
+        let mail = *base == Ty::Email || *bare(&tb) == Ty::Email;
         // Plain `=` can use an index, so keep it unless both sides can be empty.
         let word = match op {
             Op::Eq if away && matches!((&ta, &tb), (Ty::Opt(_), Ty::Opt(_))) => "<=>",
@@ -1486,7 +1565,13 @@ impl<'p> Gen<'p> {
             Op::In if matches!(base, Ty::List(_)) || is_json(base) => "=",
             Op::In => {
                 let x = with_zeros(&ta, &x).map_or(x.as_str(), |w| w.0);
-                let c = if away { format!("({x} IN ({y}))") } else { format!("({x} = ANY({y}))") };
+                let c = match away {
+                    false => format!("({x} = ANY({y}))"),
+                    true if exact => format!("({x} IN ({y}) AND {} IN ({}))", ps.exact(mail, x), ps.exact(mail, &y)),
+                    // Anything but 0 is true.
+                    true if *base == Ty::Bool => format!("(({x} <> 0) IN ({y}))"),
+                    true => format!("({x} IN ({y}))"),
+                };
                 // There, an empty list becomes one with nothing in it that is known.
                 return (Ty::Bool, if not && (nullable || away) { format!("COALESCE({c}, false)") } else { c });
             }
@@ -1530,6 +1615,16 @@ impl<'p> Gen<'p> {
                     }
                 }
                 let gives = gives.unwrap_or(Ty::Err);
+                // There, a column can be one that is never below 0, and then no result may be
+                // either. An exact number has room for all of them, and next to one of those
+                // a value would get decimals.
+                let signed = |e: &Expr, column: bool, sql: String| match e.k {
+                    _ if !away || gives != Ty::Int => sql,
+                    E::Neg(_) | E::Bin(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem, ..) if column => sql,
+                    _ if column && !sql.starts_with(IT) => format!("CAST({sql} AS DECIMAL(20, 0))"),
+                    _ => format!("CAST({sql} AS SIGNED)"),
+                };
+                let (x, y) = (signed(a, in_a, x), signed(b, in_b, y));
                 return (if maybe_zero { opt(gives) } else { gives }, format!("({x} {o} {y})"));
             }
             _ => {
@@ -1550,7 +1645,15 @@ impl<'p> Gen<'p> {
         }
         let order = if in_a && in_b && !away { order(self.p, base) } else { "" };
         let mut c = format!("({x} {word} {y}{order})");
-        if word == "IS NOT DISTINCT FROM" && !not {
+        if exact {
+            // Both can be empty where `<=>` is, and it is never unknown.
+            let same = if ["<=>", "IS DISTINCT FROM"].contains(&word) { "<=>" } else { "=" };
+            let (a, b) = (ps.exact(mail, &x), ps.exact(mail, &y));
+            c = format!("({x} {same} {y} AND {a} <=> {b})");
+            if op == Op::Ne {
+                c = format!("(NOT {c})");
+            }
+        } else if word == "IS NOT DISTINCT FROM" && !not {
             // That cannot use an index. Where unknown is as good as false, this
             // says the same and can.
             c = format!("(({x} = {y}{order}) OR ({x} IS NULL AND {y} IS NULL))");
@@ -1565,6 +1668,18 @@ impl<'p> Gen<'p> {
         }
         let coalesce = not && nullable && !["IS NOT DISTINCT FROM", "<=>"].contains(&word) && op != Op::Ne;
         (Ty::Bool, if coalesce { format!("COALESCE({c}, false)") } else { c })
+    }
+
+    /// Whether the `where` leaves out all rows that have `none` in this column.
+    pub fn leaves_out_none(&mut self, q: &'p Query, col: &'p Expr) -> bool {
+        let same = |e: &Expr| steps(e).is_some_and(|a| steps(col).is_some_and(|b| a.iter().map(|x| x.0).eq(b.iter().map(|x| x.0))));
+        q.filter.iter().flat_map(|f| crate::walk::row(Op::And, f)).any(|e| match &e.k {
+            E::Bin(Op::Ne, a, b) => same(a) && matches!(b.k, E::None),
+            E::Bin(Op::In, a, b) => same(a) && !self.has_col(b),
+            E::Bin(Op::Eq, a, b) => same(a) && !self.has_col(b) && !self.is_optional(b) || same(b) && !self.has_col(a) && !self.is_optional(a),
+            E::Bin(Op::Lt | Op::Le | Op::Gt | Op::Ge, a, b) => same(a) || same(b),
+            _ => false,
+        })
     }
 
     fn is_optional(&mut self, e: &'p Expr) -> bool {
@@ -1687,7 +1802,10 @@ impl<'p> Gen<'p> {
                 }
                 E::Col(_) | E::Field(..) | E::Call(..) if has_col(e) => {
                     keys.push((cols.len() + 1).to_string());
-                    self.sql(t, e, None, ps, false)
+                    let (ty, code) = self.sql(t, e, None, ps, false);
+                    // Anything but 0 is true, and all of that is one group.
+                    let code = if ps.away.is_some() && *bare(&ty) == Ty::Bool { format!("({code} <> 0)") } else { code };
+                    (ty, code)
                 }
                 _ => {
                     self.err("OP401", "This cannot be grouped by.", e.s).help =
@@ -2024,11 +2142,15 @@ impl<'p> Gen<'p> {
         // There, a column can have a type of its own that only a value on its own
         // takes over. So the condition looks at the steps, and not the new value.
         let by_type = t.theirs && away.is_none();
+        let mut real_days = None;
         // The query up to its `where`, and what comes after that.
         let (mut sql, mut end) = (String::new(), String::new());
         let (mut result, mut to) = (row.clone(), t);
+        // What each field of a group is filled with.
+        let mut fields = vec![];
         if group {
             let Some((filled, cols, keys)) = self.fill(op, t, q, &mut ps, s) else { return bad };
+            fields.clone_from(&cols);
             // Named, so that ORDER BY can use them.
             let cols: Vec<_> = cols.iter().zip(&filled.cols).map(|(c, to)| format!("{c} AS \"{}\"", to.name)).collect();
             sql = format!("SELECT {} FROM {from}", cols.join(", "));
@@ -2041,8 +2163,15 @@ impl<'p> Gen<'p> {
             sql = format!("SELECT {} FROM {from}", if cols.is_empty() { "true".into() } else { cols.join(", ") });
             (result, to) = (Ty::Row(filled.name.clone()), filled);
         } else if total {
-            let c;
+            let mut c;
             (result, c) = self.total(t, op, q.of.as_ref().unwrap(), &mut ps, false);
+            // The first one and the last one are at the ends of an index, but only as they are.
+            let of = c.strip_prefix(op).and_then(|c| c.strip_prefix('(')?.strip_suffix(')'));
+            let real = of.filter(|_| away.is_some()).and_then(|c| with_zeros(&result, c)).map(|(column, zeros)| (format!("{op}({column})"), format!("{column} > {zeros}")));
+            if let Some((all, test)) = real {
+                c = all;
+                real_days = Some(test);
+            }
             sql = format!("SELECT {c} FROM {from}");
         } else if insert {
             if t.key.kind == Kind::None && away.is_some() && !unused && known_by(t).is_none() {
@@ -2078,7 +2207,7 @@ impl<'p> Gen<'p> {
                     let c = t.column(n);
                     format!("\"{c}\" = (jsonb_populate_record({name}.*, jsonb_build_object({}, {v}))).\"{c}\"", text(c))
                 }
-                _ => format!("\"{}\" = {v}", t.column(n)),
+                _ => format!("\"{}\" = {}", t.column(n), self.col(t, n).map_or(v.clone(), |c| linked(self.p, t, c, v))),
             }).collect();
             sql = format!("UPDATE {name} SET {}", all.join(", "));
         } else if delete {
@@ -2093,9 +2222,9 @@ impl<'p> Gen<'p> {
             f => (vec![], f.iter().collect()),
         };
         let late: Vec<String> = late.into_iter().map(|e| self.condition(t, e, &mut ps)).collect();
-        let tests: Vec<String> = first.into_iter().map(|e| self.condition(t, e, &mut ps)).collect();
+        let tests: Vec<String> = first.into_iter().map(|e| self.condition(t, e, &mut ps)).collect::<Vec<_>>().into_iter().chain(real_days).collect();
         for (i, (e, desc)) in q.order.iter().enumerate() {
-            let (ty, col) = match &e.k {
+            let (ty, col, none) = match &e.k {
                 E::Col(n) if group && n == "id" && !to.cols.iter().any(|c| c.name == "id") => {
                     self.err("OP401", format!("{} has no field `id`.", to.name), e.s);
                     continue;
@@ -2103,7 +2232,9 @@ impl<'p> Gen<'p> {
                 E::Col(n) if group && to.cols.iter().any(|c| c.name == *n) => {
                     let ty = self.column(to, n, e.s);
                     self.sortable(&ty, e.s);
-                    (ty, format!("\"{n}\""))
+                    // Inside of a calculation, the name can be that of a column.
+                    let with = to.cols.iter().position(|c| c.name == *n).and_then(|i| fields.get(i));
+                    (ty, format!("\"{n}\""), with.cloned())
                 }
                 E::Col(_) | E::Field(..) if group => {
                     let same = steps(e).and_then(|s| q.fields.iter().find(|f| steps(&f.2).is_some_and(|x| x.iter().map(|x| x.0).eq(s.iter().map(|s| s.0)))));
@@ -2124,16 +2255,25 @@ impl<'p> Gen<'p> {
                 _ => {
                     let Some((_, ty, raw)) = self.reached(t, e, &mut ps) else { continue };
                     self.sortable(&ty, e.s);
-                    (ty, raw)
+                    if self.leaves_out_none(q, e) {
+                        (ty, raw, None)
+                    } else {
+                        let col = if away.is_some() { no_zeros(&ty, raw) } else { raw };
+                        (ty, col.clone(), Some(col))
+                    }
                 }
             };
             let desc = if *desc { " DESC" } else { "" };
             end.push_str(if i == 0 { " ORDER BY " } else { ", " });
             // By itself, that database has `none` before everything else.
-            if away.is_some() && matches!(ty, Ty::Opt(_)) {
-                _ = write!(end, "{col} IS NULL{desc}, ");
+            if let (Some(none), Some(_), Ty::Opt(_)) = (none, away, &ty) {
+                _ = write!(end, "{none} IS NULL{desc}, ");
             }
             _ = write!(end, "{col}{desc}");
+            // It would sort all rows by the rest, although nothing is left to sort.
+            if away.is_some() && !group && matches!(&e.k, E::Col(c) if self.unlike(t, c)) {
+                break;
+            }
         }
         if one {
             end.push_str(" LIMIT 1");
@@ -2188,7 +2328,7 @@ impl<'p> Gen<'p> {
                     sets.push((&c.name, format!("NULL{}", ps.says(&c.ty))));
                 }
                 let names: Vec<_> = sets.iter().map(|s| format!("\"{}\"", t.column(s.0))).collect();
-                let values = sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>().join(", ");
+                let values = sets.iter().map(|(n, v)| g.col(t, n).map_or(v.clone(), |c| linked(g.p, t, c, v))).collect::<Vec<_>>().join(", ");
                 sql = match &may {
                     Some(may) => format!("INSERT INTO {name} ({}) SELECT {values}{} WHERE {may}", names.join(", "), if away.is_some() { " FROM DUAL" } else { "" }),
                     None if names.is_empty() && away.is_none() => format!("INSERT INTO {name} DEFAULT VALUES"),

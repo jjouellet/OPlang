@@ -1411,6 +1411,13 @@ impl<'p> Gen<'p> {
             _ => false,
         })
     }
+    /// The column with the person that a row belongs to, and whether nobody else sees
+    /// any of these rows. Then `for user` says as much as `.owner == user.id`.
+    pub(super) fn person_of(&self, t: &Table) -> Option<(&'p str, bool)> {
+        let r = self.rights.get(t.name.as_str())?;
+        let Some(Via::Person(c)) = r.own else { return None };
+        Some((c, r.lines.iter().all(|l| !l.reads && l.rule.may == [May::Add])))
+    }
     /// The conditions of the lines that let more or less everyone do this, or
     /// `None` if there are none. Then the right itself says where the rows are, and
     /// an index finds them by that. Where all rows can be such, it is an empty one.
@@ -1722,7 +1729,10 @@ impl<'p> Gen<'p> {
                 // from an older version of this one. Rows that nobody has shared often
                 // have an empty one.
                 Some((Ty::Text, _)) if !t.theirs && at.me.iter().any(|m| m == c) => Right::one(format!("char_length({}) >= {SHORTEST_KEY}", at.col(t, c))),
-                Some((ty, code)) => Right::one(format!("({0} = {1} AND char_length({0}) >= {SHORTEST_KEY})", at.col(t, c), ps.again(ty, code))),
+                Some((ty, code)) => {
+                    let (col, code) = (at.col(t, c), ps.again(ty, code));
+                    Right::one(format!("({} AND char_length({col}) >= {SHORTEST_KEY})", ps.same((t, c), &col, &code)))
+                }
             },
             Via::Person(c) => match asks.who {
                 None => Right::Never,
@@ -1742,8 +1752,8 @@ impl<'p> Gen<'p> {
                     Right::If(test) => {
                         let test = Right::If(test).test().unwrap_or_default();
                         Right::one(match row {
-                            true => format!("EXISTS (SELECT{} FROM {} WHERE {} = {x} AND {test})", ps.one(), from(to, &a), id_of(to, &a)),
-                            false => ps.among(&x, &format!("SELECT {} FROM {} WHERE {test}", id_of(to, &a), from(to, &a))),
+                            true => format!("EXISTS (SELECT{} FROM {} WHERE {} AND {test})", ps.one(), from(to, &a), ps.same((t, c), &id_of(to, &a), &x)),
+                            false => ps.among((t, c), &x, &id_of(to, &a), &format!("FROM {} WHERE {test}", from(to, &a))),
                         })
                     }
                     known => known,
@@ -1758,7 +1768,7 @@ impl<'p> Gen<'p> {
                 let (mut tables, mut end) = (from(table, &a), col(table, &a, link));
                 for (of, c) in way.iter().skip(1).rev() {
                     let b = ps.alias();
-                    _ = write!(tables, " JOIN {} ON {} = {end}", from(of, &b), col(of, &b, c));
+                    _ = write!(tables, " JOIN {} ON {}", from(of, &b), ps.same((of, c), &col(of, &b, c), &end));
                     end = id_of(of, &b);
                 }
                 let mut test = format!("{} = {me}", col(table, &a, person));
@@ -1766,8 +1776,8 @@ impl<'p> Gen<'p> {
                     _ = write!(test, " AND {}", self.test(table, e, At { of: format!("{a}."), ..At::default() }, ps));
                 }
                 return Right::one(match at.single(first) {
-                    true => format!("EXISTS (SELECT{} FROM {tables} WHERE {end} = {x} AND {test})", ps.one()),
-                    false => ps.among(&x, &format!("SELECT {end} FROM {tables} WHERE {test}")),
+                    true => format!("EXISTS (SELECT{} FROM {tables} WHERE {} AND {test})", ps.one(), ps.same((t, first), &end, &x)),
+                    false => ps.among((t, first), &x, &end, &format!("FROM {tables} WHERE {test}")),
                 });
             }
         };

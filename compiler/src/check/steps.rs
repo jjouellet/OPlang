@@ -200,6 +200,17 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// Whether a change ends the request when the row has had it already, because no
+    /// choice that it gets follows itself. Where the query only finds other rows, it
+    /// changes none.
+    pub(super) fn steps_once(&self, t: &Table, col: &str, e: &Expr, q: &Query) -> bool {
+        let Some(c) = self.col(t, col).filter(|c| c.free.is_none()) else { return false };
+        let of = if let Ty::Enum(n) = bare(&c.ty) { self.p.find_enum(n) } else { None };
+        let Some(of) = of.filter(|of| of.has_steps() && of.free.is_none()) else { return false };
+        let again = |n: &str| of.choices.iter().any(|c| c.name == n && c.then.iter().any(|t| t.0 == n));
+        q.filter.as_ref().and_then(|f| named(f, col)).is_none() && choices_in(e).is_some_and(|all| all.iter().all(|n| n.is_some_and(|n| !again(n))))
+    }
+
     /// What has to be true for a change of `c` in a row that the query finds. `old`
     /// and `new` are what it has and what it gets, as SQL.
     pub(crate) fn step(&mut self, (t, c): (&'p Table, &'p Column), (e, q): (&'p Expr, &'p Query), (old, new): (&str, &str), away: bool) -> Option<Step> {

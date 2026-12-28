@@ -71,7 +71,7 @@ pub use language::*;
 pub use mail::MAIL_TABLE;
 pub use map::*;
 #[cfg(feature = "mysql")]
-pub use mysql::{added, far, far_email, far_json, give, give_saved, new_uuid, Arg, Ask, Away, On, Part, Row as FarRow};
+pub use mysql::{added, far, far_email, far_json, give, give_saved, new_uuid, small, Arg, Ask, Away, On, Part, Row as FarRow};
 #[cfg(feature = "outside")]
 pub use outside::{as_form, as_json, basic, put_key, HttpAnswer, Sent, Service};
 #[cfg(feature = "patterns")]

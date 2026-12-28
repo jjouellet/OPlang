@@ -6,6 +6,8 @@ use super::*;
 
 /// What only goes with someone who looks at a page.
 const BROWSER: [&str; 2] = ["request", "cookies"];
+/// So many of one person can wait that are due. Whoever starts more hears that.
+const MOST_WAITING: usize = 1000;
 /// What starts or ends a session.
 const SESSIONS: [&str; 3] = ["login", "sign_in", "logout"];
 
@@ -211,7 +213,10 @@ impl<'p> Gen<'p> {
         }
         let Some(args) = args else { return none };
         sig.iter().for_each(|t| self.as_a_whole(t, true));
-        let add = self.query("INSERT INTO op_job (name, input, starter, due) VALUES ($1, $2::text::jsonb, $3, greatest($4::timestamptz, now()))".into());
+        let add = self.query(format!(
+            "INSERT INTO op_job (name, input, starter, due) SELECT $1, $2::text::jsonb, $3, greatest($4::timestamptz, now()) \
+             WHERE $5 OR (SELECT count(*) FROM (SELECT FROM op_job WHERE starter = $3 AND due <= now() LIMIT {MOST_WAITING}) waits) < {MOST_WAITING}"
+        ));
         let (mut types, mut values, mut json) = (String::new(), String::new(), String::new());
         for (i, ((name, _, t), a)) in f.params.iter().zip(&args).enumerate() {
             _ = write!(types, "{}, ", rust(t));

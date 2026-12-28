@@ -1,6 +1,6 @@
 """What programs do with databases that have something in them already: from an older version, or from
 another program. Every check has a database of its own. Usage: databases.py [build | run | names of checks]"""
-import base64, concurrent.futures, filecmp, hashlib, itertools, json, os, re, select, shutil, signal, socket, socketserver, ssl, struct, subprocess, sys, threading, time
+import base64, concurrent.futures, filecmp, hashlib, itertools, json, os, re, select, shutil, signal, socket, socketserver, ssl, struct, subprocess, sys, threading, time, urllib.parse as U
 from client import Holding, MYSQLS, PG, Server, check, finish, mysql, psql, ready, token, until, waiting
 
 HOME = "/tmp/databases"
@@ -207,7 +207,7 @@ route GET "/customers/in" access public query { ids: [Id<Customer>] max 9 } uses
 route GET "/customers/plan" access public query { plan: Text? max 9 } uses db.read {
   return json([[c.id for c in db.all(Customer where .plan == query.plan order .id limit 9)], [c.id for c in db.all(Customer where .plan != query.plan order .id limit 9)]])
 }
-route GET "/customers/page" access public query { from: Int min 0 max 999, size: Int min 0 max 50 } uses db.read { return json([c.id for c in db.all(Customer order .name desc, .id limit query.size offset query.from max 999)]) }
+route GET "/customers/page" access public query { from: Int min 0 max 999, size: Int min 0 max 50 } uses db.read { return json([c.id for c in db.all(Customer order .name desc, .id desc limit query.size offset query.from max 999)]) }
 route GET "/customers/by" access public query { mail: Email } uses db.read { return json(db.one(Customer where .mail == query.mail)?.name) }
 route GET "/customers/old" access public query { day: Date } uses db.read { return json(db.count(Customer where .plan == "gold" and .since.date() <= query.day and (.born ?? query.day) < query.day)) }
 route POST "/customers" access public form { mail: Email, name: Text max 80, plan: Text? max 4, score: Float? min -9 max 9, born: Date?, wakes: TimeOfDay?, labels: [Text max 9] max 3, vip: Bool } uses db.write {
@@ -449,7 +449,7 @@ route POST "/pay" access public form { id: Id<Order> } uses db.read, db.write {
 }
 route GET "/slow" access public query { q: Text max 9 } uses db.read { return json(db.count(Slow where .code contains query.q)) }
 route GET "/orders" access public uses db.read {
-  return json([[o.code for o in db.all(Order order .note, .id limit 100)], [o.code for o in db.all(Order order .note desc, .id limit 100)], [p.note ?? "-" for p in db.group(Order into PerState { state: .state, note: .note, n: count() } order .note limit 9)]])
+  return json([[o.code for o in db.all(Order where .code in ["a", "b", "c", "d"] order .note, .id limit 100)], [o.code for o in db.all(Order where .code in ["a", "b", "c", "d"] order .note desc, .id limit 100)], [p.note ?? "-" for p in db.group(Order into PerState { state: .state, note: .note, n: count() } order .note limit 9)]])
 }
 route GET "/some" access public query { codes: [Text max 9] max 64, notes: [Text max 9] max 64 } uses db.read { return json(db.count(Order where .code in query.codes or .note in query.notes)) }
 route POST "/course" access public uses db.write { return json(db.insert(Course { places: 5 }).id) }
@@ -475,7 +475,138 @@ table Page existing "pages" in desk { id: Int doc: Id<Doc> }
 route POST "/" access public form { state: Text max 9 } uses db.write { return json(db.insert(Order { state: form.state, kinds: "a" }).id) }
 route GET "/" access public uses db.read { return json([db.count(Again), db.count(Doc), db.count(Page)]) }
 """
+PHOTOS = 'table Album {{ name: Text max 40 scan: File? {} }}\nroute GET "/" access public uses db.read {{ return json(db.count(Album)) }}'
+TAGS = """
+table Tag existing "tags" {{ name: Text max 40{} }}
+route POST "/" access public form {{ name: Text max 40 }} uses db.write {{ db.insert(Tag {{ name: form.name }}){} return json("saved") }}
+"""
+# What such a database calls the same, or cannot find quickly, although a program does not see it like that.
+THERE_SQL = """
+set sql_mode = '';
+create table digits (d int primary key); insert into digits values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+create table orders (id varchar(40) not null primary key, mail varchar(190) not null, coupon varchar(40) not null, old varchar(40) character set latin1, total decimal(10,2) not null, key (mail), key (coupon), key (old));
+create table refunds (id int not null auto_increment primary key, order_id varchar(40) not null, key (order_id), foreign key (order_id) references orders (id));
+create table papers (id varchar(40) not null primary key, owner_id bigint not null, title varchar(99) not null, share varchar(100) unique, key (owner_id));
+create table helpers (paper_id varchar(40) not null, person_id bigint not null, primary key (paper_id, person_id), key (person_id));
+create table notes (id int not null auto_increment primary key, paper_id varchar(40) not null, text varchar(99) not null, key (paper_id));
+create table visits (id int not null auto_increment primary key, name varchar(40) not null, seen datetime, day date, points int unsigned not null, big bigint unsigned not null, flag tinyint(1) not null, key (seen), key (day), key (name));
+create table tokens (id char(36) character set utf8mb4 collate utf8mb4_bin not null primary key, name varchar(40) not null);
+create view slow as select name from visits where id = 1 and sleep(3) = 0;
+create table names (id int not null auto_increment primary key, name varchar(40) not null, key (name)); insert into names (name) values ('Ann'), ('bob'), ('ann'), ('ANN'), ('Ann'), ('carl');
+insert into visits (name, seen, day, points, big, flag) select concat('v', a.d % 3), '2026-01-01' + interval a.d + 10 * b.d + 100 * c.d + 1000 * d.d minute, '2026-01-01' + interval a.d + 10 * b.d + 100 * c.d + 1000 * d.d day, 5, 5, 1 from digits a, digits b, digits c, digits d;
+insert into visits (name, seen, day, points, big, flag) values ('zero', '0000-00-00 00:00:00', '0000-00-00', 0, 0, 0), ('none', null, null, 0, 0, 0), ('some', '2026-02-01', '2026-02-01', 0, 0, 0), ('late', '2026-03-01', '2026-03-01', 0, 0, 0),
+  ('yes', null, null, 7, 9000000000000000000, 1), ('odd', null, null, 0, 0, 2), ('less', null, null, 0, 0, -1), ('no', null, null, 0, 0, 0);
+insert into orders select concat('o', id), concat('o', id, '@example.com'), concat('c', id), concat('c', id), 1 from visits;
+insert into orders values ('clx3k9fqwer', 'Info@Example.de', 'Save-10', 'Käse', 80), ('b', 'info@müller.de', 'café', null, 5), ('c', 'info@K.org', 'x', '', 5);
+insert into papers values ('paper', 1, 'of ann', 'Fifteen or more letters'), ('other', 2, 'of bob', null);
+insert into helpers values ('PAPER', 2), ('other', 3);
+insert into notes (paper_id, text) values ('paper', 'a'), ('PAPER', 'b'), ('other', 'c');
+insert into tokens values ('ABCDEF00-0000-4000-8000-000000000001', 'big'), ('abcdef00-0000-4000-8000-000000000002', 'small');
+"""
+THERE = """
+settings { there_db: SecretKey }
+database there mysql settings.there_db
+table User { email: Email unique password: Password }
+table Order existing "orders" in there { id: Text max 40 mail: Email coupon: Text max 40 old: Text? max 40 total: Decimal<2> index .mail index .coupon index .old }
+table Refund existing "refunds" in there { id: Int order: Id<Order> as "order_id" }
+table Paid { order: Id<Order> unique total: Decimal<2> }
+table Paper existing "papers" in there owned by owner {
+  id: Text max 40
+  owner: Id<User> as "owner_id"
+  title: Text max 99
+  share: Text? max 100 unique
+  read .title by Helper.person
+  read .title by .share
+}
+table Helper existing "helpers" in there owned by paper { id: none paper: Id<Paper> as "paper_id" person: Id<User> as "person_id" unique .paper, .person }
+table Note existing "notes" in there owned by paper { id: Int paper: Id<Paper> as "paper_id" text: Text max 99 read by .paper to read .title }
+table Visit existing "visits" in there { id: Int name: Text max 40 seen: Time? day: Date? points: Int big: Int flag: Bool index .seen index .day index .name }
+table Token existing "tokens" in there { id: Uuid name: Text max 40 }
+table Slow existing "slow" in there { id: none name: Text max 40 }
+table Named existing "names" in there { id: Int name: Text max 40 index .name }
+type Ref { id: Id<Order> }
+fn ids(orders: [Ref]) -> [Id<Order>] { return [o.id for o in orders] }
+fn titles(papers: [Title]) -> [Text] { return [p.title for p in papers] }
+type Title { title: Text }
+type Line { text: Text of: Text? }
+type Sum { id: Id<Refund> total: Decimal<2>? }
+type Worked { plus: Int less: Int times: Int part: Int? rest: Int? turned: Int big: Int }
+type PerFlag { flag: Bool n: Int }
+type PerName { name: Text last: Date? n: Int }
+type PerDay { seen: Date? n: Int }
+
+route GET "/orders" access public query { id: Id<Order>, coupon: Text max 40, old: Text? max 40, mail: Email } uses db.read {
+  let few: [Id<Order>] = ["clx3k9fqwer".to_id(Order) ?? query.id, "b".to_id(Order) ?? query.id, "c".to_id(Order) ?? query.id]
+  return json([
+    ids(db.all(Order into Ref { id: .id } where .id == query.id order .id limit 9)), ids(db.all(Order into Ref { id: .id } where .id in [query.id] order .id limit 9)), ids(db.all(Order into Ref { id: .id } where .id != query.id and .id in few order .id limit 9)),
+    ids(db.all(Order into Ref { id: .id } where .coupon == query.coupon order .id limit 9)), ids(db.all(Order into Ref { id: .id } where .coupon in [query.coupon] order .id limit 9)), ids(db.all(Order into Ref { id: .id } where any(.coupon == c or .old == c for c in [query.coupon]) and .id in few order .id limit 9)),
+    ids(db.all(Order into Ref { id: .id } where .coupon != query.coupon and .id in few order .id limit 9)), ids(db.all(Order into Ref { id: .id } where not (.coupon == query.coupon) and .id in few order .id limit 9)), ids(db.all(Order into Ref { id: .id } where not (.coupon in [query.coupon]) and .id in few order .id limit 9)),
+    ids(db.all(Order into Ref { id: .id } where .old == query.old order .id limit 9)), ids(db.all(Order into Ref { id: .id } where .old != query.old and .id in few order .id limit 9)),
+    ids(db.all(Order into Ref { id: .id } where .mail == query.mail order .id limit 9)), ids(db.all(Order into Ref { id: .id } where .mail in [query.mail] order .id limit 9)), ids(db.all(Order into Ref { id: .id } where .mail != query.mail and .id in few order .id limit 9))
+  ])
+}
+route GET "/orders/same" access public uses db.read {
+  let o = db.one(Order where .coupon == "Save-10")?
+  return json([db.count(Order where .mail == o.mail), db.count(Order where .mail in [o.mail]), db.count(Order where .id == o.id), db.count(Order where .old == o.old), db.count(Order where .old == .coupon and .id in [o.id])])
+}
+route POST "/refund" access public form { order: Id<Order> } uses db.read, db.write {
+  let o = db.one(Order where .id == form.order)?
+  let paid = db.insert(Paid { order: form.order, total: o.total })?
+  return json(paid.total)
+}
+route POST "/refund/there" access public form { order: Id<Order>, move: Id<Refund>? } uses db.read, db.write {
+  if let r = form.move { return json(db.update(Refund where .id == r set .order = form.order)) }
+  if db.count(Refund where .order == form.order) > 0 { return bad_request("Once.") }
+  return json(db.insert(Refund { order: form.order }).id)
+}
+route GET "/refunds" access public uses db.read { return json([r.total for r in db.all(Refund into Sum { id: .id, total: .order.total } order .id limit 9)]) }
+route POST "/join" access public form { email: Email, password: Secret } uses db.write, auth {
+  let hash = password.hash(form.password)
+  let u = db.insert(User { email: form.email, password: hash })?
+  return json(auth.login(form.email, form.password))
+}
+route GET "/papers" access public(visitor) query { code: Text max 100 } uses db.read { return json(titles(db.all(Paper for visitor with query.code into Title { title: .title } order .id limit 9))) }
+route GET "/papers/mine" access signed_in(user) uses db.read { return json([titles(db.all(Paper for user into Title { title: .title } order .id limit 9)), [n.text for n in db.all(Note for user into Line { text: .text, of: .paper.title } order .id limit 9)]]) }
+route POST "/notes" access signed_in(user) form { paper: Id<Paper>, note: Id<Note>? } uses db.write {
+  if let n = form.note { return json(db.update(Note for user where .id == n set .paper = form.paper)) }
+  return json(db.insert(Note for user { paper: form.paper, text: "new" }).id)
+}
+route GET "/visits/seen" access public uses db.read { return json([v.name for v in db.all(Visit where .seen != none order .seen desc limit 3)]) }
+route GET "/visits/after" access public query { day: Date } uses db.read { return json([v.id for v in db.all(Visit where .day >= query.day order .day limit 3)]) }
+route GET "/visits/days" access public uses db.read { return json([db.min(Visit .day), db.max(Visit .day)]) }
+route GET "/visits/times" access public uses db.read { return json([db.min(Visit .seen), db.max(Visit .seen)]) }
+route GET "/visits/none" access public uses db.read {
+  let some = ["zero", "none", "some", "late"]
+  return json([[v.name for v in db.all(Visit where .name in some order .day, .id limit 9)], [v.name for v in db.all(Visit where .name in some order .day desc, .id limit 9)]])
+}
+route GET "/visits/last" access public uses db.read {
+  let some = ["zero", "some", "late"]
+  let few = db.group(Visit into PerName { name: .name, last: max(.day), n: count() } where .name in some order .last limit 9)
+  let turned = db.group(Visit into PerName { name: .name, last: max(.day), n: count() } where .name in some order .last desc limit 9)
+  return json([[v.name for v in few], [v.name for v in turned]])
+}
+route GET "/visits/per-day" access public uses db.read { return json([v.seen for v in db.group(Visit into PerDay { seen: .day, n: count() } where .name in ["none", "some"] order .seen limit 9)]) }
+route GET "/visits/worked" access public query { by: Int min -9 max 9 } uses db.read {
+  return json(db.all(Visit into Worked { plus: .points + query.by, less: query.by - .points, times: .points * query.by, part: .points / query.by, rest: .points % query.by, turned: -.points, big: .big + query.by } where .name == "yes" order .id limit 1))
+}
+route GET "/visits/flags" access public uses db.read {
+  let some = ["yes", "odd", "less"]
+  return json([db.count(Visit where .flag in [true] and .name in some), db.count(Visit where .flag in [false] and .name in some), db.count(Visit where any(.flag == f for f in [true]) and .name in some), db.count(Visit where .flag == true and .name in some)])
+}
+route GET "/visits/per-flag" access public uses db.read { return json(db.group(Visit into PerFlag { flag: .flag, n: count() } where .name in ["yes", "odd", "less"] order .n limit 9)) }
+route POST "/visits/among" access public body { ids: [Id<Visit>] max 100_000, names: [Text max 9] max 100_000 } uses db.read { return json([db.count(Visit where .id in body.ids), db.count(Visit where .name in body.names)]) }
+route GET "/tokens" access public uses db.read { return json([t.name for t in db.all(Token order .id limit 9)]) }
+route GET "/tokens/{id: Id<Token>}" access public uses db.read { return json(db.one(Token where .id == id)?.name) }
+route GET "/names" access public query { name: Text max 40, id: Id<Named> } uses db.read {
+  return json(db.one(Named where .name > query.name or .name == query.name and .id > query.id order .name, .id)?)
+}
+route GET "/slow" access public uses db.read { return json(db.count(Slow)) }
+route POST "/slow" access public uses db.read { return json(db.count(Slow)) }
+route GET "/quick" access public uses db.read { return json(db.count(Token)) }
+route POST "/quick" access public uses db.read { return json(db.count(Token)) }
+"""
 PROGRAMS = {
+    "there": THERE,
     "shop": SHOP, "days": DAYS, "desk": DESK, "misdesk": MISDESK,
     "members": ACCOUNTS.format(table=MEMBERS.format("Password bcrypt")),
     "plain": ACCOUNTS.format(table=MEMBERS.format("Password")),
@@ -496,6 +627,20 @@ PROGRAMS = {
     "peek": 'table User { email: Email unique password: Password }\nroute GET "/me" access signed_in(user) { return json("me") }',
     "peeks": 'table User { email: Email unique password: Password }\ntable Shown existing "public.user" { id: Int email: Text password: Text }\nroute GET "/me" access signed_in(user) { return json("me") }\nroute GET "/" access public uses db.read { return json(db.all(Shown order .id limit 9)) }',
     "sessions": 'table User { email: Email unique password: Password }\ntable Shown existing "public.op_session" { id: none user: Int as "user_id" }\nroute GET "/me" access signed_in(user) { return json("me") }\nroute GET "/" access public uses db.read { return json(db.count(Shown)) }',
+    # A column that can be empty, and then no longer.
+    "sheets": 'table Sheet { title: Text max 99 note: Text? max 99 }\nroute GET "/" access public uses db.read { return json(db.count(Sheet)) }',
+    "noted": 'table Sheet { title: Text max 99 note: Text max 99 = "nothing" }\nroute GET "/" access public uses db.read { return json(db.count(Sheet)) }',
+    # One of its columns with files is not mentioned for a while, or never again.
+    "photos": PHOTOS.format("photo: File?"), "nophotos": PHOTOS.format(""), "droppedphotos": PHOTOS.format("drop .photo"),
+    "nofiles": 'table Album { name: Text max 40 }\nroute GET "/" access public uses db.read { return json(db.count(Album)) }',
+    "pair": 'table Kept { n: Int }\ntable Author { name: Text max 40 best: Id<Book>? }\ntable Book { title: Text max 40 author: Id<Author> }\nroute GET "/" access public uses db.read { return json(db.count(Kept)) }',
+    "nopair": 'table Kept { n: Int }\ndrop table Author\ndrop table Book\nroute GET "/" access public uses db.read { return json(db.count(Kept)) }',
+    "tags": TAGS.format(" unique", "?"), "othertags": TAGS.format("", ""),
+    # Jobs, of which none runs by itself.
+    "waits": """table Done { text: Text max 99 }
+job note(text: Text) uses db.write { db.insert(Done { text: text }) }
+route POST "/notes" access public form { text: Text max 99, days: Int min 0 max 99 } uses jobs, clock { jobs.start(note(form.text), time.now().plus_days(form.days)) return json("started") }
+""",
     # Its links take `A` and `a` for the same, and the ids do not.
     "links": 'table Doc existing "docs" { id: Text max 40 as "slug" }\ntable Page existing "pages" { id: Int doc: Id<Doc> sheet: Id<Doc> }\nroute GET "/" access public uses db.read { return json(db.count(Doc) + db.count(Page)) }',
 }
@@ -629,6 +774,10 @@ def twice():
     links = "create collation loose (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create table docs (slug text primary key); create table pages (id int primary key, doc text not null, sheet text collate loose not null); create index on pages (doc); create index on pages (sheet);"
     said = migrate("links", database(links))
     check("or because of its collation", "pages.sheet takes different texts for the same, like `A` and `a` (the collation loose), and docs.slug does not" in said and "pages.doc" not in said, said)
+    said = migrate("links", database(links.replace("slug text", "slug text collate loose")))
+    check("an id that is the same as others", said.startswith("exit 1") and "docs.slug takes different texts for the same, like `A` and `a` (the collation loose), so for the program, one row would have many ids. Write `id: none`" in said, said)
+    said = migrate("othertags", database("create extension citext; create table tags (id bigserial primary key, name citext not null)"))
+    check("what is no id is only said", said.startswith("[note] tags.name takes different texts for the same, like `A` and `a` (citext), and there, `==` does too.") and said.count("\n") == 1, said)
 
 FILL = "insert into paper (title, note) select 'paper ' || n, repeat('x', 90) from generate_series(1, 150000) n"
 def large():
@@ -647,11 +796,60 @@ def large():
     check("an index that was not finished", until(lambda: left() == "1|0"), left())
     busy.done()
     said = migrate("two", db, "add")
-    check("the next one makes it again", "exit" not in said and said.count("is a large table") == 2 and left() == "0|2", (said, left()))
+    check("the next one makes it again", "exit" not in said and "was never finished, so it is made again" in said and said.count("is a large table") == 2 and left() == "0|2", (said, left()))
     # One that cannot be, because two rows have the same.
     db = database(); migrate("one", db); does(db, FILL); does(db, "insert into paper (title) values ('paper 7')")
     said = migrate("two", db, "add")
     check("an index that cannot be made leaves nothing behind", "could not create unique index" in said and left() == "0|0" and columns(db, "paper").endswith("lines"), (said, left(), columns(db, "paper")))
+
+def in_parts():
+    """What an update fills in, or takes back, while someone has the last of many rows and does not let go of it."""
+    db = database(); migrate("sheets", db); does(db, "insert into sheet (title) select 'sheet ' || n from generate_series(1, 150000) n")
+    first = lambda: psql(db, "select coalesce(note, '-') from sheet where title = 'sheet 1'"); state = lambda: psql(db, "select count(*) filter (where note = 'nothing'), count(*) filter (where note is null) from sheet")
+    last = Holding(db, "select from sheet where title = 'sheet 150000' for update"); p = migrating("noted", db, "add")
+    check("an update fills in some rows at a time", until(lambda: first() == "nothing", 10) and p.poll() is None, (first(), p.poll()))
+    does(db, "set lock_timeout = '2s'; update sheet set title = 'mine' where id = 2"); last.done(); said = p.communicate(timeout=60)[0]
+    check("and all of them in the end", p.returncode == 0 and "sheet.note was empty in 150000 rows" in said and state() == "150000|0" and psql(db, "select count(*), count(distinct row) from op_filled") == "150000|150000", (said, state()))
+    # It is given up, and then that is ended as well before it is done.
+    last = Holding(db, "select from op_filled where ctid = (select max(ctid) from op_filled) for update"); p = migrating("sheets", db)
+    check("it takes them back in the same way", until(lambda: first() == "-", 10) and p.poll() is None, (first(), p.poll()))
+    os.killpg(p.pid, signal.SIGKILL); p.wait(); last.done(); said = migrate("sheets", db)
+    check("and goes on after it was ended", "exit" not in said and state() == "0|150000" and psql(db, "select to_regclass('op_filled') is null") == "t", (said, state()))
+    # The second step fails in the middle, so the version from before goes on.
+    p = migrating("noted", db); until(lambda: first() == "nothing", 10); last = Holding(db, "select from sheet where title = 'sheet 150000' for update")
+    until(lambda: waiting(db, "Lock") == 1); psql(db, "select pg_cancel_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"); last.done()
+    said = p.communicate(timeout=60)[0]; does(db, "insert into sheet (title) values ('new')")
+    check("an update that fails leaves no default behind", p.returncode == 1 and psql(db, "select note is null from sheet where title = 'new'") == "t", (p.returncode, said))
+
+def files_stay():
+    """The files in a column that the program does not mention are still in use."""
+    db = database(); migrate("photos", db)
+    def file(name): return int(does(db, f"insert into op_file (name, kind, data, created) values ('{name}', 'image/png', 'x', now() - interval '2 hours') returning id"))
+    does(db, f"insert into album (name, photo) values ('a', {file('photo')})"); there = lambda: psql(db, "select string_agg(name, ' ' order by name) from op_file")
+    def tidied(name):
+        """What is left after a server of that program has removed what nobody uses."""
+        file("unused"); said = migrate(name, db); s = Server(app(name), db=db); until(lambda: "unused" not in there()); s.stop(); return there(), said
+    seen = tidied("nophotos"); check("files stay with a column that the program does not mention", seen[0] == "photo" and "the program does not use album.photo. What is in there stays" in seen[1], seen)
+    migrate("nofiles", db); seen = tidied("nophotos"); check("also when it had no files at all for a while", seen[0] == "photo", seen)
+    seen = tidied("photos"); check("and the column can come back", seen == ("photo", "") and psql(db, "select f.name from album a join op_file f on f.id = a.photo") == "photo", seen)
+    seen = tidied("droppedphotos"); check("they only go when the column does", seen[0] == "" and "album.photo is gone, as the program says" in seen[1], seen)
+
+def both_go():
+    """Two tables that point to each other, and one that something else needs."""
+    db = database(); migrate("pair", db); does(db, "insert into author (name) values ('ann'); insert into book (title, author) values ('b', 1); update author set best = 1")
+    does(db, "create table review (book bigint references book)"); left = lambda: psql(db, "select concat_ws(' ', to_regclass('author'), to_regclass('book'))"); said = migrate("nopair", db)
+    check("a table that something else needs does not go", said.startswith("exit 1") and "the tables author and book cannot go" in said and "on table review depends on table book" in said and left() == "author book", (said, left()))
+    does(db, "drop table review"); said = migrate("nopair", db)
+    check("two tables that point to each other can go", "The table author is gone, as the program says." in said and "The table book is gone, as the program says." in said and "exit" not in said and left() == "", (said, left()))
+
+def later_rules():
+    """A rule of another program that only counts at the end of a transaction."""
+    def tags(rule): return database(f"create table tags (id bigserial primary key, name text not null, constraint tags_name unique (name) {rule})")
+    said = [migrate("tags", tags(r)) for r in ("deferrable", "deferrable initially deferred", "")]
+    check("a unique rule that is DEFERRABLE is refused before anyone saves something", all(s.startswith("exit 1") and "tags has the rule tags_name, which is DEFERRABLE" in s and "Leave out `unique`" in s for s in said[:2]) and said[2] == "", said)
+    for rule in ("deferrable", "deferrable initially deferred"):
+        db = tags(rule); said = migrate("othertags", db); s = Server(app("othertags"), db=db); codes = [s.ask("POST", "/", {"name": n})[0] for n in ("a", "a", "b")]
+        check(f"without it, a second one gets 409 ({rule})", said == "" and codes == [200, 409, 200] and psql(db, "select count(*) from tags") == "2", (said, codes, s.said()[-500:])); s.stop()
 
 def rules():
     """Another program that uses the same database cannot save what this one could not read."""
@@ -996,8 +1194,103 @@ def isolation():
         check(f"nobody gets more places than there are, with {level}", sorted(all_) == [200] * 5 + [400] * 35 and psql(db, f"select count(*) from seat where course = {course}") == "5", (all_, s.said()))
         s.stop()
 
-def mariadb(): market("mariadb"); teams("mariadb"); days("mariadb"); desk("mariadb"); misdesk("mariadb"); reaching("mariadb")
-def mysql8(): market("mysql"); teams("mysql"); days("mysql"); desk("mysql"); misdesk("mysql"); reaching("mysql")
+def rows_read(which, does):
+    """What it gives, and how many rows the server goes through for that. Others can ask something at the same time, so the fewest count."""
+    def so_far(): return sum(int(l.split("\t")[1]) for l in mysql(which, "", "show global status like 'Handler_read%'").splitlines())
+    fewest = None
+    for _ in range(3):
+        a, b, got, c = so_far(), so_far(), does(), so_far()
+        fewest = min(c - b - (b - a), fewest if fewest is not None else c)
+    return got, max(fewest, 0)
+
+def there(which):
+    """What such a database calls the same or cannot find quickly, although a program does not see it like that."""
+    name, db = f"databases{next(numbers)}", database()
+    mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, THERE_SQL)
+    env = {"APP_THERE_DB": f"mysql://root:test@{MYSQLS[which]}/{name}"}; said = migrate("there", db, **env)
+    s = Server(app("there"), db=db, OP_THREADS=1, OP_PROXIES=1, **env)
+    def my(q): return mysql(which, name, q)
+    def got(answer): status, text, _ = answer; return json.loads(text) if status == 200 else status
+    def get(path, who=None, **query): return got(s.ask("GET", path + ("?" + U.urlencode(query) if query else ""), cookie=who))
+    def post(path, who=None, js=None, **form): return got(s.ask("POST", path, js=js) if js else s.ask("POST", path, form, who))
+    alike(which, my, get, post, db, s); alike_rights(which, my, get, post, s); gaps(which, get, s); signs(which, get, s, said); many(which, post, s); crowd(which, s)
+    s.stop()
+
+def alike(which, my, get, post, db, s):
+    """Two texts that such a database takes for the same, like `A` and `a`. For a program they are two, or a visitor gets the same thing once for each way to write it."""
+    id = "clx3k9fqwer"; others = ["CLX3k9fqwer", "clx3k9fqw\u00e9r", "clx3k9fqwer\u200b", "\uff43lx3k9fqwer"]
+    check(f"{which}: a refund for each order, and not for each way to write its id", [post("/refund", order=o) for o in [*others, id, id]] == [404] * 4 + ["80.00", 404] and psql(db, "select count(*) from paid") == "1", (psql(db, "select * from paid"), s.said()))
+    check(f"{which}: also where that database looks after the links", [isinstance(post("/refund/there", order=o), int) and post("/refund/there", order=o) for o in [*others, id]] == [400] * 5 and my("select group_concat(order_id) from refunds") == id, (my("select * from refunds"), s.said()))
+    check(f"{which}: nor when a link changes", [post("/refund/there", order=o, move=1) for o in [*others, "b"]] == [400] * 4 + [1] and my("select group_concat(order_id) from refunds") == "b", (my("select * from refunds"), s.said()))
+    def find(id="-", coupon="-", old="-", mail="x@example.com"):
+        found = get("/orders", id=id, coupon=coupon, mail=mail, **({"old": old} if old else {})); return found if isinstance(found, list) else [found] * 14
+    none, all_, three = [], ["b", "c", id], ["b", "c", id]
+    same = find(id, "Save-10", "K\u00e4se", "info@example.de")
+    check(f"{which}: what is the same", same == [[id], [id], ["b", "c"], [id], [id], [id], ["b", "c"], ["b", "c"], ["b", "c"], [id], ["b", "c"], [id], [id], ["b", "c"]], (same, s.said()))
+    for what, *how in [("other capitals", id.upper(), "save-10", "k\u00e4se"), ("other accents", others[1], "S\u00e0ve-10", "Kase"), ("something that nobody sees", others[2], "Save-10\u00ad", "K\u00e4se\u00ad")]:
+        found = find(*how)
+        check(f"{which}: but not {what}", found[:11] == [none, none, all_, none, none, none, three, three, three, none, three], (found, s.said()))
+    check(f"{which}: nor what is empty", find(old=None)[9:11] == [["b"], ["c", id]], (find(old=None), s.said()))
+    # An address with other capitals is the same one, and one with other letters is not.
+    found = [find(mail=m)[11:] for m in ("INFO@example.de", "info@muller.de", "info@k.org")]
+    check(f"{which}: addresses", found == [[[id], [id], ["b", "c"]], [none, none, three], [none, none, three]], (found, s.said()))
+    check(f"{which}: what a row has itself", get("/orders/same") == [1, 1, 1, 1, 0], (get("/orders/same"), s.said()))
+    found, read = rows_read(which, lambda: find("o5", "c6", "c7", "o8@example.com"))
+    check(f"{which}: and an index still finds all of these", found[0] == ["o5"] and found[3] == ["o6"] and found[9] == ["o7"] and found[11] == ["o8"] and read < 1000, (found, read))
+
+def alike_rights(which, my, get, post, s):
+    """The same for who may do what."""
+    ann, bob, cat = [token(s.ask("POST", "/join", {"email": f"{n}@example.com", "password": f"{n} pass word"})[2]) for n in ("ann", "bob", "cat")]
+    check(f"{which}: a code is a code", [get("/papers", code=c) for c in ("Fifteen or more letters", "fifteen or more letters", "Fifteen or m\u00f6re letters")] == [["of ann"], [], []], s.said())
+    check(f"{which}: links only lead to that very row", [get("/papers/mine", w) for w in (ann, bob, cat)] == [[["of ann"], ["a"]], [["of bob"], ["c"]], [["of bob"], ["c"]]], ([get("/papers/mine", w) for w in (ann, bob, cat)], s.said()))
+    check(f"{which}: adding to one", [isinstance(post("/notes", ann, paper=p), int) and post("/notes", ann, paper=p) for p in ("PAPER", "p\u00e4per", "other")] == [404] * 3 and post("/notes", ann, paper="paper") == 4, (my("select * from notes"), s.said()))
+    check(f"{which}: moving it to one", [post("/notes", ann, paper=p, note=1) for p in ("PAPER", "other")] in ([0, 0], [400, 0]) and my("select paper_id from notes where id = 1") == "paper", (my("select * from notes"), s.said()))
+
+def gaps(which, get, s):
+    """What is `none` comes last here, and first there."""
+    seen, last = [], {"name": "A", "id": 1}
+    while isinstance(last := get("/names", **last), dict) and len(seen) < 9: seen.append((last["name"], last["id"]))
+    check(f"{which}: going on after each row skips none of them", seen == [("Ann", 1), ("ann", 3), ("ANN", 4), ("Ann", 5), ("bob", 2), ("carl", 6)], (seen, last, s.said()[-500:]))
+    check(f"{which}: a day of zeros is none, also in the order", get("/visits/none") == [["some", "late", "zero", "none"], ["zero", "none", "late", "some"]], (get("/visits/none"), s.said()))
+    check(f"{which}: the last total", get("/visits/last") == [["some", "late", "zero"], ["zero", "late", "some"]], (get("/visits/last"), s.said()))
+    check(f"{which}: a field that is called like another column", get("/visits/per-day") == ["2026-02-01", None], (get("/visits/per-day"), s.said()))
+    for path, want in (("/visits/seen", ["late", "some", "v0"]), ("/visits/after?day=2030-01-01", None), ("/visits/days", ["2026-01-01", "2053-05-18"]), ("/visits/times", [1767225600, 1772323200])):
+        found, read = rows_read(which, lambda: get(path))
+        check(f"{which}: an index is enough for {path}", (want is None or found == want) and read < 100, (found, read, s.said()))
+
+def signs(which, get, s, said):
+    """Numbers that are never below 0 there, what is neither true nor false, and ids that are written in another way."""
+    def cut(a, b): return abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+    for by in (-9, 3):
+        want = {"plus": 7 + by, "less": by - 7, "times": 7 * by, "part": cut(7, by), "rest": 7 - by * cut(7, by), "turned": -7, "big": 9000000000000000000 + by}
+        check(f"{which}: working with a number that is never below 0 there, and {by}", get("/visits/worked", by=by) == [want], (get("/visits/worked", by=by), s.said()))
+    check(f"{which}: anything but 0 is true", get("/visits/flags") == [3, 0, 3, 3] and get("/visits/per-flag") == [{"flag": True, "n": 3}], (get("/visits/flags"), get("/visits/per-flag"), s.said()))
+    ids = [get(f"/tokens/{c}cdef00-0000-4000-8000-00000000000{n}") for c, n in (("ab", 1), ("ab", 2), ("AB", 2))]
+    check(f"{which}: a uuid in capitals, where that is another one", ids[1:] == ["small"] * 2 and (ids[0] == "big" or "tokens.id: 1 row has a uuid with capitals there" in said), (ids, said, s.said()))
+    check(f"{which}: nor links that are written in another way", all(f"{table}.paper_id: 1 row has the id of a row of papers there, but written in another way" in said for table in ("helpers", "notes")) and said.count("[note]") == 4, said)
+
+def many(which, post, s):
+    """Lists of all the values that a program allows. A query there has room for 65,535."""
+    ids = [str(n) for n in range(1, 65_001)]
+    found = [post("/visits/among", js={"ids": ids[:n], "names": names}) for n, names in ((100, ["yes"]), (33_000, ["yes", "no"]), (65_001, []))]
+    check(f"{which}: long lists", found == [[100, 1], [10008, 2], [10008, 0]], (found, s.said()[-600:]))
+    found = [post("/visits/among", js={"ids": ids, "names": []} | more) for more in ({"ids": ids + ids[:9_000]}, {"ids": [], "names": ["yes"] * 90_000})]
+    check(f"{which}: and one that is too long", all(f in (400, [10008, 0], [0, 1]) for f in found), (found, s.said()[-600:]))
+
+def crowd(which, s):
+    """One visitor who keeps the database busy, and others."""
+    def ask(who, method, path): return s.ask(method, path, headers={"X-Forwarded-For": f"203.0.113.{who}"}, **({"form": {}} if method == "POST" else {}))
+    busy = lambda: int(mysql(which, "", "select count(*) from information_schema.processlist where command in ('Execute', 'Query') and info like '%slow%' and id <> connection_id()"))
+    for method in ("GET", "POST"):
+        until(lambda: busy() == 0)
+        with concurrent.futures.ThreadPoolExecutor(24) as pool:
+            slow = [pool.submit(ask, 1, method, "/slow") for _ in range(20)]; until(lambda: busy() >= 4)
+            start = time.time(); others = [ask(who, m, "/quick")[:2] for who in (2, 3) for m in ("GET", "POST")]; took = time.time() - start
+            slow = [f.result()[0] for f in slow]
+        check(f"{which}: whoever takes what they can with {method} leaves some for others", others == [(200, "2")] * 4 and took < 1.5 and 200 in slow and set(slow) <= {200, 503}, (others, took, slow, s.said()[-600:]))
+
+def mariadb(): market("mariadb"); teams("mariadb"); days("mariadb"); desk("mariadb"); misdesk("mariadb"); there("mariadb"); reaching("mariadb")
+def mysql8(): market("mysql"); teams("mysql"); days("mysql"); desk("mysql"); misdesk("mysql"); there("mysql"); reaching("mysql")
 
 def accounts():
     """People who joined with another program, and who can sign in to both."""
@@ -1141,7 +1434,18 @@ def secret():
         check(f"someone in between{', who hides what the database can do' if less else ''}", control.stdout.strip() == "read by them" and passed > 200 and all(s.startswith("exit 1") for s in said) and words in said[0] and "nobody known has signed it" in said[1], (control, said))
         middle.shutdown()
 
-CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one")]}
+def waits():
+    """Jobs are still there after a restart, also when none of them runs by itself."""
+    db = database(); migrate("waits", db); more = {"db": db, "OP_THREADS": 1}
+    off = Server(app("waits"), **more, OP_JOBS=0); start = lambda s, text, days=0: s.ask("POST", "/notes", {"text": text, "days": days})[0]
+    codes = [start(off, "now"), start(off, "later", 9), start(off, "never")]; off.stop()
+    # That one did not work so often that nobody tries it again.
+    does(db, "update op_job set due = 'infinity', tries = 10 where input->>'text' = 'never'")
+    on = Server(app("waits"), **more); start(on, "new")
+    done = lambda: psql(db, "select string_agg(text, ' ' order by text) from done"); left = lambda: psql(db, "select string_agg(input->>'text', ' ' order by id) from op_job")
+    check("jobs that wait are still there after a restart", codes == [200] * 3 and until(lambda: done() == "new now") and until(lambda: left() == "later never"), (codes, done(), left(), on.said()[-500:])); on.stop()
+
+CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
 if __name__ == "__main__":
     # `build` only makes the programs, and `run` takes the ones that are there.
     only = sys.argv[1] if sys.argv[1:] in (["build"], ["run"]) else None

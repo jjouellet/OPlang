@@ -289,10 +289,14 @@ route POST "/later/all" access signed_in(user) when user.confirmed and user.emai
   for to in form.to { jobs.start(write(to)) }
   return json("started")
 }
-job charge(id: Id<Order>) uses db.read, db.write, http.write {
+job charge(id: Id<Order>) uses db.read, db.write, http.write, log {
   let order = db.one(Order where .id == id lock)?
   if order.paid { return }
   if not hub.post("/things/{order.item}", {"order": "{id}"}).ok() { return try_later("the service says no") }
+  if order.item == "nobody" {
+    let other = db.one(Order where .id == id and .paid)?
+    log.info("{other.item}")
+  }
   db.update(Order where .id == id set .paid = true)
 }
 route POST "/later/buy" access public form { item: Text max 50 } uses db.write, jobs {

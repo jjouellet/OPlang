@@ -341,7 +341,12 @@ pub(crate) fn make(given: &str, new: Kept) -> Option<String> {
     let raw = random::<16>();
     Some(match new {
         Kept::Argon2 => {
-            let (memory, rounds, lanes) = usual.argon2?;
+            let (little, rounds, lanes) = usual.argon2?;
+            // Many rounds with little memory take as long here, but whoever guesses with a
+            // lot of small processors has it much easier. So it gets as much work, and
+            // never less memory than is safe now.
+            let memory = little.max(Params::DEFAULT_M_COST);
+            let rounds = (u64::from(little) * u64::from(rounds)).div_ceil(u64::from(memory)) as u32;
             let params = Params::new(memory, rounds, lanes, None).ok()?;
             let salt = SaltString::encode_b64(&raw).ok()?;
             let mut out = [0; Params::DEFAULT_OUTPUT_LEN];
@@ -433,6 +438,9 @@ mod tests {
             (Kept::Bcrypt, "$2y$11$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i", "$2y$11$"),
             (Kept::Bcrypt, "$2a$05$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i", "$2a$10$"),
             (Kept::Pbkdf2, &format!("pbkdf2_sha256$700000$salt${HASH}"), "pbkdf2_sha256$700000$"),
+            (Kept::Argon2, &asks_for(Params::DEFAULT_M_COST, 3), "$argon2id$v=19$m=19456,t=3,p=1$"),
+            // As much work, but not with so little memory.
+            (Kept::Argon2, &asks_for(1024, 60), "$argon2id$v=19$m=19456,t=4,p=1$"),
         ] {
             let mut usual = Usual::NOTHING;
             usual.see(&Stored::read(like).ok().unwrap());

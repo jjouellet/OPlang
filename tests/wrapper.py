@@ -10,7 +10,7 @@ def put(path, text, mode=0o644):
     with open(path, "w") as f: f.write(text)
     os.chmod(path, mode)
 for name in ("Dockerfile", "GUIDE.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
-shutil.copy("oplang", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy")
+shutil.copy("oplang", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy"); left_out = open(".dockerignore").read().split()
 # The ones for `deploy` are in another part of it, and only go to a server.
 known = set(re.findall(r"`(OP_[A-Z_]+)`", open("README.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
 # There is no image yet, so the first question is for one with the right sources.
@@ -62,10 +62,10 @@ check("programs are built outside their folder, each folder in a place of its ow
 
 # ---- when to build the toolchain again ----
 before = sources()
-put(f"{PROJECT}/examples/notes/.env", "APP_A_KEY=hunter2\n"); put(f"{PROJECT}/runtime/.env.local", "x"); put(f"{PROJECT}/compiler/target/a", "x"); put(f"{PROJECT}/examples/notes/.oplang/a", "x")
+put(f"{PROJECT}/examples/notes/.env", "APP_A_KEY=hunter2\n"); put(f"{PROJECT}/runtime/.env.local", "x"); put(f"{PROJECT}/compiler/target/a", "x"); put(f"{PROJECT}/examples/notes/.oplang/a", "x"); put(f"{PROJECT}/examples/notes/shop.example-20261227-100000.sql.gz", "x")
 oplang("check"); same = sources()
 put(f"{PROJECT}/runtime/b.rs", ""); oplang("check")
-check("only for what is in it, and never for keys", same == before != sources(), (before, same))
+check("only for what is in it, and never for keys, or for a backup that someone made there", same == before != sources() and {"**/.env*", "**/*.sql.gz"} <= set(left_out), (before, same, left_out))
 
 # ---- deploy: what goes to the server, and what it makes of the answers. tests/deploy.py does it for real ----
 put(f"{BIN}/ssh", f"""#!/bin/bash
@@ -77,6 +77,7 @@ case "$*" in
   *put*) exit ${{PUT:-0}} ;;
   *load*) touch "{W}/before" ;;
   *forget*) rm "{W}/before" ;;
+  *remove*) exit ${{REMOVE:-0}} ;;
   *save*before*) [ -e "{W}/before" ] || exit 5; printf 'PostgreSQL database dump complete\n' | gzip | head -c "${{ROOM:-9999}}" ;;
   *save*) printf 'x\n%s\n' "${{SAVED:-PostgreSQL database dump complete}}" | gzip | head -c "${{ROOM:-9999}}"; exit ${{SAVE:-0}} ;;
   *list*) echo "0123abcd  2026-12-26 03:12" ;;
@@ -98,11 +99,16 @@ os.mkdir(f"{W}/tmp"); put(f"{WORK}/shop/.env.shop.example", "APP_A_KEY=hunter2\n
 wrong = [[], ["me@server"], ["me@server", "shop"], ["me@server", "https://shop.example", "shop"], ["me@server", "shop.example/x", "shop"], ["me@server", "-shop.example", "shop"], ["me@server", "shop.example;id", "shop"],
          ["-oProxyCommand=id", "shop.example", "shop"], ["me@server", "shop.example", "shop", "more"], ["me@server", "shop.example", "--fix"], ["me@server", "shop.example", "nowhere/at/all"], ["me@server", "shop.example", "nowhere"]]
 check("what is wrong is said before anything happens", not [a for a in wrong if (r := deploy(*a))[1:] != (None, [], []) or not re.search("Usage: ./oplang deploy|there is no folder", r[0])])
+long = lambda n: ("a" * 50 + ".") * 3 + "b" * (n - 161) + ".example"
+said, *nothing = deploy("me@server", long(178), "shop")
+check("a name that is too long for systemd", nothing == [None, [], []] and "has 178 letters, and a server only takes up to 177" in said and deploy("me@server", long(177), "shop")[1] is not None, (said, nothing))
 said, given, ssh, curl = deploy("me@server", "Shop.Example", "shop", git=1)
 check("deploy, and it is online", "https://shop.example is online.\n" in said and given == ["deploy", "shop", "--site", "shop.example", "-o", "/out"] and len(curl) == 1, (said, given, curl))
 check("its settings have to stay out of git too", "git does not ignore shop/.env.shop.example" in said and "a line .env.shop.example to" in said, said)
 check("the server gets its half", {f"./{n}" for n in os.listdir("%s/deploy" % PROJECT) if n != "send.sh"} <= set(open(f"{W}/sent").read().split()) and any(re.search("me@server bash /var/tmp/oplang.abcDEF1234/server.sh put shop.example [0-9a-f]{32}$", l) for l in ssh), ssh)
 check("nothing stays on this computer", os.listdir(f"{W}/tmp") == [] and "-O exit me@server" in ssh[-1], ssh)
+does = [l for l in ssh if not l.startswith("-G ") and "-O exit" not in l]
+check("a server that someone broke into gets nowhere with the keys of this computer, or at its screen", len(does) > 3 and all(l.startswith("-a -x ") for l in does), does)
 said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="connect-to ::192.0.2.7:")
 check("this computer remembers that there was nothing", "is online. This computer does not know the address yet" in said and len(curl) == 2, (said, curl))
 said, _, _, curl = deploy("me@server", "shop.example", "shop", FOUND="", PUT="4", SAYS="<html>")
@@ -150,13 +156,15 @@ for does, args, last, first, then in (("restore", ["kept/one.sql.gz"], kept, ["s
                                       ("remove", [], kept.replace("had before", "keeps"), [], ["shut", "save before", "save last"])):
     def answer(typed, **env):
         said, _, ssh, _ = deploy(*server, *args, does=does, typed=typed, **env)
-        return said, [f"{a} {b}".strip() for a, b in re.findall("server.sh (\\w+) shop.example ?(before|last|)", "\n".join(ssh))]
+        return said, [f"{a} {b}".strip() for a, b in re.findall("server.sh (\\w+) shop.example ?(before|last|saved|)", "\n".join(ssh))]
     said, did = answer("shop\n")
     check(f"{does} {' '.join(args)} asks first", "nothing has changed" in said and did == first, (said, did))
     said, did = answer("shop.example\n", ROOM="30")
-    check("and takes nothing away when a copy of that does not fit here", "Is the disk of this computer full?" in said and "is still on the server" in said and did == first + then + ["save before"] * (does == "restore"), (said, did))
+    check("and takes nothing away when a copy of that does not fit here", "Is the disk of this computer full?" in said and "nothing was taken off the server" in said and did == first + then + ["save before"] * (does == "restore"), (said, did))
     said, did = answer("shop.example\n")
-    check("but gets it the next time, before it goes on", last in said and did == (bring + then + bring if does == "restore" else then + ["remove"]), (said, did))
+    check("but gets it the next time, before it goes on", last in said and did == (bring + then + bring if does == "restore" else then + ["remove saved"]), (said, did))
+said, did = answer("shop.example\n", REMOVE="1")
+check("when it breaks off there, it says so, and what to do", did[-1] == "remove saved" and "some of shop.example can still be on the server, so run this again. Keep the file with the copy" in said and "any more" not in said, (said, did))
 said, did = answer("shop.example\n", SAVE="5")
 check("what never ran has nothing to save", did == ["shut", "save before", "save last", "remove"] and "is not on me@server any more" in said, (said, did))
 check("nothing of all that stays here", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
@@ -166,11 +174,11 @@ put(f"{W}/real/docker", f"""#!/bin/bash
 for a; do case $a in *:/old:ro) rm -rf "{OLD}"; cp -r "${{a%:/old:ro}}" "{OLD}" ;; esac; done
 case "$1" in run) printf '%s\\0' "$@" >"{W}/run" ;; esac
 """, 0o755)
-def changes(*args, at="."):
+def changes(*args, at=".", does="changes"):
     """What it says, what the compiler gets, and the files of the older version."""
     shutil.rmtree(OLD, ignore_errors=True)
     if os.path.exists(f"{W}/run"): os.remove(f"{W}/run")
-    r = subprocess.run([f"{PROJECT}/oplang", "changes", *args], cwd=f"{WORK}/{at}", capture_output=True, text=True, input="", env={"PATH": f"{W}/real:{os.environ['PATH']}", "HOME": W, "TMPDIR": f"{W}/tmp"})
+    r = subprocess.run([f"{PROJECT}/oplang", does, *args], cwd=f"{WORK}/{at}", capture_output=True, text=True, errors="replace", input="", env={"PATH": f"{W}/real:{os.environ['PATH']}", "HOME": W, "TMPDIR": f"{W}/tmp"})
     asked = open(f"{W}/run").read().split("\0")[:-1] if os.path.exists(f"{W}/run") else []
     files = {os.path.relpath(f"{d}/{n}", OLD): open(f"{d}/{n}", "rb").read() for d, _, all in os.walk(OLD) for n in all}
     return r.stdout + r.stderr, asked[asked.index("oplang") + 1:] if asked else None, files
@@ -186,6 +194,9 @@ for args, at, want in [(["shop", "HEAD~1"], ".", before), (["HEAD~1"], "shop", b
     said, given, files = changes(*args, at=at)
     check(f"changes {' '.join(args)} in {at}", files == want and given and given[:2] == ["changes", "/old"], (said, given, files))
 check("what a commit says is only text", "\x1b" not in changes("shop", "HEAD~1")[0] and "first [31mred" in changes("shop", "HEAD~1")[0])
+# `git commit` makes whole characters of all that it gets, but a commit can be made without it. This one has a newer control character inside of another one.
+raw = git("hash-object", "-t", "commit", "-w", "--stdin", input=git("cat-file", "commit", "HEAD").split("\n\n")[0] + "\n\nraw \udcc2\udcc2\udc9b\udc9b[31mred é\n", errors="surrogateescape")
+said = changes("shop", raw)[0]; check("also when it is not even text", not re.search("[\x1b\x80-\x9f]", said) and '"raw [31mred é"' in said, said)
 for args, why in [(["nowhere"], "no commit nowhere"), (["shop", "HEAD~9"], "no commit HEAD~9"), (["nowhere", "HEAD"], "no folder nowhere"), (["other"], "no program in other"), (["shop", "--json"], "Usage"), (["--output=x"], "Usage")]:
     said, given, _ = changes(*args)
     check(f"changes {' '.join(args)}, which cannot be", why in said and given is None, (said, given))
@@ -198,5 +209,15 @@ bad = git("commit-tree", tree, "-m", "x")
 said, given, files = changes("shop"); check("nothing of what a repository says is run", files == now and not os.path.exists(ran), (said, files))
 said, given, files = changes(".", bad); check("and nothing leads out of the folder", files == {"a.opl": b"x"} and not os.path.exists(f"{W}/tmp/out.opl"), (said, files, os.listdir(f"{W}/tmp")))
 check("nothing of it stays", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
+# git gets what is missing in such a folder with the program that the folder names. A file that is only in there tells it what to ignore.
+LAZY = f"{WORK}/lazy"; put(f"{LAZY}/a.opl", "one"); put(f"{LAZY}/.gitignore", ".env\n"); put(f"{LAZY}/.env", "APP_A_KEY=hunter2\n")
+for args in (["init"], ["add", "a.opl", ".gitignore"], ["commit", "-m", "x"], ["update-index", "--skip-worktree", ".gitignore"]): git(*args, at=LAZY)
+for name in ("a.opl", ".gitignore"): blob = git("rev-parse", f"HEAD:{name}", at=LAZY); os.remove(f"{LAZY}/.git/objects/{blob[:2]}/{blob[2:]}")
+os.remove(f"{LAZY}/.gitignore")
+for name, value in [("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"), ("remote.origin.url", "ssh://x.example/x"), ("core.sshCommand", f"touch {ran}; false")]: git("config", name, value, at=LAZY)
+for does, want in (("changes", False), ("run", True)):
+    said, given, _ = changes("lazy", does=does)
+    check(f"nor does {does} get anything that is missing there", (given is not None) == want == ("git does not have all of that version" not in said) and not os.path.exists(ran), (said, given, os.path.exists(ran)))
+    if os.path.exists(ran): os.remove(ran)
 
 finish("checks of ./oplang")

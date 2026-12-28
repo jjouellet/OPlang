@@ -22,7 +22,11 @@ fits() { local LC_ALL=C; [[ $1 =~ $2 ]]; }
 for each in "${to[@]}"; do fits "$each" '^[A-Za-z0-9_]' || stop "$usage"; done
 fits "$domain" '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])$' && [ ${#domain} -le 200 ] && [[ $more != -* ]] || stop "$usage"
 case $does in
-  deploy | move) folder $does "${more:-.}"; [ -d "$at" ] || stop "there is no folder $at." ;;
+  deploy | move)
+    # systemd makes names of files out of it, which can have 255 letters.
+    [ ${#domain} -le 177 ] || stop "$domain has ${#domain} letters, and a server only takes up to 177."
+    folder $does "${more:-.}"; [ -d "$at" ] || stop "there is no folder $at."
+    ;;
   backup) more=${more:-$domain-$(date +%Y%m%d-%H%M%S).sql.gz}; [ ! -e "$more" ] || stop "there is a file $more already." ;;
   restore) [ -z "$more" ] || [ -f "$more" ] || fits "$more" '^[0-9a-f]{8}$' || stop "there is no file $more. Without it, this shows the backups that the server has made." ;;
 esac
@@ -37,7 +41,8 @@ tmp=$(mktemp -d)
 kind=() root=() word=() half=() sent=()
 # Does something on server $1. One connection for everything, so that nobody types
 # a password more often than needed.
-on() { local n=$1; shift; ssh -o ControlMaster=auto -o ControlPath="$tmp/ssh$n" -o ControlPersist=20m "${to[n]}" "$@"; }
+# Someone may have broken into that server, so it gets nothing else from this computer.
+on() { local n=$1; shift; ssh -a -x -o ControlMaster=auto -o ControlPath="$tmp/ssh$n" -o ControlPersist=20m "${to[n]}" "$@"; }
 # Has our half there do something, as root. If sudo wants a password, that goes first.
 as_root() {
   local n=$1; shift
@@ -120,7 +125,7 @@ bring() {
   local code=0
   save "$(copy_name before)" before || code=$?
   [ $code != 5 ] || return 0
-  [ $code = 0 ] || stop "what $domain had before is still on the server. To try again: ./oplang restore ${to[0]} $domain"
+  [ $code = 0 ] || stop "what $domain had before did not get here, so nothing was taken off the server. To try again: ./oplang restore ${to[0]} $domain"
   as_root 0 forget "$domain" || exit 1
 }
 # What comes next cannot be taken back.
@@ -228,9 +233,13 @@ END
     as_root 0 shut "$domain" || exit 1
     bring
     code=0; save "$(copy_name last)" last || code=$?
-    # 5: no program of it ever ran there, so there is nothing to save.
-    [ $code = 0 ] || [ $code = 5 ] || stop "$domain has stopped, but all that it has is still on the server. Run this again, or ./oplang deploy if it should go on."
-    as_root 0 remove "$domain" || exit 1
+    # 5: there is no program of it and no database, so there is nothing to save.
+    case $code in
+      0) copy=saved ;;
+      5) copy= ;;
+      *) stop "$domain has stopped, but what it has did not get here, so nothing was taken off the server. Run this again, or ./oplang deploy if it should go on." ;;
+    esac
+    as_root 0 remove "$domain" $copy || stop "some of $domain can still be on the server, so run this again.${copy:+ Keep the file with the copy, because it has what is gone.}"
     echo "$domain is not on ${to[0]} any more."
     ;;
   move)

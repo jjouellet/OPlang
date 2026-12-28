@@ -159,10 +159,12 @@ pub fn changes(old: &Said, new: &Said) -> String {
         Some(("table" | "type" | "service" | "job", n)) => told.contains(n),
         _ => n == "settings" && told.iter().any(|t| t.starts_with("APP_")),
     };
-    for (name, place, code) in new.code.iter().filter(|c| !known(&c.0)) {
+    for (name, place, code) in &new.code {
         match had.get(name.as_str()) {
             Some(had) if had == code => {}
-            Some(_) => _ = writeln!(rest, "  changed: {name}{place}"),
+            // What is said above does not have to be all that is different in there.
+            Some(_) => _ = writeln!(rest, "  changed: {name}{place}{}", if known(name) { ", see also above" } else { "" }),
+            None if known(name) => {}
             None => _ = writeln!(rest, "  new: {name}{place}"),
         }
     }
@@ -230,8 +232,9 @@ fn quoted(n: &str) -> String {
     format!("\"{}\"", n.escape_default())
 }
 /// What a field holds, with its limits.
-fn field(c: &Column, stored: bool) -> String {
+fn field(c: &Column, stored: bool, code: &dyn Fn(&Expr) -> String) -> String {
     let mut all = notes(c);
+    all.extend(c.default.as_ref().map(|e| format!("{} unless given", code(e))));
     all.extend(c.other.as_ref().map(|o| match stored {
         true => format!("called {} in the database", quoted(&o.0)),
         false => format!("sent as {}", if name(&o.0) == o.0 { format!("`{}`", o.0) } else { name(&o.0) }),
@@ -664,7 +667,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         if let Some(key) = key {
             said.line(format!("id: {key}{}", if t.key.name == "id" { String::new() } else { format!(", called {} in the database", quoted(&t.key.name)) }));
         }
-        t.cols.iter().for_each(|c| said.line(field(c, true)));
+        t.cols.iter().for_each(|c| said.line(field(c, true, &code)));
         for u in &t.uniques {
             let names: Vec<_> = u.iter().map(|c| c.0.as_str()).collect();
             said.line(format!("no two with the same {}", names.join(" and ")));
@@ -681,7 +684,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     p.routes.iter().filter_map(|r| r.input.as_ref()).for_each(|i| inside(p, &i.cols, &mut parts));
     for t in parts {
         said.entry(&t.name, " (inside a column or a request)");
-        t.cols.iter().for_each(|c| said.line(field(c, false)));
+        t.cols.iter().for_each(|c| said.line(field(c, false, &code)));
     }
     said.part("WHAT CAN BECOME WHAT", None);
     becomes(p, &mut said, &code, &at);

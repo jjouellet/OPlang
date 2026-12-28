@@ -96,7 +96,7 @@ The server also makes one by itself every day, if you say where to. Not on that 
 | `OP_BACKUP_KEY` | They are locked with this before they leave the server: `openssl rand -hex 32` makes a good one. **Keep it somewhere else too.** Without it nobody can open them, also not you |
 | `OP_BACKUP_USER`, `OP_BACKUP_PASSWORD` | The name and the password for that storage. S3 calls them access key and secret key |
 
-It keeps the newest 7, and one for each of the last 7 days, 5 weeks and 12 months. Everything about the people who use the site is in there, so older ones go. `./oplang restore root@203.0.113.7 example.com` shows them all, and with the name of one behind it, it puts that one back. It asks first, and what the site had up to then comes to your computer. Everyone has to sign in again after that, because a session that someone ended since could be in there. Mail that had not gone out yet is left out, and so are jobs whose time has come since, or both would happen twice.
+It keeps the newest 7, and one for each of the last 7 days, 5 weeks and 12 months. Everything about the people who use the site is in there, so older ones go. `./oplang restore root@203.0.113.7 example.com` shows them all, and with the name of one behind it, it puts that one back. It asks first, and what the site had up to then comes to your computer. Everyone has to sign in again after that, because a session that someone ended since could be in there. Links that work once, such as for a new password, stop working too, because someone may have used them. Mail that had not gone out yet is left out, and so are jobs whose time has come since, or both would happen twice.
 
 The app does not know where its backups are, so whoever breaks into it cannot get at them. [restic](https://restic.net) makes them, so they can be opened without OPlang too.
 
@@ -110,7 +110,7 @@ This sets the site up on the new server with all it has, and tries it there. The
 
 If someone broke into the old server, do not move the site, because its settings and its data come along, and both could have been changed. Put it on a new one with `deploy`, with new keys and passwords in `.env.example.com`, and then `restore` a backup from before that.
 
-To take a site off a server, with its database: `./oplang remove root@203.0.113.7 example.com`. It asks first, stops the site, and saves all that it has on your computer before anything goes. Caddy and Postgres stay.
+To take a site off a server, with its database: `./oplang remove root@203.0.113.7 example.com`. It asks first, stops the site, and saves all that it has on your computer before anything goes. If it breaks off halfway, run it again. Caddy and Postgres stay.
 
 ### Looking after it
 
@@ -130,7 +130,7 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 
 | Setting | |
 | --- | --- |
-| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name`. Outside of your own network, the connection is always encrypted, and the database has to show who it is: with a certificate that someone known has signed, or with one in `OP_CA`. Many who rent out databases sign their own. Then a password of at least 16 letters, made by chance, will do as well |
+| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name`. Outside of your own network, the connection is encrypted unless the address itself says `sslmode=disable`, and the database has to show who it is: with a certificate that someone known has signed, or with one in `OP_CA`. Many who rent out databases sign their own. Then a password of at least 16 letters, made by chance, will do as well |
 | `APP_...` | What the app itself asks for in its `settings`, such as `APP_SHOP_NAME`. `oplang explain` lists them. When one is missing or wrong, the app says so and does not start. An empty one counts as not set. A secret key can also be in a file, with `APP_LINK_KEY_FILE=/run/secrets/link_key` |
 | `OP_URL` | What people type to get there, such as `https://example.com`. Feeds, sitemaps and shared links need it, because they hold whole addresses |
 | `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080`. With `StandardInput=socket`, systemd can give it a socket that only the proxy may use, as `deploy` does |

@@ -1869,6 +1869,10 @@ impl<'s> Parser<'s> {
             return Ok(None);
         }
         let more = self.expr()?;
+        // Each query that uses a name has all of this in it.
+        if q.filter.iter().chain([&more]).map(|e| crate::walk::row(Op::And, e).len()).sum::<usize>() > MAX_CHAIN {
+            return self.fail("Together with what the name stands for, this condition is too long. Split it up.");
+        }
         q.filter = Some(match q.filter.take() {
             Some(e) => Expr { s: more.s, k: E::Bin(Op::And, Box::new(e), Box::new(more.clone())) },
             None => more.clone(),
@@ -1880,6 +1884,9 @@ impl<'s> Parser<'s> {
         let start = self.at.0;
         let mut q = self.these()?;
         let when = self.when(&mut q)?;
+        if q.named.len() >= MAX_DEPTH {
+            return self.fail(format!("`{name}` goes by a name that goes by another one, {MAX_DEPTH} times over. Write out some of what they ask."));
+        }
         q.named.push((name.clone(), (start, self.prev)));
         if let Some(w) = ["order", "limit", "offset", "lock", "set"].into_iter().find(|w| self.is(w)) {
             let (at, like) = (self.at, if w == "set" { "update" } else { "all" });

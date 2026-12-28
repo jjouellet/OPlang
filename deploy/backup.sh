@@ -15,7 +15,8 @@ does=$1 domain=$2 more=${3:-} home=/opt/oplang/$2
 print() {
   echo "-- What $domain kept on $(date '+%Y-%m-%d at %H:%M') UTC. To put it back: ./oplang restore"
   echo "-- Its settings, as in the file .env.$domain:"
-  cat "$home"/{current/settings,backup} | sed 's/^/--   /'
+  # The first is not there when no program is, and only a database.
+  for each in current/settings backup; do [ ! -e "$home/$each" ] || cat "$home/$each"; done | sed 's/^/--   /'
   if [ "$more" = nothing ]; then echo "-- It has no database on this server."; else (cd / && pg_dump --no-owner --no-acl ${more:+"$more"}); fi
 }
 if [ "$does" = print ]; then print; exit; fi

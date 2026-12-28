@@ -3,7 +3,7 @@
 //! apart from it.
 use crate::json::Saved;
 use crate::key::{parse_uuid, unknown, Addresses, Uuid};
-use crate::limits::{Held, Place, Places};
+use crate::limits::{local, Held, Place, Places, PROXIES};
 use crate::parse;
 use crate::schema::{looser, names_in, sql_name, Table};
 use crate::tls::{certificate_in, too_old, TOO_OLD};
@@ -18,6 +18,7 @@ use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
@@ -55,23 +56,37 @@ pub enum Part {
     /// The value whose turn it is in there.
     It,
 }
+/// Most values that one query can have there.
+const MOST_VALUES: usize = u16::MAX as usize;
+/// A query with its values.
+struct Filled<'g> {
+    /// How long each list in it is.
+    sizes: Vec<u32>,
+    values: Vec<Arg<'g>>,
+    /// Whether there are only a few queries like it, so that the database can remember it.
+    common: bool,
+}
 impl Ask {
     /// How long each list in it gets, and all of its values in their order. A list
     /// is filled up with its last value, so that not every length is another query.
-    fn values<'g>(&self, given: &[Arg<'g>]) -> (Vec<u32>, Vec<Arg<'g>>) {
-        fn add<'g>(parts: &[Part], given: &[Arg<'g>], it: Option<Arg<'g>>, to: &mut (Vec<u32>, Vec<Arg<'g>>)) {
+    /// Only where that would be too many, it stays as it is.
+    fn values<'g>(&self, given: &[Arg<'g>]) -> Result<Filled<'g>, Fault> {
+        fn add<'g>(parts: &[Part], given: &[Arg<'g>], it: Option<Arg<'g>>, common: bool, to: &mut (Vec<u32>, Vec<Arg<'g>>)) {
             for p in parts {
+                if to.1.len() > MOST_VALUES {
+                    return;
+                }
                 match p {
                     Part::Sql(_) => {}
                     Part::Value(n) => to.1.push(given[*n]),
                     Part::It => to.1.extend(it),
                     Part::List(n) | Part::Each { list: n, .. } => {
                         let all = if let Arg::List(all) = given[*n] { all } else { &[] };
-                        let size = if all.is_empty() { 0 } else { all.len().next_power_of_two() };
+                        let size = if all.is_empty() || !common { all.len() } else { all.len().next_power_of_two() };
                         to.0.push(size as u32);
                         let filled = all.iter().chain(std::iter::repeat(all.last().unwrap_or(&Arg::None))).take(size);
                         match p {
-                            Part::Each { parts, .. } => filled.for_each(|v| add(parts, given, Some(*v), to)),
+                            Part::Each { parts, .. } => filled.for_each(|v| add(parts, given, Some(*v), common, to)),
                             _ if size == 0 => to.1.push(Arg::None),
                             _ => to.1.extend(filled),
                         }
@@ -79,9 +94,14 @@ impl Ask {
                 }
             }
         }
-        let mut out = (vec![], Vec::with_capacity(self.parts.len()));
-        add(self.parts, given, None, &mut out);
-        out
+        for common in [true, false] {
+            let mut out = (vec![], Vec::with_capacity(self.parts.len()));
+            add(self.parts, given, None, common, &mut out);
+            if out.1.len() <= MOST_VALUES {
+                return Ok(Filled { sizes: out.0, values: out.1, common });
+            }
+        }
+        Err(Fault::Ours(Stop::Invalid("These are too many values to look for at once.".into())))
     }
     /// The text for lists of these sizes.
     fn sql(&self, sizes: &[u32]) -> String {
@@ -178,6 +198,15 @@ where
 /// The same for what goes into JSON.
 pub fn give_saved<'a>(cx: &Ctx<'a>, v: impl Give<'a>) -> Arg<'a> {
     v.give(cx.arena)
+}
+/// A mail address in small letters, or a list of them. The database there can have it with
+/// capitals, and the row that it comes from as well.
+pub fn small<'a>(cx: &Ctx<'a>, v: Arg<'a>) -> Arg<'a> {
+    match v {
+        Arg::Text(t) => Arg::Text(cx.arena.alloc_str(&t.to_lowercase())),
+        Arg::List(all) => Arg::List(cx.arena.alloc_slice_fill_iter(all.iter().map(|v| small(cx, *v)))),
+        v => v,
+    }
 }
 /// The row that was just added, as the database has it.
 pub fn added<T>(row: Option<T>) -> Result<T, Stop> {
@@ -497,6 +526,8 @@ impl Fault {
                 Stop::Busy
             }
             1451 | 1452 => not("This refers to something that does not exist or is still in use."),
+            // `linked` in the compiler makes this, for the id of a row in other letters.
+            1292 if words.contains("'op_link ") => not("This refers to something that does not exist or is still in use."),
             // A calculation went wrong, and not what a visitor sent.
             1690 if reads => Stop::Internal(format!("database: {}", self.why())),
             1264 | 1690 | 3819 | 4025 => not("A value is too large or not allowed."),
@@ -721,9 +752,17 @@ impl Conn {
     }
     /// Runs a query, and has the database remember it for the next time, instead of the
     /// one that nobody has asked for the longest.
-    async fn ask(&mut self, q: &Ask, given: &[Arg<'_>], sure: bool) -> Result<Answer, Fault> {
-        let (sizes, values) = q.values(given);
-        let key = (q.id, sizes);
+    async fn ask(&mut self, q: &Ask, with: &Filled<'_>, sure: bool) -> Result<Answer, Fault> {
+        if !with.common {
+            // The next one has other lengths, and it takes a lot of memory there.
+            let known = self.prepare(&q.sql(&with.sizes)).await?;
+            let done = self.run(known, &with.values, sure).await;
+            if matches!(done, Ok(_) | Err(Fault::Said(..))) {
+                self.forget(known).await?;
+            }
+            return done;
+        }
+        let key = (q.id, with.sizes.clone());
         self.count += 1;
         let known = match self.asked.get(&key) {
             Some(known) => *known,
@@ -736,7 +775,7 @@ impl Conn {
             }
         };
         self.asked.insert(key, Known { last: self.count, ..known });
-        self.run(known, &values, sure).await
+        self.run(known, &with.values, sure).await
     }
     /// The same for a query that nobody needs again.
     async fn once(&mut self, sql: &str, values: &[Arg<'_>]) -> Result<Answer, Fault> {
@@ -1155,17 +1194,42 @@ pub(crate) struct Pool {
     n: usize,
     idle: RefCell<Vec<Conn>>,
     places: Arc<Semaphore>,
+    parts: Parts,
     /// For requests that keep one while they wait for something else.
     patience: Arc<Semaphore>,
     /// Whether these are for jobs.
     long: bool,
+}
+/// The visitors who have connections of a pool, or wait for one. Each query keeps one until it
+/// is done, so whoever asks for a few slow ones would have all of them. One visitor gets
+/// half, and waits for the next.
+type Parts = Rc<RefCell<HashMap<IpAddr, Arc<Semaphore>>>>;
+struct Mine {
+    who: IpAddr,
+    turn: Option<OwnedSemaphorePermit>,
+    all: Parts,
+}
+impl Drop for Mine {
+    fn drop(&mut self) {
+        drop(self.turn.take());
+        let mut all = self.all.borrow_mut();
+        // Only the list itself still knows them.
+        if all.get(&self.who).is_some_and(|line| Arc::strong_count(line) == 1) {
+            all.remove(&self.who);
+        }
+    }
+}
+/// The place of a connection. It is there until the connection has nothing to do any more.
+struct Seat {
+    _place: OwnedSemaphorePermit,
+    _mine: Option<Mine>,
 }
 /// What one request changes there.
 pub(crate) struct Tx {
     /// `None` once it is given back, or of no use any more.
     conn: Option<Conn>,
     pool: Rc<Pool>,
-    place: Option<OwnedSemaphorePermit>,
+    place: Option<Seat>,
     aside: Option<(Place, OwnedSemaphorePermit)>,
     /// Whether it is in the middle of a query, and whether it has changed anything.
     busy: bool,
@@ -1178,15 +1242,25 @@ impl Pool {
     pub(crate) fn all(all: &Arc<Vec<Database>>, jobs: Option<usize>) -> Vec<Rc<Pool>> {
         let one = |(n, d): (usize, &Database)| {
             let (each, patient) = (jobs.unwrap_or(d.each), d.patient);
-            Rc::new(Pool { all: all.clone(), n, idle: RefCell::default(), places: Arc::new(Semaphore::new(each)), patience: Arc::new(Semaphore::new(patient)), long: jobs.is_some() })
+            Rc::new(Pool { all: all.clone(), n, idle: RefCell::default(), places: Arc::new(Semaphore::new(each)), parts: Parts::default(), patience: Arc::new(Semaphore::new(patient)), long: jobs.is_some() })
         };
         all.iter().enumerate().map(one).collect()
     }
     fn database(&self) -> &Database {
         &self.all[self.n]
     }
-    async fn place(&self, until: tokio::time::Instant) -> Result<OwnedSemaphorePermit, Fault> {
-        timeout_at(until, self.places.clone().acquire_owned()).await.ok().and_then(Result::ok).ok_or(Fault::Ours(Stop::Busy))
+    /// A place for one of `who`. Nobody counts them where that is not known, as for jobs.
+    async fn place(&self, who: Option<IpAddr>, until: tokio::time::Instant) -> Result<Seat, Fault> {
+        async fn turn(line: Arc<Semaphore>, until: tokio::time::Instant) -> Result<OwnedSemaphorePermit, Fault> {
+            timeout_at(until, line.acquire_owned()).await.ok().and_then(Result::ok).ok_or(Fault::Ours(Stop::Busy))
+        }
+        let mut mine = None;
+        if let Some(who) = who.filter(|_| !self.long) {
+            let line = self.parts.borrow_mut().entry(who).or_insert_with(|| Arc::new(Semaphore::new((self.database().each / 2).max(1)))).clone();
+            let mine = mine.insert(Mine { who, turn: None, all: self.parts.clone() });
+            mine.turn = Some(turn(line, until).await?);
+        }
+        Ok(Seat { _place: turn(self.places.clone(), until).await?, _mine: mine })
     }
     /// One that is open already, or a new one, and which of the two it is.
     async fn connection(&self) -> Result<(Conn, bool), Fault> {
@@ -1211,12 +1285,12 @@ impl Pool {
             self.idle.borrow_mut().push(c);
         }
     }
-    async fn read(&self, q: &Ask, given: &[Arg<'_>]) -> Result<Answer, Fault> {
-        let place = self.place(tokio::time::Instant::now() + PATIENCE).await?;
+    async fn read(&self, who: Option<IpAddr>, q: &Ask, with: &Filled<'_>) -> Result<Answer, Fault> {
+        let place = self.place(who, tokio::time::Instant::now() + PATIENCE).await?;
         let mut reading = Reading { conn: None, place: Some(place) };
         loop {
             let (conn, new) = self.connection().await?;
-            let done = reading.conn.insert(conn).ask(q, given, false).await;
+            let done = reading.conn.insert(conn).ask(q, with, false).await;
             let conn = reading.conn.take();
             match done {
                 // The database can have closed it at that very moment. Reading again
@@ -1230,8 +1304,8 @@ impl Pool {
             }
         }
     }
-    async fn begin(self: &Rc<Self>, until: tokio::time::Instant) -> Result<Tx, Fault> {
-        let place = self.place(until).await?;
+    async fn begin(self: &Rc<Self>, who: Option<IpAddr>, until: tokio::time::Instant) -> Result<Tx, Fault> {
+        let place = self.place(who, until).await?;
         loop {
             let (mut conn, new) = self.connection().await?;
             match conn.tell("START TRANSACTION").await {
@@ -1253,7 +1327,7 @@ impl Pool {
 /// A connection that reads something, with its place.
 struct Reading {
     conn: Option<Conn>,
-    place: Option<OwnedSemaphorePermit>,
+    place: Option<Seat>,
 }
 impl Drop for Reading {
     fn drop(&mut self) {
@@ -1325,8 +1399,12 @@ impl<'a> On<'_, 'a> {
     async fn ask(&self, q: &Ask, given: &[Arg<'_>], writes: bool) -> Result<Answer, Fault> {
         let cx = self.cx;
         let pool = cx.pool.away.get().and_then(|all| all.get(self.n)).ok_or_else(|| Fault::Ours(Stop::Internal("this database is not ready".into())))?;
+        let with = q.values(given)?;
+        // Behind a proxy that nobody told us about, all of them look like one. And whoever has
+        // to go on does not wait for others.
+        let who = Some(cx.req.visitor()).filter(|who| !cx.sure() && !(PROXIES.load(Relaxed) == 0 && local(*who)));
         if *cx.method() == hyper::Method::GET {
-            return pool.read(q, given).await;
+            return pool.read(who, q, &with).await;
         }
         let open = cx.take_away(self.n);
         let mut tx = match open {
@@ -1334,7 +1412,7 @@ impl<'a> On<'_, 'a> {
             None => {
                 let until = if cx.sure() { cx.until.get() } else { tokio::time::Instant::now() + PATIENCE };
                 let mut tx = loop {
-                    match pool.begin(until).await {
+                    match pool.begin(who, until).await {
                         // It may only be full, or starting again.
                         Err(_) if cx.sure() => sleep(Duration::from_secs(1)).await,
                         tx => break tx?,
@@ -1349,7 +1427,7 @@ impl<'a> On<'_, 'a> {
         };
         let Some(conn) = &mut tx.conn else { return Err(Fault::Lost("the connection is gone".into())) };
         (tx.busy, tx.wrote) = (true, tx.wrote | writes);
-        let done = conn.ask(q, given, cx.sure()).await;
+        let done = conn.ask(q, &with, cx.sure()).await;
         if matches!(done, Ok(_) | Err(Fault::Said(..))) {
             tx.busy = false;
         }
@@ -1690,7 +1768,7 @@ pub(crate) async fn visit(all: &[Away], keys: Vec<Option<SecretKey<'_>>>) -> Res
             return Err(format!("the program does not match the database `{}`:\n  {}\n{what}", away.name, problems.join("\n  ")));
         }
         for t in away.tables {
-            unreadable(&mut conn, t, &mut notes).await;
+            unreadable(&mut conn, away, t, &mut notes).await;
         }
         out.extend(notes.iter().map(|n| format!("Database `{}`: {n}", away.name)));
         conn.leave().await;
@@ -1699,11 +1777,18 @@ pub(crate) async fn visit(all: &[Away], keys: Vec<Option<SecretKey<'_>>>) -> Res
 }
 /// Says how many rows have something that the program cannot read. Nothing keeps that
 /// out, so there can be more of them later.
-async fn unreadable(conn: &mut Conn, t: &Table, notes: &mut Vec<String>) {
+async fn unreadable(conn: &mut Conn, away: &Away, t: &Table, notes: &mut Vec<String>) {
+    const NO_VALUE: &str = "something there that the program has no value for, so a page that needs that fails";
     let mut tests: Vec<(&str, String, String)> = vec![];
+    // `=` goes by the letters of the column. Where those are all the same to it, nothing differs.
+    let ids = t.columns.iter().map(|c| (c.name, c.sql)).chain([(t.key.name, t.key.sql)]);
+    for (name, _) in ids.filter(|c| c.1 == "uuid") {
+        let n = sql_name(name);
+        tests.push((name, format!("{n} <> LOWER({n})"), "a uuid with capitals there. The program writes it in small letters, and this column tells those apart, so it cannot find the row by that".into()));
+    }
     for c in t.columns {
         let n = sql_name(c.name);
-        let mut test = |sql: String| tests.push((c.name, sql, String::new()));
+        let mut test = |sql: String| tests.push((c.name, sql, NO_VALUE.into()));
         match c.sql {
 
             "date" | "timestamp with time zone" => {
@@ -1711,7 +1796,7 @@ async fn unreadable(conn: &mut Conn, t: &Table, notes: &mut Vec<String>) {
                 let zeros = if c.sql == "date" { "'0000-00-00'" } else { "'0000-00-00 00:00:00'" };
                 test(format!("{n} <> {zeros} AND ({n} < '0001-01-01' OR MONTH({n}) = 0 OR DAY({n}) = 0)"));
                 if !c.null {
-                    tests.push((c.name, format!("{n} = {zeros}"), format!(". There, it is only zeros. With the type `{}?` that is `none`", c.says)));
+                    tests.push((c.name, format!("{n} = {zeros}"), format!("{NO_VALUE}. There, it is only zeros. With the type `{}?` that is `none`", c.says)));
                 }
             }
             "time without time zone" => test(format!("{n} < '00:00:00' OR {n} >= '24:00:00'")),
@@ -1723,7 +1808,7 @@ async fn unreadable(conn: &mut Conn, t: &Table, notes: &mut Vec<String>) {
             _ => {}
         }
     }
-    let mut found: Vec<(i64, &str, &str)> = vec![];
+    let mut found: Vec<(i64, &str, String)> = vec![];
     let table = sql_name(t.name);
     let mut failed = None;
     if !tests.is_empty() {
@@ -1731,20 +1816,30 @@ async fn unreadable(conn: &mut Conn, t: &Table, notes: &mut Vec<String>) {
         let columns: BTreeSet<_> = tests.iter().map(|t| sql_name(t.0)).collect();
         let few = format!("SELECT {} FROM {table} LIMIT {LOOKED_AT}", columns.into_iter().collect::<Vec<_>>().join(", "));
         match conn.once(&format!("SELECT {} FROM ({few}) AS few", counts.join(", ")), &[]).await {
-            Ok(a) => found.extend(a.row(0).iter().flat_map(|r| r.0.iter().zip(&tests)).filter_map(|(n, t)| i64::take(n).map(|n| (n, t.0, t.2.as_str())))),
+            Ok(a) => found.extend(a.row(0).iter().flat_map(|r| r.0.iter().zip(&tests)).filter_map(|(n, t)| i64::take(n).map(|n| (n, t.0, t.2.clone())))),
             Err(why) => failed = Some(why),
         }
     }
     for c in t.columns.iter().filter(|c| c.email && c.sql == "text") {
         let n = sql_name(c.name);
         match conn.once(&format!("SELECT {n} FROM {table} WHERE {n} IS NOT NULL LIMIT {LOOKED_AT}"), &[]).await {
-            Ok(a) => found.push(((0..a.rows.len()).filter(|i| a.row(*i).is_ok_and(|r| !parse::email(&r.text(0)))).count() as i64, c.name, "")),
+            Ok(a) => found.push(((0..a.rows.len()).filter(|i| a.row(*i).is_ok_and(|r| !parse::email(&r.text(0)))).count() as i64, c.name, NO_VALUE.into())),
             Err(why) => failed = Some(why),
         }
     }
-    notes.extend(found.iter().filter(|f| f.0 > 0).map(|(n, column, more)| {
+    // The database can take them for the same, also where it looks after the links.
+    for (c, to) in t.columns.iter().filter(|c| c.sql == "text").filter_map(|c| Some((c, c.refs.filter(|to| away.tables.iter().any(|t| t.name == to.table))?))) {
+        let (n, id, there) = (sql_name(c.name), sql_name(to.id), sql_name(to.table));
+        let few = format!("SELECT {n} AS op_link FROM {table} WHERE {n} IS NOT NULL LIMIT {LOOKED_AT}");
+        let sql = format!("SELECT COUNT(*) FROM ({few}) AS few JOIN {there} op_1 ON op_1.{id} = few.op_link WHERE CAST(CONVERT(op_1.{id} USING utf8mb4) AS BINARY) <> CAST(CONVERT(few.op_link USING utf8mb4) AS BINARY)");
+        match conn.once(&sql, &[]).await {
+            Ok(a) => found.extend(a.row(0).iter().filter_map(|r| i64::take(r.0.first()?)).map(|n| (n, c.name, format!("the {} of a row of {} there, but written in another way, like `A` for `a`. For the program, that leads to no row", to.id, to.table)))),
+            Err(why) => failed = Some(why),
+        }
+    }
+    notes.extend(found.iter().filter(|f| f.0 > 0).map(|(n, column, what)| {
         let have = if *n == 1 { "row has" } else { "rows have" };
-        format!("{}.{column}: {n} {have} something there that the program has no value for, so a page that needs that fails{more}", t.name)
+        format!("{}.{column}: {n} {have} {what}", t.name)
     }));
     notes.extend(failed.map(|why| format!("nobody knows whether the program can read all rows of {}: {}", t.name, why.why())));
 }
@@ -1780,16 +1875,56 @@ mod tests {
         let ask = Ask { id: 0, parts: PARTS };
         let (n, x) = (Arg::Int, Arg::Text("x"));
         let (three, one) = ([n(5), n(6), n(7)], [n(9)]);
-        let (sizes, values) = ask.values(&[Arg::List(&three), x, Arg::List(&one)]);
+        fn filled<'g>(ask: &Ask, given: &[Arg<'g>]) -> (Vec<u32>, Vec<Arg<'g>>) {
+            ask.values(given).map(|f| (f.sizes, f.values)).unwrap_or_default()
+        }
+        let (sizes, values) = filled(&ask, &[Arg::List(&three), x, Arg::List(&one)]);
         assert_eq!(sizes, [4, 4, 1]);
         assert_eq!(values, [x, n(5), n(6), n(7), n(7), n(5), x, n(6), x, n(7), x, n(7), x, n(9)]);
         let sql = ask.sql(&sizes);
         assert_eq!(sql, "a = ? AND b IN (?,?,?,?) AND (c > ? + ? OR c > ? + ? OR c > ? + ? OR c > ? + ?) AND (d = ?)");
         assert_eq!(sql.matches('?').count(), values.len());
         // Nothing is in an empty list, and all of its values are right.
-        let (sizes, values) = ask.values(&[Arg::List(&[]), x, Arg::List(&[])]);
+        let (sizes, values) = filled(&ask, &[Arg::List(&[]), x, Arg::List(&[])]);
         assert_eq!((ask.sql(&sizes).as_str(), &values[..]), ("a = ? AND b IN (?) AND false AND true", &[x, Arg::None][..]));
         assert_eq!(ask.example(), "a = ? AND b IN (?) AND (c > ? + ?) AND (d = ?)");
+        // The database takes 65,535 values, so a list is only filled up as long as they fit.
+        static LONG: &[Part] = &[Part::Sql("a = "), Part::Value(1), Part::Sql(" AND b IN ("), Part::List(0), Part::Sql(")")];
+        let long = |many: usize| Ask { id: 0, parts: LONG }.values(&[Arg::List(&vec![n(1); many]), x]).map(|f| (f.sizes[0], f.values.len(), f.common)).map_err(|f| matches!(f, Fault::Ours(Stop::Invalid(_))));
+        assert_eq!([long(32_768), long(32_769), long(65_534)], [Ok((32_768, 32_769, true)), Ok((32_769, 32_770, false)), Ok((65_534, 65_535, false))]);
+        assert_eq!([long(65_535), long(100_000)], [Err(true); 2]);
+    }
+
+    /// One visitor gets half of the connections, and nothing is left of whoever is gone.
+    #[test]
+    fn shares() {
+        let database = Database { name: "shop", to: Address::read("mysql://ann@localhost/shop").unwrap(), setup: String::new(), insist: String::new(), longer: String::new(), room: 9, each: 4, patient: 1, remembers: 9, most: 9, by_words: false };
+        let all = Arc::new(vec![database]);
+        let run = |f| tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(f);
+        run(async {
+            let [pool, jobs] = [None, Some(4)].map(|jobs| Pool::all(&all, jobs).remove(0));
+            let soon = || tokio::time::Instant::now() + PATIENCE;
+            let [ann, bob] = [1, 2].map(|n| Some(IpAddr::from([203, 0, 113, n])));
+            let first = pool.place(ann, soon()).await.ok().unwrap();
+            let second = pool.place(ann, soon()).await.ok().unwrap();
+            // The third one waits, and others do not.
+            assert!(matches!(pool.place(ann, soon()).await, Err(Fault::Ours(Stop::Busy))));
+            let [third, fourth] = [pool.place(bob, soon()).await, pool.place(None, soon()).await].map(|p| p.ok().unwrap());
+            assert!(matches!(pool.place(bob, soon()).await, Err(Fault::Ours(Stop::Busy))));
+            // Whoever is gone while they wait takes nothing along.
+            assert!(timeout(Duration::from_secs(1), pool.place(ann, soon())).await.is_err());
+            drop((first, fourth));
+            let again = pool.place(ann, soon()).await.ok().unwrap();
+            assert_eq!((pool.parts.borrow().len(), pool.places.available_permits()), (2, 1));
+            drop((second, third, again));
+            assert_eq!((pool.parts.borrow().len(), pool.places.available_permits()), (0, 4));
+            // Nobody visits a job.
+            let mut all = vec![];
+            for _ in 0..4 {
+                all.push(jobs.place(ann, soon()).await.ok().unwrap());
+            }
+            assert!(jobs.parts.borrow().is_empty());
+        });
     }
 
     #[test]

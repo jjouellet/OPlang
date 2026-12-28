@@ -160,6 +160,26 @@ def jobs():
     # A visitor has a hundred, and one place is enough for all of them.
     start(one, "many", name="n", n=50); check("one at a time is enough", until(lambda: ran("n %") == 100), ran("n %")); none.stop(); one.stop()
 
+def turns():
+    """One place for all jobs, as on a small server. However many someone starts, everyone else gets a turn."""
+    off = Server(FEATURES, OP_THREADS=1, OP_PROXIES=1, OP_JOBS=0); more = {"db": off.db, "OP_THREADS": 1, "OP_PROXIES": 1}
+    def start(name, ip, days=0): return off.ask("POST", "/jobs/later", {"name": name, "days": days}, headers={"X-Forwarded-For": f"198.51.100.{ip}"})[0]
+    for n in range(1, 7): start(f"one {n}", 1)
+    # What nobody has started is of the program itself.
+    off.sql("insert into op_job (name, input) select 'note', json_build_object('name', 'own ' || n) from generate_series(1, 3) n")
+    for name, ip in (("two 1", 2), ("three 1", 3), ("two 2", 2)): start(name, ip)
+    one = Server(FEATURES, **more, OP_JOBS=1); ran = lambda: off.sql("select string_agg(name, ', ' order by id) from ran").split(", ")
+    until(lambda: len(ran()) == 12); people = [n for n in ran() if not n.startswith("own")]
+    check("everyone gets a turn", people == ["one 1", "two 1", "three 1", "one 2", "two 2", "one 3", "one 4", "one 5", "one 6"], ran())
+    check("and so does the program itself", "own 3" in ran()[:7], ran()); one.stop()
+    start("first", 1); off.sql("insert into op_job (name, input, starter) select name, input, starter from op_job, generate_series(1, 998) where input->>'name' = 'first'")
+    codes = [start("the last one", 1), start("too much", 1), start("of someone else", 4)]
+    check("a thousand that wait are enough for one person", codes == [200, 429, 200] and off.sql("select count(*) from op_job where input->>'name' = 'too much'") == "0" and off.said().count("[job] refused to start more") == 1, (codes, off.said()[-500:]))
+    off.sql("update op_job set due = now() + interval '1 day'"); check("without those that are due later", start("after all", 1) == 200)
+    off.sql("truncate op_job"); off.sql("insert into op_job (name, input, schedule, due) values ('every_ten every 10 minutes', '{}', 'every_ten', '2090-01-01')")
+    new = Server(FEATURES, **more); plan = lambda: off.sql("select due < now() + interval '11 minutes' from op_job where schedule = 'every_ten'")
+    check("a time that cannot be right is put right", until(lambda: plan() == "t") and "[note] The job every_ten would only have run again in 23" in new.said(), (plan(), new.said()[-500:])); new.stop(); off.stop()
+
 def broken_thread():
     """The system says no to one of the threads, while it waits for visitors. It cannot go on after that."""
     with open("/tmp/broken.c", "w") as f: f.write(r"""
@@ -221,7 +241,7 @@ def silent_database():
                 if still.is_set(): kept.append(c)
                 else: threading.Thread(target=pair, args=(c, socket.create_connection(PG.split(":"))), daemon=True).start()
         threading.Thread(target=let_in, daemon=True).start()
-        return door.getsockname()[1]
+        return door.getsockname()[1], still
     def run(command, port):
         env, start = {**os.environ, "DATABASE_URL": f"postgres://postgres:test@127.0.0.1:{port}/silent"}, time.time()
         try: r = subprocess.run([FEATURES, command], env=env, capture_output=True, text=True, timeout=60); return r.returncode, r.stderr, time.time() - start
@@ -231,9 +251,13 @@ def silent_database():
     with concurrent.futures.ThreadPoolExecutor() as ex:
         # One that takes a connection and then says nothing, and one that goes silent in the middle of the work.
         first = [ex.submit(run, command, mute.getsockname()[1]) for command in ("serve", "migrate")]
-        later = [ex.submit(run, "serve", between(b"pg_attribute")), ex.submit(run, "migrate", between(b"pg_try_advisory_lock"))]
+        later = [ex.submit(run, "serve", between(b"pg_attribute")[0]), ex.submit(run, "migrate", between(b"pg_try_advisory_lock")[0])]
         first, later = [r.result() for r in first], [r.result() for r in later]
     check("nobody waits forever for a database that says nothing", all(code == 1 and "did not answer within" in said for code, said, _ in first), first)
+    port, still = between(b"SET tries = least"); s = Server(FEATURES, db="silent", OP_THREADS=1, DATABASE_URL=f"postgres://postgres:test@127.0.0.1:{port}/silent"); until(still.is_set); start = time.time()
+    try: end = s.stop()
+    except subprocess.TimeoutExpired: s.p.kill(); end = "it still waits"
+    check("a server can stop although the database never says which job is next", still.is_set() and end == 0 and time.time() - start < 12, (end, time.time() - start, s.said()[-500:]))
     check("also not when it goes silent later", all(code == 1 and "the database stopped answering" in said and 25 < took < 50 for code, said, took in later) and "run `migrate` again" in later[1][1], later)
 
 def database_trouble():
@@ -260,6 +284,8 @@ def database_trouble():
                     (d if one is c else c).sendall(data)
                     if one is c and lose and commits(data):
                         d.recv(65536)  # the database has saved it and says so, but nobody hears that
+                        if lose == ["pool"]:  # or a pool of connections in between only says that it has lost the database
+                            said = b"SFATAL\0VFATAL\0C08P01\0Mserver conn crashed?\0\0"; c.sendall(b"E" + (len(said) + 4).to_bytes(4, "big") + said); return
                         if lose == ["crash"]: psql("postgres", "select pg_stat_reset_shared('bgwriter')")  # all that is left to see of one afterwards
                         if lose == ["everything"]: lose.append("since")
                         return
@@ -282,6 +308,8 @@ def database_trouble():
         return r[0], r[1], s.sql(f"select count(*) from item where name = '{name}'"), s.said()[before:]
     r = save("kept", "answer")
     check("when the answer to a commit is lost, the database is asked again", r[0] == 200 and "kept" in r[1] and r[2] == "1" and "it says that this is saved" in r[3], r)
+    r = save("pooled", "pool")
+    check("also when a pool in between only knows that the database is gone", r[0] == 200 and r[2] == "1" and "it says that this is saved" in r[3], r)
     check("and the next one can save", save("next")[0] == 200, s.said())
     r = save("never", "commit")
     check("a commit that never gets there is not waited for forever, and nothing of it is saved", r[0] == 503 and r[2] == "0" and "no answer within 15 seconds" in r[3] and "nothing of this is saved" in r[3], r)
@@ -500,7 +528,7 @@ def server_settings():
     check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

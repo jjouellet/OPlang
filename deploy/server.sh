@@ -10,7 +10,8 @@
 #        server.sh save example.com before   writes out what it had until then
 #        server.sh forget example.com        takes that away, once you have all of it
 #        server.sh shut example.com          stops a site for good, before its last `save`
-#        server.sh remove example.com        takes it off, with all it keeps
+#        server.sh remove example.com saved  takes it off, with all it keeps, once you have
+#                                            what `save example.com last` wrote out
 # And for `move`, on the old server and on the new one, in this order:
 #   old: keys example.com                    writes out what else the new one needs
 #   new: put example.com ID moving           puts it there, with a first copy
@@ -128,6 +129,13 @@ name=op_$short
 # the old version during an update cannot look into the new one.
 [ ${#short} -le 28 ] || short=${short:0:19}_$hash
 user() { echo "op$1_$short"; }
+# Makes all three, unless they are there.
+accounts() {
+  local each
+  for each in "$name" "$(user a)" "$(user b)"; do
+    id -u "$each" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$each"
+  done
+}
 # The place that visitors do not get.
 spare=a; [ "$old" != a ] || spare=b
 # The way from Caddy to the program: a socket, with .a or .b behind this name.
@@ -180,20 +188,21 @@ EnvironmentFile=$at/own"
 # Does something that says a lot, which only matters if it fails.
 quietly() { "$@" >>"$log" 2>&1 </dev/null 9>&- || { tail -n 15 "$log" >&2 || true; fail "this did not work: $*. All of it is in $log on the server."; }; }
 # Keeps what comes in, in a file that only root can read, and with $2 that group.
-secret() { (umask 077; cat >"$1.new"); [ -z "${2:-}" ] || { chgrp "$2" "$1.new"; chmod 640 "$1.new"; }; mv "$1.new" "$1"; }
+secret() { (umask 077; cat >"$1.new"); [ -z "${2:-}" ] || { chgrp "$2" "$1.new"; chmod 640 "$1.new"; }; sync "$1.new"; mv "$1.new" "$1"; }
 # Puts file $1 at $2, as a whole or not at all. The version that visitors have
-# needs it too, so half of it would be bad when the disk is full.
-place() { install -m 644 "$1" "${2%/*}/.oplang" && mv "${2%/*}/.oplang" "$2"; }
+# needs it too, so half of it would be bad when the disk is full, or the power fails.
+place() { install -m 644 "$1" "${2%/*}/.oplang" && sync "${2%/*}/.oplang" && mv "${2%/*}/.oplang" "$2"; }
 # The value of $1 in file $2, if it has no special characters.
 setting() { sed -n "s/^$1=\"\(.*\)\"\$/\1/p" "$2" 2>/dev/null || true; }
 # Whether file $2 is there, with the same text as $1. Not every system has `cmp`.
 same() { [ -e "$2" ] && [ "$(<"$1")" = "$(<"$2")" ]; }
 # What someone said since this began. A program can say anything, also what a
-# terminal takes for a command.
+# terminal takes for a command. All that stands together goes at once, or two halves
+# could meet once what was between them is gone.
 began=$(date +%s)
 # Where this ends with >&2, it needs `|| true`: if the line broke, nobody hears it, and
 # that must not be the end.
-plain() { LC_ALL=C sed 's/[\x00-\x08\x0b-\x1f\x7f]//g; s/\xc2[\x80-\x9f]//g'; }
+plain() { LC_ALL=C sed -E 's/[\x00-\x08\x0b-\x1f\x7f]//g; s/\xc2+[\x80-\x9f]+//g'; }
 heard() { journalctl --sync 2>/dev/null || true; journalctl -q -u "$1" --since "@$began" -o cat | plain || true; }
 # Stops these for good. One by one, because an older systemd does nothing at all
 # when one of them is not there.
@@ -210,14 +219,25 @@ trouble() {
 # As the one who may do everything there, so with nothing that a site could have put
 # into a database: only what Postgres comes with.
 sql() { (cd / && runuser -u postgres -- env PGOPTIONS='-c client_min_messages=error -c search_path=pg_catalog' psql -qtAX -v ON_ERROR_STOP=1 -c "$1"); }
-# Does what comes in, in database $1, as the one who owns it. A backup can have
-# commands for psql in it, which start programs. So this is the user of the place
-# that nobody uses now, who gets into the database, and at nothing else.
-own_sql() { within "User=$(user $spare)" psql -qX -v ON_ERROR_STOP=1 -o /dev/null -U "$name" -d "$1" "${@:2}" -f -; }
+# Does what comes in, in database $1, as the one who owns it. A backup can be from
+# someone who broke into another server, and have commands for psql in it, which start
+# programs and go elsewhere. So this is the user of the place that nobody uses now, who
+# gets into the database, and at nothing else: psql is the only process that it can
+# have, and there is no network. Newer ones do not take such commands either, see `load`.
+own_sql() { within "User=$(user $spare)"$'\nTasksMax=1\nPrivateNetwork=yes' psql -qX -v ON_ERROR_STOP=1 -o /dev/null -U "$name" -d "$1" "${@:2}" -f -; }
 # Whether that is on this server. With a DATABASE_URL, it can be anywhere, and a
 # program without tables has none.
 stored() { grep -qs '^DATABASE_URL=' "$home/${1:-$old}/own"; }
-exists() { [ -n "$(sql "select 1 from pg_database where datname = '$1'" 2>/dev/null || true)" ]; }
+# Whether there is a Postgres, with a place for databases.
+postgres() { sql 'select 1' >/dev/null 2>&1 || [ -n "$(pg_lsclusters -h 2>/dev/null || ls /var/lib/pgsql/{,*/}data/PG_VERSION 2>/dev/null || true)" ]; }
+# Whether it has database $1. No answer is not a no: what is not there gets no copy
+# before the rest goes.
+exists() {
+  local said
+  postgres || return 1
+  said=$(sql "select 1 from pg_database where datname = '$1'") || fail "Postgres does not say whether there is a database $1, for the reason above."
+  [ -n "$said" ]
+}
 # Makes database $1, which only this site gets into.
 database() {
   sql "create database \"$1\" owner \"$name\" template template0 encoding 'UTF8' locale 'C.UTF-8'"
@@ -229,20 +249,31 @@ drop() { sql "drop database if exists \"$1\" with (force)"; }
 # How the program gets to database $1. Postgres knows it by its user, so there is
 # no password.
 address() { echo "DATABASE_URL=postgres://$name@%2Fvar%2Frun%2Fpostgresql:$(sql 'show port')/$1"; }
-# Gives a file of Postgres new content, all of it or nothing.
-rewrite() { cp -p "$1" "$1.oplang" && cat >"$1.oplang" && [ -s "$1.oplang" ] && mv "$1.oplang" "$1"; }
-# Lets all users of this site in as the one who has its database.
+# Gives a file of Postgres the content of file $2, all of it or nothing, also when the
+# power fails.
+rewrite() { same "$2" "$1" || { cp -p "$1" "$1.oplang" && cat "$2" >"$1.oplang" && sync "$1.oplang" && mv "$1.oplang" "$1"; }; }
+# Lets all users of this site in as the one who has its database. With `out`, there is
+# no such site any more.
 let_in() {
-  local each people rules
+  local each people rules all
   people=$(sql 'show ident_file') rules=$(sql 'show hba_file')
-  [ -n "$(sql "select 1 from pg_roles where rolname = 'oplang_sites'")" ] || sql 'create role oplang_sites'
-  [ -n "$(sql "select 1 from pg_auth_members m join pg_roles g on g.oid = m.roleid join pg_roles r on r.oid = m.member where g.rolname = 'oplang_sites' and r.rolname = '$name'")" ] || sql "grant oplang_sites to \"$name\""
-  for each in "$name" "$(user a)" "$(user b)"; do
-    grep -qx "oplang $each $name" "$people" || { cat "$people"; echo "oplang $each $name"; } | rewrite "$people"
-  done
-  # The first line that fits counts, so this one has to be at the top.
-  grep -qx 'local all +oplang_sites peer map=oplang' "$rules" ||
-    { printf '# Made by `oplang deploy`: which users are which site is in %s.\nlocal all +oplang_sites peer map=oplang\n' "${people##*/}"; cat "$rules"; } | rewrite "$rules"
+  if [ "${1:-}" = out ]; then
+    sed "/^oplang [^ ]* $name\$/d" "$people" >people
+  else
+    # The first one ends a last line that has no end.
+    { sed '$a\' "$people"; for each in "$name" "$(user a)" "$(user b)"; do grep -qx "oplang $each $name" "$people" || echo "oplang $each $name"; done; } >people
+  fi
+  # Each site has a line of its own, for its own databases. One for all of them, as in
+  # older versions, has to name a group. Before Postgres 15, a site could put anyone into
+  # that, such as `postgres`, who then got in nowhere.
+  all=$(sed -n 's/^oplang [^ ]* \(op_[^ ]*\)$/local \1,\1.new,\1.before \1 peer map=oplang/p' people | sort -u)
+  # The first line that fits counts, so these have to be at the top.
+  {
+    [ -z "$all" ] || printf '# Made by `oplang deploy`: which users are which site is in %s.\n%s\n' "${people##*/}" "$all"
+    sed '/^# Made by `oplang deploy`: which users are which site is in /d; /^local .* peer map=oplang$/d' "$rules"
+  } >rules
+  rewrite "$people" people
+  rewrite "$rules" rules
   sql 'select pg_reload_conf()' >/dev/null
 }
 # Puts what was saved into a new database, next to the one that the site has, and
@@ -250,10 +281,11 @@ let_in() {
 # all of it is on your computer. A copy from before this would not have what people
 # save while it runs. With `all`, that is really all. In a backup, mail that has not
 # gone out is of another day, and has gone out since. So have jobs run whose time has
-# come by now. And who was signed in then may have signed out, or have been thrown out.
+# come by now. And who was signed in then may have signed out, or have been thrown out,
+# and a link that works once may have been used.
 # No other site has a name like these two.
 load() {
-  local next=$name.new before=$name.before why
+  local next=$name.new before=$name.before word= why
   id -u "$(user a)" >/dev/null 2>&1 || fail "an older version of OPlang put $domain here. Run ./oplang deploy first."
   [[ $(gzip -dc saved | tail -c 2000) = *'PostgreSQL database dump complete'* ]] || fail "this backup is not whole, or has no database in it. Nothing was changed."
   # The first copy of a move is only there to try it.
@@ -263,9 +295,16 @@ load() {
   drop "$next"
   database "$next"
   spoiled() { rm -f "${home:?}/other"; drop "$next"; fail "$1, for the reason above. Nothing was changed."; }
-  # A Postgres older than the one that it is from does not know this one.
-  gzip -dc saved | sed '1,/^SET client_encoding/{/^SET transaction_timeout/d}' | own_sql "$next" -1 || spoiled "the database does not take this backup"
-  for each in op_mail op_session 'op_job where due <= now()'; do
+  # After this word, psql takes only what is for the database. Newer backups say a word of
+  # their own for that, at their head and at their end, but that is known to whoever wrote
+  # them. Versions from before August 2025 know neither, and then only `own_sql` helps.
+  [[ $(psql --help=commands) != *'\restrict '* ]] || word=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  {
+    [ -z "$word" ] || printf '\\restrict %s\n' "$word"
+    # Nor does a Postgres older than the one that it is from know the first of these.
+    gzip -dc saved | sed -e '1,/^SET client_encoding/{/^SET transaction_timeout/d;/^\\restrict /d}' -e '/^-- PostgreSQL database dump complete$/,${/^\\unrestrict /d}'
+  } | own_sql "$next" -1 || spoiled "the database does not take this backup"
+  for each in op_mail op_session op_token 'op_job where due <= now()'; do
     [ "${1:-}" = all ] || own_sql "$next" <<<"do \$\$ begin if to_regclass('${each%% *}') is not null then delete from $each; end if; end \$\$"
   done
   # The program can be newer than what was saved. Where SELinux is on, systemd
@@ -304,10 +343,11 @@ EnvironmentFile=$home/backup
 CacheDirectory=oplang/$domain
 CacheDirectoryMode=0700"
 keep() {
+  mkdir -p "$home"
   place backup.sh "$home/backup.sh"
   # An older `deploy` did not know backups.
   [ -e "$home/backup" ] || secret "$home/backup" "$name" </dev/null
-  chgrp "$name" "$home/$old/settings"; chmod 640 "$home/$old/settings"
+  [ ! -e "$home/$old/settings" ] || { chgrp "$name" "$home/$old/settings"; chmod 640 "$home/$old/settings"; }
   within "$keeper" /bin/bash "$home/backup.sh" "$1" "$domain" "${@:2}"
 }
 # Whether the site has a place for backups, and something to put there.
@@ -442,13 +482,16 @@ reread() {
     *) systemctl restart caddy && sleep 0.5 && [ "$(state)" = running ] ;;
   esac
 }
-# Gives Caddy file $1 as what it has to know. If it refuses that, all stays as it was.
+# Gives Caddy file $1 as what it has to know. If it refuses that, or if there is no room
+# for it, all stays as it was. Up to then, that only has another name, which Caddy does
+# not look at. So it can come back also when the disk is full.
 tell() {
-  rm -f before
-  [ ! -e "$sites/$domain" ] || cp "$sites/$domain" before
-  place "$1" "$sites/$domain"
-  ! reread || return 0
-  if [ -e before ]; then place before "$sites/$domain"; else mv "$sites/$domain" refused; fi
+  local at=$sites/$domain was=$sites/.before
+  rm -f "${was:?}"
+  [ ! -e "$at" ] || ln "$at" "$was" || return 1
+  place "$1" "$at" || { rm -f "${was:?}"; return 1; }
+  ! reread || { rm -f "${was:?}"; return 0; }
+  if [ -e "$was" ]; then mv "$was" "$at"; else rm "${at:?}"; fi
   # The second is how it said that before version 2.11.
   heard caddy | grep '"level":"error"\|^Error: ' >&2 || true
   return 1
@@ -467,15 +510,24 @@ certificates() {
     for at in certificates/*/"$one"; do ! [[ -d $at && $at =~ ^[A-Za-z0-9/_@.-]+$ ]] || echo "$at"; done
   done) || true
 }
-# What is in the site's file for Caddy next to the site itself: www., if that leads there.
-others() { sed "/^$domain {\$/,/^}\$/d" "$home/site"; }
+# What is in the site's file for Caddy, $1, next to the site itself: www., if that leads there.
+others() { sed "/^$domain {\$/,/^}\$/d" "$1"; }
 # Nothing has to let the site go on by itself any more.
 settled() { off "$opener.timer"; rm -f "${units:?}/${opener:?}".{service,timer}; }
-# The site goes on here, after a move that did not get to its end.
+# The command that gives Caddy the site back. It can stop anywhere, and be run again. On
+# the same disk, it is one step that takes no room. On another one, that can be full.
+back() {
+  if [ "$(stat -c %d "$home")" = "$(stat -c %d $sites)" ]; then echo "mv '$home/site' '$sites/$domain'"
+  else echo "install -m 644 '$home/site' '$sites/.oplang' && mv '$sites/.oplang' '$sites/$domain' && rm '$home/site'"; fi
+}
+# The site goes on here, after a move that did not get to its end. If this does not get
+# there either, the timer still does it.
 goes_on() {
-  settled
   systemctl start "$unit$old.service"
-  [ ! -e "$home/site" ] || { mv "$home/site" "$sites/$domain"; reread; }
+  # An empty one is from an older version, when the disk was full.
+  [ ! -s "$home/site" ] || sh -c "$(back)"
+  reread
+  settled
 }
 # Nobody gets to the site any more, and nothing of it runs.
 shut() {
@@ -489,8 +541,8 @@ shut() {
 if [ "$does" != put ]; then
   case $does:$id in
     shut:* | forget:* | remove:*) ;;
-    # Whatever is there, before it is taken off. Without a program there is nothing.
-    save:last | save:before) [ -n "$old" ] || exit 5 ;;
+    # Whatever is there, before it is taken off.
+    save:last | save:before) ;;
     *)
       [ -n "$old" ] || fail "there is no $domain on this server."
       [ ! -e "$home/moved" ] || fail "$domain has moved from this server to $(cat "$home/moved"). If that did not get to its end, run ./oplang deploy with that one."
@@ -501,7 +553,17 @@ case $does in
   put) ;;
   save)
     what=$name; stored || what=nothing
-    if [ "$id" = before ]; then what=$name.before; exists "$what" || exit 5; fi
+    case $id in
+      before) what=$name.before; exists "$what" || exit 5 ;;
+      # That can be less than a site has, after a `remove` that did not get to its end. Or
+      # more, when an older one left the database here, but not its users.
+      last) what=nothing; ! exists "$name" || what=$name; [ "$what$old" != nothing ] || exit 5 ;;
+    esac
+    if [ -n "$id" ]; then
+      accounts
+      [ $what = nothing ] || let_in
+    fi
+    [ "$id $what" != "last $name" ] || stored || say "Note: no program uses the database $name any more. It goes too, and this copy has all of it. If $domain has another one, in a DATABASE_URL, that one stays, and is not in here." >&2
     ! keep print "$what" | gzip || exit 0
     [ "$id" != before ] || say "What $domain had before is in the database $what. If nobody needs that, this takes it away: sudo -u postgres dropdb $what" >&2
     exit 1
@@ -520,28 +582,32 @@ case $does in
   forget) drop "$name.before"; exit ;;
   shut) say "Stopping it..."; shut; exit ;;
   remove)
+    # Whoever asks for this says whether there is a copy.
+    [ "$id" = saved ] || ! exists "$name" || fail "$domain has a database now, and nobody has a copy of it. Run this again, which makes one first."
     say "Taking it off..."
     shut
     certificates $storage | while read -r each; do rm -rf "${storage:?}/${each:?}"; done
     rm -f "${units:?}/${unit:?}".{socket,service} "${units:?}/${daily:?}".{service,timer}
     systemctl daemon-reload
     systemctl reset-failed "$daily.service" "$unit"{a,b}.{socket,service} 2>/dev/null || true
-    if [ -n "$(sql "select 1 from pg_roles where rolname = '$name'" 2>/dev/null || true)" ]; then
-      if stored || [ -z "$old" ]; then
-        for each in "$name"{,.new,.before}; do drop "$each"; done
-        sql "drop role \"$name\""
-      else
-        # Nobody has a copy of that one.
-        say "Note: the database $name is still there. It is from before $domain had a DATABASE_URL."
-      fi
-      people=$(sql 'show ident_file')
-      grep -vx "oplang [^ ]* $name" "$people" | rewrite "$people" || true
-      rm -f "${people:?}.oplang"
-      sql 'select pg_reload_conf()' >/dev/null
+    # This can stop anywhere, and is done again then. So each step only needs what is
+    # still there after the ones before it.
+    if postgres; then
+      # What it had before its last restore is not among these. If that is here after all,
+      # nobody has it, and then the role cannot go either.
+      for each in "$name"{,.new}; do drop "$each"; done
+      sql "drop role if exists \"$name\""
+      let_in out
     fi
-    for each in "$name" "$(user a)" "$(user b)"; do ! id -u "$each" >/dev/null 2>&1 || userdel "$each"; done
-    # Last, so that this can be done again if it did not get to its end.
+    # From here on there is no program.
+    rm -f "${home:?}/current"
     rm -rf "/var/cache/oplang/${domain:?}" "/opt/oplang/${domain:?}"
+    for each in "$name" "$(user a)" "$(user b)"; do
+      id -u "$each" >/dev/null 2>&1 || continue
+      # Such as a `psql` that someone still has open, now without a database.
+      for _ in $(seq 20); do pkill -KILL -u "$each" 2>/dev/null || break; sleep 0.1; done
+      userdel "$each"
+    done
     exit
     ;;
   keys)
@@ -568,7 +634,7 @@ case $does in
     ;;
   close)
     settled
-    [ -e "$home/site" ] || cp "$sites/$domain" "$home/site"
+    [ -s "$home/site" ] || place "$sites/$domain" "$home/site"
     # If nobody comes back to say how it went, the site goes on by itself. Also when
     # this server starts again in the meantime. But not while `leave` is at work, which
     # has that lock, or once it is done.
@@ -580,13 +646,13 @@ Description=$domain, which goes on here if its move does not get to an end
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/bin/flock /run/oplang-deploy.lock /bin/sh -c "[ -e '$home/moved' ] || [ ! -e '$home/site' ] || { mv '$home/site' '$sites/$domain'; systemctl start '$unit$old.service' caddy; systemctl reload-or-restart caddy; }"
+ExecStart=/usr/bin/flock /run/oplang-deploy.lock /bin/sh -c "[ -e '$home/moved' ] || [ ! -s '$home/site' ] || { $(back); systemctl start '$unit$old.service' caddy; systemctl reload-or-restart caddy; }"
 END
     printf '# Made by `oplang move`.\n[Unit]\nDescription=%s, when it goes on here\n\n[Timer]\nOnActiveSec=%s\nAccuracySec=1\n\n[Install]\nWantedBy=timers.target\n' "$domain" "$3" >timer
     for each in service timer; do place $each "$units/$opener.$each"; done
     systemctl daemon-reload
     systemctl -q enable --now "$opener.timer"
-    { others; closed; } >page
+    { others "$home/site"; closed; } >page
     tell page || { rm "${home:?}/site"; settled; fail "Caddy does not take the page that says so. So $domain goes on here."; }
     systemctl stop "$unit$old".{socket,service}
     exit
@@ -595,7 +661,7 @@ END
   leave)
     [ -e "$home/site" ] || fail "copying it took too long, so $domain went on here by itself, and people may have saved something since. Try again when it is less busy."
     at=$3; [[ $at != *:* ]] || at="[$at]"
-    { others; cat <<END; } >gone
+    { others "$home/site"; cat <<END; } >gone
 # It is on another server now, since \`oplang move\`.
 $domain {
 $(visitor "$old")
@@ -613,7 +679,8 @@ END
       goes_on
       fail "visitors who come to this server do not get to the new one, so $domain cannot move there."
     fi
-    echo "$3" >"$home/moved"
+    echo "$3" >to
+    place to "$home/moved"
     off "$daily.timer" "$unit$old".{socket,service}
     rm "${home:?}/site"
     settled
@@ -625,7 +692,7 @@ END
     # The server where it was sends people here, and says who they are.
     echo "$3" >"$home/from"
     site "$old" >site
-    [ ! -e "$sites/$domain" ] || { cp "$sites/$domain" "$home/site"; others >>site; rm "${home:?}/site"; }
+    [ ! -e "$sites/$domain" ] || others "$sites/$domain" >>site
     tell site || fail "Caddy does not take the site."
     exit
     ;;
@@ -666,9 +733,7 @@ give_up() {
 # Also when it is something else, such as a disk that is full.
 trap 'clean; [ -z "$changed" ] || give_up "it broke off halfway, for the reason above"' EXIT
 [ ! -e "$units/$unit.service" ] || systemctl stop "$unit$new".{socket,service}
-for each in "$name" "$(user a)" "$(user b)"; do
-  id -u "$each" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$each"
-done
+accounts
 # An older `deploy` had one user for both places.
 [ -z "$old" ] || chgrp "$(user "$old")" "$home/$old/app"
 mkdir -p "$to"
@@ -701,8 +766,6 @@ fi
 
 # ---- Caddy, for HTTPS, and Postgres ----
 ours=; [ ! -e stores ] || grep -q '^DATABASE_URL="..*"$' "$to/settings" || ours=yes
-# Whether there is a Postgres, with a place for databases.
-postgres() { sql 'select 1' >/dev/null 2>&1 || [ -n "$(pg_lsclusters -h 2>/dev/null || ls /var/lib/pgsql/data/PG_VERSION 2>/dev/null || true)" ]; }
 need=()
 [ -z "$ours" ] || postgres || need+=(postgresql)
 has caddy || need+=(caddy)
@@ -886,8 +949,9 @@ TimeoutStartSec=40
 Restart=always
 RestartSec=1
 # When someone has just paid, it needs up to 78 seconds to stop. One that someone
-# took over can ask systemd for more, again and again, but this waits no longer.
-ExecStop=+/bin/sh -c '[ -z "\$\$MAINPID" ] || { kill \$\$MAINPID; timeout 80 tail --pid=\$\$MAINPID -s 0.1 -f /dev/null || systemctl kill -s KILL %n; }'
+# took over can ask systemd for more, again and again, but this waits no longer. Nor
+# does it wait for others that such a one has started, and left behind.
+ExecStop=+/bin/sh -c '[ -z "\$\$MAINPID" ] || { kill \$\$MAINPID; timeout 80 tail --pid=\$\$MAINPID -s 0.1 -f /dev/null || systemctl kill -s KILL %n; }; IFS=: read -r _ _ at </proc/self/cgroup; at=/sys/fs/cgroup\$\$at/cgroup.procs; [ ! -e "\$\$at" ] || while read -r each; do [ \$\$each = \$\$\$\$ ] || systemctl kill -s KILL %n; done <"\$\$at"'
 TimeoutStopSec=85
 # The rest is for Postgres and Caddy. The program divides what it gets.
 MemoryMax=60%

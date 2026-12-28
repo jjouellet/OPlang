@@ -2545,6 +2545,656 @@ route POST "/x/{id: Id<Bill>}" access public form { paid: Int min 0 max 9 } uses
   db.update(Bill where .id == id and .note == "new" set .note = "old", .paid = bill.paid + form.paid)
   return redirect("/login")
 }
+//# OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 what only happens once, and two requests that both see that it has not yet
+table Gift { code: Text max 40 unique points: Int = 10 used: Bool = false state: Text max 9 = "open" }
+table Wallet owned by who { who: Id<User> cascade unique points: Int = 0 }
+table Item owned by who { who: Id<User> cascade price: Int = 1 }
+table Order owned by who { who: Id<User> cascade price: Int }
+table Like owned by who { who: Id<User> cascade paper: Id<Paper> cascade unique .who, .paper }
+table Count { paper: Id<Paper> cascade unique likes: Int = 0 }
+fn find(code: Text) -> Gift? uses db.read { return db.one(Gift where .code == code) }
+fn use_up(id: Id<Gift>) uses db.write { db.update(Gift where .id == id set .used = true) }
+fn pay(who: SignedIn, points: Int) uses db.write { db.update(Wallet for who where .who == who.id set .points = .points + points) }
+job redeem(who: Id<User>, code: Text) uses db.read, db.write {
+  let gift = db.one(Gift where .code == code and not .used)?
+  db.update(Gift where .id == gift.id set .used = true)
+  db.update(Wallet any_owner where .who == who set .points = .points + gift.points)
+}
+route POST "/a" access signed_in(user) form { code: Text max 40 } uses db.read, db.write, jobs {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  db.update(Gift where .id == gift.id set .used = true)
+  db.update(Wallet for user where .who == user.id set .points = .points + gift.points)
+  jobs.start(redeem(user.id, form.code))
+  return redirect("/login")
+}
+// The query asks for it, and functions do the rest.
+route POST "/b" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = find(form.code)?
+  if gift.used { return bad_request("Used.") }
+  pay(user, gift.points)
+  use_up(gift.id)
+  return redirect("/login")
+}
+// The update asks for it too, but nobody looks at what that gives.
+route POST "/c" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  if let gift = db.one(Gift where .code == form.code and .state == "open") {
+    db.update(Gift where .id == gift.id and .state == "open" set .state = "used")
+    db.insert(Order { who: user.id, price: gift.points })
+  }
+  return redirect("/login")
+}
+// It looks at that, but this reply is no error, so what was saved before stays.
+route POST "/d" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  pay(user, gift.points)
+  if db.update(Gift where .id == gift.id and not .used set .used = true) == 0 { return plain_text("Used.") }
+  return redirect("/login")
+}
+route POST "/e" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  db.delete(Gift where .id == gift.id)
+  pay(user, gift.points)
+  return redirect("/login")
+}
+// Two orders for the same items.
+route POST "/f" access signed_in(user) uses db.read, db.write {
+  let items = db.all(Item for user order .id limit 100)
+  if items.is_empty() { return bad_request("Nothing to buy.") }
+  db.insert(Order { who: user.id, price: [i.price for i in items].sum() })
+  db.delete(Item for user where .who == user.id)
+  return redirect("/login")
+}
+route POST "/g" access signed_in(user) uses db.read, db.write {
+  let items = db.all(Item for user order .id limit 100)
+  if items.len() > 0 { db.insert(Order { who: user.id, price: items.len() }) }
+  let ids = [i.id for i in items]
+  db.delete(Item for user where .id in ids)
+  return redirect("/login")
+}
+route POST "/h" access signed_in(user) uses db.read, db.write {
+  for i in db.all(Item for user order .id limit 100) {
+    db.insert(Order { who: user.id, price: i.price })
+    db.delete(Item for user where .id == i.id)
+  }
+  return redirect("/login")
+}
+// The second one adds no row, and counts on all the same.
+route POST "/i/{id: Id<Paper>}" access signed_in(user) uses db.read, db.write {
+  let paper = db.one(Paper for user where .id == id)?
+  if db.one(Like for user where .paper == paper.id) == none {
+    let added = db.insert(Like { who: user.id, paper: paper.id })
+    db.update(Count where .paper == paper.id set .likes = .likes + 1)
+    return json(added != none)
+  }
+  return redirect("/login")
+}
+// Something else may only be there once.
+table Seen { gift: Id<Gift> cascade key: Text max 9 unique }
+route POST "/j" access signed_in(user) form { code: Text max 40, key: Text max 9 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  db.insert(Seen { gift: gift.id, key: form.key })?
+  db.update(Gift where .id == gift.id set .used = true)
+  pay(user, gift.points)
+  return redirect("/login")
+}
+//# OP407 OP407 OP407 OP407 OP407 OP407 OP407 what only one person may have, when the table only refuses it to the same person twice
+table Gift { code: Text max 40 unique points: Int = 10 used: Bool = false }
+table Took owned by who { who: Id<User> cascade gift: Id<Gift> cascade note: Text max 9 = "" unique .who, .gift }
+table Club { name: Text max 80 }
+table Guest owned by nobody { club: Id<Club> cascade person: Id<User> cascade unique .club, .person index .person }
+table Invite { club: Id<Club> cascade code: Text max 80 unique }
+table Wallet owned by who { who: Id<User> cascade unique points: Int = 0 }
+fn take(who: SignedIn, gift: Gift) -> Took? uses db.write { return db.insert(Took { who: who.id, gift: gift.id }) }
+// Two people with the same code, who are there at once.
+route POST "/a" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  db.insert(Took { who: user.id, gift: gift.id })?
+  db.update(Gift where .id == gift.id set .used = true)
+  db.update(Wallet for user where .who == user.id set .points = .points + gift.points)
+  return redirect("/login")
+}
+route POST "/b" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  take(user, gift)?
+  db.update(Gift where .id == gift.id set .used = true)
+  return redirect("/login")
+}
+// An invitation for one person.
+route POST "/c" access signed_in(user) form { code: Text max 80 } uses db.read, db.write {
+  let invite = db.one(Invite where .code == form.code)?
+  db.insert(Guest { club: invite.club, person: user.id })?
+  db.delete(Invite where .id == invite.id)
+  return redirect("/login")
+}
+job join(who: Id<User>, code: Text) uses db.read, db.write {
+  let invite = db.one(Invite where .code == code)?
+  if db.insert(Guest { club: invite.club, person: who }) == none { return }
+  db.delete(Invite where .id == invite.id)
+}
+route POST "/d" access signed_in(user) form { code: Text max 80 } uses jobs {
+  jobs.start(join(user.id, form.code))
+  return redirect("/login")
+}
+// Nothing starts this one yet.
+job let_in(who: Id<User>, code: Text) uses db.read, db.write {
+  let invite = db.one(Invite where .code == code)?
+  if db.insert(Guest { club: invite.club, person: who }) == none { return }
+  db.delete(Invite where .id == invite.id)
+}
+// What someone sends along is another one too.
+table Thanks owned by who { who: Id<User> cascade gift: Id<Gift> cascade text: Text max 9 unique .gift, .text }
+route POST "/e" access signed_in(user) form { code: Text max 40, text: Text max 9 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  db.insert(Thanks { who: user.id, gift: gift.id, text: form.text })?
+  db.update(Gift where .id == gift.id set .used = true)
+  return redirect("/login")
+}
+// The first of them is the same for everyone, and the second one is not.
+table Ring { gift: Id<Gift> cascade number: Int unique .gift, .number }
+fn ring(id: Id<Gift>, number: Int) -> Bool uses db.write { return db.insert(Ring { gift: id, number: number }) != none }
+route POST "/f" access signed_in(user) form { code: Text max 40, number: Int min 1 max 9 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  let rang = ring(gift.id, 1)
+  let again = ring(gift.id, form.number)
+  db.update(Gift where .id == gift.id set .used = true)
+  return json([rang, again])
+}
+//# ok where all who find it would add the same row
+table Gift { code: Text max 40 unique points: Int = 10 used: Bool = false kind: Text max 9 = "" }
+table Took owned by who { who: Id<User> cascade gift: Id<Gift> cascade kind: Text max 9 = "all" unique .gift, .kind unique .who, .gift }
+enum Kind in any order { New Old }
+table Stamp { gift: Id<Gift> cascade kind: Kind unique .gift, .kind }
+table Club { name: Text max 80 door: Text max 9 unique }
+table Guest owned by nobody { club: Id<Club> cascade person: Id<User> cascade unique .club, .person index .person }
+table Opens owned by nobody { door: Text max 9 person: Id<User> cascade unique .door, .person index .person }
+table Invite owned by nobody { club: Id<Club> cascade person: Id<User>? cascade index .person }
+table Ask owned by to { to: Id<User> cascade from: Id<User> cascade unique .from, .to }
+table Friend owned by nobody { a: Id<User> cascade b: Id<User> cascade unique .a, .b index .b }
+table Badge owned by who { who: Id<User> cascade kind: Text max 9 unique .who, .kind }
+// There is one of each kind for a gift, whoever asks.
+route POST "/a" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  db.insert(Took { who: user.id, gift: gift.id })?
+  db.update(Gift where .id == gift.id set .used = true)
+  return redirect("/login")
+}
+route POST "/b" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  db.insert(Took { who: user.id, gift: gift.id, kind: gift.kind })?
+  db.insert(Stamp { gift: gift.id, kind: Kind.New })?
+  db.update(Gift where .id == gift.id set .used = true)
+  return redirect("/login")
+}
+route POST "/stamp" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  let made = db.insert(Stamp { gift: gift.id, kind: Kind.New })
+  db.update(Gift where .id == gift.id set .used = true)
+  return json([made != none, user.admin])
+}
+// Nobody else finds these.
+route POST "/c/{id: Id<Invite>}" access signed_in(user) uses db.read, db.write {
+  let invite = db.one(Invite where .id == id and .person == user.id)?
+  let club = db.one(Club where .id == invite.club)?
+  let made = db.insert(Guest { club: club.id, person: user.id })
+  let key = db.insert(Opens { door: club.door, person: user.id })
+  db.delete(Invite where .id == invite.id)
+  return json([made != none, key != none])
+}
+route POST "/d/{id: Id<Ask>}" access signed_in(user) uses db.read, db.write {
+  let ask = db.one(Ask for user where .id == id)?
+  db.insert(Friend { a: ask.from, b: user.id })?
+  db.delete(Ask for user where .id == ask.id)
+  return redirect("/login")
+}
+route POST "/e" access signed_in(user) uses db.read, db.write {
+  for ask in db.all(Ask for user order .id limit 100) {
+    let made = db.insert(Friend { a: ask.from, b: ask.to })
+    if made != none { db.delete(Ask for user where .id == ask.id) }
+  }
+  return redirect("/login")
+}
+route POST "/all" access signed_in(user) uses db.read, db.write {
+  let all = db.all(Ask for user order .id limit 100)
+  if all.is_empty() { return bad_request("Nobody asks.") }
+  let made = [db.insert(Friend { a: ask.from, b: ask.to }) != none for ask in all]
+  db.delete(Ask for user where .to == user.id)
+  return json(made)
+}
+job befriend(me: SignedIn, id: Id<Ask>) uses db.read, db.write, log {
+  let ask = db.one(Ask for me where .id == id)?
+  let made = db.insert(Friend { a: ask.from, b: me.id })
+  let badge = db.insert(Badge for me { who: me.id, kind: me.name })
+  db.delete(Ask for me where .id == ask.id)
+  if made == none or badge == none { log.info("It was there already.") }
+}
+// The account of whoever asks is theirs alone.
+route POST "/f" access signed_in(user) uses db.read, db.write, jobs {
+  for ask in db.all(Ask for user order .id limit 100) { jobs.start(befriend(user, ask.id)) }
+  if user.name == "" {
+    db.insert(Badge { who: user.id, kind: "new" })?
+    db.update(User where .id == user.id set .name = "New")
+  }
+  return redirect("/login")
+}
+//# OP407 OP407 OP407 OP407 OP407 a lock that comes after the look (alone)
+table User { email: Email unique password: Password points: Int = 0 }
+table Gift { code: Text max 40 unique points: Int used: Bool = false }
+table Course { code: Text max 40 unique places: Int taken: Int = 0 n: Int = 0 }
+route GET "/login" access public { return not_found() }
+route POST "/a" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("It was used already.") }
+  let same = db.one(Gift where .id == gift.id lock)?
+  db.update(Gift where .id == same.id set .used = true)
+  db.update(User where .id == user.id set .points = .points + same.points)
+  return redirect("/login")
+}
+route POST "/b" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let course = db.one(Course where .code == form.code)?
+  if course.taken >= course.places { return bad_request("Full.") }
+  let same = db.one(Course where .id == course.id lock)?
+  db.update(Course where .id == same.id set .taken = .taken + 1)
+  return json(user.points)
+}
+// What was there before the lock is lost, whatever it looks at later.
+route POST "/c" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let course = db.one(Course where .code == form.code)?
+  let same = db.one(Course where .code == course.code lock)?
+  if same.n > 9 { return bad_request("Full.") }
+  db.update(Course where .id == same.id set .n = course.n * 2 + 1)
+  return json(user.points)
+}
+fn take(id: Id<Course>) uses db.write { db.update(Course where .id == id set .taken = .taken + 1) }
+route POST "/d/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  let course = db.one(Course where .id == id)?
+  if course.taken >= course.places { return bad_request("Full.") }
+  let same = db.one(Course where .id == id lock)?
+  take(same.id)
+  return json(user.points)
+}
+// It looks again, but at another one.
+route POST "/e/{id: Id<Course>}" access signed_in(user) form { other: Id<Course> } uses db.read, db.write {
+  let course = db.one(Course where .id == id)?
+  if course.taken >= course.places { return bad_request("Full.") }
+  let same = db.one(Course where .id == form.other lock)?
+  if same.taken >= same.places { return bad_request("Full.") }
+  db.update(Course where .id == course.id set .taken = .taken + 1)
+  return json(user.points)
+}
+//# ok a look, a lock, and then a look again (alone)
+table User { email: Email unique password: Password points: Int = 0 }
+table Gift { code: Text max 40 unique points: Int used: Bool = false }
+table Course { code: Text max 40 unique places: Int taken: Int = 0 n: Int = 0 }
+route GET "/login" access public { return not_found() }
+route POST "/a" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("It was used already.") }
+  let same = db.one(Gift where .id == gift.id lock)?
+  if same.used { return bad_request("It was used already.") }
+  db.update(Gift where .id == same.id set .used = true)
+  db.update(User where .id == user.id set .points = .points + same.points)
+  return redirect("/login")
+}
+route POST "/b" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let course = db.one(Course where .code == form.code)?
+  if course.taken >= course.places { return bad_request("Full.") }
+  let same = db.one(Course where .id == course.id lock)?
+  if same.taken >= same.places { return bad_request("Full.") }
+  db.update(Course where .id == course.id set .taken = .taken + 1)
+  return json(user.points)
+}
+route POST "/c" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let course = db.one(Course where .code == form.code)?
+  let same = db.one(Course where .code == course.code lock)?
+  db.update(Course where .id == same.id set .n = same.n * 2 + 1)
+  return json(user.points)
+}
+fn take(id: Id<Course>) uses db.write { db.update(Course where .id == id set .taken = .taken + 1) }
+route POST "/d/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  let course = db.one(Course where .id == id)?
+  if course.taken >= course.places { return bad_request("Full.") }
+  let same = db.one(Course where .id == id lock)?
+  if same.taken >= same.places { return bad_request("Full.") }
+  take(id)
+  return json(user.points)
+}
+//# ok an invitation that only whoever has this address finds (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+table Club { name: Text max 80 }
+table Guest owned by nobody { club: Id<Club> cascade person: Id<User> cascade unique .club, .person index .person }
+table Invite { club: Id<Club> cascade email: Email index .email }
+route GET "/login" access public { return not_found() }
+route POST "/a" access signed_in(user) when user.confirmed uses db.read, db.write {
+  let invite = db.one(Invite where .email == user.email)?
+  let made = db.insert(Guest { club: invite.club, person: user.id })
+  db.delete(Invite where .id == invite.id)
+  return json(made != none)
+}
+//# ok what only happens once, because the second request waits, or sees that it was not the first
+table Gift { code: Text max 40 unique points: Int = 10 used: Bool = false state: Text max 9 = "open" }
+table Wallet owned by who { who: Id<User> cascade unique points: Int = 0 }
+table Item owned by who { who: Id<User> cascade price: Int = 1 }
+table Order owned by who { who: Id<User> cascade price: Int }
+table Like owned by who { who: Id<User> cascade paper: Id<Paper> cascade unique .who, .paper }
+table Count { paper: Id<Paper> cascade unique likes: Int = 0 }
+enum Stage { New then Paid, Paid }
+table Bill { stage: Stage = Stage.New price: Int = 1 }
+table Paid { gift: Id<Gift> cascade unique }
+table Log owned by nobody { text: Text max 99 told: Bool = false who: Id<User> cascade index .told, .id }
+fn first(id: Id<Gift>) -> Bool uses db.write { return db.update(Gift where .id == id and not .used set .used = true) == 1 }
+fn pay(who: SignedIn, points: Int) uses db.write { db.update(Wallet for who where .who == who.id set .points = .points + points) }
+route POST "/a" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code lock)?
+  if gift.used { return bad_request("Used.") }
+  db.update(Gift where .id == gift.id set .used = true)
+  pay(user, gift.points)
+  return redirect("/login")
+}
+route POST "/b" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  if not first(gift.id) { return bad_request("Used.") }
+  pay(user, gift.points)
+  return redirect("/login")
+}
+// An error undoes what was saved before it.
+route POST "/c" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  pay(user, gift.points)
+  if db.update(Gift where .id == gift.id and not .used set .used = true) == 0 { return bad_request("Used.") }
+  return redirect("/login")
+}
+route POST "/d" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if db.delete(Gift where .id == gift.id) == 0 { return not_found() }
+  pay(user, gift.points)
+  return redirect("/login")
+}
+// There is one row for each gift, whoever is faster.
+route POST "/e" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used)?
+  db.insert(Paid { gift: gift.id })?
+  db.update(Gift where .id == gift.id set .used = true)
+  pay(user, gift.points)
+  return redirect("/login")
+}
+// Nothing is paid already and gets paid again.
+route POST "/f/{id: Id<Bill>}" access signed_in(user) uses db.read, db.write {
+  let bill = db.one(Bill where .id == id)?
+  if bill.stage != Stage.New { return bad_request("Paid.") }
+  db.update(Bill where .id == bill.id set .stage = Stage.Paid)
+  pay(user, bill.price)
+  return redirect("/login")
+}
+// Only one of these happens, or it is all the same twice.
+route POST "/g" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { db.insert(Log { text: "Tried again.", who: user.id }) } else { db.update(Gift where .id == gift.id set .used = true, .points = 0) }
+  if gift.state == "open" { db.insert(Log { text: "Tried.", who: user.id }) return redirect("/login") }
+  db.update(Gift where .id == gift.id set .state = "open")
+  return redirect("/login")
+}
+// Whoever orders waits for the order before, because of the own account.
+route POST "/h" access signed_in(user) uses db.read, db.write {
+  let me = db.one(User where .id == user.id lock)?
+  let items = db.all(Item for user order .id limit 100)
+  if items.is_empty() { return bad_request("Nothing to buy.") }
+  db.insert(Order { who: user.id, price: items.len() + me.name.len() })
+  db.delete(Item for user where .who == user.id)
+  return redirect("/login")
+}
+route POST "/i/{id: Id<Paper>}" access signed_in(user) uses db.read, db.write {
+  let paper = db.one(Paper for user where .id == id)?
+  if let like = db.one(Like for user where .paper == paper.id) {
+    if db.delete(Like for user where .id == like.id) == 1 { db.update(Count where .paper == paper.id set .likes = .likes - 1) }
+  } else if db.insert(Like { who: user.id, paper: paper.id }) != none {
+    db.update(Count where .paper == paper.id set .likes = .likes + 1)
+  }
+  return redirect("/login")
+}
+// It never runs twice at once, and nothing else changes that.
+fn told(id: Id<Log>) uses db.write { db.update(Log where .id == id set .told = true) }
+job tell every day at time_of_day("09:00") in zone("UTC") uses db.read, db.write {
+  for x in db.all(Log where not .told order .id limit 100) {
+    told(x.id)
+    db.insert(Paper any_owner { owner: x.who, title: x.text })
+  }
+}
+//# ok a change after which the next one gets there as well
+enum Is in any order { Open Waiting Closed }
+table Ticket owned by who { who: Id<User> cascade state: Is = Is.Open tries: Int = 0 hidden: Bool = false helper: Id<User>? }
+table Answer owned by ticket { ticket: Id<Ticket> cascade text: Text max 99 }
+route POST "/a/{id: Id<Ticket>}" access signed_in(user) form { text: Text max 99 } uses db.read, db.write {
+  let t = db.one(Ticket for user where .id == id)?
+  if t.state == Is.Closed or t.hidden or t.tries > 5 { return bad_request("That is closed.") }
+  if t.helper == none { return bad_request("Nobody helps yet.") }
+  db.update(Ticket for user where .id == id set .state = Is.Waiting, .tries = 0, .helper = user.id)
+  db.insert(Answer for user { ticket: id, text: form.text })
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Ticket>}" access signed_in(user) form { text: Text max 99 } uses db.read, db.write {
+  let t = db.one(Ticket for user where .id == id and .state != Is.Closed and not (.state in [Is.Closed]))?
+  if (t.state == Is.Open or t.state == Is.Waiting) and form.text != "" { answer(t) }
+  return redirect("/login")
+}
+fn answer(t: Ticket) uses db.write {
+  if t.state == Is.Closed { return }
+  db.update(Ticket any_owner where .id == t.id set .state = Is.Waiting)
+  db.insert(Answer any_owner { ticket: t.id, text: "Answered." })
+}
+//# OP407 OP407 OP407 a change after which only some of what was asked for is still so
+enum Is in any order { Open Waiting Closed }
+table Ticket owned by who { who: Id<User> cascade state: Is = Is.Open sent: Time? }
+table Answer owned by ticket { ticket: Id<Ticket> cascade text: Text max 99 }
+route POST "/a/{id: Id<Ticket>}" access signed_in(user) form { text: Text max 99 } uses db.read, db.write {
+  let t = db.one(Ticket for user where .id == id and .state != Is.Closed)?
+  if t.state == Is.Open and form.text != "" {
+    db.update(Ticket for user where .id == id set .state = Is.Waiting)
+    db.insert(Answer for user { ticket: id, text: form.text })
+  }
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Ticket>}" access signed_in(user) form { text: Text max 99 } uses db.read, db.write {
+  let t = db.one(Ticket for user where .id == id)?
+  let waits = t.state == Is.Waiting
+  if waits { return bad_request("Someone was faster.") }
+  db.update(Ticket for user where .id == id set .state = Is.Waiting)
+  db.insert(Answer for user { ticket: id, text: form.text })
+  return redirect("/login")
+}
+route POST "/c/{id: Id<Ticket>}" access signed_in(user) uses db.read, db.write, clock {
+  let t = db.one(Ticket for user where .id == id)?
+  if let at = t.sent { return bad_request("Sent on {at.date()}.") }
+  db.update(Ticket for user where .id == id set .sent = time.now())
+  db.insert(Answer for user { ticket: id, text: "Sent." })
+  return redirect("/login")
+}
+//# OP407 a job that runs by itself, at the same time as a route that changes that too
+table Gift { code: Text max 40 unique points: Int = 10 used: Bool = false index .used, .id }
+table Wallet owned by who { who: Id<User> cascade unique points: Int = 0 }
+job give every day at time_of_day("09:00") in zone("UTC") uses db.read, db.write {
+  for gift in db.all(Gift where not .used order .id limit 100) {
+    db.update(Gift where .id == gift.id set .used = true)
+    db.update(Wallet any_owner where true set .points = .points + gift.points)
+  }
+}
+route POST "/x" access signed_in(user) form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code and not .used lock)?
+  db.update(Gift where .id == gift.id set .used = true)
+  db.update(Wallet for user where .who == user.id set .points = .points + gift.points)
+  return redirect("/login")
+}
+//# OP407 OP407 OP407 a row that was picked out of a list, and then changed
+table Task owned by owner { owner: Id<User> cascade title: Text max 80 n: Int = 0 }
+fn pick(all: [Task], id: Id<Task>) -> Task? { return [t for t in all if t.id == id].first() }
+route POST "/x/{id: Id<Task>}" access signed_in(user) form { other: Id<Task> } uses db.read, db.write {
+  let tasks = db.all(Task for user order .id limit 100)
+  let task = [t for t in tasks if t.id == id].first()?
+  db.update(Task for user where .id == id set .n = task.n + 1)
+  let n = [t.n for t in tasks if form.other == t.id and t.title != ""].first()?
+  db.update(Task for user where .id == form.other set .n = n * 2)
+  let picked = pick(tasks, id)?
+  db.update(Task for user where .id == picked.id set .title = "{picked.title}!")
+  return redirect("/login")
+}
+//# ok where it was picked for something else
+table Task owned by owner { owner: Id<User> cascade title: Text max 80 n: Int = 0 }
+route POST "/x/{id: Id<Task>}" access signed_in(user) form { other: Id<Task> } uses db.read, db.write {
+  let tasks = db.all(Task for user order .id limit 100)
+  let task = [t for t in tasks if t.id == id].first()?
+  db.update(Task for user where .id == form.other set .n = task.n)
+  let another = [t for t in tasks if t.id != id].first()?
+  db.update(Task for user where .id == id set .n = another.n)
+  let locked = db.all(Task for user order .id limit 100 lock)
+  let mine = [t for t in locked if t.id == id].first()?
+  db.update(Task for user where .id == id set .n = mine.n + 1)
+  return redirect("/login")
+}
+//# ok one for each person, which the table refuses the second time
+table Course { places: Int }
+table Vote owned by who { who: Id<User> cascade course: Id<Course> cascade unique .who, .course }
+fn voted(who: SignedIn, id: Id<Course>) -> Bool uses db.read { return db.count(Vote for who where .course == id) > 0 }
+route POST "/a/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  if db.count(Vote for user where .course == id) > 0 { return bad_request("You voted already.") }
+  if db.insert(Vote { who: user.id, course: id }) == none { return bad_request("You voted already.") }
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  if voted(user, id) { return bad_request("You voted already.") }
+  db.insert(Vote { who: user.id, course: id })?
+  return redirect("/login")
+}
+//# OP407 OP407 or does not, or where all of them are counted, and not only their own
+table Course { places: Int }
+table Vote owned by who { who: Id<User> cascade course: Id<Course> cascade index .who, .course }
+table Mark owned by who { who: Id<User> cascade course: Id<Course> cascade unique .who, .course read by everyone }
+route POST "/a/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  if db.count(Vote for user where .course == id) > 0 { return bad_request("You voted already.") }
+  db.insert(Vote { who: user.id, course: id })
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  if db.count(Mark for user where .course == id) > 0 { return bad_request("You did that already.") }
+  db.insert(Mark { who: user.id, course: id })?
+  return redirect("/login")
+}
+//# ok a number that no other row has, from how many there are or from the highest one
+table Course { places: Int }
+table Seat { course: Id<Course> number: Int unique .course, .number }
+route POST "/a/{id: Id<Course>}" access public uses db.read, db.write {
+  db.insert(Seat { course: id, number: db.count(Seat where .course == id) + 1 })?
+  db.insert(Seat { course: id, number: (db.max(Seat.number where .course == id) ?? 0) + 1 })?
+  return redirect("/login")
+}
+//# OP407 where the last place goes by that too
+table Course { places: Int }
+table Seat { course: Id<Course> number: Int unique .course, .number }
+route POST "/a/{id: Id<Course>}" access public uses db.read, db.write {
+  let taken = db.count(Seat where .course == id)
+  if taken >= 5 { return bad_request("Full.") }
+  db.insert(Seat { course: id, number: taken + 1 })?
+  return redirect("/login")
+}
+//# OP407 OP407 OP407 OP407 OP407 what goes to the first one, and one more than there may be
+enum State { Asked then Accepted, Accepted }
+table Course { places: Int }
+table Ticket owned by nobody { title: Text max 9 helper: Id<User>? }
+table Booking owned by nobody { who: Id<User> cascade course: Id<Course> cascade state: State = State.Asked ok: Bool = false index .course index .who }
+table Address owned by who { who: Id<User> cascade main: Bool = false }
+fn take(t: Ticket, who: SignedIn) uses db.write { if t.helper.is_none() { db.update(Ticket where .id == t.id set .helper = who.id) } }
+route POST "/a/{id: Id<Ticket>}" access signed_in(user) uses db.read, db.write {
+  let ticket = db.one(Ticket where .id == id)?
+  if ticket.helper != none { return bad_request("Someone helps already.") }
+  db.update(Ticket where .id == id set .helper = user.id)
+  return redirect("/login")
+}
+route POST "/d/{id: Id<Ticket>}" access signed_in(user) uses db.read, db.write {
+  take(db.one(Ticket where .id == id)?, user)
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Booking>}" access public uses db.read, db.write {
+  let asked = db.one(Booking where .id == id)?
+  let course = db.one(Course where .id == asked.course)?
+  if db.count(Booking where .course == course.id and .state == State.Accepted) >= course.places { return bad_request("Full.") }
+  db.update(Booking where .id == id set .state = State.Accepted)
+  return redirect("/login")
+}
+route POST "/e/{id: Id<Booking>}" access public uses db.read, db.write {
+  let asked = db.one(Booking where .id == id)?
+  if db.all(Booking where .course == asked.course and .ok limit 9).len() < 5 { db.update(Booking where .id == id set .ok = true) }
+  return redirect("/login")
+}
+route POST "/c/{id: Id<Address>}" access signed_in(user) uses db.read, db.write {
+  if db.count(Address for user where .main) == 0 { db.update(Address for user where .id == id set .main = true) }
+  return redirect("/login")
+}
+//# ok where it asks for that itself, or takes one away, or others wait
+enum State { Asked then Accepted, Accepted }
+table Course { places: Int }
+table Ticket owned by nobody { title: Text max 9 helper: Id<User>? }
+table Booking owned by nobody { who: Id<User> cascade course: Id<Course> cascade state: State = State.Asked ok: Bool = false index .course index .who }
+table Address owned by who { who: Id<User> cascade main: Bool = false }
+route POST "/a/{id: Id<Ticket>}" access signed_in(user) form { to: Id<User> } uses db.read, db.write {
+  let ticket = db.one(Ticket where .id == id)?
+  if ticket.helper == user.id { db.update(Ticket where .id == id set .helper = form.to) return redirect("/login") }
+  if ticket.helper != none { return bad_request("Someone helps already.") }
+  if db.update(Ticket where .id == id and .helper == none set .helper = user.id) == 0 { return bad_request("Someone was faster.") }
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Booking>}" access public uses db.read, db.write {
+  let asked = db.one(Booking where .id == id)?
+  if db.count(Booking where .course == asked.course and .ok) == 0 { return bad_request("Nobody.") }
+  db.update(Booking where .id == id set .ok = false)
+  let course = db.one(Course where .id == asked.course lock)?
+  if db.count(Booking where .course == course.id and .state == State.Accepted) >= course.places { return bad_request("Full.") }
+  db.update(Booking where .id == id set .state = State.Accepted)
+  return redirect("/login")
+}
+route POST "/c/{id: Id<Address>}" access signed_in(user) uses db.read, db.write {
+  let me = db.one(User where .id == user.id lock)?
+  if db.count(Address for user where .main) == 0 { db.update(Address for user where .id == id set .main = true) }
+  return json(me.name)
+}
+//# OP407 OP407 OP407 a look at what all have, while only the own account is locked or changed
+table Course { places: Int }
+table Booking owned by nobody { who: Id<User> cascade course: Id<Course> cascade index .course index .who }
+fn note(who: SignedIn) uses db.write { db.update(User where .id == who.id set .name = "x") }
+route POST "/a/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  let course = db.one(Course where .id == id)?
+  note(user)
+  if db.count(Booking where .course == id) >= course.places { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id })
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  let me = db.one(User where .id == user.id lock)?
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { who: me.id, course: id })
+  return redirect("/login")
+}
+route POST "/c/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  db.update(User where .id == user.id set .name = "x")
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id })
+  return redirect("/login")
+}
+//# ok where that is enough, or something is locked that they share
+table Course { places: Int }
+table Booking owned by nobody { who: Id<User> cascade course: Id<Course> cascade index .course index .who }
+route POST "/a/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  let me = db.one(User where .id == user.id lock)?
+  if db.count(Booking where .who == me.id) >= 5 { return bad_request("You have five.") }
+  db.insert(Booking { who: me.id, course: id })
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Course>}" access signed_in(user) uses db.read, db.write {
+  db.update(User where .id == user.id set .name = "x")
+  let course = db.one(Course where .id == id lock)?
+  if db.count(Booking where .course == id) >= course.places { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id })
+  return redirect("/login")
+}
 //# ok what one row in a list gives to another
 table Item { kind: Status name: Text max 9 place: Int = 0 index .kind, .place index .name }
 route POST "/x/{id: Id<Item>}" access public form { kind: Status, name: Text max 9 } uses db.read, db.write {
@@ -3031,6 +3681,187 @@ route POST "/confirm" access public form { token: Text max 100 } uses db.write, 
 route POST "/enter" access public form { token: Text max 100 } uses auth { auth.sign_in(auth.redeem(form.token, "confirm")?) return json(1) }
 fn enter(who: SignedIn, stay: Bool) uses auth { auth.sign_in(who, stay) }
 route POST "/enter/long" access public form { token: Text max 100 } uses auth { enter(auth.redeem(form.token, "confirm")?, true) return json(1) }
+//# OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 OP300 a token to an address that someone else can have picked, in other words (alone)
+table User { email: Email unique password: Password backup: Email? }
+type Way { to: Email }
+fn pick(mine: Email, other: Email?) -> Email { return other ?? mine }
+fn choose(mine: Email, other: Email?) -> Email { if let to = other { return to } return mine }
+fn send(user: User, to: Email) uses auth, mail { mail.send(to, "x", <a href="/reset?token={auth.token(user.id, "reset password", 60)}">x</a>) }
+route GET "/login" access public { return not_found() }
+route GET "/reset" access public query { token: Text max 100 } { return json(1) }
+route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
+  let user = auth.redeem(form.token, "reset password") ?? auth.redeem(form.token, "first password")?
+  db.update(User where .id == user.id set .password = password.hash(form.password))
+  return redirect("/login")
+}
+route POST "/forgot" access public form { email: Email, to: Email? } uses db.read, auth, mail {
+  let user = db.one(User any_owner where .email == form.email)?
+  let token = auth.token(user.id, "reset password", 60)
+  let way = Way { to: form.to ?? user.email }
+  var last = user.email
+  if let to = form.to { last = to }
+  mail.send(form.to ?? user.email, "x", <p>{token}</p>)
+  mail.send(user.backup ?? form.to ?? user.email, "x", <p>{token}</p>)
+  mail.send(if let to = form.to { to } else { user.email }, "x", <p>{token}</p>)
+  mail.send(pick(user.email, form.to), "x", <p>{token}</p>)
+  mail.send(choose(user.email, form.to), "x", <p>{token}</p>)
+  mail.send(way.to, "x", <p>{token}</p>)
+  mail.send(last, "x", <p>{token}</p>)
+  mail.send(form.to?, "Your code is {token}", <p>x</p>)
+  mail.send(form.to?, "x", <p>{auth.token(user.id, "first password", 60)}</p>)
+  for to in [user.email, form.to ?? user.email] { mail.send(to, "x", <p>{token}</p>) }
+  send(user, form.to ?? user.email)
+  var kept = auth.token(user.id, "reset password", 60)
+  mail.send(form.to?, "x", <p>{kept}</p>)
+  let a = auth.token(user.id, "reset password", 60) let b = a let c = b let d = c let e = d let f = e
+  mail.send(form.to?, "x", <p>{f}</p>)
+  return json(1)
+}
+route POST "/two" access public form { a: Email, b: Email } uses db.read, auth, mail {
+  let user = db.one(User any_owner where .email == form.a) ?? db.one(User any_owner where .email == form.b)?
+  mail.send(form.a, "x", <p>{auth.token(user.id, "reset password", 60)}</p>)
+  return json(1)
+}
+
+//# ok or to one that is their own in any case (alone)
+table User { email: Email unique password: Password backup: Email? }
+fn address(user: User) -> Email { return user.email }
+fn best(user: User) -> Email { if let other = user.backup { return other } return user.email }
+fn send(user: User, to: Email) uses auth, mail { mail.send(to, "x", <a href="/reset?token={auth.token(user.id, "reset password", 60)}">x</a>) }
+route GET "/login" access public { return not_found() }
+route GET "/reset" access public query { token: Text max 100 } { return json(1) }
+route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
+  let user = auth.redeem(form.token, "reset password")?
+  db.update(User where .id == user.id set .password = password.hash(form.password))
+  return redirect("/login")
+}
+route POST "/forgot" access public form { email: Email, other: Bool } uses db.read, auth, mail {
+  let user = db.one(User any_owner where .email == form.email)?
+  let token = auth.token(user.id, "reset password", 60)
+  let to = if form.other { user.backup ?? user.email } else { user.email }
+  mail.send(to, "x", <p>{token}</p>)
+  mail.send(form.email, "x", <p>{token}</p>)
+  mail.send(address(user), "x", <p>{token}</p>)
+  mail.send(best(user), "x", <p>{token}</p>)
+  for each in [user.email, user.backup ?? user.email] { mail.send(each, "x", <p>{token}</p>) }
+  var kept = auth.token(user.id, "reset password", 60)
+  mail.send(user.email, "x", <p>{kept}</p>)
+  send(user, best(user))
+  send(user, form.email)
+  return json(1)
+}
+
+//# OP300 OP300 OP300 OP300 another address for the account, for whoever opens a mail (alone)
+table User { email: Email unique password: Password name: Text max 80 backup: Email? }
+route GET "/login" access public { return not_found() }
+fn move(who: SignedIn, email: Email) uses db.write { db.update(User where .id == who.id set .email = email) }
+route GET "/moved" access public query { token: Text max 100 } { return json(1) }
+route POST "/move" access public form { old: Email, email: Email } uses db.read, auth, mail {
+  let user = db.one(User any_owner where .email == form.old)?
+  mail.send(form.email, "x", <a href="/moved?token={auth.token(user.id, "move to {form.email}", 60)}">x</a>)
+  return json(1)
+}
+route POST "/moved" access public form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "move to {form.email}")?
+  db.update(User where .id == user.id set .email = form.email)
+  return json(1)
+}
+route POST "/moved/too" access public form { token: Text max 100, email: Email } uses db.write, auth { move(auth.redeem(form.token, "move to {form.email}")?, form.email) return json(1) }
+route POST "/moved/in" access signed_in(me) form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "move to {form.email}")?
+  db.update(User where .id == user.id set .email = form.email, .name = me.name)
+  return json(1)
+}
+route POST "/moved/more" access public form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "move to {form.email}")?
+  db.update(User where .id == user.id set .backup = form.email)
+  return json(1)
+}
+
+//# ok or for whom that account is
+route GET "/moved" access public query { token: Text max 100 } { return json(1) }
+route POST "/move" access signed_in(user) form { email: Email } uses auth, mail {
+  mail.send(form.email, "x", <a href="/moved?token={auth.token(user.id, "move to {form.email}", 60)}">x</a>)
+  mail.send(user.email, "x", <a href="/moved?token={auth.token(user.id, "pick another address", 60)}">x</a>)
+  return json(1)
+}
+route POST "/moved" access signed_in(me) form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "move to {form.email}")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .email = form.email)
+  return json(1)
+}
+route POST "/moved/out" access public form { token: Text max 100, email: Email, password: Secret } uses db.write, auth {
+  let user = auth.redeem(form.token, "move to {form.email}")?
+  if not auth.login(user.email, form.password) { return forbidden() }
+  db.update(User where .id == user.id set .email = form.email)
+  return json(1)
+}
+route POST "/picked" access public form { token: Text max 100, email: Email } uses db.write, auth {
+  let user = auth.redeem(form.token, "pick another address")?
+  db.update(User where .id == user.id set .email = form.email)
+  return json(1)
+}
+
+//# OP300 OP300 OP300 OP300 OP300 OP300 whoever signs up with an address from a list, a lookup table or a record
+settings { boss: Email }
+table Invite { email: Email team: Text max 9 index .email }
+type Join { email: Email, password: Secret min 10 }
+fn first(join: Join) -> Bool { return join.email == settings.boss }
+fn invited() -> [Email] uses db.read { return [i.email for i in db.all(Invite order .id limit 100)] }
+route POST "/a" access public form Join uses db.read, db.write, auth {
+  let all = [i.email for i in db.all(Invite order .id limit 100)]
+  return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: form.email in all }) != none)
+}
+route POST "/b" access public form Join uses db.read, db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: form.email in invited() }) != none) }
+route POST "/c" access public form Join uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: first(form) }) != none) }
+route POST "/d" access public form Join uses db.read, db.write, auth {
+  let teams = {i.email: i.team for i in db.all(Invite order .id limit 100)}
+  return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: teams.get(form.email) == "staff" }) != none)
+}
+route POST "/e" access public form Join uses db.read, db.write, auth {
+  return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: any(i.email == form.email for i in db.all(Invite order .id limit 100)) }) != none)
+}
+route POST "/f" access public form Join uses db.read, db.write, auth {
+  var is = false
+  for i in db.all(Invite order .id limit 100) { if i.email == form.email { is = true } }
+  return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x", admin: is }) != none)
+}
+
+//# OP300 OP300 OP300 OP300 OP300 or comes back with it
+table Invite { email: Email team: Text max 9 index .email }
+fn domain(who: SignedIn) -> Text { return who.email.split("@").last() ?? "" }
+fn invited(who: SignedIn) -> Bool uses db.read { let all = [i.email for i in db.all(Invite order .id limit 100)] return who.email in all }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x" }) != none) }
+route GET "/club" access signed_in(user) uses db.read {
+  let all = [i.email for i in db.all(Invite order .id limit 100)]
+  let lower = [i.email.lower() for i in db.all(Invite order .id limit 100)]
+  let teams = {i.email: i.team for i in db.all(Invite order .id limit 100)}
+  if user.email in all { return json(1) }
+  if user.email.lower() in lower { return json(2) }
+  if teams.get(user.email) == "staff" { return json(3) }
+  if invited(user) { return json(4) }
+  if domain(user) == "example.com" { return json(5) }
+  return forbidden()
+}
+
+//# ok or after it was confirmed, or where that gives nothing (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+table Invite { email: Email team: Text max 9 index .email }
+fn invited(who: SignedIn) -> Bool uses db.read { let all = [i.email for i in db.all(Invite order .id limit 100)] return who.confirmed and who.email in all }
+fn teams() -> Map<Email, Text> uses db.read { return {i.email: i.team for i in db.all(Invite order .id limit 100)} }
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/ask" access signed_in(user) uses auth, mail { mail.send(user.email, "x", <a href="/confirm?token={auth.token(user.id, "confirm", 60)}">x</a>) return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route POST "/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, "confirm")? if user.id != me.id { return forbidden() } db.update(User where .id == user.id set .confirmed = true) return json(1) }
+route GET "/club" access signed_in(user) when user.confirmed uses db.read {
+  let all = [i.email for i in db.all(Invite order .id limit 100)]
+  if user.email in all { return json(teams().get(user.email)) }
+  return json(invited(user))
+}
+route GET "/typed" access signed_in(user) query { all: [Text max 99] max 9 } { let lower = [a.lower() for a in query.all] return json(user.email in lower) }
+
 //# OP300 an account that waits for its mail, with the password of whoever asked for it
 settings { boss: Email }
 table Waiting { code: Text unique email: Email password: Password }
@@ -3219,6 +4050,53 @@ table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool read 
 //# ok the same, when someone else decides that
 table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
 table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool note: Text max 9 read by .person change .note by .person change .edit by In.person where .edit }
+//# ok a list where people give their own place away
+table A owned by who { who: Id<User> t: Text max 9 read by In.person }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade change .person by .person }
+table B owned by who { who: Id<User> t: Text max 9 read by Of.person where .edit }
+table Of owned by b { b: Id<B> cascade person: Id<User> cascade edit: Bool change .person by .person where .edit }
+//# OP301 a list that someone leaves who may do nothing there any more, and joins again
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where not .out }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade boss: Bool = false out: Bool = false unique .a, .person
+  read, delete by .person add by .person where not .boss and not .out change .out by In.person where .boss and not .out }
+//# OP301 or gives their place away
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where not .out }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade out: Bool = false unique .a, .person
+  read, change .person by .person add by .person where not .out change .out by In.person where not .out }
+//# OP301 or decides about others, and leaves
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where not .out }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade boss: Bool = false out: Bool = false unique .a, .person
+  read by .person delete by In.person where .boss add by .person where not .boss and not .out change .out by In.person where .boss and not .out }
+//# OP301 or lets anyone take them out who may only read
+table A owned by who { who: Id<User> t: Text max 9 open: Bool read by everyone where .open }
+table B { a: Id<A> cascade t: Text max 9 read by In.person where not .out }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade out: Bool = false unique .a, .person
+  read by .person delete by .a to read add by .person where not .out change .out by In.person where not .out }
+//# OP301 OP301 or is in there twice
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where not .out }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int = 0 out: Bool = false unique .a, .person, .n
+  read, delete by .person add by .person where not .out change .out by In.person where not .out }
+//# ok a list that people come back to with something else that decides nothing here
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool n: Int = 0 unique .a, .person read, delete by .person
+  add by .person where .n == 0 and (.edit or .n < 3) change .n by .a }
+table B owned by who { who: Id<User> t: Text max 9 read by Of.person where .edit }
+table Of owned by b { b: Id<B> cascade person: Id<User> cascade edit: Bool read, delete by .person add by .person where .edit add by .person where not .edit }
+//# OP301 a list that people come back to as what they had chosen, after someone else changed that
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade edit: Bool unique .a, .person read, delete by .person add by .person where .edit or not .edit }
+route POST "/a/{id: Id<In>}" access signed_in(user) uses db.write { return json(db.update(In for user where .id == id set .edit = false)) }
+//# ok a list that people leave while that changes nothing, or where they choose
+table A owned by who { who: Id<User> t: Text max 9 read by In.person where not .out }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade boss: Bool = false out: Bool = false unique .a, .person
+  read by .person delete by .person where not .out change .person by .person where not .out delete by In.person where .boss and not .out delete by .a
+  add by .person where not .boss and not .out change .out by In.person where .boss and not .out }
+table C owned by who { who: Id<User> t: Text max 9 read by Of.person where .yes }
+table Of owned by c { c: Id<C> cascade person: Id<User> cascade yes: Bool = false unique .person, .c read, delete by .person add by .person where not .yes change .yes by Of.person where .yes }
+table D owned by who { who: Id<User> t: Text max 9 read by On.person change .t by On.person where .edit }
+table On owned by d { d: Id<D> cascade person: Id<User> cascade edit: Bool read, delete by .person add by .person where .edit or not .edit }
+table E owned by who { who: Id<User> t: Text max 9 read by By.person }
+table By owned by e { e: Id<E> cascade person: Id<User> cascade read, delete, add by .person }
 //# OP301 OP301 OP301 OP301 OP301 OP301 a list where people choose themselves what they may do
 table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .edit }
 table In owned by a { a: Id<A> cascade person: Id<User> cascade from: Id<User> edit: Bool change .edit by In.person change .person by signed_in add by .person add by .from add by signed_in add by In.person }
@@ -4070,6 +4948,34 @@ route GET "/tasks/{id: Id<Project>}" access signed_in(user) uses db.read { retur
 route POST "/tasks/{id: Id<Project>}" access signed_in(user) form { text: Text max 99 } uses db.write { return json(db.insert(Task for user { project: id, text: form.text }).id) }
 route POST "/projects" access signed_in(user) form { name: Text max 80 } uses db.write, random { return json(db.insert(Project { boss: user.id, name: form.name, code: random.token() }) != none) }
 route GET "/with" access public query { code: Text max 60 } uses db.read { return json(db.one(Project with query.code where .code == query.code)?.name) }
+//# OP406 OP406 OP406 sorted by what can be `none`, which no index of MySQL has at the end
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+enum Kind { Person, Company }
+table Visit existing "visits" in shop { name: Text max 40 kind: Kind seen: Time? sort: Kind? index .seen index .sort, .name index .kind, .seen }
+route GET "/x" access public uses db.read { return json([db.all(Visit order .seen desc limit 5).len(), db.all(Visit where .name != "a" order .sort, .name limit 5).len(), db.all(Visit where .kind == Kind.Person order .seen limit 5).len()]) }
+//# ok without `none`, or with few rows to sort
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+enum Kind { Person, Company }
+table Visit existing "visits" in shop { name: Text max 40 kind: Kind seen: Time? sort: Kind? index .seen index .sort, .name index .kind, .seen index .name }
+route GET "/x" access public query { name: Text max 40, day: Date } uses db.read, clock {
+  let some = [db.all(Visit where .seen != none order .seen desc limit 5), db.all(Visit where .seen < time.now() and .name != "a" order .seen, .id limit 5), db.all(Visit where .sort in [Kind.Person] order .sort, .name limit 5)]
+  let more = [db.all(Visit where .kind == Kind.Person and .seen > query.day.start() order .seen desc limit 5), db.all(Visit where .name == query.name order .seen, .sort limit 5)]
+  let few = [v for v in db.all(Visit order .id limit 200) order v.seen desc]
+  return json([some.len(), more.len(), few.len()])
+}
+//# OP406 OP406 OP406 MySQL does not go on sorting where an index ends
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Visit existing "visits" in shop { name: Text max 40 made: Time index .name index .made }
+table Day existing "days" in shop { id: none made: Date n: Int index .made }
+route GET "/x" access public uses db.read { return json([db.all(Visit order .name desc, .id limit 5).len(), db.all(Visit order .made, .name limit 5).len(), db.all(Day order .made, .n limit 5).len()]) }
+//# ok each index there has the id at its end, and nothing comes after that
+settings { shop_db: SecretKey }
+database shop mysql settings.shop_db
+table Visit existing "visits" in shop { name: Text max 40 made: Time code: Text max 9 unique index .name index .made, .name }
+route GET "/x" access public uses db.read { return json([db.all(Visit order .name desc, .id desc limit 5).len(), db.all(Visit order .made, .name, .id limit 5).len(), db.all(Visit order .id desc, .name limit 5).len(), db.all(Visit order .code, .made limit 5).len()]) }
 //# OP101 a database that nobody declared
 table Customer existing "customers" in shop { name: Text max 80 }
 //# OP101 the address of a database in a setting that is not there

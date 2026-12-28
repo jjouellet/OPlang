@@ -438,7 +438,9 @@ def paying_in_a_job():
     check("a job pays", buy("ok") == 200 and until(lambda: paid(s) == "ok"), s.said()[-600:])
     buy("gone")
     check("one that fails after that is in the log", until(lambda: left() == "1 true") and paid(s) == "ok" and until(lambda: "did not work, and will run again in 1 minute: the service says no" in s.said()) and s.said().count("it told a service to do something, and then it did not work. When it runs again, it tells the service again") == 1, (left(), s.said()[-900:]))
-    s.sql("delete from op_job where schedule is null"); buy("late"); until(lambda: told("late")); end = s.stop()
+    s.sql("delete from op_job where schedule is null"); buy("nobody")
+    check("one that is over after that says so", until(lambda: "is over, because something is not there" in s.said()) and "told a service to do something, and then something was not there that it asks for with `?`. So it is over," in s.said() and s.said().count("it tells the service again") == 1 and left() == "", (left(), s.said()[-900:]))
+    buy("late"); until(lambda: told("late")); end = s.stop()
     check("a server that stops waits for a job that has paid", end == 0 and paid(s) == "ok,late" and left() == "" and "stops when 1 more jobs are done" in s.said(), (end, paid(s), left(), s.said()[-600:]))
     # The next one is killed while the service takes the money. So nobody knows whether it did.
     s = Server(APP, db=s.db, **more); buy("hold"); until(lambda: told("hold")); s.p.kill(); s.p.wait(); h.go_on.set()

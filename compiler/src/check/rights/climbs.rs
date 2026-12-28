@@ -112,10 +112,12 @@ enum Atom<'p> {
 /// A condition that has to be true or not, about one of two rows: what one was before
 /// an update, and what it is after that.
 #[derive(Clone, Copy)]
-struct Test<'p> {
+struct Test<'a, 'p> {
     e: &'p Expr,
     is: bool,
     after: bool,
+    /// If only these columns are what they are, and all others can be as it has to be.
+    about: Option<&'a [&'p str]>,
 }
 /// What can be different: a column or a comparison, in the row after an update or not,
 /// and at which moment, for what compares with the time.
@@ -183,8 +185,8 @@ impl<'p> Gen<'p> {
             all => format!("not ({})", all.iter().map(|e| text(e)).collect::<Vec<_>>().join(" and ")),
         };
         let gives = l.rule.when.as_ref();
-        let test = |e: Option<&'p Expr>, is, after| e.map(|e| Test { e, is, after });
-        let can_be = |sets: &[&str], tests: &[Option<Test<'p>>]| self.can_be(table, sets, &tests.iter().flatten().copied().collect::<Vec<_>>(), true);
+        let test = |e: Option<&'p Expr>, is, after| e.map(|e| Test { e, is, after, about: None });
+        let can_be = |sets: &[&str], tests: &[Option<Test<'_, 'p>>]| self.can_be(table, sets, &tests.iter().flatten().copied().collect::<Vec<_>>(), true);
         let mut found: Vec<(Span, String, String)> = vec![];
         // How people can get in there, and what each line keeps from them. One that is
         // wrong itself is no reason to say more.
@@ -233,7 +235,8 @@ impl<'p> Gen<'p> {
                 parts => format!("{about}Say what the new row cannot have, like `add by {by} where {}{more}`. Or let only those add one who may do that too, like `add {they}`.", not(parts)),
             }));
         }
-        joins.extend(loose.iter().filter(|r| r.lacks.is_none() && r.line.rule.may.contains(&May::Add) && !matches!(r.line.via, Via::Listed { .. })).map(|r| r.row));
+        let selves: Vec<_> = loose.iter().filter(|r| r.lacks.is_none() && r.line.rule.may.contains(&May::Add) && !matches!(r.line.via, Via::Listed { .. })).collect();
+        joins.extend(selves.iter().map(|r| r.row));
         for r in loose.iter().filter(|r| r.lacks.is_none()) {
             let (rule, named) = (r.line.rule, &r.named);
             // Someone can give their own place to somebody else, and accept what others
@@ -245,7 +248,11 @@ impl<'p> Gen<'p> {
             let who = if role { "people".into() } else { format!("people in {}", table.name) };
             let says = |c: &str, can: &str| format!("`.{c}` decides what {who} may do, and with this line they can {can}.");
             if let Some((c, s)) = rule.cols.iter().find(|c| theirs(&c.0)) {
-                found.push((*s, says(c, "change it themselves"), format!("Leave `.{c}` out of this line, or say who may, like `change .{c} {they}`.")));
+                let help = match c == person {
+                    true => format!("Leave `.{c}` out of this line, or let people give away only their own place: `change .{c} by .{c}{and}`."),
+                    false => format!("Leave `.{c}` out of this line, or say who may, like `change .{c} {they}`."),
+                };
+                found.push((*s, says(c, "change it themselves"), help));
             } else if let Some((c, s)) = rule.cols.iter().find(|c| again(&c.0)) {
                 let help = format!("Let others decide one of the two: who gets in there, like `add {they}`, or who may change this, like `change .{c} {they}`.");
                 found.push((*s, says(c, "change it after they have added themselves"), help));
@@ -258,15 +265,52 @@ impl<'p> Gen<'p> {
             });
             let Some(gives) = gives.filter(|e| rule.may.contains(&May::Add) && open(e)) else { continue };
             let (not, Some(c)) = (not(&[gives]), used.iter().find(|c| !named.contains(c))) else { continue };
-            let by = match &rule.by {
-                By::Everyone => "everyone".into(),
-                By::SignedIn | By::Account(_) => "signed_in".into(),
-                By::Column(c, _) => format!(".{c}"),
-                By::Table { name, person, .. } => format!("{name}.{person}"),
-            };
             let more = if rule.when.is_some() { " and ..." } else { "" };
-            let help = format!("Say what they cannot choose, like `add by {by} where {not}{more}`. Or say who may add one, like `add {they}`.");
+            let help = format!("Say what they cannot choose, like `add by {} where {not}{more}`. Or say who may add one, like `add {they}`.", whom(rule));
             found.push((rule.s, says(c, &format!("add themselves with any `.{c}`")), help));
+        }
+        // Who leaves and comes back has a new row, and nothing in there of what others
+        // decided about the old one. A second row is as good as that.
+        if let (Via::Listed { link, .. }, Some(gives), Some(c)) = (&l.via, gives, decides.first()) {
+            let wrong = |r: &Rule| found.iter().any(|f| f.0 == r.s || r.cols.iter().any(|c| c.1 == f.0));
+            let back: Vec<_> = selves.iter().filter(|r| !wrong(r.line.rule) && can_be(&[], &[test(r.row, true, false), test(Some(gives), true, false)])).collect();
+            // A row that does not give this, where `when` is true. That says nothing if
+            // people choose one like that themselves, and nobody else changes it.
+            let kept = |when: Option<&'p Expr>| {
+                let mut tests = vec![test(when, true, false), test(Some(gives), false, false)];
+                let is = can_be(&[], &tests);
+                tests.extend(selves.iter().map(|r| test(r.row, false, false).map(|t| Test { about: Some(&decides), ..t })));
+                is && (selves.iter().all(|r| r.row.is_some()) && can_be(&[], &tests) || self.is_set(table, &list, &decides))
+            };
+            let once = |u: &Index| u.iter().all(|c| c.0 == person || c.0 == *link);
+            let twice = !table.uniques.iter().any(once) && !self.col(table, person).is_some_and(|c| c.unique);
+            let mut more = vec![];
+            if let Some(r) = back.first().filter(|_| twice && kept(None)) {
+                let says = format!("`.{c}` decides what people in {} may do, and whoever is in there already can add themselves once more, with another one.", table.name);
+                more.push((r.line.rule.s, says, format!("Let nobody be in there twice: `unique .{link}, .{person}`.")));
+            }
+            for r in list.lines.iter().filter(|r| !back.is_empty() && !wrong(r.rule)) {
+                let own = match &r.via {
+                    Via::Everyone | Via::SignedIn | Via::Code(_) => true,
+                    Via::Person(c) => *c == person,
+                    Via::Listed { table: of, person: p, .. } => of.name == table.name && *p == person,
+                    Via::Parent(..) => self.lacks((t, l), (table, r)).is_some(),
+                    Via::Account(..) => false,
+                };
+                let (what, can) = match () {
+                    _ if r.rule.may.contains(&May::Delete) => ("delete".into(), "leave"),
+                    _ if r.rule.cols.iter().any(|c| c.0 == person) => (format!("change .{person}"), "give their place away"),
+                    _ => continue,
+                };
+                if !own || !kept(r.when()) {
+                    continue;
+                }
+                let either = |e: &Expr| if matches!(e.k, E::Bin(Op::Or, ..)) { format!("({})", text(e)) } else { text(e) };
+                let when = r.when().map_or(text(gives), |e| format!("{} and {}", either(e), either(gives)));
+                let says = format!("`.{c}` decides what people in {} may do, and with this line they can {can} and add themselves again, with another one.", table.name);
+                more.push((r.rule.s, says, format!("Let them do that only while it changes nothing, in a line of its own: `{what} by {} where {when}`.", whom(r.rule))));
+            }
+            found.extend(more);
         }
         for (s, says, help) in found {
             // Two lines can go by the same condition.
@@ -274,6 +318,18 @@ impl<'p> Gen<'p> {
                 self.err("OP301", says, s).help = Some(help);
             }
         }
+    }
+    /// Whether a line lets someone change one of these columns, or a query does that. The
+    /// owner needs no line for it.
+    fn is_set(&self, t: &Table, r: &Rights, cols: &[&str]) -> bool {
+        let mut set = r.lines.iter().any(|l| l.rule.cols.iter().any(|c| cols.contains(&c.0.as_str())));
+        let bodies = self.p.routes.iter().map(|r| &r.body).chain(self.p.funcs.iter().map(|f| &f.body));
+        for s in bodies.flatten() {
+            crate::walk::stmt(s, &mut |e| if let E::Db(op, q) = &e.k {
+                set |= op == "update" && q.table == t.name && q.fields.iter().any(|f| cols.contains(&f.0.as_str()));
+            });
+        }
+        set
     }
     /// Refuses that people who may see a row find a code in it with which they can do
     /// more than that.
@@ -468,19 +524,21 @@ impl<'p> Gen<'p> {
 
     /// Whether a row that is like all of this is always like `e` as well.
     fn implies(&self, t: &'p Table, have: &[&'p Expr], e: &'p Expr) -> bool {
-        let tests: Vec<_> = have.iter().map(|e| Test { e, is: true, after: false }).chain([Test { e, is: false, after: false }]).collect();
+        let tests: Vec<_> = have.iter().map(|e| Test { e, is: true, after: false, about: None }).chain([Test { e, is: false, after: false, about: None }]).collect();
         !self.can_be(t, &[], &tests, false)
     }
     /// Whether there can be a row, and another one that an update of these columns makes
     /// of it, for which all of these tests are right. With `later`, what is true now does
     /// not have to be true for the next one. It tries all that makes a difference. If
     /// that is too much, it says yes.
-    fn can_be(&self, t: &'p Table, sets: &[&str], tests: &[Test<'p>], later: bool) -> bool {
-        let mut free: Vec<(Free, Vec<Val<'p>>)> = vec![];
+    fn can_be(&self, t: &'p Table, sets: &[&str], tests: &[Test<'_, 'p>], later: bool) -> bool {
+        // What is not about the columns that count is only free for that one test.
+        let (mut free, mut own): (Vec<(Free, Vec<Val<'p>>)>, _) = (vec![], vec![vec![]; tests.len()]);
         let when = |i: usize| if later { i + 1 } else { 0 };
         for (i, test) in tests.iter().enumerate() {
             self.may_be(t, test.e, &mut |atom, e| {
                 let Some(key) = key(&atom, e, (sets, test.after, when(i))) else { return };
+                let free = if counts(test, e) { &mut free } else { &mut own[i] };
                 let known = free.iter().position(|f| f.0 == key).unwrap_or_else(|| {
                     free.push((key, vec![]));
                     free.len() - 1
@@ -494,21 +552,30 @@ impl<'p> Gen<'p> {
             });
         }
         // Of the choices that no condition names, one is as good as another.
-        let all = free.iter().try_fold(1usize, |n, f| n.checked_mul(f.1.len()).filter(|n| *n <= 1 << 14));
-        let Some(all) = all else { return true };
-        (0..all).any(|mut n| {
-            let now: Vec<Val> = free.iter().map(|f| {
+        let many = |free: &[(Free, Vec<Val>)], n| free.iter().try_fold(n, |n: usize, f| n.checked_mul(f.1.len()).filter(|n| *n <= 1 << 14));
+        let Some(all) = own.iter().try_fold(1, |n, own| many(own, n)).and_then(|n| many(&free, n).map(|all| all / n)) else { return true };
+        let pick = |free: &[(Free, Vec<Val<'p>>)], mut n: usize| -> Vec<Val<'p>> {
+            free.iter().map(|f| {
                 let v = f.1[n % f.1.len()];
                 n /= f.1.len();
                 v
-            }).collect();
-            tests.iter().enumerate().all(|(i, test)| {
-                let is = |atom: &Atom, e: &'p Expr| match (key(atom, e, (sets, test.after, when(i))), atom) {
-                    (_, Atom::Fixed(yes)) => *yes,
-                    (Some(key), atom) => free.iter().position(|f| f.0 == key).is_some_and(|f| holds(atom, now[f])),
-                    (None, _) => false,
-                };
-                self.is_true(t, test.e, &is) == test.is
+            }).collect()
+        };
+        (0..all).any(|n| {
+            let now = pick(&free, n);
+            tests.iter().zip(&own).enumerate().all(|(i, (test, own))| {
+                let yes = (0..many(own, 1).unwrap_or(1)).any(|n| {
+                    let then = pick(own, n);
+                    self.is_true(t, test.e, &|atom, e| {
+                        let (free, now) = if counts(test, e) { (&free, &now) } else { (own, &then) };
+                        match (key(atom, e, (sets, test.after, when(i))), atom) {
+                            (_, Atom::Fixed(yes)) => *yes,
+                            (Some(key), atom) => free.iter().position(|f| f.0 == key).is_some_and(|f| holds(atom, now[f])),
+                            (None, _) => false,
+                        }
+                    })
+                });
+                yes == test.is
             })
         })
     }
@@ -628,6 +695,12 @@ impl<'p> Gen<'p> {
         matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if m == "now" && matches!(&on.k, E::Name(n) if n == "time")))
     }
 }
+/// Whether a part of a condition goes by one of the columns that count.
+fn counts(test: &Test, e: &Expr) -> bool {
+    let mut any = test.about.is_none();
+    crate::walk::expr(e, &mut |e| any |= matches!((&e.k, test.about), (E::Col(c), Some(cols)) if cols.contains(&c.as_str())));
+    any
+}
 /// What a condition goes by: which column or comparison, in the row before or after an
 /// update that sets these columns, and at which moment, if it compares with the time.
 fn key(atom: &Atom, e: &Expr, (sets, after, when): (&[&str], bool, usize)) -> Option<Free> {
@@ -643,6 +716,15 @@ fn key(atom: &Atom, e: &Expr, (sets, after, when): (&[&str], bool, usize)) -> Op
         _ => {}
     });
     Some((text, changed && after, if now { when } else { 0 }))
+}
+/// Whom a line is about, as the program says it.
+fn whom(r: &Rule) -> String {
+    match &r.by {
+        By::Everyone => "everyone".into(),
+        By::SignedIn | By::Account(_) => "signed_in".into(),
+        By::Column(c, _) => format!(".{c}{}", r.takes.as_ref().map_or(String::new(), |x| format!(" to {}", x.may.word()))),
+        By::Table { name, person, .. } => format!("{name}.{person}"),
+    }
 }
 /// Whether a condition is true if this is what it goes by.
 fn holds(atom: &Atom, v: Val) -> bool {

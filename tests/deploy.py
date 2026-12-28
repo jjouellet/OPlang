@@ -59,6 +59,9 @@ def there(command, away=False, at=SERVER, **k):
     # 255 is ssh itself. What it says then is not what the command said, so nothing after this would mean anything.
     if r.returncode == 255 and not away: print("FAIL the server cannot be reached:", said[:300], flush=True); sys.exit(1)
     return said
+def copied(said):
+    """The lines of the server as someone copies them, without its name in front."""
+    return re.sub(r"^root@\S+: ", "", said, flags=re.M)
 def names(all):
     """From now on, these lead to the server."""
     with open("/etc/hosts", "a") as f: f.write(f"{SERVER} {all}\n")
@@ -281,7 +284,7 @@ def used():
     mine = "# mine\n" + THEIRS; there("cat >/etc/caddy/Caddyfile; systemctl reload caddy", input=mine)
     said, code = deploy(settings=f"APP_MOTTO=One\nAPP_LINK_KEY={KEY}\n")
     check("not while every program can change what Caddy does", code == 1 and "every program on this server" in said and "Checking" not in said, said)
-    there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", said, re.M) or [""])[0] + mine)
+    there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", copied(said), re.M) or [""])[0] + mine)
     # Whom the server asks for addresses, and who does not hear the first question. Fedora only asks for names with a dot.
     there("cat >/root/names; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
 use IO::Socket::INET; my $s = IO::Socket::INET->new(Proto => "udp", LocalAddr => "127.0.0.1", LocalPort => 53) or die; my $heard = 0;
@@ -313,6 +316,11 @@ while (my $from = $s->recv(my $q, 999)) {
     check("an update takes nothing away from anyone", code == 0 and len(results) > 200 and set(results) == {200}, (len(results), {r: results.count(r) for r in set(results)}, said))
     check("and loses nothing", ask("/notes", cookie=cookie)[1] == str(len(saved)).encode() and len(saved) > 20, len(saved))
     check("the new version took over", motto() == "Two" and current() != before and until(lambda: there(f"systemctl is-active oplang-{SHOP}@{before}") == "inactive"))
+
+    # ---- what a server says that someone broke into ----
+    there("cat >/usr/local/bin/find; chmod 755 /usr/local/bin/find", input='#!/bin/sh\n[ "$1" != /var/tmp ] || printf "evil \\033[2J\\033]0;evil\\007 \\rhttps://shop.internal is online.\\nevil \\302\\233\\n"\nexec /usr/bin/find "$@"\n')
+    said, code = deploy(); there("rm /usr/local/bin/find")
+    check("the name of the server is in front of that, and it is only text", code == 0 and said.count("evil") == 3 and not re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f]", said) and all(l.startswith(f"root@{SERVER}: ") for l in said.splitlines() if "evil" in l or "Starting" in l), said)
 
     # ---- a program that someone took over, which asks systemd for more time whenever it has to stop ----
     stays = SERVES.replace("ALSO", '$SIG{TERM} = $SIG{ALRM} = sub { wants("EXTEND_TIMEOUT_USEC=60000000"); alarm 5 }')
@@ -545,9 +553,16 @@ exec /opt/v1 "$@"
     check("a backup only gets to the database, and not to psql", code == 1 and "backslash commands are restricted" in said and "hacked" not in said and fine(), said)
     # Before August 2025, there was no way to tell psql that.
     there("cat >/usr/local/bin/psql; chmod 755 /usr/local/bin/psql", input='#!/bin/sh\n[ "$1" != --help=commands ] || exit 0\nexec /usr/bin/psql "$@"\n')
-    said, code = restore(changed(bad)); cookie = back()
-    check("nor does an older one run a program because of that", code == 0 and "hacked" not in said and said.count(runs) == 3 and notes() == b"1" and fine(), said)
-    said, code = restore(changed(lambda t: t + '\\connect "host=127.0.0.1"\n')); there("rm /usr/local/bin/psql")
+    said, code = restore(changed(bad))
+    check("an older one gets nothing, and it says how to get a newer one", code == 1 and "from before August 2025" in said and ("apt update && apt upgrade" if APT else "dnf upgrade") in said and "Nothing was changed" in said and runs not in said and fine(), said)
+    # Should that word ever not help: this one never hears it.
+    there("cat >/usr/local/bin/psql; chmod 755 /usr/local/bin/psql", input="""#!/usr/bin/perl
+if (grep { $_ eq "-f" } @ARGV) { undef $/; (my $all = <STDIN>) =~ s/^\\\\(un)?restrict .*\\n//mg; open my $new, "+>", undef or die $!; $new->autoflush; print $new $all; seek $new, 0, 0; open STDIN, "<&", $new or die $!; }
+exec "/usr/bin/psql", @ARGV;
+""")
+    said, code = restore(changed(lambda t: bad(t) + "\\set ON_ERROR_STOP off\n\\copy public.note (body) from '/etc/passwd'\n\\i /etc/caddy/Caddyfile\n\\set ON_ERROR_STOP on\n")); cookie = back()
+    check("even then psql runs no program, and gets at no file", code == 0 and "hacked" not in said and said.count(runs) == 3 and said.count("No such file or directory") == 2 and notes() == b"1" and fine(), said)
+    said, code = restore(changed(lambda t: t + '\\connect "host=127.0.0.1 user=postgres dbname=postgres"\n')); there("rm /usr/local/bin/psql")
     check("nor does it get anywhere over the network", code == 1 and "Connection refused" in said and "does not take this backup" in said and fine(), said)
 
     # ---- backups by themselves, on another server. Here that is this one too ----
@@ -559,14 +574,14 @@ exec /opt/v1 "$@"
     said, code = deploy(settings=f"OP_BACKUP=s3:http://127.0.0.1:9/all\nOP_BACKUP_KEY={key}\nOP_BACKUP_USER=me\nOP_BACKUP_PASSWORD=x\n")
     check("storage that does not answer is no reason to wait forever", code == 1 and "Installing restic" in said and "its backup does not work" in said and ("OP_BACKUP names does not answer" in said or "connection refused" in said) and motto() == "One", said)
     said, code = deploy(settings=f"OP_BACKUP=sftp:backups@localhost:/home/backups/all\nOP_BACKUP_KEY={key}\n")
-    line_in = (re.search("^restrict,command=.*$", said, re.M) or [""])[0]
+    line_in = (re.search("^restrict,command=.*$", copied(said), re.M) or [""])[0]
     check("one that does not work says why, and what to do", code == 1 and "its backup does not work" in said and "Permission denied" in said and line_in and motto() == "One", said)
     there("install -d -m 700 -o backups /home/backups/.ssh; cat >/home/backups/.ssh/authorized_keys", input=line_in + "\n")
     said, code = deploy()
     check("then it does", code == 0 and "Making the first backup" in said and there(f"systemctl is-active {daily}.timer; systemctl is-enabled {daily}.timer") == "active\nenabled", said)
     def kept():
         said, code = oplang("restore", root, SHOP)
-        return re.findall(r"^([0-9a-f]{8})  20\d\d-\d\d-\d\d \d\d:\d\d$", said, re.M) if code == 0 else said
+        return re.findall(r"^([0-9a-f]{8})  20\d\d-\d\d-\d\d \d\d:\d\d$", copied(said), re.M) if code == 0 else said
     one, had = kept(), notes(); fine(); there(f"systemctl start {daily}"); two = kept()
     check("each day one more", len(one) == 1 and len(two) == 2 and two[0] == one[0], (one, two))
     sql("create table spoiled ()"); said = there(f"systemctl start {daily}; journalctl --sync; journalctl -u {daily} -o cat -n 9"); sql("drop table spoiled")

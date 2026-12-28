@@ -39,15 +39,53 @@ tmp=$(mktemp -d)
 # server's half takes those away, unless it never began. The last two only ever
 # hold names that the server made for it.
 kind=() root=() word=() half=() sent=()
+# How many letters go on one line of this terminal.
+wide=$( (stty size </dev/tty) 2>/dev/null) || true; wide=${wide#* }
+# Shows what server $1 says. Someone may have broken into it, and people and their AI read
+# this. So its name is in front of every line, also of one that the terminal would begin
+# by itself. And nothing in there moves the cursor, cannot be seen, or changes the order
+# of what can.
+heard() {
+  local LC_ALL=C name="${to[$1]}: " line part end lines=0 room=2000
+  [ "${wide:-0}" = 0 ] || room=$((wide - ${#name} - 1))
+  [ $room -ge 20 ] || room=20
+  while IFS= read -r -n 2000 line || [ -n "$line" ]; do
+    [ $((lines += 1)) -le 2000 ] || continue
+    line=${line//$'\t'/ }
+    line=${line//[[:cntrl:]]/?}
+    # The same in UTF-8, and what goes from right to left or has no width.
+    line=${line//$'\xc2'[$'\x80'-$'\x9f']/?}
+    line=${line//$'\xd8\x9c'/?}
+    line=${line//$'\xe2\x80'[$'\x8b'-$'\x8f'$'\xa8'-$'\xae']/?}
+    line=${line//$'\xe2\x81'[$'\xa0'-$'\xaf']/?}
+    line=${line//$'\xef\xbb\xbf'/?}
+    line=${line//$'\xf3\xa0'[$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/?}
+    # The key for a server with backups is to copy, and has no place for anything else.
+    ! fits "$line" '^restrict,command="internal-sftp" ssh-ed25519 [A-Za-z0-9+/=]{68} [a-z0-9.-]{1,200}$' || { printf '%s%s\n' "$name" "$line"; continue; }
+    while [ ${#line} -gt $room ]; do
+      part=${line:0:$room} end=
+      # At a space, and never inside of a letter that takes several bytes.
+      case $part in *' '*) end=${part##* } ;; esac
+      [ ${#end} -gt $((room / 2)) ] || part=${part%"$end"}
+      while [[ ${line:${#part}:1} = [$'\x80'-$'\xbf'] ]]; do part=${part%?}; done
+      printf '%s%s\n' "$name" "$part"
+      line=${line:${#part}}
+    done
+    printf '%s%s\n' "$name" "$line"
+  done
+  [ $lines -le 2000 ] || printf '%s%s\n' "$name" "(and $((lines - 2000)) lines more)"
+}
 # Does something on server $1. One connection for everything, so that nobody types
-# a password more often than needed.
-# Someone may have broken into that server, so it gets nothing else from this computer.
-on() { local n=$1; shift; ssh -a -x -o ControlMaster=auto -o ControlPath="$tmp/ssh$n" -o ControlPersist=20m "${to[n]}" "$@"; }
+# a password more often than needed. It gets nothing else from this computer.
+to_server() { local n=$1; shift; ssh -a -x -o ControlMaster=no -o ControlPath="$tmp/ssh$n" "${to[n]}" "$@"; }
+# With `on`, this script gets the answer. With `show`, it is for who reads along.
+on() { { to_server "$@" 2>&1 >&3 | heard $1 >&2; } 3>&1; }
+show() { to_server "$@" 2>&1 | heard $1; }
 # Has our half there do something, as root. If sudo wants a password, that goes first.
 as_root() {
-  local n=$1; shift
-  if [ -z "${word[n]}" ]; then on $n ${root[n]} bash "${half[n]}/server.sh" "$@" </dev/null
-  else on $n sudo -k -S -p "''" bash "${half[n]}/server.sh" "$@" <<<"${word[n]}"; fi
+  local by=$1 n=$2; shift 2
+  if [ -z "${word[n]}" ]; then $by $n ${root[n]} bash "${half[n]}/server.sh" "$@" </dev/null
+  else $by $n sudo -k -S -p "''" bash "${half[n]}/server.sh" "$@" <<<"${word[n]}"; fi
 }
 # What is left to do if this ends too early.
 otherwise=
@@ -65,14 +103,18 @@ finish() {
 trap finish EXIT
 # Who we are on server $1, and whether that one will do.
 look() {
-  local said user cpu typed
+  local said user cpu typed code=0
   echo "Looking at ${to[$1]}..."
+  # The connection goes on in the background, and what it writes to stays open for so long.
+  ssh -a -x -M -N -f -o ControlPath="$tmp/ssh$1" -o ControlPersist=60m "${to[$1]}" </dev/null >/dev/null 2>"$tmp/said" || code=$?
+  heard $1 <"$tmp/said" >&2
+  [ $code = 0 ] || exit 1
   said=$(on $1 bash -s look $does <"$here/deploy/server.sh") || {
     [ $? != 127 ] || stop "this server has no bash. README.md says which systems will do."
     exit 1
   }
   read -r _ user cpu <<<"$(grep '^oplang ' <<<"$said" || true)"
-  [ -n "$cpu" ] || stop "the server did not say what it is."
+  fits "$cpu" '^[A-Za-z0-9_-]{1,40}$' || stop "the server did not say what it is."
   kind[$1]=$cpu root[$1]= word[$1]= sent[$1]=
   [ "$user" != 0 ] || return 0
   root[$1]=sudo
@@ -99,7 +141,7 @@ send() {
 # what the site had before its last `restore`. Then 5 means that this is not there.
 save() {
   local code=0 keeps=keeps; [ "${2:-}" != before ] || keeps="had before"
-  (umask 077; as_root 0 save "$domain" ${2:-} >"$1") || code=$?
+  (umask 077; as_root on 0 save "$domain" ${2:-} >"$1") || code=$?
   # When there is no room for it here, ssh still says that all went well.
   if [ $code = 0 ] && ! whole "$1" && ! ends "$1" 'It has no database on this server.'; then
     code=1; echo "error: not all of it got here. Is the disk of this computer full?" >&2
@@ -126,7 +168,7 @@ bring() {
   save "$(copy_name before)" before || code=$?
   [ $code != 5 ] || return 0
   [ $code = 0 ] || stop "what $domain had before did not get here, so nothing was taken off the server. To try again: ./oplang restore ${to[0]} $domain"
-  as_root 0 forget "$domain" || exit 1
+  as_root show 0 forget "$domain" || exit 1
 }
 # What comes next cannot be taken back.
 sure() {
@@ -156,20 +198,29 @@ id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 # Asks the site whether the domain leads to what is there now, $1 times at most.
 # Caddy answers that. If it does not, $why says what came instead.
 online() {
-  local n
+  local n first
   for n in $(seq $1); do
     [ $n = 1 ] || sleep 2
-    why=$(try)
-    [ "$why" != "here $id" ] || { echo "https://$domain is online."; return 0; }
+    ! try || { echo "https://$domain is online."; return 0; }
     case $why in
       # A computer remembers for a while that there was no such name.
-      *'(6)'*) [ "$(try --connect-to "::$there:")" != "here $id" ] || { echo "https://$domain is online. This computer does not know the address yet, which can take an hour."; return 0; } ;;
+      *'(6)'*)
+        first=$why
+        ! try --connect-to "::$there:" || { echo "https://$domain is online. This computer does not know the address yet, which can take an hour."; return 0; }
+        why=$first
+        ;;
     esac
   done
-  case $why in curl:*) ;; *) why="another site answers there" ;; esac
   return 1
 }
-try() { curl -sS -m 10 -H "Oplang-Deploy: $id" "$@" "https://$domain/" 2>&1 || true; }
+# Whoever answers there can be anyone, so what they say is only compared.
+try() {
+  local said
+  said=$(curl -sS -m 10 -H "Oplang-Deploy: $id" "$@" "https://$domain/" 2>"$tmp/why" | head -c 100 | tr -d '\0') || true
+  why="another site answers there"
+  [ -n "$said" ] || ! grep -q '^curl: ' "$tmp/why" || why=$(grep '^curl: ' "$tmp/why" | tail -n 1 | LC_ALL=C tr -c '[:print:]\n' '?' | cut -c1-300)
+  [ "$said" = "here $id" ]
+}
 
 for n in "${!to[@]}"; do look $n; done
 case $does in
@@ -178,7 +229,7 @@ case $does in
     echo "Sending it..."
     send 0 "$tmp/out"
     tries=5
-    as_root 0 put "$domain" "$id" || case $? in
+    as_root show 0 put "$domain" "$id" || case $? in
       3) missing ;;
       # It runs, but nobody can get there yet.
       4) tries=1 ;;
@@ -215,13 +266,13 @@ END
     bring
     if [ -z "$more" ]; then
       echo "The backups of $domain, with the time in UTC:"
-      as_root 0 list "$domain" || exit 1
+      as_root show 0 list "$domain" || exit 1
       echo "To put one back: ./oplang restore ${to[0]} $domain, and then the letters and digits in front of it."
       exit
     fi
     sure "$domain gets the data that is in $from. What it has up to then comes to this computer, and is not on the server any more. Everyone has to sign in again."
     if [ -f "$more" ]; then mkdir "$tmp/out"; cp "$more" "$tmp/out/saved"; send 0 "$tmp/out"; more=; fi
-    as_root 0 load "$domain" $more || exit 1
+    as_root show 0 load "$domain" $more || exit 1
     echo "$domain has that data again."
     # Someone may only see now that it was the wrong one.
     bring
@@ -230,7 +281,7 @@ END
     send 0 "$tmp/half"
     sure "This takes $domain off ${to[0]}: its program, its settings and its database. Backups in another place stay there, and a last one comes to this computer."
     # First, or that last one would not have what people save while it is made.
-    as_root 0 shut "$domain" || exit 1
+    as_root show 0 shut "$domain" || exit 1
     bring
     code=0; save "$(copy_name last)" last || code=$?
     # 5: there is no program of it and no database, so there is nothing to save.
@@ -239,7 +290,7 @@ END
       5) copy= ;;
       *) stop "$domain has stopped, but what it has did not get here, so nothing was taken off the server. Run this again, or ./oplang deploy if it should go on." ;;
     esac
-    as_root 0 remove "$domain" $copy || stop "some of $domain can still be on the server, so run this again.${copy:+ Keep the file with the copy, because it has what is gone.}"
+    as_root show 0 remove "$domain" $copy || stop "some of $domain can still be on the server, so run this again.${copy:+ Keep the file with the copy, because it has what is gone.}"
     echo "$domain is not on ${to[0]} any more."
     ;;
   move)
@@ -247,8 +298,8 @@ END
     make 1
     send 0 "$tmp/half"
     echo "Copying what $domain has to the new server..."
-    (umask 077; as_root 0 keys "$domain" >"$tmp/keys.tar") || exit 1
-    mkdir "$tmp/keys"; tar -xzmf "$tmp/keys.tar" -C "$tmp/keys" || stop "not all of its settings got here. Is the disk of this computer full?"
+    (umask 077; as_root on 0 keys "$domain" >"$tmp/keys.tar") || exit 1
+    mkdir "$tmp/keys"; tar -xzmf "$tmp/keys.tar" -C "$tmp/keys" 2>"$tmp/said" || stop "not all of its settings got here. Is the disk of this computer full?"
     # Someone may be moving because that server got hacked. So nothing that it says
     # gets any further than this: no links, no other files, and below only addresses.
     [ -z "$(find "$tmp/keys" ! -type f ! -type d)" ] || stop "${to[0]} sends something that does not belong there."
@@ -257,22 +308,22 @@ END
     for each in settings backup backup.key backup.key.pub certificates; do [ ! -e "$tmp/keys/$each" ] || cp -R "$tmp/keys/$each" "$tmp/out"; done
     send 1 "$tmp/out"
     # Straight from one to the other. That one looks whether all of it arrived.
-    copy() { as_root 0 save "$domain" | on 1 "sh -c 'umask 077; cat >${half[1]}/saved'"; }
+    copy() { as_root on 0 save "$domain" | on 1 "sh -c 'umask 077; cat >${half[1]}/saved'"; }
     copy || exit 1
-    as_root 1 put "$domain" "$id" moving || case $? in 3) missing ;; *) exit 1 ;; esac
-    said=$(as_root 0 reach "$domain" "$(address 1)" "$id") || exit 1
+    as_root show 1 put "$domain" "$id" moving || case $? in 3) missing ;; *) exit 1 ;; esac
+    said=$(as_root on 0 reach "$domain" "$(address 1)" "$id") || exit 1
     new=$(sed -n 's/^at //p' <<<"$said") old=$(sed -n 's/^visitor //p' <<<"$said")
     for each in "$new" "$old"; do fits "$each" '^[0-9a-fA-F.:]+$' || stop "${to[0]} does not say how the two servers get to each other."; done
     send 1 "$tmp/half"
     echo "Closing the site for the last copy..."
-    otherwise="as_root 0 open $domain"
+    otherwise="as_root show 0 open $domain"
     # If nothing is heard from this computer for that time, the site goes on by itself.
-    as_root 0 close "$domain" $((SECONDS * 2 + 300)) || exit 1
+    as_root show 0 close "$domain" $((SECONDS * 2 + 300)) || exit 1
     copy || exit 1
-    as_root 1 take "$domain" "$old" || exit 1
-    as_root 0 leave "$domain" "$new" "$id" || exit 1
+    as_root show 1 take "$domain" "$old" || exit 1
+    as_root show 0 leave "$domain" "$new" "$id" || exit 1
     otherwise=
-    code=0; as_root 1 stay "$domain" || code=1
+    code=0; as_root show 1 stay "$domain" || code=1
     # Not what the old server says, because it could be someone else who answers there.
     new=$(address 1) there=$(address 1); [[ $new != *:* ]] || there="[$new]"
     online 5 || { code=1; echo "error: https://$domain does not lead to it: $why" >&2; }

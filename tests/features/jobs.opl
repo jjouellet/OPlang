@@ -92,7 +92,8 @@ route POST "/jobs/greet" access signed_in(user) form { word: Text max 20, days: 
 }
 
 // ---- by the clock ----
-job every_ten every 10 minutes uses db.write { db.update(Ran where .name == "every ten" set .times = .times + 1) }
+// Rarely, or one of them comes in the middle of a test that counts connections or loses a commit.
+job each_day every 24 hours uses db.write { db.update(Ran where .name == "each day" set .times = .times + 1) }
 job nightly every day at time_of_day("03:30") in zone("America/New_York") uses db.write {
   if db.update(Ran where .name == "nightly" set .times = .times + 1) == 0 { return try_later("no row for it") }
 }

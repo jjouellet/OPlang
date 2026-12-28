@@ -166,11 +166,12 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 UMask=0077'
-# Runs something shut in like that, with more for systemd in $1. Nothing of it goes
-# on after that. systemd puts something else for each $ in the command.
+# Runs something shut in like that, with more for systemd in $1, which wins over what is
+# above. Nothing of it goes on after that. systemd puts something else for each $ in the
+# command.
 within() {
   local all=() each
-  while read -r each; do all+=(-p "$each"); done <<<"$1"$'\n'"$safe"
+  while read -r each; do all+=(-p "$each"); done <<<"$safe"$'\n'"$1"
   shift
   systemd-run --quiet --wait --pipe --collect "${all[@]}" "$@"
 }
@@ -221,10 +222,17 @@ trouble() {
 sql() { (cd / && runuser -u postgres -- env PGOPTIONS='-c client_min_messages=error -c search_path=pg_catalog' psql -qtAX -v ON_ERROR_STOP=1 -c "$1"); }
 # Does what comes in, in database $1, as the one who owns it. A backup can be from
 # someone who broke into another server, and have commands for psql in it, which start
-# programs and go elsewhere. So this is the user of the place that nobody uses now, who
-# gets into the database, and at nothing else: psql is the only process that it can
-# have, and there is no network. Newer ones do not take such commands either, see `load`.
-own_sql() { within "User=$(user $spare)"$'\nTasksMax=1\nPrivateNetwork=yes' psql -qX -v ON_ERROR_STOP=1 -o /dev/null -U "$name" -d "$1" "${@:2}" -f -; }
+# programs, read files and go elsewhere. psql is told to take none, see `load`. And should
+# it still do so, this is the user of the place that nobody uses now, who gets into the
+# database, and at nothing else: psql is the only process that it can have, there is no
+# network, and no files but the ones that it needs to run. These are all folders: where
+# SELinux is on, systemd cannot put a single file there.
+shut_in='TasksMax=1
+PrivateNetwork=yes
+ProtectSystem=no
+TemporaryFileSystem=/:ro
+BindReadOnlyPaths=/usr -/bin -/lib -/lib64 -/etc/alternatives -/etc/postgresql -/etc/postgresql-common -/run/postgresql -/run/postgresql:/var/run/postgresql'
+own_sql() { within "User=$(user $spare)"$'\n'"$shut_in" psql -qX -v ON_ERROR_STOP=1 -o /dev/null -U "$name" -d "$1" "${@:2}" -f -; }
 # Whether that is on this server. With a DATABASE_URL, it can be anywhere, and a
 # program without tables has none.
 stored() { grep -qs '^DATABASE_URL=' "$home/${1:-$old}/own"; }
@@ -285,9 +293,12 @@ let_in() {
 # and a link that works once may have been used.
 # No other site has a name like these two.
 load() {
-  local next=$name.new before=$name.before word= why
+  local next=$name.new before=$name.before word why
   id -u "$(user a)" >/dev/null 2>&1 || fail "an older version of OPlang put $domain here. Run ./oplang deploy first."
   [[ $(gzip -dc saved | tail -c 2000) = *'PostgreSQL database dump complete'* ]] || fail "this backup is not whole, or has no database in it. Nothing was changed."
+  # Versions from before August 2025 cannot be told to take nothing else from a backup.
+  [[ $(psql --help=commands) = *'\restrict '* ]] ||
+    fail "Postgres on this server is from before August 2025. That one also does what a backup says to programs and files of the server, and this backup can be from someone who broke into the place where it was. Update it with: $(has apt-get && echo 'apt update && apt upgrade' || echo 'dnf upgrade'). Then run this again. Nothing was changed."
   # The first copy of a move is only there to try it.
   [ ! -e "$home/coming" ] || drop "$before"
   ! exists "$before" || fail "what $domain had before its last restore is still here, and nobody has got it yet. Run this again, which gets it first."
@@ -297,10 +308,10 @@ load() {
   spoiled() { rm -f "${home:?}/other"; drop "$next"; fail "$1, for the reason above. Nothing was changed."; }
   # After this word, psql takes only what is for the database. Newer backups say a word of
   # their own for that, at their head and at their end, but that is known to whoever wrote
-  # them. Versions from before August 2025 know neither, and then only `own_sql` helps.
-  [[ $(psql --help=commands) != *'\restrict '* ]] || word=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  # them.
+  word=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   {
-    [ -z "$word" ] || printf '\\restrict %s\n' "$word"
+    printf '\\restrict %s\n' "$word"
     # Nor does a Postgres older than the one that it is from know the first of these.
     gzip -dc saved | sed -e '1,/^SET client_encoding/{/^SET transaction_timeout/d;/^\\restrict /d}' -e '/^-- PostgreSQL database dump complete$/,${/^\\unrestrict /d}'
   } | own_sql "$next" -1 || spoiled "the database does not take this backup"
@@ -950,8 +961,9 @@ Restart=always
 RestartSec=1
 # When someone has just paid, it needs up to 78 seconds to stop. One that someone
 # took over can ask systemd for more, again and again, but this waits no longer. Nor
-# does it wait for others that such a one has started, and left behind.
-ExecStop=+/bin/sh -c '[ -z "\$\$MAINPID" ] || { kill \$\$MAINPID; timeout 80 tail --pid=\$\$MAINPID -s 0.1 -f /dev/null || systemctl kill -s KILL %n; }; IFS=: read -r _ _ at </proc/self/cgroup; at=/sys/fs/cgroup\$\$at/cgroup.procs; [ ! -e "\$\$at" ] || while read -r each; do [ \$\$each = \$\$\$\$ ] || systemctl kill -s KILL %n; done <"\$\$at"'
+# does it wait for others that such a one has started, and left behind. Where the kernel
+# still groups programs in the older way, their list is one folder further down.
+ExecStop=+/bin/sh -c '[ -z "\$\$MAINPID" ] || { kill \$\$MAINPID; timeout 80 tail --pid=\$\$MAINPID -s 0.1 -f /dev/null || systemctl kill -s KILL %n; }; in=\$\$(systemctl show -p ControlGroup --value %n); for at in "\$\$in" "/systemd\$\$in"; do at=/sys/fs/cgroup\$\$at/cgroup.procs; [ ! -e "\$\$at" ] || while read -r each; do [ \$\$each = \$\$\$\$ ] || systemctl kill -s KILL %n; done <"\$\$at"; done'
 TimeoutStopSec=85
 # The rest is for Postgres and Caddy. The program divides what it gets.
 MemoryMax=60%

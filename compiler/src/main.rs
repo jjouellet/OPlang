@@ -1564,7 +1564,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
         }
         const JOIN: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write { db.update(User any_owner where .email == form.email set .email = form.email) return json(1) }\n";
         const ASK: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }\nroute POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) return json(1) }\nroute GET \"/admin\" access signed_in(user) when user.confirmed and user.email == settings.owner { return json(1) }\n";
-        let all: [Kind; 69] = [
+        let all: [Kind; 70] = [
             ("some of everything", 100, |_| 0, |n| "table User { email: Email unique password: Password }\nroute GET \"/\" access public { return page(\"a\", <a href=\"/t0\">x</a>) }\n".to_string() + &many(n, |i| format!(
                 "enum E{i} {{ A, B }}\ntable T{i} owned by owner {{ owner: Id<User> cascade name: Text max 20 kind: E{i} index .owner, .name desc }}\n\
                  type B{i} {{ name: Text max 20 }}\nfn list{i}(all: [T{i}]) -> Html {{ return <ul>{{for t in all {{ <li>{{t.name}}</li> }}}}</ul> }}\n\
@@ -1625,6 +1625,10 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
                 many(n, |i| format!("route POST \"/r{i}\" access signed_in(user) when user.role == Role.C{i} uses db.write {{ db.update(User where .id == user.id set .role = Role.C{}) return json(1) }}\n", i + 1)))),
             // No more than that are followed out of one function.
             ("functions that look and then take", 100, |n| n.min(100), |n| format!("table Item {{ n: Int = 0 }}\ntable Log {{ item: Id<Item> n: Int = 0 index .item, .n }}\nroute GET \"/login\" access public {{ return not_found() }}\nfn f0(id: Id<Item>, n: Int) {{}}\n{}route POST \"/x/{{id: Id<Item>}}\" access public uses db.read, db.write {{ f{n}(id, 1) return redirect(\"/login\") }}\n", many(n, |i| format!("fn f{}(id: Id<Item>, n: Int) uses db.read, db.write {{ if db.count(Log where .item == id and .n > {i}) > {i} {{ db.insert(Log {{ item: id, n: n }}) }} f{i}(id, n) f{i}(id, n + 1) }}\n", i + 1)))),
+            // Each of them has all the locks twice of the one before it.
+            ("functions that lock and then look", 16, |_| 0, |n| format!("table Org {{ seats: Int = 5 }}\ntable Team {{ org: Id<Org> taken: Int = 0 }}\ntable Member {{ team: Id<Team> index .team }}\n\
+                fn f0(id: Id<Team>) -> Team? uses db.read, db.write {{ let t = db.one(Team where .id == id)? let o = db.one(Org where .id == t.org lock)? if db.count(Member where .team == t.id) >= o.seats {{ return none }} db.update(Team where .id == id set .taken = .taken + 1) return t }}\n{}",
+                many(n, |i| format!("fn f{}(id: Id<Team>) -> Team? uses db.read, db.write {{ let _ = f{i}(id) return f{i}(id) }}\n", i + 1)))),
             ("questions before the one that matters", 100, |_| 1, |n| format!("table Item {{ n: Int = 0 }}\ntable Course {{ taken: Int = 0 }}\nroute GET \"/login\" access public {{ return not_found() }}\nroute POST \"/x/{{id: Id<Course>}}/{{item: Id<Item>}}\" access public uses db.read, db.write {{ {}let course = db.one(Course where .id == id)? if course.taken > 5 {{ return redirect(\"/login\") }} db.update(Course where .id == id set .taken = .taken + 1) return redirect(\"/login\") }}\n", many(n, |i| format!("db.one(Item where .id == item and .n > {i})? ")))),
             ("links that let someone in", 100, |_| 0, |n| ASK.to_string() + &many(n, |i| format!("route POST \"/in{i}\" access public form {{ token: Text max 100 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"confirm\")? if not user.confirmed {{ db.update(User where .id == user.id set .confirmed = true) db.update(User where .id == user.id set .password = password.none()) }} auth.sign_in(user) return json(1) }}\n"))),
             ("routes that confirm an address", 100, |_| 0, |n| ASK.to_string() + &many(n, |i| format!("route POST \"/in{i}\" access signed_in(me) form {{ token: Text max 100 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"confirm\")? if user.id != me.id {{ return forbidden() }} db.update(User where .id == user.id set .confirmed = true) return json(1) }}\n"))),
@@ -1651,8 +1655,12 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             ("unknown tables", 600, |n| n, |n| format!("table T {{ a: Int }}\n{}", many(n, |i| format!("fn f{i}() uses db.write {{ db.delete(M{i} where true) }}\n")))),
         ];
         // How long this thread has been at work. Unlike a clock, that does not
-        // count when others have the processor.
-        let worked = || fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
+        // count when others have the processor. The kernel only adds up when a
+        // thread rests, or once in a millisecond, and some of this takes less.
+        let worked = || {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+            fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap()
+        };
         let took = |programs: usize, text: &str, wrong: usize, what: &str| {
             let all: Vec<_> = (0..programs).map(|_| Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into())).collect();
             let start = worked();
@@ -2908,18 +2916,17 @@ route POST \"/confirm\" access {access} form {{ email: Email, sig: Text max 64{t
         let old = MOVE.replace("set .email = form.email)", "set .email = form.email, .admin = form.email == settings.owner)").replace("move to {form.email}", "move");
         assert!(matches!(&said(&[&old])[..], [a] if a.starts_with("Anyone can change to this address, and then has `.admin`. Set `.admin` when the address is confirmed, ")));
         // Whoever gets a token gets in with it.
-        let to = |to: &str, body: &str| format!("service texts \"https://texts.example.com\"\nroute POST \"/ask\" access public form {{ email: Email, to: Email }} uses db.read, auth, mail, http.write {{ if let user = db.one(User any_owner where .email == form.email) {{ let token = auth.token(user.id, \"in as {{form.email}}\", 9) {to} }} return json(1) }}
+        let to = |to: &str, body: &str| format!("route POST \"/ask\" access public form {{ email: Email, to: Email }} uses db.read, auth, mail {{ if let user = db.one(User any_owner where .email == form.email) {{ let token = auth.token(user.id, \"in as {{form.email}}\", 9) {to} }} return json(1) }}
 route GET \"/in\" access public query {{ token: Text max 100 }} {{ return json(1) }}
 route POST \"/in\" access public(me) form {{ token: Text max 100, email: Email, password: Secret min 10 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"in as {{form.email}}\")? {body} return json(1) }}");
         let (enter, reset) = ("auth.sign_in(user)", "db.update(User where .id == user.id set .password = password.hash(form.password))");
         for (sent, body, fine) in [
-            ("mail.send(user.email, \"x\", <p>{token}</p>)", enter, true), ("mail.send(form.email, \"x\", <p>{token}</p>)", enter, true), ("log.info(\"{texts.post(\"/\", {\"t\": token}).status()}\")", enter, true),
+            ("mail.send(user.email, \"x\", <p>{token}</p>)", enter, true), ("mail.send(form.email, \"x\", <p>{token}</p>)", enter, true),
             ("mail.send(form.to, \"x\", <p>{token}</p>)", enter, false), ("mail.send(form.to, \"x\", <p>{token}</p>)", reset, false),
             ("mail.send(user.email, \"x\", <p>{token}</p>) mail.send(form.to, \"x\", <p>{token}</p>)", enter, false),
             ("mail.send(form.to, \"x\", <p>{token}</p>)", "if user.id != me?.id { return forbidden() } auth.sign_in(user)", true), ("mail.send(form.to, \"x\", <p>{token}</p>)", "db.update(User where .id == user.id set .news = true)", true),
         ] {
-            let route = to(sent, body).replace(", http.write", if sent.contains("texts") { ", http.write, log" } else { "" }).replace("auth, mail", if sent.contains("mail.") { "auth, mail" } else { "auth" });
-            let route = if sent.contains("texts") { route } else { route.replace("service texts \"https://texts.example.com\"\n", "") };
+            let route = to(sent, body);
             let route = if body.contains("db.") { route } else { route.replace("uses db.write, auth { let user = auth.redeem", "uses auth { let user = auth.redeem") };
             let all = said(&[&route]);
             assert_eq!(all.is_empty(), fine, "{route}: {all:?}");

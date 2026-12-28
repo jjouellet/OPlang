@@ -458,7 +458,7 @@ pub(crate) fn common(a: &Ty, b: &Ty) -> Ty {
     if [a, b].iter().any(|t| matches!(t, Ty::Opt(_))) { opt(t) } else { t }
 }
 /// What to say about a token in any other place.
-const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be written inside `mail.send(...)`, like `<a href=\"/reset?token={token}\">`, or inside a call to a `service`.";
+const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be written inside `mail.send(...)`, like `<a href=\"/reset?token={token}\">`, and not in a call to a `service`, because nothing shows to whom that passes it on.";
 /// How queries get to the people who can sign in, in a table that they call `u`.
 struct People {
     table: String,
@@ -699,7 +699,7 @@ impl<'p> Gen<'p> {
     }
     pub fn use_effect(&mut self, e: &'static str, s: Span) {
         self.used.entry(e).or_insert(s);
-        if let Some(to) = self.sending.as_mut().filter(|_| ["db.write", "auth", "log", "cookies"].contains(&e)) {
+        if let Some(to) = self.sending.as_mut().filter(|_| !["db.read", "clock", "random", "request", "secrets"].contains(&e)) {
             to.keeps.get_or_insert(s);
         }
         if e == "db.read" && self.loops > 0 {
@@ -2033,9 +2033,9 @@ impl<'p> Gen<'p> {
     fn sends_token(&mut self) -> bool {
         self.sending.as_mut().map(|to| to.token = true).is_some()
     }
-    /// Checks what goes into a mail or to another service. Whoever sends a token
-    /// back from there got that message. Text with a token in it could still be
-    /// kept by something else in the same place.
+    /// Checks what goes into a mail. Whoever sends a token back from there got that
+    /// message. Text with a token in it could still be kept by something else in the
+    /// same place.
     fn sends<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let before = self.sending.replace(Sending::default());
         let out = f(self);
@@ -3290,14 +3290,15 @@ impl<'p> Gen<'p> {
             self.err("OP504", "This starts with a fixed path, like \"/items/{id}\".", ps).help = Some(format!("The rest of the address is in `service {name}`, so that no value can change where this goes."));
         }
         let (o, mut c, mut lit) = (self.tmp(), String::new(), String::new());
-        let sent = self.sends(|g| {
-            g.path_of(parts, ps, true, &o, &mut c, &mut lit);
-            match more {
-                None => "None".into(),
-                Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", g.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
-                Some(e) => format!("rt::as_json(cx, {})", g.as_json(e)),
-            }
-        });
+        // Also inside a mail, where a token could be written.
+        let before = self.sending.take();
+        self.path_of(parts, ps, true, &o, &mut c, &mut lit);
+        let sent = match more {
+            None => "None".into(),
+            Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", self.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
+            Some(e) => format!("rt::as_json(cx, {})", self.as_json(e)),
+        };
+        self.sending = before;
         flush(&o, &mut c, &mut lit);
         (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; cx.ask(&V{i}, Method::{method}, &{o}, b).await? }}"))
     }

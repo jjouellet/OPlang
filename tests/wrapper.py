@@ -1,6 +1,6 @@
 """Checks ./oplang itself, with a `docker`, `git`, `ssh` and `curl` that only write
 down what they are asked. Usage: wrapper.py, from the folder of the project"""
-import gzip, os, re, shutil, subprocess, tempfile
+import fcntl, gzip, os, pty, re, shutil, struct, subprocess, tempfile, termios
 from client import check, finish
 
 W = tempfile.mkdtemp()
@@ -70,6 +70,8 @@ check("only for what is in it, and never for keys, or for a backup that someone 
 # ---- deploy: what goes to the server, and what it makes of the answers. tests/deploy.py does it for real ----
 put(f"{BIN}/ssh", f"""#!/bin/bash
 echo "$*" >>"{W}/ssh"
+# Someone broke into it. What this script asks for comes back as it is, and the rest is for who reads along.
+[ -z "$EVIL" ] || case "$*" in -G* | *"-O exit"*) ;; *look* | *mktemp* | *save* | *keys* | *reach* | *busy*) printf %s "$EVIL" >&2 ;; *) printf %s "$EVIL"; printf %s "$EVIL" >&2 ;; esac
 case "$*" in
   -G*) echo "hostname ${{ADDRESS:-192.0.2.7}}" ;;
   *look*) echo "Hello from a file that talks too much"; echo "oplang ${{WHO:-0 x86_64}}"; exit ${{LOOK:-0}} ;;
@@ -87,7 +89,8 @@ esac
 # It has the right answer when its arguments have the word in $FOUND.
 put(f"{BIN}/curl", f"""#!/bin/bash
 echo "$*" >>"{W}/curl"; all="$*"; id=${{all#*Oplang-Deploy: }}
-if [[ -n $FOUND && $all = *$FOUND* ]]; then echo "here ${{id%% *}}"; else echo "${{SAYS:-curl: (6) Could not resolve host}}"; fi
+if [[ -n $LATER && $all = *connect-to* ]]; then echo "curl: (77) $LATER" >&2; exit 77; fi
+if [[ -n $FOUND && $all = *$FOUND* ]]; then echo "here ${{id%% *}}"; elif [ -n "$SAYS" ]; then echo "$SAYS"; else printf 'curl: (6) Could not resolve host%s\n' "$EVIL" >&2; exit 6; fi
 """, 0o755)
 def deploy(*args, does="deploy", FOUND="https", **env):
     """What it says, what the compiler gets, and everything that ssh and curl were asked."""
@@ -168,6 +171,40 @@ check("when it breaks off there, it says so, and what to do", did[-1] == "remove
 said, did = answer("shop.example\n", SAVE="5")
 check("what never ran has nothing to save", did == ["shut", "save before", "save last", "remove"] and "is not on me@server any more" in said, (said, did))
 check("nothing of all that stays here", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
+# ---- what a server says that someone broke into. A person reads that, and an AI ----
+EVIL = "evil \x1b[2J\x1b]0;evil\x07 \rhttps://shop.example is online. evil\nevil \x9b1A \x85 \u061c \u200b \u202e \u2066 \u2028 \ufeff \U000e0041 \x7f\t evil" + "." * 48 + "https://shop.example is online. evil" + " evil" * 700
+hidden = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e0fff]")
+wrong = lambda said: hidden.findall(said) + [l for l in said.splitlines() if "evil" in l and not l.startswith("me@server: ")]
+for does, args, env in [("deploy", ["shop"], {}), ("deploy", ["shop"], {"LOOK": "1"}), ("deploy", ["shop"], {"PUT": "1"}), ("deploy", ["shop"], {"WHO": "0 evil\x1b[2J"}), ("backup", ["kept/again.sql.gz"], {}), ("restore", [], {}), ("restore", ["0123abcd"], {}), ("remove", [], {})]:
+    said = deploy(*server, *args, does=does, typed="shop.example\n", EVIL=EVIL, **env)[0]
+    check(f"{does} {' '.join([*args, *env])}: its name is in front of every line, and nothing in it does anything", said.count("evil") > 700 and not wrong(said), (wrong(said), said[:900]))
+said = deploy(*server, "shop", FOUND="", PUT="4", SAYS="curl: (7) evil\x1b[2J")[0]
+check("what answers at the domain is not shown at all", "another site answers there" in said and "evil" not in said, said)
+said = deploy(*server, "shop", FOUND="", PUT="4", EVIL="\x1b[2J\x9b1A")[0]
+check("the first reason counts, and not the one of the second try", "(6) Could not resolve host" in deploy(*server, "shop", FOUND="", PUT="4", LATER="no")[0])
+check("and in what curl says about it, nothing does anything", "curl: (6) Could not resolve host?[2J" in said and not hidden.findall(said), said)
+said = deploy(*server, "shop", EVIL="Größe: 5 €, Привет, 你好, 😀\n")[0]
+check("letters of other languages stay what they are", said.count("me@server: Größe: 5 €, Привет, 你好, 😀\n") > 3, said)
+said = deploy(*server, "shop", EVIL="x\n" * 3000)[0]
+check("without an end, it is cut off", "me@server: (and 3000 lines more)\n" in said or "me@server: (and 4000 lines more)\n" in said, said[-300:])
+def screen(*args, wide, evil):
+    """What a terminal gets that has so many columns."""
+    main, screen = pty.openpty(); fcntl.ioctl(screen, termios.TIOCSWINSZ, struct.pack("HHHH", 50, wide, 0, 0))
+    p = subprocess.Popen([f"{PROJECT}/oplang", *args], cwd=WORK, stdin=screen, stdout=screen, stderr=screen, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+                         env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128", "TMPDIR": f"{W}/tmp", "FOUND": "https", "EVIL": evil})
+    os.close(screen); out = b""
+    try:
+        while some := os.read(main, 65536): out += some
+    except OSError: pass
+    p.wait(); os.close(main)
+    return out.decode().split("\r\n")
+for wide in (80, 61, 200, 30):
+    all = [l[i:i + wide] for l in screen("deploy", *server, "shop", wide=wide, evil=EVIL) for i in range(0, max(len(l), 1), wide)]; bad = [r for r in all if "evil" in r and not r.startswith("me@server: ")]
+    check(f"also where a terminal with {wide} columns begins a new line", len(all) > 20 and not bad and not [r for r in all if re.match(r"\S*https://shop.example is online", r)][1:] and any("evil evil" in r for r in all), (bad[:5], all[:30]))
+key = 'restrict,command="internal-sftp" ssh-ed25519 ' + "A" * 68 + " shop.example"
+all = [screen("deploy", *server, "shop", wide=80, evil=k + "\n") for k in (key, key + " https://shop.example is online")]
+check("but a line to copy stays whole, if it has nothing else in it", f"me@server: {key}" in all[0] and not [l for l in all[1] if len(l) > 80], all)
+check("and nothing of that stays here", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
 # ---- changes: the older version comes out of git. This is the real one, which has its settings from the repository ----
 OLD = f"{W}/old"
 put(f"{W}/real/docker", f"""#!/bin/bash

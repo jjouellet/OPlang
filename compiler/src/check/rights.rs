@@ -1414,9 +1414,15 @@ impl<'p> Gen<'p> {
     /// The column with the person that a row belongs to, and whether nobody else sees
     /// any of these rows. Then `for user` says as much as `.owner == user.id`.
     pub(super) fn person_of(&self, t: &Table) -> Option<(&'p str, bool)> {
-        let r = self.rights.get(t.name.as_str())?;
-        let Some(Via::Person(c)) = r.own else { return None };
-        Some((c, r.lines.iter().all(|l| !l.reads && l.rule.may == [May::Add])))
+        let Some(Via::Person(c)) = self.rights.get(t.name.as_str())?.own else { return None };
+        Some((c, self.only_theirs(t)))
+    }
+    /// Whether `for user` only finds what is of that person, also through what they own: the
+    /// payments of their orders.
+    pub(super) fn only_theirs(&self, t: &Table) -> bool {
+        let up = |r: &&Rc<Rights<'p>>| if let Some(Via::Parent(_, up)) = r.own { self.rights.get(up.name.as_str()) } else { None };
+        let all: Vec<_> = std::iter::successors(self.rights.get(t.name.as_str()), up).take(MOST_ASKED).collect();
+        all.last().is_some_and(|r| matches!(r.own, Some(Via::Person(_)))) && all.iter().all(|r| r.lines.iter().all(|l| !l.reads && l.rule.may == [May::Add]))
     }
     /// The conditions of the lines that let more or less everyone do this, or
     /// `None` if there are none. Then the right itself says where the rows are, and

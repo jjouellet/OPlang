@@ -39,10 +39,11 @@ def mysql(which, db, q, *more):
     if r.returncode: raise RuntimeError(f"{q}\n{r.stderr}")
     return r.stdout.strip()
 def until(f, seconds=8):
-    """Waits for something, at most this long. Better than a pause, because this computer may be busy."""
+    """Waits for something, at most this long. Better than a pause, because this computer may be busy.
+    Gives what it saw then. Asked once more, the answer could be another one again."""
     end = time.time() + seconds
-    while not f() and time.time() < end: time.sleep(0.03)
-    return f()
+    while not (seen := f()) and time.time() < end: time.sleep(0.03)
+    return seen
 def ready():
     """Waits until both of those answer. When they are new, that takes them a while."""
     def answers(which):

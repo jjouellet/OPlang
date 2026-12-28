@@ -871,8 +871,6 @@ enum Goes {
     Home,
     /// To one that can be of someone else.
     Away,
-    /// To another service, which says nothing about an address.
-    Service,
     /// Nothing shows where it is written.
     Unseen,
 }
@@ -998,11 +996,6 @@ impl<'p> Picks<'p> {
                             [about, text].iter().for_each(|x| all.mail(&to, x, at, &name, &mut gone));
                             mails = true;
                         }
-                        if let E::Call(f, args) = &e.k {
-                            if matches!(&f.k, E::Field(on, ..) if matches!(&on.k, E::Name(n) if parts.p.services.iter().any(|v| v.name == *n))) {
-                                args.iter().for_each(|x| within(x, at, &mut HashSet::new(), 0, &mut |e, _| gone.extend(called(e, "auth", "token").map(|_| e.s))));
-                            }
-                        }
                         if called(e, "auth", "sign_in").is_some() {
                             all.enters.push((e, at.clone()));
                         }
@@ -1012,8 +1005,9 @@ impl<'p> Picks<'p> {
                         }
                         true
                     });
-                    let goes = if mails { Goes::Unseen } else { Goes::Service };
-                    all.mails.extend(tokens.into_iter().filter(|t| !gone.contains(&t.0)).map(|(s, what)| Mail { what, by: name.clone(), to: None, goes, signed: false, s }));
+                    // Without a mail, nobody gets any.
+                    let unseen = tokens.into_iter().filter(|t| mails && !gone.contains(&t.0));
+                    all.mails.extend(unseen.map(|(s, what)| Mail { what, by: name.clone(), to: None, goes: Goes::Unseen, signed: false, s }));
                 }
             }
         }
@@ -1642,7 +1636,7 @@ impl<'p> Gen<'p> {
         for (w, at, moves) in enters.chain(resets).filter(|(w, at, _)| !at.has_it(w)) {
             for m in w.sent.iter().flat_map(|what| picks.mails.iter().filter(|m| !m.signed && alike(m.what.parts, what.parts))) {
                 let (msg, help) = match (m.goes, moves) {
-                    (Goes::Home | Goes::Service, _) => continue,
+                    (Goes::Home, _) => continue,
                     (_, Some((q, s))) => {
                         self.err("OP300", "Whoever opens a mail gives this account another address here, and gets into it with that.", s).help = Some(ask_who(q, at));
                         break;

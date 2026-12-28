@@ -144,7 +144,7 @@ def jobs():
     check("what another version started stays", rows("count(*)", "name = 'old'") == "2" and said().count("[note] 2 jobs wait that are called old,") == 2, said()[-900:])
     check("or says why it does not work", until(lambda: "did not work, and will run again in 1 minute: another version of the program started it, with something else:" in said()), said()[-900:])
     plans = s.sql("select string_agg(name || ' ' || (due < now() + interval '32 days'), ', ' order by name) from op_job where schedule is not null")
-    check("and its times do not count any more", plans == "every_ten every 10 minutes true, nightly every day at 03:30:00 in America/New_York true, report every month on day 28 at 06:15:30 in Asia/Tokyo true", plans)
+    check("and its times do not count any more", plans == "each_day every 1440 minutes true, nightly every day at 03:30:00 in America/New_York true, report every month on day 28 at 06:15:30 in Asia/Tokyo true", plans)
     with concurrent.futures.ThreadPoolExecutor(8) as ex: codes = list(ex.map(lambda i: start(two[i % 2], "many", i, name=f"m{i}", n=25), range(8)))
     check("two servers share the work, and nothing happens twice", codes == [200] * 8 and until(lambda: ran("m%") == 400, 20) and until(lambda: rows("count(*)", "name = 'count_down'") == "0") and said().count("did not work") == 1, (ran("m%"), said()[-900:]))
     # A loop that would end a request.
@@ -176,9 +176,9 @@ def turns():
     codes = [start("the last one", 1), start("too much", 1), start("of someone else", 4)]
     check("a thousand that wait are enough for one person", codes == [200, 429, 200] and off.sql("select count(*) from op_job where input->>'name' = 'too much'") == "0" and off.said().count("[job] refused to start more") == 1, (codes, off.said()[-500:]))
     off.sql("update op_job set due = now() + interval '1 day'"); check("without those that are due later", start("after all", 1) == 200)
-    off.sql("truncate op_job"); off.sql("insert into op_job (name, input, schedule, due) values ('every_ten every 10 minutes', '{}', 'every_ten', '2090-01-01')")
-    new = Server(FEATURES, **more); plan = lambda: off.sql("select due < now() + interval '11 minutes' from op_job where schedule = 'every_ten'")
-    check("a time that cannot be right is put right", until(lambda: plan() == "t") and "[note] The job every_ten would only have run again in 23" in new.said(), (plan(), new.said()[-500:])); new.stop(); off.stop()
+    off.sql("truncate op_job"); off.sql("insert into op_job (name, input, schedule, due) values ('each_day every 1440 minutes', '{}', 'each_day', '2090-01-01')")
+    new = Server(FEATURES, **more); plan = lambda: off.sql("select due < now() + interval '25 hours' from op_job where schedule = 'each_day'")
+    check("a time that cannot be right is put right", until(lambda: plan() == "t") and "[note] The job each_day would only have run again in 23" in new.said(), (plan(), new.said()[-500:])); new.stop(); off.stop()
 
 def broken_thread():
     """The system says no to one of the threads, while it waits for visitors. It cannot go on after that."""
@@ -330,8 +330,10 @@ def nobody_there():
     def open_now(): return int(psql("postgres", f"select count(*) from pg_stat_activity where datname = '{s.db}'"))
     def visit(n): return s.ask("POST", "/items", js={"name": f"visit{n}"})[0], s.ask("GET", "/items/all")[0]
     with concurrent.futures.ThreadPoolExecutor() as ex: seen = set(ex.map(visit, range(40)))
+    # Its three jobs that run by themselves would need one too.
+    later = until(lambda: s.sql("update op_job set due = now() + interval '50 minutes' returning 1") == "1\n1\n1")
     busy = open_now(); quiet = until(lambda: open_now() == 0, 100); again = visit(40)
-    check("a site that nobody visits keeps no connections to the database", busy > 4 and quiet and seen == {(200, 200)} and again == (200, 200) and open_now() > 0, (busy, quiet, seen, again, open_now()))
+    check("a site that nobody visits keeps no connections to the database", later and busy > 4 and quiet and seen == {(200, 200)} and again == (200, 200) and open_now() > 0, (later, busy, quiet, seen, again, open_now()))
     s.stop()
 
 def few_database_connections():

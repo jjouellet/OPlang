@@ -32,10 +32,13 @@ if [ -e "$home/backup.key" ]; then
   cat >"$CACHE_DIRECTORY/bin/ssh" <<END
 #!/bin/sh
 exec $(command -v ssh) -F none -i "$home/backup.key" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 \
-  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$CACHE_DIRECTORY/known_hosts" "\$@"
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$CACHE_DIRECTORY/known_hosts" "\$@" 2>"$CACHE_DIRECTORY/said"
 END
   chmod 700 "$CACHE_DIRECTORY/bin/ssh"
   PATH=$CACHE_DIRECTORY/bin:$PATH
+  # restic can end before it has passed on why nobody gets in there.
+  : >"$CACHE_DIRECTORY/said"
+  trap '[ $? = 0 ] || cat "$CACHE_DIRECTORY/said" >&2' EXIT
 fi
 # Backups of this server do not count for how many are kept of another one, where
 # the site was before. An empty new site would push those out otherwise.

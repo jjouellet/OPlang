@@ -45,6 +45,9 @@ Gaps found by comparing OPlang with PHP (Laravel), Node (Next.js), Django and Ra
 - [x] Settings of Postgres that fit the memory of the server
 - [x] Dozens of sites on one server: one that nobody visits lets go of its connections to the database
 - [x] The old and the new version of a site as two users, so that whoever breaks into the old one during an update cannot look into the new one
+- [x] What a server says is only text, with its name in front of every line. One that someone broke into could change the window of the terminal, or say things that looked as if `./oplang` said them, also to an AI that reads along
+- [x] `restore` stops when `psql` on the server is from before August 2025, and says how to update it. And `psql` sees no files there but its own, whatever its version
+- [x] What a hacked old version leaves behind is also stopped on a server with the older cgroups (v1). No container can show that, so it was tried in virtual machines with AlmaLinux 9 and Debian 12
 
 ## 5. Safer programs
 Found with small programs that the compiler accepted and that still went wrong. Some of what it accepted before, it refuses now, which was best done before the repository is public.
@@ -69,8 +72,11 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] A hint for a long row of `else if`. Up to 500 of them work
 - [x] The hint for a `Bool?` in a page says at once to choose what to show with `if`, after `?? false`
 - [x] Which choice may follow which, like `Approved` before `Paid` (`enum Status { Approved then Paid ... }`, an idea from the language Brass). Before that, a program could pay a report that was rejected, or pay one twice, and the compiler said nothing
+- [x] A `lock` only counts when everyone who gets to the same thing has to take the same one, on every way through. Before, one on another gift let two requests use one code, and one on the item let someone spend the same money on two items
+- [x] A token cannot go into a call to a `service`, because the compiler does not see who gets it
 
 ## 6. Bigger apps
+- [ ] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. As they are now, all of it was tried on Debian 13, and only the backups on Debian 12, Ubuntu 22.04 and 24.04, AlmaLinux 9 and 10, CentOS Stream 9 and Fedora 43. Rocky Linux 9 and 10, CentOS Stream 10, Ubuntu 26.04 and Fedora 45 have not had them yet
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
@@ -84,10 +90,14 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
 - [ ] A command that looks into the database of another program and writes down its tables as OPlang. Now `migrate` says for each column what does not fit, and what to write
 - [ ] Sign-in with Google and others, two-factor codes, API keys
+- [ ] Together with those: a token in a text message. A `service` then says which field has the receiver, and that has to be a column of the account that the token is for. A number that is confirmed does not confirm the mail address of that account, nor the other way around
 - [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
 - [x] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else
 - [x] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link (`read by .code`)
 - [ ] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. Now only `GUIDE.md` and `explain` say it
+- [ ] A quick look before the `lock`, when the same one comes again after it. Where a row is changed that is accepted, and where one is added it is refused
+- [ ] The rule about `lock` does not see everything yet. The compiler takes a lock as enough where a value that was worked out picks the row, where a loop or only the second half of an `and`, `or` or `??` takes it, and where a function gives `none` before it gets to it. Two requests at once could still use something twice there, and nothing says so. The next point is one way to close that
+- [ ] Maybe: a route in which the compiler cannot follow what decides runs so that Postgres itself refuses two at once (SERIALIZABLE, and again when it was refused). Measured with a gift code and 16 requests at a time: as fast as without on a large table, up to ten times slower on a small one, and a few gave up after 100 tries. And the papers on programs that are safe with READ COMMITTED (Vandevoort and others, 2021 to 2025) have a way to prove it instead of looking for known mistakes
 - [x] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it no longer ask whether this person may see that paper
 - [ ] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
 - [x] The visitor's real address behind a proxy, for the login limit
@@ -95,6 +105,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] A search for any number of words in the database, and one `where` for a list, its count and its sum (`all(.title contains w for w in words)`, `let found = Paper for user where ...`)
 - [ ] A limit of its own for any route, such as how many accounts one address can make in an hour. Now only signing in and sending mail have one
 - [x] Reading only the columns that a page uses
+- [ ] A read that comes while a connection is being opened can end up behind a slow one, and then waits as long as that one takes, up to 10 seconds. Seen in 3 of 30 tries where opening one took 0.2 seconds more, as with a database that is far away or very busy. It could open one of its own then
 - [ ] Caching
 
 ## 7. Tools

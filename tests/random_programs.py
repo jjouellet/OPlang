@@ -390,8 +390,9 @@ class Writer:
 
     def locked(s):
         order, a, b = s.r.choice(["", " order .n desc, .id", " order .lang"]), s.e("Int", 1), s.e("Int", 1)
-        # Looks what is left, and takes one. The others wait.
-        take = lambda: (f"let item = db.one({s.table} where {s.where(2)} lock)?\n  if item.n < {a} or db.count({s.new}) > {b} {{ return json(false) }}\n"
+        # Looks what is left, and takes one. The others wait, because all of them lock the same row.
+        same = lambda: s.r.choice([".n == 1", ".name == \"all\"", ".n == 2 and .name == \"all\" and .n < 3", f".n == 3 or {s.where(1)}"])
+        take = lambda: (f"let item = db.one({s.table} where {same()} lock)?\n  if item.n < {a} or db.count({s.new}) > {b} {{ return json(false) }}\n"
             f"  if let made = db.insert({s.new} {{ name: {s.e('Text', 1)}, price: {s.e('Decimal<2>', 1, True)} }}) {{ return json(made) }}\n  return json(db.update({s.table} where .id == item.id set .n = .n - {a}))")
         return s.pick(take, lambda: f"return json(db.one({s.table} where {s.where(2)} lock)?.n)", lambda: f"return json(db.all({s.table} where {s.where(2)}{order} limit {s.e('Int', 1)}{s.r.choice(['', ' offset 2'])} lock).len())")
     def there(s, write):

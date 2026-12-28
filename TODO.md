@@ -127,6 +127,7 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] A search for any number of words in the database, and one `where` for a list, its count and its sum (`all(.title contains w for w in words)`, `let found = Paper for user where ...`)
 - [ ] A limit of its own for any route, such as how many accounts one address can make in an hour. Now only signing in and sending mail have one
 - [x] Reading only the columns that a page uses
+- [ ] A page that uses `user.name` also loads the `name` of every note, because the compiler only goes by the name of a column. First measure what that costs, best with a long text. Then keep the table with each name, and compare with what it finds now: a column that is left out by mistake would be empty without an error
 - [ ] A read that comes while a connection is being opened can end up behind a slow one, and then waits as long as that one takes, up to 10 seconds. Seen in 3 of 30 tries where opening one took 0.2 seconds more, as with a database that is far away or very busy. It could open one of its own then
 - [ ] Caching
 - [ ] Someone who starts a program again by hand (`systemctl restart`) can give an error to whoever is saving something at that very moment: 82 of 320 times, with 12 people who save all the time. Updates and moves no longer do this, because they never start a program again that has visitors

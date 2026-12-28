@@ -687,11 +687,30 @@ fn our_fault(log: &str) -> bool {
     log.split("\n\n").any(|m| m.starts_with("error") && (m.contains("--> src/") || m.contains("--> rt/src/")))
 }
 
+/// An option that a command does not have is refused. Otherwise `explain --json` would
+/// give something else than JSON, and `explain --fix` would change the program.
+fn fits(command: &str, options: &[String]) -> Result<(), String> {
+    let has: &[&str] = match command {
+        "check" => &["--json", "--fix"],
+        "build" => &["-o"],
+        "deploy" => &["-o", "--site", "--for"],
+        _ => &[],
+    };
+    match options.iter().find(|o| !has.contains(&o.as_str())) {
+        Some(o) => Err(format!("`{command}` has no option {o}. Run `oplang help`.")),
+        None => Ok(()),
+    }
+}
+
 fn run() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
     let (mut json, mut fix, mut output, mut site, mut processor, mut paths) = (false, false, None, None, None, vec![]);
+    let mut options = vec![];
     while let Some(a) = args.next() {
+        if a.starts_with('-') {
+            options.push(a.clone());
+        }
         match a.as_str() {
             "--json" => json = true,
             "--fix" => fix = true,
@@ -720,6 +739,7 @@ fn run() -> Result<bool, String> {
         }
         c => return Err(format!("unknown command `{c}`. Run `oplang help`.")),
     }
+    fits(&command, &options)?;
     let path = paths.pop().unwrap_or_else(|| ".".into());
     let mut s = match load(&path) {
         // Who reads the problems as JSON gets an answer in every case.
@@ -848,6 +868,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_options_that_a_command_has() {
+        let fits = |command: &str, options: &[&str]| fits(command, &options.iter().map(|o| o.to_string()).collect::<Vec<_>>()).is_ok();
+        assert!(fits("check", &["--fix", "--json"]) && fits("build", &["-o"]) && fits("deploy", &["--site", "-o", "--for"]));
+        for command in ["test", "build", "run", "explain", "changes", "deploy"] {
+            assert!(fits(command, &[]) && !fits(command, &["--json"]) && !fits(command, &["--fix"]), "{command}");
+        }
+        assert!(!fits("check", &["--json", "-o"]) && !fits("build", &["-o", "--site"]));
+    }
 
     #[test]
     fn cases() {

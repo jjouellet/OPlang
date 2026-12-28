@@ -57,6 +57,7 @@ inside bash -c '
     (own runtime rt && clippy runtime rt) & others+=($!)
     (own bench/hand hand && clippy bench/hand hand) & others+=($!)
     python3 tests/wrapper.py & others+=($!)
+    python3 tests/measuring.py & others+=($!)
   fi
   [ $1 = code ] || CARGO_TARGET_DIR=/t/live tests/live.sh || failed=1
   for each in "${others[@]}"; do wait $each || failed=1; done

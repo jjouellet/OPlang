@@ -51,12 +51,4 @@ done; done
 for r in $(seq "$ROUNDS"); do for u in "${urls[@]}"; do for nm in $(shuf -e "${names[@]}"); do
   in_dev opbench-dev taskset -c 2,3 wrk -t2 -c"$CONNS" -d"${SECS}s" --latency "http://127.0.0.1:${nm#*:}$u" |
     awk -v n="${nm%%:*}" -v u="$u" '/99%/{p=$2} /Requests\/sec/{q=$2} /Non-2xx|Socket errors/{e=" ERRORS"} END{print n, u, q, p e}'
-done; done; done | tee /dev/stderr 2>/dev/null | python3 -c "
-import sys, statistics as s
-d = {}
-for l in sys.stdin:
-    n, u, q, p, *e = l.split(); d.setdefault((u, n), []).append((float(q), p, e))
-print(f\"{'page':14}{'server':12}{'req/s (median)':>15}{'range':>18}{'p99':>10}\")
-for (u, n), v in d.items():
-    q = [x[0] for x in v]; m = sorted(v)[len(v)//2]
-    print(f'{u:14}{n:12}{s.median(q):15,.0f}{min(q):9,.0f}-{max(q):,.0f}{m[1]:>10}', *sum((x[2] for x in v), []))"
+done; done; done | tee /dev/stderr 2>/dev/null | python3 -I bench/middle.py

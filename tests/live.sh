@@ -56,6 +56,9 @@ printf '# mine\nAPP_MOTTO="From a # file"\nAPP_OWNER=file@example.com\nAPP_ROWS=
 expect "nothing from the folder ran" "$(ls /tmp/ran-* 2>/dev/null | wc -l)/$(grep -c 'Note: removed' /tmp/planted.log)" 0/3
 # Who reads the problems as JSON gets an answer, also when there is no program to look at.
 expect "an answer as JSON without a program" "$(mkdir -p /tmp/empty && oplang check --json /tmp/empty 2>/dev/null)" '{"ok":false,"problems":[],"error":"no .opl files in /tmp/empty"}'
+# This one has a problem that --fix repairs, which only `check` may do.
+mkdir -p /tmp/unfit && printf 'route GET "/"\n  access public\n{\n  return plain_text("a");\n}\n' >/tmp/unfit/a.opl && cp /tmp/unfit/a.opl /tmp/unfit.was
+expect "an option that a command does not have" "$(for o in --json --fix; do oplang explain $o /tmp/unfit 2>&1; echo $?; done; cmp /tmp/unfit/a.opl /tmp/unfit.was && echo same)" "$(for o in --json --fix; do echo "error: \`explain\` has no option $o. Run \`oplang help\`."; echo 2; done; echo same)"
 CARGO_TARGET_DIR=$base-t19202 APP_ROWS= PORT=19208 oplang run /tmp/src-t19202 >/tmp/run.log 2>&1 & s=$!
 timeout 60 bash -c "until curl -sf http://127.0.0.1:19208/settings >/tmp/run.json; do sleep 0.1; done" || cat /tmp/run.log
 expect "settings from .env" "$(python3 -c 'import json; a = json.load(open("/tmp/run.json")); print(a["motto"], a["owner"], a["rows"], sep="|")')" "From a # file|rich@example.com|7"

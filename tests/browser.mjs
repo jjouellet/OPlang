@@ -202,7 +202,8 @@ try {
   for (const part of only.length ? only : [talk, sort, caged, pick, ready, people, edit_and_look, offline]) {
     const { logs } = await part();
     // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
-    const odd = logs.filter(l => !/Content Security Policy|400 \(|ERR_|example\.com|\/favicon\.ico$/.test(l));
+    // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.
+    const odd = logs.filter(l => !/^An iframe which has both allow-scripts and allow-same-origin .*\/_op\/guest\/map\?|Content Security Policy|400 \(|ERR_|example\.com|\/favicon\.ico$/.test(l));
     check(`${part.name}: the browser has nothing to complain about`, !odd.length, odd);
   }
   if (process.argv[4] === "firefox" && !only.length) await firefox();

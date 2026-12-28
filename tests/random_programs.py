@@ -668,7 +668,8 @@ class Writer:
             form = f"""<form action="/find"{s.r.choice(['', ' live'])}><label>q {{{s.e("Text", 1)}}} <input name="q" value={{{s.e("Text", 1)}}}/></label> <label for="n{{{s.e("Int", 0)}}}">n</label> <input name="n" type="number" aria-label="n {{{s.e("Text", 1)}}}"/>
     {{for c in Color.all() {{ <label><input type="checkbox" name="kinds" value={{c}} checked={{{s.condition(1)}}}/> {{c}}</label> }}}} <button>{{{s.e("Int", 1)}}}</button></form>"""
             bars = lambda: f'[Bar {{ label: {s.e("Text", 1)}, value: {s.e("Decimal<2>", 1)}, line: {s.e("Text?", 1, True)} }}]'
-            cage = s.pick(lambda: "", lambda: f'<guest is="chart" title="x {{{s.e("Text", 1)}}}" hidden={{{s.condition(1)}}} takes={{{bars()}}}{s.r.choice(["", " id=\"c\" live"])}/>',
+            live = s.r.choice(['', ' id="c" live'])
+            cage = s.pick(lambda: "", lambda: f'<guest is="chart" title="x {{{s.e("Text", 1)}}}" hidden={{{s.condition(1)}}} takes={{{bars()}}}{live}/>',
                           lambda: f'<form action="/find"><guest is="editor" title="x" takes={{{s.e("Text", 1)}.markup()}} name="q" value={{{s.e("Text", 1)}}}/></form>',
                           lambda: f'<iframe src="https://www.youtube-nocookie.com/embed/{{{s.e("Text", 1)}}}?start={{{s.e("Int", 1)}}}" title={{{s.e("Text", 1)}}}/><p>{{{s.e("Text", 1)}.markup()}}</p>')
             return f"""<>{form}{cage}<ul{s.r.choice(['', ' id="all" live'])} class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}

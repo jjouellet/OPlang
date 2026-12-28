@@ -386,12 +386,12 @@ wait; chomp(my $heir = <$r>); $SIG{TERM} = sub { wants("MAINPID=$heir"); select 
     said, code = deploy(settings="OP_GUESTS=https://guests.example.com; }\n")
     check("the address for scripts of others is a plain name", code == 1 and "OP_GUESTS" in said and "a name of its own" in said, said)
     guests = f"guests.{SHOP}"; names(guests)
-    def answers():
+    def named():
         # Until the certificate is made, it is not one that anybody trusts.
         try: return ask("/", site=guests)[0] == 200
         except OSError: return False
     said, code = deploy(settings=f"OP_GUESTS=https://{guests}\n")
-    check("it leads to the same program, over HTTPS", code == 0 and until(answers) and ask("/")[0] == 200, said)
+    check("it leads to the same program, over HTTPS", code == 0 and until(named) and ask("/")[0] == 200, said)
     said, code = deploy(settings="OP_GUESTS=\n")
     check("and it goes away again", code == 0 and guests not in there(f"cat /etc/caddy/oplang/{SHOP}") and ask("/")[0] == 200, (said, there(f"cat /etc/caddy/oplang/{SHOP}")))
 

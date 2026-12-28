@@ -109,7 +109,7 @@ pub(crate) fn page(all: &[Guest], path: &str, asked: Option<&str>) -> Option<(St
     );
     if !g.own && g.script.starts_with(MAP) {
         let print = BASE64_STANDARD.encode(Sha256::digest(&script));
-        let policy = format!("sandbox allow-scripts allow-same-origin; default-src 'none'; script-src 'self' 'sha256-{print}'; style-src 'unsafe-inline'; img-src {r}; form-action 'none'; base-uri 'none'; webrtc 'block'; frame-ancestors 'self'");
+        let policy = format!("sandbox allow-scripts allow-same-origin; default-src 'none'; script-src 'self' 'sha256-{print}'; style-src 'unsafe-inline'; img-src {r}; form-action 'none'; base-uri 'none'; frame-ancestors 'self'");
         return Some((policy, html));
     }
     let policy = format!(

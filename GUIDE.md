@@ -642,7 +642,7 @@ You only write the word `live`. OPlang brings the one script that this takes, an
 
   With several lists in the same form, items can go from one to another. The route gets ids from the browser, so check whose they are, as everywhere.
 - **Without any script:** `<details><summary>More</summary>...</details>` opens and closes, and with the same `name` on several, only one is open. `<button popovertarget="menu">Menu</button> <div id="menu" popover="auto">...</div>` is a menu. `<button commandfor="sure" command="show-modal">Delete</button> <dialog id="sure">...</dialog>` asks something first, and `command="close"` closes it.
-- Everything still works in a browser without scripts: forms load the next page. Maps, editors for text with markup, and games are not possible.
+- In a browser without scripts, forms load the next page, and only sorting does not work. Maps, editors for text with markup, and games are not possible.
 - Each open page is a connection, and every change makes each of them ask for the page again, at most about four times a second. Keep such pages cheap: few queries, with a `limit`.
 
 ### Pages for search engines

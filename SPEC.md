@@ -80,6 +80,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 - **Pages are made on the server.** That is fast, and there is one place that decides who sees what.
 - **A page can change by itself, without a script of its own.** `live` stands on the part that changes, or on the form. OPlang brings one small script, always the same, and the policy of the page lets a browser run that text and nothing else. We looked at generating JavaScript or WebAssembly instead. Then every app would have code of its own in the browser, with its own mistakes, and a second place that has to keep the rules. The price is that a page can only do what that script can: no maps, no editors, no games.
 - **An open page only hears that something changed, never what.** It keeps a connection open at its own address, so its access rule has let it in, and then asks for the page again like anyone else. So nothing has to decide a second time who may see a row, and someone who lost that right gets nothing more. The compiler knows which tables each query reads and changes. The servers of one database tell each other with `LISTEN` and `NOTIFY`. Such a connection has no memory of a request, only the numbers of a few tables.
+- **A test can open pages as different visitors.** It starts the real server with an empty database, so it goes through the same access rules, forms and cookies as people do. It runs in a network that leads nowhere, and settings that a server has to give are made up there. So a test cannot send mail, call a service, or need a key that someone would then write down.
 - **A field, button, link or picture without a text for people who cannot see it does not compile.** Whoever makes the page can see it, and does not notice that something is missing.
 - **What went wrong is one message**, as a page for people, which a program can design itself, and as JSON for other programs.
 - **Fixed files become part of the program**, from the folder `public`. Every address in a page or style is checked, and gets the version of its file. So there is one file to put on a server, no path leads elsewhere, and browsers can keep everything until it changes.
@@ -130,7 +131,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 
 ### What comes in and what goes out
 
-- **SQL injection and cross-site scripting:** queries and HTML are their own types. Raw text cannot become either.
+- **SQL injection and cross-site scripting:** queries and HTML are their own types. Raw text cannot become either. Browsers are also told to run no script at all, or on a page with `live` only the one that OPlang brings, which they know by its fingerprint.
 - **Text that becomes a header**, in an answer or in mail: a subject is one line, an address is checked, and cookies are encoded.
 - **Forged requests from other sites:** refused by the server. GET routes cannot change anything.
 - **Links that lead people astray:** `redirect` cannot leave the site. Leaving it is another function, with the site written in place or a checked `Url`, and `oplang explain` lists every one. No value in a path changes where it goes: an empty one, `.` or `..` becomes `%00`, which is never found. Browsers get a list of the sites that a form may end up at.
@@ -215,7 +216,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - Mail that waits for its mail server is in the database as it will be sent, with the tokens in it. When the line to the mail server breaks just after it took a message, it gets that one again.
 - A token cannot go to another service, so an app cannot send one in a text message yet.
 - Files from visitors stay as they are: nothing looks for viruses, and a photo can still say where it was taken.
-- Pages are compressed, so someone who watches the network could try to guess a secret on a page from its size (BREACH). For each guess the visitor would have to click on something, because other sites cannot open a page in their name in any other way.
+- Pages are compressed by Caddy, so someone who watches the network could try to guess a secret on a page from its size (BREACH). For each guess the visitor would have to click on something, because other sites cannot open a page in their name in any other way. A page with `live` is different: it is loaded again whenever something in its tables is saved. So nobody has to click when the one who guesses can save something that shows up there, as in a chat. Do not put a secret on such a page.
 
 **The database**
 
@@ -230,6 +231,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - They notice what OPlang programs save, not what another program changes in the tables, nor that time goes by.
 - Whoever has such a page open can tell when something changes in one of its tables, also when that is a row they may not see. They do not hear what, or whose.
 - Every change to a table lets everyone who has a page with it open ask for that page again, also when nothing on theirs is different. With thousands of them and a change every second, that is most of what the server does.
+- The script for them is only tested in Chrome, and not in Firefox or Safari.
 - `LISTEN` does not work through a connection pooler that gives each transaction another connection. There, changes by other servers do not show up.
 
 **On a server**
@@ -243,7 +245,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 
 ## Left out so far
 
-Scripts of your own in the browser, packages, mobile and desktop apps, a program's own tables in another database than Postgres, and calling Rust libraries.
+Scripts of your own or of others in the browser, packages, mobile and desktop apps, a program's own tables in another database than Postgres, and calling Rust libraries.
 
 ## The test
 

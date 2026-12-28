@@ -102,7 +102,6 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [x] Browser interactivity, without scripts of one's own: `live` forms and searches, `sortable` lists, menus and dialogs
 - [x] Live updates (server-sent events): `live` on a part of a page
-- [ ] More that people do in a browser: maps, an editor for text with markup, charts. Each would be a part of OPlang, not a script of the app
 - [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Database joins, by following a link: `.author.name`
@@ -136,6 +135,22 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] SELinux is not on in the servers of the tests, neither here nor on GitHub, because those are containers. So nothing notices when it forbids something that `deploy` does. So far, that was only tried by hand, in a virtual machine
 - [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
 
+## 6a. Scripts of others, kept in a cage
+The next big part. Until now, nobody else's script runs in a page. This keeps it that way, and still makes most things possible that need one. Tried out on 2026-12-28 with a small page in Chrome 159 and Firefox 162, outside of OPlang: a script in a frame with `sandbox="allow-scripts"` and a policy of its own could not read the page, its cookies or its storage, ask the site for anything as the visitor, or send the page elsewhere. When it ran without end, the page went on. In Chrome it could still get out what it was given, through WebRTC. So whatever goes into a cage counts as given to whoever wrote the script.
+
+- [ ] The cage: a program declares a script of someone else, what it gets, what it gives back, and which addresses it may reach. The compiler checks both sides like the fields of a form, and `explain` says what each script gets to know. Leaflet, Chart.js, Quill and React ran in one
+- [ ] The attacks from that trial as a test in `tests/browser.mjs`, in Firefox too
+- [ ] First find out: whether a frame can move itself to another address and take along what it knows, which was only tried with policies that forbid it on both sides. And how to say no to WebRTC, because the policy for that (`webrtc 'block'`) did not stop it in Chrome
+- [ ] A cage with an address of its own, for scripts that do not run without one. The card field of Stripe and Cloudflare's Turnstile loaded that way, and not without. It takes a second domain on the server, and Stripe advises against its fields in a frame, so its own payment page stays the better way
+- [ ] Statistics as a part of OPlang: how often each page was opened, from where, and with what kind of device, counted by the server, without a script and without a cookie that follows people. Decide first what is kept, and for how long
+- [ ] Google Analytics, for whoever needs it. In a cage its script loads, but nobody has seen it measure there yet: that takes a real account. Google does not support this in the similar frames of Shopify, and says that sending from the server is meant to add to its script, and not to replace it
+- [ ] Frames of others that need no script in the page: YouTube (`youtube-nocookie.com`, which has to hear which site shows it) and Google Maps, from a fixed list, and named by `explain`
+- [ ] Ready-made on top of the cage: a map with places of one's own, charts, and an editor for text with markup, whose result is checked on the server
+- [ ] In OPlang's own script: where someone is, the camera, working without a connection, and messages that arrive when the page is closed. On an iPhone, those only come for sites on the home screen
+- [ ] A question that only people can answer, or work for the computer of whoever sends a form, against programs that fill it in. Without anyone else's service
+
+Not possible: ads of Google AdSense, because its rules forbid them in a frame.
+
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [ ] Send files and JSON in such tests
@@ -165,7 +180,7 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] A speed recording for ARM too, and for programs that are built on one kind of processor for the other. It knows functions by names that Rust makes from both, so the one from x86-64 fits none of those programs
 - [ ] The same for programs with MySQL, with passwords of another program, or with patterns in text. They are built from other parts, so no recording fits them yet
-- [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
+- [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README. The ones there now are from before pages could change by themselves
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
 - [ ] Once a year: compare `deploy/cloudflare` with https://www.cloudflare.com/ips/, and try `tests/deploy.sh` on the newest versions of all systems that `SERVER.md` names, and write new ones into `.github/needed.sh`. The key in `deploy/caddy.repo` ends in October 2028

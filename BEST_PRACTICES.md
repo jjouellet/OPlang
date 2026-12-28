@@ -53,6 +53,7 @@ Ask that too when one of these is new: `any_owner`, `owned by nobody`, `in any o
 ### Try it as somebody else
 
 - Sign in as two people, in two browsers, and be a third one who has no account. Copy the address of a page that only one of them may see, and open it as the others.
+- Where a page changes by itself, leave it open in one browser and save something in the other. Look at what shows up, and for whom it does not.
 - Do what you said must never happen. Reserve the same court twice. Order 0 pieces, and a million.
 - Work out two or three results by hand, and ask for `test` blocks with those: three nights at 80, with 10% off, are 216.00. Then no later change can break that without anyone noticing.
 - Look at it on a phone, and use it once with only the keyboard.
@@ -121,6 +122,12 @@ It has to be written again, because nothing of the app runs in the browser here.
 - Money is a `Decimal`, a day is a `Date`, and whoever types a time also has a `Zone`.
 - Decide how long things stay. A job with `every day` can delete what nobody needs any more. `cascade` decides what goes along when someone deletes their account. Let them do that.
 - A link that was signed is good forever, unless its last day is part of what was signed.
+
+**Pages that change by themselves**
+
+- `live` goes on the part that changes, and not on the whole page. Every open page asks again when anything in its tables changes, so give it few queries, each with a `limit`.
+- Whoever has such a page open can notice that something was saved in one of its tables, also when they may not see that row. Where that already says too much, leave `live` out.
+- A list that people sort sends all its ids. Look whose each of them is, as with any other form.
 
 **So that it stays good**
 

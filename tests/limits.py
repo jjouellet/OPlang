@@ -111,7 +111,9 @@ def clean_stop():
         start = time.time(); s.p.send_signal(signal.SIGTERM)
         check("idle connections close at once", used.recv(9) == silent.recv(9) == b"")
         def shut():
+            # Linux resets the connection of whoever comes at the very moment when the door closes. The next one is refused.
             try: s.connect().close()
+            except ConnectionResetError: return False
             except ConnectionRefusedError: return True
         check("nobody new gets in, while a request still runs", until(shut) and not saving.done())
         lock.done()

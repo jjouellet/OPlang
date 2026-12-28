@@ -1,10 +1,12 @@
 # OPlang
 
+**The Overpowered Programming Language**
+
+Built for AI to write. Engineered for speed. The compiler is the reviewer.
+
 [![Tests](https://github.com/labboy0276/OPlang/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/labboy0276/OPlang/actions/workflows/tests.yml)
 
-A programming language and web framework, built as one thing, for AI to write.
-
-When AI writes the code, often nobody reads it. So here the compiler is the reviewer. It refuses whole kinds of mistakes, like a page that shows one customer what belongs to another. What is left becomes one fast program, and one command puts it on a server of your own.
+OPlang is a programming language and web framework, built as one thing. When AI writes the code, often nobody reads it. So the compiler refuses whole kinds of mistakes, like a page that shows one customer what belongs to another. What is left becomes one fast program, and one command puts it on a server of your own.
 
 **[Try it](#try-it)** · [Have AI build your site](#have-ai-build-your-site) · [Put it online](#put-it-online) · [What does not compile](#what-does-not-compile) · [Speed](#speed) · [What it cannot do yet](#what-it-cannot-do-yet)
 

@@ -76,7 +76,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] A token cannot go into a call to a `service`, because the compiler does not see who gets it
 
 ## 5a. Ready for other people to see
-What has to be there before the repository becomes public. After that, everyone can read it, also everything that was ever in it.
+The repository is public since 2026-12-28. Everyone can read it, also everything that was ever in it.
 
 - [x] Every pull request runs `./test` on GitHub, and all 13 systems of `tests/deploy.sh` when it changes something that runs on a server. Those also run once a week, because the systems change by themselves. On a computer of one's own, `./test` takes three of them
 - [x] A ruleset for `main`: changes only come in through a pull request whose tests have passed, and nobody can delete the branch or change what is already in it
@@ -92,7 +92,7 @@ What has to be there before the repository becomes public. After that, everyone 
 - [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
 - [ ] Try it on a Mac, and on Windows with WSL. So far, nobody has
-- [ ] Make it public. Only the owner does that. Then switch on what GitHub only offers for public ones: tests of people from outside wait for a click, warnings about keys, and private reports of holes, which `SECURITY.md` leads to
+- [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
 ## 6. Bigger apps
 - [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found three mistakes, which are repaired: every update on relatives of Red Hat shut visitors out for a moment, someone who saved something just when a move ended could get an error, and a program that was stopped while people used it could stand still, and once kept them waiting for 30 seconds

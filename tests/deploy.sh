@@ -3,10 +3,20 @@
 # is new, the others have Postgres and Caddy already, and from one of those a site
 # moves to another.
 # Usage: tests/deploy.sh [system] [part]    such as debian:12, ubuntu:24.04,
-#        almalinux:10 or fedora:43, and new, used, backups or move
+#        almalinux:10 or fedora:43, and new, used, backups or move.
+#        Without a system, it takes debian:13, ubuntu:26.04 and almalinux:9. GitHub
+#        has all 13.
 set -eu
 cd "$(dirname "$0")/.."
-system=${1:-debian:13} tmp=$(mktemp -d)
+if [ $# = 0 ]; then
+  # Both families, which have other packages and another firewall, and old and new ones.
+  all=() ok=0
+  trap 'kill "${all[@]}" 2>/dev/null || true' EXIT
+  for each in debian:13 ubuntu:26.04 almalinux:9; do tests/deploy.sh $each > >(sed -u "s|^|$each: |") 2>&1 & all+=($!); done
+  for each in "${all[@]}"; do wait $each || ok=1; done
+  exit $ok
+fi
+system=$1 tmp=$(mktemp -d)
 name=oplang-test-server-${system//[:.\/]/-}
 trap 'docker rm -f $name-{new,used,backups,move,second}{,-net,-test} >/dev/null 2>&1 || true; rm -rf "${tmp:?}"' EXIT
 docker build -q --target dev -t oplang-dev . >/dev/null

@@ -5,6 +5,10 @@ from client import Holding, PG, Server, ask, check, finish, psql, someone, token
 
 NOTES, FEATURES = sys.argv[1:3]
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+PROCESSORS = sorted(os.sched_getaffinity(0))
+def on(first, last):
+    """Runs a server on these processors only, or on the last two of a computer that has fewer."""
+    return f"exec taskset -c {','.join(map(str, PROCESSORS[first:last + 1] or PROCESSORS[-2:]))}"
 
 def ready(wait, *all):
     """Which of these have something to read, after so many seconds at most. Not with select(), which only knows the first 1024 files."""
@@ -392,7 +396,7 @@ def socket_from_systemd():
     again.stop()
 
 def sign_up_flood():
-    s = Server(NOTES, run="exec taskset -c 0,1", OP_THREADS=2)
+    s = Server(NOTES, run=on(0, 1), OP_THREADS=2)
     me = token(s.ask("POST", "/register", JOIN)[2])
     # A busy computer can be slow once. A server that lets people wait is slow each time.
     for go in range(3):
@@ -411,14 +415,14 @@ def sign_up_flood():
 
 def hashing_while_saving():
     # On a small server, without settings of its own.
-    s = Server(FEATURES, run="exec taskset -c 0-3", OP_PROXIES=1)
+    s = Server(FEATURES, run=on(0, 3), OP_PROXIES=1)
     def join(i): return s.ask("POST", "/register/vote", {"voter": i, "email": f"{i}@example.com", "password": "correct horse"}, headers={"X-Forwarded-For": f"198.51.100.{i}"})[0]
     with concurrent.futures.ThreadPoolExecutor(24) as ex: seen = list(ex.map(join, range(24)))
     check("many can hash a password in the middle of saving", seen == [200] * 24, seen)
     s.stop()
 
 def sign_in_flood():
-    s = Server(NOTES, run="exec taskset -c 2,3", OP_THREADS=2)
+    s = Server(NOTES, run=on(2, 3), OP_THREADS=2)
     s.ask("POST", "/register", JOIN)
     mine = {k: JOIN[k] for k in ("email", "password")}
     end = time.time() + 6
@@ -538,5 +542,6 @@ def run(f):
     try: f()
     except Exception as e: check(f.__name__, False, f"{type(e).__name__}: {e}")
     if "-v" in sys.argv: print(f"{f.__name__}: {time.time() - start:.1f} s")
-with concurrent.futures.ThreadPoolExecutor(len(all_of_them)) as ex: list(ex.map(run, all_of_them))
+# Each has a server of its own, and many of them measure how long something takes.
+with concurrent.futures.ThreadPoolExecutor(len(PROCESSORS)) as ex: list(ex.map(run, all_of_them))
 finish("checks of the limits")

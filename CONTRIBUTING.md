@@ -31,8 +31,8 @@ You need Linux and Docker, nothing else.
 ./test code               # only the own tests of the compiler, the runtime and ./oplang
 ./test live               # only the test programs, attacked while they run
 ./test programs           # only random programs, which have to be accepted, and random rights
-./test servers            # only putting sites on a throwaway server with Debian 13
-./test servers fedora:43  # or with another system. tests/deploy.sh says which
+./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
+./test servers fedora:43  # or with another system. .github/needed.sh has all 13
 ./test random             # a minute of random programs, new ones each time
 ```
 

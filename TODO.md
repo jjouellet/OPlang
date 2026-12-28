@@ -78,7 +78,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 ## 5a. Ready for other people to see
 What has to be there before the repository becomes public. After that, everyone can read it, also everything that was ever in it.
 
-- [ ] Every pull request runs `./test` on GitHub, and all 13 systems of `tests/deploy.sh` when it changes something that runs on a server. Those also run once a week, because the systems change by themselves
+- [x] Every pull request runs `./test` on GitHub, and all 13 systems of `tests/deploy.sh` when it changes something that runs on a server. Those also run once a week, because the systems change by themselves. On a computer of one's own, `./test` takes three of them
 - [ ] A ruleset for `main`: changes only come in through a pull request whose tests have passed, and nobody can delete the branch or change what is already in it
 - [x] The README for someone who has never heard of OPlang: what it is, how to try it, how to have an AI build a site, and what it cannot do yet. What a server needs is in `SERVER.md` now
 - [x] `BEST_PRACTICES.md`: how to get a good and safe site out of an AI with OPlang, what a person has to look at, and what to do before and after it goes online
@@ -95,7 +95,7 @@ What has to be there before the repository becomes public. After that, everyone 
 - [ ] Make it public. Only the owner does that. Then switch on what GitHub only offers for public ones: tests of people from outside wait for a click, warnings about keys, and private reports of holes, which `SECURITY.md` leads to
 
 ## 6. Bigger apps
-- [ ] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. As they are now, all of it was tried on Debian 13, and only the backups on Debian 12, Ubuntu 22.04 and 24.04, AlmaLinux 9 and 10, CentOS Stream 9 and Fedora 43. Rocky Linux 9 and 10, CentOS Stream 10, Ubuntu 26.04 and Fedora 45 have not had them yet
+- [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found that every update on relatives of Red Hat shut visitors out for a moment, which is repaired
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
@@ -126,6 +126,7 @@ What has to be there before the repository becomes public. After that, everyone 
 - [x] Reading only the columns that a page uses
 - [ ] A read that comes while a connection is being opened can end up behind a slow one, and then waits as long as that one takes, up to 10 seconds. Seen in 3 of 30 tries where opening one took 0.2 seconds more, as with a database that is far away or very busy. It could open one of its own then
 - [ ] Caching
+- [ ] SELinux is not on in the servers of the tests, neither here nor on GitHub, because those are containers. So nothing notices when it forbids something that `deploy` does. So far, that was only tried by hand, in a virtual machine
 - [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
 
 ## 7. Tools
@@ -157,7 +158,7 @@ What has to be there before the repository becomes public. After that, everyone 
 - [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
-- [ ] Once a year: compare `deploy/cloudflare` with https://www.cloudflare.com/ips/, and try `tests/deploy.sh` on the newest versions of all systems that the README names. The key in `deploy/caddy.repo` ends in October 2028
+- [ ] Once a year: compare `deploy/cloudflare` with https://www.cloudflare.com/ips/, and try `tests/deploy.sh` on the newest versions of all systems that `SERVER.md` names, and write new ones into `.github/needed.sh`. The key in `deploy/caddy.repo` ends in October 2028
 - [ ] Replace the fixed pauses that are left in `tests/outside.py` by waiting for the thing itself, as `tests/live.py` and `tests/limits.py` do
 - [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead, as "everyone can go on while a new rule is compared with all rows" does now: it asks the database how long someone waited. Two servers in `tests/outside.py` also start with half a second or a second for every statement, and on a busy computer the first questions of a server can take longer
 - [ ] Measure when there is time: the memory of the mail worker, a pattern search in a long text, and packages that are built in two versions (`cargo tree -d`)

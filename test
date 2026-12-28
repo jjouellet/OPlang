@@ -5,7 +5,7 @@
 #        ./test code                      only the own tests of the compiler, the runtime and ./oplang
 #        ./test live                      only the test programs, attacked while they run
 #        ./test programs                  only random programs and rights, always the same ones
-#        ./test servers [system]          only the throwaway servers, such as with ubuntu:24.04
+#        ./test servers [system]          only the throwaway servers: debian:13, ubuntu:26.04 and almalinux:9, or another one
 #        ./test random [seconds] [seed]   random programs and rights, new ones each time
 set -eu
 cd "$(dirname "$0")"
@@ -25,10 +25,10 @@ gone() { docker rm -fv oplang-test-db oplang-test-mariadb oplang-test-mysql >/de
 trap '{ kill $deploy; gone; } 2>/dev/null || true' EXIT
 gone
 # These ports are below the ones that Linux gives to outgoing connections.
-[ $part = code ] || docker run -d --name oplang-test-db --network host --cpus $(most 2) -m 1g -e POSTGRES_PASSWORD=test \
-  postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
-# Two more, with tables that another program takes care of.
-if [ $part = all ] || [ $part = live ]; then
+if [ $part != code ]; then
+  docker run -d --name oplang-test-db --network host --cpus $(most 2) -m 1g -e POSTGRES_PASSWORD=test \
+    postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
+  # Two more, with tables that another program takes care of.
   docker run -d --name oplang-test-mariadb --network host --cpus $(most 2) -m 1g -e MARIADB_ROOT_PASSWORD=test \
     mariadb:11 --port=19441 --bind-address=127.0.0.1 >/dev/null
   docker run -d --name oplang-test-mysql --network host --cpus $(most 2) -m 1500m -e MYSQL_ROOT_PASSWORD=test \

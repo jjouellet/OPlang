@@ -55,7 +55,7 @@ You do not have to read any of this yourself. `./oplang explain` says in plain E
 
 ## Try it
 
-You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. So far it has only been tried on Linux.
+You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. So far it has mostly been tried on Linux.
 
 ```sh
 git clone https://github.com/labboy0276/OPlang
@@ -96,6 +96,8 @@ The first time takes a few minutes, because it builds the compiler and then the 
 In a chat app that cannot run commands, attach `GUIDE.md`, save what it writes, and give it back what `check` says. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to ask, what to look at yourself, and what to do before a site goes online.
 
 While you try a site out, `oplang run` and `demo` read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
+
+With Docker Desktop, a site in `demo` gets to a database on your own computer at `host.docker.internal`, not at `localhost`. And `oplang run` needs a setting there: Settings → Resources → Network → **Enable host networking**.
 
 ## Put it online
 

@@ -91,7 +91,10 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] The same for the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand
 - [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
-- [ ] Try it on a Mac, and on Windows with WSL. So far, nobody has
+- [ ] Try it on a Mac, where `demo` may miss the command `timeout`, and `oplang` the command `sha256sum`
+- [x] Try it on Windows with WSL and Docker Desktop. Someone did: `demo` could not reach its database, and with the repair it works there
+- [ ] Try `oplang run` with Docker Desktop and its setting for the network of the computer. Docker says that this is enough, but nobody has tried it
+- [ ] Docker without root: there, nothing can write into the folder of a program, so `run`, `build` and `test` do not work
 - [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
 ## 6. Bigger apps

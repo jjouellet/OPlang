@@ -28,7 +28,7 @@ You need Linux and Docker, nothing else.
 
 ```sh
 ./test                    # everything
-./test code               # only the own tests of the compiler, the runtime and ./oplang
+./test code               # only the own tests of the compiler, the runtime and ./oplang, and ./demo
 ./test live               # only the test programs, attacked while they run
 ./test programs           # only random programs, which have to be accepted, and random rights
 ./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
@@ -43,7 +43,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **A new rule:** a case in `tests/cases.opl`, once accepted and once refused.
 - **The language:** also `GUIDE.md`, with its grammar, and `Writer` in `tests/random_programs.py`, which writes programs that have to be accepted. Lines like `read by .paper` go into `tests/rights.py` too. Then run `./test random` a few times. When it finds something, the guide decides who is right.
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
-- **`./oplang` itself:** a check in `tests/wrapper.py`. What it does on a server: one in `tests/deploy.py`.
+- **`./oplang` itself, and `./demo`:** a check in `tests/wrapper.py`. `tests/demo.sh` starts a demo for real. What it does on a server: one in `tests/deploy.py`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
 
 Write for someone who does not know the code yet, in plain English. That goes for comments, messages of the compiler, and the texts here. A comment says why, and not what.

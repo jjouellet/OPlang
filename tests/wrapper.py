@@ -16,7 +16,7 @@ NEEDED = os.path.abspath(".github/needed.sh"); steps = re.findall(r"run: \|\n((?
 known = set(re.findall(r"`(OP_[A-Z_]+)`", open("SERVER.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
-case "$1 $*" in image*Architecture*) echo amd64 ;; image*) ;; *) printf '%s\\0' "$@" >"{W}/$1" ;; esac
+case "$1 $*" in image*Architecture*) echo amd64 ;; image*) ;; info*) echo "$SYSTEM" ;; run*" -d "*) printf '%s\\0' "$@" >"{W}/started" ;; *) printf '%s\\0' "$@" >"{W}/$1"; echo "$HOST $DATABASE_URL" >"{W}/given" ;; esac
 """, 0o755)
 put(f"{BIN}/git", f"""#!/bin/bash
 printf '%s ' "$@" >"{W}/git"; exit "$GIT"
@@ -62,8 +62,20 @@ os.chdir(inside); WORK = inside
 check("programs are built outside their folder, each folder in a place of its own", re.fullmatch("OPLANG_BUILD=/build/[0-9a-f]{16}", here[0]) and here[1] and there[1] and here == built() and there[0] != here[0], (here, there))
 
 # ---- ./demo, for a program in any folder ----
-r = subprocess.run([f"{PROJECT}/demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128"}); asked = open(f"{W}/run").read().split("\0")[:-1]
+def demo(**env):
+    """How it ended, what Docker is asked for the program and for its database, and where each of them is."""
+    r = subprocess.run([f"{PROJECT}/demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128", **env})
+    asked, db = (open(f"{W}/{n}").read().split("\0")[:-1] for n in ("run", "started"))
+    return r, asked, (asked[asked.index("--network") + 1], db[db.index("-p") + 1], open(f"{W}/given").read().strip())
+r, asked, where = demo()
 check("./demo runs a program that is somewhere else", r.returncode == 0 and f"{WORK}/shop:/work" in asked and asked[-2:] == ["oplang", "run"], (r, asked))
+# Then the program also gets to what else is there, like the database of another program.
+check("in the network of this computer", where == ("host", "127.0.0.1::5432", "postgres://postgres:demo@/postgres"), where)
+# That has a machine of its own, and "host" is the network of that one.
+r, asked, where = demo(SYSTEM="Docker Desktop", PORT="8123"); others = demo(SYSTEM="Docker Desktop", HOST="192.0.2.7")[2]
+check("with Docker Desktop in that of its database, and only its port leads out", r.returncode == 0 and where == ("container:oplang-demo-db", "127.0.0.1:8123:8123", "0.0.0.0 postgres://postgres:demo@127.0.0.1/postgres") and others[1] == "192.0.2.7:8080:8080", (r, where, others))
+said = [oplang(*a, SYSTEM=s)[0] for *a, s in (("run", "plain", "Docker Desktop"), ("run", "plain", "Ubuntu 26.04"), ("check", "plain", "Docker Desktop"))] + [r.stderr]
+check("where ./oplang run says what to switch on", ["Enable host networking" in s for s in said] == [True, False, False, False], said)
 
 # ---- when to build the toolchain again ----
 before = sources()

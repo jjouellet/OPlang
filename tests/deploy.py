@@ -125,9 +125,9 @@ def remains(site):
 def saved(site, when="last"):
     """What the copies have in them that `remove` or `restore` made here."""
     return [gzip.open(f"{W}/{n}", "rt", encoding="utf-8").read() for n in sorted(os.listdir(W)) if n.startswith(f"{site}-") and n.endswith(f"-{when}.sql.gz")]
-def readme(about):
-    """Does what README.md says there, with the names of this site."""
-    row = next(l for l in open("README.md", encoding="utf-8") if l.startswith(f"| {about}"))
+def advice(about):
+    """Does what SERVER.md says there, with the names of this site."""
+    row = next(l for l in open("SERVER.md", encoding="utf-8") if l.startswith(f"| {about}"))
     return "\n".join(there(c.replace("example.com", SHOP).replace("example_com", SHOP.replace(".", "_"))) for c in re.findall("`([^`]{9,})`", row.split(" | ")[1])).strip()
 def closed(name): return there(f"for how in http://127.0.0.1:2019 '--unix-socket /var/lib/caddy/admin.sock http://localhost'; do runuser -u {name} -- curl -s -m 5 $how/config/; echo $?; done; runuser -u {name} -- flock -n /run/oplang-deploy.lock true 2>/dev/null; echo $?") == "7\n7\n66"
 def sql(query, at=SERVER, db="op_shop_internal", who="postgres"): return there(f"cd /; runuser -u {who} -- psql -d {db} -tA -c \"{query}\"", at=at)
@@ -226,15 +226,15 @@ def new():
     check("each with users of its own", len(users) == 6 and max(map(len, users)) <= 32 and [gets_in(w) for w in users].count(True) == 3 and there(f"id -nu $(stat -c %u /proc/$(systemctl show -p MainPID --value oplang-{OTHER}@a))") in users, users)
     check("and its own database", there("cd /; runuser -u postgres -- psql -tAc \"select string_agg(datname, ' ' order by datname) from pg_database where datname ~ '^(op_|mine)'\"; runuser -u postgres -- psql -d mine -tAc 'select count(*) from note'") == "mine op_shop_internal\n0")
 
-    check("the log", f"Listening on /run/oplang/{name}." in readme("Read the log"))
+    check("the log", f"Listening on /run/oplang/{name}." in advice("Read the log"))
     # This app has no admins.
-    check("a look into the database", readme("Look into the database") == "" and 'column "admin" of relation "user" does not exist' in readme("Make someone the first admin"))
+    check("a look into the database", advice("Look into the database") == "" and 'column "admin" of relation "user" does not exist' in advice("Make someone the first admin"))
 
     # ---- the server starts again ----
     reboot()
     check("a restart of the server brings everything back", until(lambda: (motto(), motto(OTHER)) == ("One", "Other"), 40) and ask("/notes", cookie=cookie)[1] == b"1", (motto(), motto(OTHER)))
     check("only one of each", sorted(re.findall(r"oplang-\S+@[ab]\.(\w+)", there("systemctl list-units --no-legend 'oplang-*@*'"))) == ["service"] * 2 + ["socket"] * 2, there("systemctl list-units --no-legend 'oplang-*'"))
-    said = readme("Take the site offline")
+    said = advice("Take the site offline")
     check("one site can go offline, and the other stays", gone() and motto(OTHER) == "Other", (said, motto(), motto(OTHER)))
     said, code = deploy()
     check("and comes back with all it had", code == 0 and motto() == "One" and ask("/notes", cookie=cookie)[1] == b"1", said)

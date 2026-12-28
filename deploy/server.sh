@@ -371,7 +371,7 @@ backups() {
   if ! backed_up "$1"; then
     off "$daily.timer"
     if stored "$1"; then
-      say "Note: nothing makes backups of $domain by itself yet. README.md says how to set that up, with OP_BACKUP."
+      say "Note: nothing makes backups of $domain by itself yet. SERVER.md says how to set that up, with OP_BACKUP."
     elif [ -n "$(setting OP_BACKUP "$home/backup")" ]; then
       say "Note: OP_BACKUP does nothing here, because $domain has no database on this server. If it is somewhere else, it needs backups there."
     fi

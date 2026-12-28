@@ -10,6 +10,8 @@ system=${1:-debian:13} tmp=$(mktemp -d)
 name=oplang-test-server-${system//[:.\/]/-}
 trap 'docker rm -f $name-{new,used,backups,move,second}{,-net,-test} >/dev/null 2>&1 || true; rm -rf "${tmp:?}"' EXIT
 docker build -q --target dev -t oplang-dev . >/dev/null
+# Docker refuses to give more processors than there are.
+cpus=$(docker info -f '{{.NCPU}}'); [ $cpus -lt 4 ] || cpus=4
 docker run --rm -v "$tmp":/k oplang-dev ssh-keygen -q -t ed25519 -N '' -f /k/key
 for stage in new used; do docker build -q --build-arg SYSTEM="$system" --target $stage -f tests/server/Dockerfile -t $name:$stage . >/dev/null; done
 # Starts server $1 from what is in stage $2, and prints its address.
@@ -29,7 +31,7 @@ server() {
 part() {
   local address second=
   case $1 in move) address=$(server move used); second=$(server second used) ;; new) address=$(server new new) ;; *) address=$(server $1 used) ;; esac
-  docker run --rm --name $name-$1-test --init --network host --cpus 4 -m 4g --tmpfs /small:size=16k -v "$PWD":/w:ro -v oplang-target:/t -v "$tmp":/k:ro -w /w \
+  docker run --rm --name $name-$1-test --init --network host --cpus $cpus -m 4g --tmpfs /small:size=16k -v "$PWD":/w:ro -v oplang-target:/t -v "$tmp":/k:ro -w /w \
     -e SERVER="$address" -e SECOND="$second" -e CARGO_TARGET_DIR=/t/deploy oplang-dev python3 tests/deploy.py $1
 }
 all=() ok=0

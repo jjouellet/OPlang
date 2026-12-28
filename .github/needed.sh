@@ -1,0 +1,19 @@
+#!/bin/bash
+# Says which tests a change needs, for .github/workflows/tests.yml.
+# Usage: needed.sh, in a checkout that has the commit before this one too
+set -eu
+new='debian:13' # with every change
+others='debian:12 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 almalinux:9 almalinux:10 rockylinux/rockylinux:9 rockylinux/rockylinux:10
+  quay.io/centos/centos:stream9 quay.io/centos/centos:stream10 fedora:43 fedora:45'
+list() { printf '"%s",' "$@" | sed 's/^/systems=[/; s/,$/]\n/'; }
+# Once a week, and when someone asks for it: everything.
+if [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then echo code=true; list $new $others; exit; fi
+# What GitHub checks out is the change as it would be merged. The first parent is where it goes.
+changed=$(git diff --name-only HEAD^1 HEAD)
+# These are only texts. GUIDE.md is not, because the compiler has it inside, and neither is SERVER.md, because two tests read it.
+if ! grep -qvE '^(AGENTS|BEST_PRACTICES|CLAUDE|CONTRIBUTING|README|SECURITY|SPEC|TODO)\.md$|^LICENSE|^\.github/(ISSUE_TEMPLATE/|.*\.md$)|^bench/ai/README\.md$' <<<"$changed"; then
+  echo code=false; list $new; exit
+fi
+echo code=true
+# What runs on a server, and what tests that.
+if grep -qE '^(deploy/|oplang$|test$|Dockerfile$|tests/(deploy\.|server/|client\.py)|\.github/(needed\.sh|workflows/))' <<<"$changed"; then list $new $others; else list $new; fi

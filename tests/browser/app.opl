@@ -30,7 +30,7 @@ route POST "/other" access public uses db.write { db.insert(Other { n: 1 }) retu
 route POST "/clear" access public uses db.write { db.delete(Room where .name == "one") return redirect("/") }
 route POST "/away" access public { return redirect_outside("https://example.com/") }
 
-table Task { title: Text max 40 done: Bool = false place: Int = 0 index .place, .id }
+table Task { title: Text max 40 done: Bool = false place: Int = 0 index .place, .id index .title }
 fn items(all: [Task], name: Text) -> Html {
   return <>{for t in all { <li>{t.title}<input type="hidden" name={name} value={t.id}/></li> }}</>
 }
@@ -47,3 +47,63 @@ route POST "/order" access public form { todo: [Id<Task>] max 200, done: [Id<Tas
   for n in range(0, form.done.len()) { if let id = form.done.get(n) { db.update(Task where .id == id set .place = n, .done = true) } }
   return redirect("/board")
 }
+
+// ---- scripts of others ----
+type Loot { secret: Text }
+guest steal "/steal.js" takes Loot
+guest pick "/pick.js" takes [Text]
+guest keep "/keep.js" own address
+route GET "/me" access public uses request { return plain_text(cookie.get("who") ?? "nobody") }
+route POST "/me" access public uses cookies { cookie.set("who", "ann", 9) return redirect("/cages") }
+route GET "/cages" access public {
+  return page("Cages", <form method="post" action="/report"><guest is="steal" title="Attack" takes={Loot { secret: "only-this <\"&>" }} name="report"/><button>Go</button></form>)
+}
+route POST "/report" access public form { report: Text max 5_000 } { return plain_text(form.report) }
+route GET "/pick" access public query { who: Text? max 40 } uses db.read {
+  let who = query.who ?? ""
+  let names = db.all(Message order .id desc limit 5)
+  return page("Pick", <main>
+    <form action="/pick" live><guest is="pick" id="names" live title="Names" takes={[m.text for m in names]} name="who" value={who}/></form>
+    <p id="chosen" live>Chosen: {who}</p>
+    <form method="post" action="/pick" live><guest is="pick" title="Again" takes={["yes", "no"]} name="text" value="yes"/><button>Say it</button></form>
+  </main>)
+}
+route POST "/pick" access public form { text: Text max 200 } uses db.write {
+  let room = db.insert(Room { name: "one" })
+  db.insert(Message { room: room.id, text: form.text })
+  return redirect("/pick")
+}
+route GET "/keep" access public { return page("Keep", <form action="/keep2"><guest is="keep" title="Keeps something" name="q"/></form>) }
+route GET "/keep2" access public query { q: Text? max 90 } { return plain_text(query.q ?? "") }
+route GET "/film/{id: Text max 20}" access public { return page("Film", <iframe src="https://www.youtube-nocookie.com/embed/{id}" title="A film"/>) }
+
+// ---- scripts that come with OPlang ----
+type Place { name: Text lat: Float lng: Float }
+type Bar { label: Text value: Int }
+guest map "/_op/map.js" takes [Place] reaches "https://tile.example.com"
+guest chart "/_op/chart.js" takes [Bar]
+guest editor "/_op/editor.js" takes Html
+route GET "/map" access public query { place: Text? max 40 } {
+  let place = query.place ?? ""
+  let all = [Place { name: "Utrecht", lat: 52.09, lng: 5.12 }, Place { name: "Gent", lat: 51.05, lng: 3.72 }]
+  return page("Map", <form action="/map" live><guest is="map" class="box" title="Our shops" takes={all} name="place" value={place}/><p id="is" live>{place}</p></form>)
+}
+route GET "/chart" access public { return page("Chart", <guest is="chart" title="Sales" takes={[Bar { label: "May", value: 3 }, Bar { label: "June", value: -2 }]}/>) }
+route GET "/write" access public { return page("Write", <form method="post" action="/write"><guest is="editor" title="Text" takes={"# Old".markup()} name="text" value="# Old"/><button>Save</button></form>) }
+route POST "/write" access public form { text: Text max 5_000 } { return page("Written", <article>{form.text.markup()}</article>) }
+
+route GET "/join" access public { return page("Join", <form method="post" action="/join" live><input name="name" value="ann" aria-label="Name"/><button>Join</button></form>) }
+route POST "/join" access public work form { name: Text max 40 } { return redirect("/joined/{form.name}") }
+route GET "/joined/{name: Text max 40}" access public { return page("Joined", <p>Welcome, {name}</p>) }
+route GET "/near" access public query { lat: Float? min -90 max 90, lng: Float? min -180 max 180 } {
+  return page("Near", <form action="/near" live><input type="hidden" name="lat"/><input type="hidden" name="lng"/>
+    <button type="button" locate="We could not find out.">Near me</button><p id="is" live>{query.lat ?? 0.0} {query.lng ?? 0.0}</p></form>)
+}
+route GET "/offline" access public { return page("Offline", <h1>No connection</h1>) }
+style """ .box { width: 500px; height: 300px } """
+// The same attack in a browser that nobody looks into: what it found ends up in an address.
+route GET "/spy" access public query { report: Text? max 5_000 } {
+  return page("Spy", <form action="/spy" live><guest is="steal" title="Attack" takes={Loot { secret: "only-this" }} name="report" value={query.report ?? ""}/></form>)
+}
+route POST "/empty" access public uses db.write { db.delete(Task where .place >= 0) return redirect("/board") }
+route POST "/drop" access public form { title: Text max 40 } uses db.write { db.delete(Task where .title == form.title) return redirect("/board") }

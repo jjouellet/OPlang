@@ -156,7 +156,7 @@ pub fn changes(old: &Said, new: &Said) -> String {
     let has: HashSet<&str> = new.code.iter().map(|c| c.0.as_str()).collect();
     // `table Note` is `Note` in the parts above, and settings are there one by one.
     let known = |n: &str| told.contains(n) || match n.split_once(' ') {
-        Some(("table" | "type" | "service" | "job", n)) => told.contains(n),
+        Some(("table" | "type" | "service" | "guest" | "job", n)) => told.contains(n),
         _ => n == "settings" && told.iter().any(|t| t.starts_with("APP_")),
     };
     for (name, place, code) in &new.code {
@@ -191,7 +191,7 @@ fn code_of(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> St
         let word = |t: &str| t.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string();
         let name = match kind {
             "route" => text().replace('"', ""),
-            "table" | "type" | "enum" | "service" | "database" | "job" => format!("{kind} {}", word(rest)),
+            "table" | "type" | "enum" | "service" | "database" | "guest" | "job" => format!("{kind} {}", word(rest)),
             "fn" => format!("function {}", word(rest)),
             "test" => format!("test {}", text()),
             "drop" => format!("drop {rest}"),
@@ -504,7 +504,6 @@ const SHOWN: usize = 50;
 /// And with a job: starts.
 type Touched<'p> = BTreeSet<(usize, &'p str)>;
 const TOUCHES: [&str; 5] = ["reads", "adds", "changes", "deletes", "starts"];
-/// What these statements do with rows and jobs, and the functions that they call.
 /// Whether something in here changes by itself.
 fn moves(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| match n {
@@ -514,6 +513,33 @@ fn moves(nodes: &[Node]) -> bool {
         Node::Text(_) | Node::Ex(_) => false,
     })
 }
+/// How the address of every frame begins that a page shows.
+fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
+    fn look(nodes: &[Node], f: &mut dyn FnMut(&str)) {
+        for n in nodes {
+            match n {
+                Node::Elem { name, attrs, kids, .. } => {
+                    let src = attrs.iter().find(|a| name == "iframe" && a.0 == "src");
+                    if let Some((_, _, Attr::Str(parts))) = src {
+                        if let Some(Part::Lit(l)) = parts.first() {
+                            f(l);
+                        }
+                    }
+                    look(kids, f);
+                }
+                Node::For(_, kids) => look(kids, f),
+                Node::If(all, no) => all.iter().map(|a| &a.1).chain([no]).for_each(|k| look(k, f)),
+                Node::Text(_) | Node::Ex(_) => {}
+            }
+        }
+    }
+    for (_, e) in each(p, &|e| matches!(&e.k, E::Html(_))) {
+        if let E::Html(nodes) = &e.k {
+            look(nodes, f);
+        }
+    }
+}
+/// What these statements do with rows and jobs, and the functions that they call.
 fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p str>) {
     /// The type of a path in a query on `t`. On its way, that gets to rows of other tables.
     fn way<'p>(p: &'p Program, t: &'p Table, e: &'p Expr, all: &mut Touched<'p>) -> Option<&'p Ty> {
@@ -719,7 +745,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             _ => "anyone".into(),
         };
         said.entry(format!("{} {}", r.method, r.path), "");
-        said.line(format!("who:   {who}"));
+        said.line(format!("who:   {who}{}", if r.work.is_some() { ", after a moment of work for their computer" } else { "" }));
         let trusted = match &r.access {
             Some(Access::SignedIn(who, s, Some(e))) => picks.get_or_insert_with(|| Picks::new(p)).picked(who, *s, e),
             by => matches!(by, Some(Access::SignedBy { .. })),
@@ -802,6 +828,29 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             said.line(format!("{name}{}\n      {}", at(e.s.0), code(e)));
         }
     }
+    said.part("SCRIPTS OF OTHERS (in a cage: they get at nothing else of the site or its visitors)", None);
+    for g in &p.guests {
+        said.entry(&g.name, format!(": {}", g.script.0));
+        match &g.takes {
+            Some((t, _)) if g.script.0.starts_with("/_op/") => said.line(format!("comes with OPlang, and gets {}", show(t))),
+            Some((t, _)) => said.line(format!("gets {}, and so can whoever wrote it", show(t))),
+            None => said.line("gets nothing"),
+        }
+        if !g.reaches.is_empty() {
+            said.line(format!("may reach {}", g.reaches.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        if g.own {
+            said.line("has an address of its own, where it can keep things in the browser of a visitor");
+        }
+    }
+    if let Some((table, _, days)) = &p.visits {
+        said.part("COUNTS VISITS (without cookies, and without anything about a visitor)", None);
+        said.entry(table, format!(": how often each page is opened on a day, from which site and with what kind of device, for {days} days"));
+    }
+    said.part("SHOWS SOMETHING OF OTHER SITES (which then see who looks at it)", None);
+    let mut shown = BTreeSet::new();
+    frames(p, &mut |begins| shown.extend(crate::check::shown_by(begins)));
+    shown.into_iter().for_each(|(begins, who)| said.entry(who, format!(": {begins}")));
     said.part("FILES THAT ANYONE CAN OPEN", None);
     said.parts.last_mut().unwrap().most = SHOWN;
     files.iter().for_each(|f| said.entry(&f.path, aside(format_args!("{} KB", f.size.div_ceil(1024)))));

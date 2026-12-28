@@ -444,6 +444,14 @@ asked() {
 	respond @deploy "here {header.Oplang-Deploy}"
 END
 }
+# Scripts of others can have an address of their own, which leads to the same program.
+# The compiler only lets a plain name through, but a server where it was before does not.
+guests() {
+  local at
+  at=$(setting OP_GUESTS "$home/$1/settings") at=${at#https://}
+  [[ $at =~ ^([a-z0-9-]+\.)+[a-z0-9-]+$ && $at != "$domain" && $at != "$twin" && ! -e $sites/$at ]] || return 0
+  printf 'https://%s {\n%s\n\tvars place {file.%s}\n\treverse_proxy unix/%s.{vars.place} {\n\t\theader_up X-Forwarded-For {vars.visitor}\n\t\ttransport http {\n\t\t\tkeepalive 10s\n\t\t}\n\t}\n}\n' "$at" "$(visitor "$1")" "$home/current/place" "$door"
+}
 # What Caddy has to know about the site, with the program in place $1. It looks up
 # a or b for every request, so that it never has to load its settings again for
 # an update. That would end connections that are just made.
@@ -470,6 +478,7 @@ $(visitor "$1")
 	}
 }
 END
+  guests "$1"
 }
 # The same while the site is moving. On the new server too, because what someone saves
 # there would be gone when the last copy comes.
@@ -524,7 +533,7 @@ certificates() {
   done) || true
 }
 # What is in the site's file for Caddy, $1, next to the site itself: www., if that leads there.
-others() { sed "/^$domain {\$/,/^}\$/d" "$1"; }
+others() { sed "/^$domain {\$/,/^}\$/d; /^https:.* {\$/,/^}\$/d" "$1"; }
 # Nothing has to let the site go on by itself any more.
 settled() { off "$opener.timer"; rm -f "${units:?}/${opener:?}".{service,timer}; }
 # The command that gives Caddy the site back. It can stop anywhere, and be run again. On

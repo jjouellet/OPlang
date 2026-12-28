@@ -20,6 +20,11 @@ pub(crate) fn write_line(mut to: impl std::io::Write, line: std::fmt::Arguments)
 
 mod address;
 mod auth;
+mod cage;
+mod markup;
+mod offline;
+mod visits;
+mod work;
 mod db;
 mod decimal;
 mod file;
@@ -58,6 +63,9 @@ mod visit;
 pub use bumpalo::Bump;
 pub use bumpalo::collections::String as Buf;
 pub use bumpalo::collections::Vec as List;
+pub use cage::{guest, Guest, READY_CHART, READY_EDITOR, READY_MAP};
+pub use markup::markup;
+pub use visits::Visits;
 pub use db::*;
 pub use steps::World;
 pub use decimal::*;
@@ -151,6 +159,8 @@ pub struct Ctx<'a> {
     /// Whether the page has parts that change by themselves, and what stands for all
     /// that is in it.
     pub(crate) live: Cell<bool>,
+    /// The path of its route, as the program has it, if visits are counted.
+    pub route: Cell<&'static str>,
     pub(crate) print: Cell<u64>,
     /// The tables that it has read, if it is for someone who waits for changes, and
     /// those that it has changed.
@@ -207,6 +217,7 @@ impl<'a> Ctx<'a> {
             user: Cell::new(None),
             mails: Cell::new(0),
             live: Cell::new(false),
+            route: Cell::new(""),
             print: Cell::new(0),
             read: RefCell::default(),
             wrote: RefCell::default(),

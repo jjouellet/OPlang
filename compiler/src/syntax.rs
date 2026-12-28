@@ -393,6 +393,20 @@ pub struct Service {
     /// What every call says.
     pub headers: Vec<(String, Span, Expr)>,
 }
+/// A script of someone else, which only runs in a cage.
+#[derive(Debug, Clone)]
+pub struct Guest {
+    pub name: String,
+    pub s: Span,
+    /// Its file in `public`.
+    pub script: (String, Span),
+    /// Whether it needs an address of its own.
+    pub own: bool,
+    /// What a page gives it.
+    pub takes: Option<(Ty, Span)>,
+    /// The only sites that it may reach.
+    pub reaches: Vec<(String, Span)>,
+}
 /// What a route takes besides its path.
 #[derive(Debug, Clone)]
 pub struct Takes {
@@ -410,6 +424,8 @@ pub struct Route {
     pub segs: Vec<Seg>,
     pub s: Span,
     pub access: Option<Access>,
+    /// Whether the browser has to do some work first, so that programs do not send it.
+    pub work: Option<Span>,
     pub input: Option<Takes>,
     pub uses: Uses,
     pub body: Vec<Stmt>,
@@ -595,6 +611,9 @@ pub struct Program {
     pub settings: Vec<Column>,
     pub services: Vec<Service>,
     pub databases: Vec<Elsewhere>,
+    pub guests: Vec<Guest>,
+    /// The table that visits are counted in, and for how many days.
+    pub visits: Option<(String, Span, i64)>,
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Check>)>,
@@ -648,7 +667,7 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 12] = ["table", "type", "enum", "settings", "service", "database", "fn", "job", "route", "style", "test", "drop"];
+const ITEMS: [&str; 14] = ["table", "type", "enum", "settings", "service", "database", "guest", "visits", "fn", "job", "route", "style", "test", "drop"];
 const WEEK: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
@@ -971,7 +990,7 @@ impl<'s> Parser<'s> {
             T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
             _ => {
                 let f = self.found();
-                return self.fail(format!("Expected table, type, enum, settings, service, database, fn, job, route, style or test, found {f}."));
+                return self.fail(format!("Expected table, type, enum, settings, service, database, guest, visits, fn, job, route, style or test, found {f}."));
             }
         };
         self.next();
@@ -1054,6 +1073,43 @@ impl<'s> Parser<'s> {
                     }
                 }
                 p.services.push(Service { name, s, address, headers });
+            }
+            "visits" => {
+                let (table, s) = self.cased(true, "the table that they are counted in")?;
+                self.expect("keep")?;
+                let at = self.at;
+                let days = match self.tok {
+                    T::Int(n) if (1..=3660).contains(&n) => n,
+                    _ => return self.fail("Expected a number of days, from 1 to 3660, like `visits Visit keep 90 days`."),
+                };
+                self.next();
+                self.expect("days")?;
+                if p.visits.is_some() {
+                    self.diag("OP102", "Visits are counted in one table.", at, None, None);
+                }
+                p.visits = Some((table, s, days));
+            }
+            "guest" => {
+                let (name, s) = self.cased(false, "a name for the guest")?;
+                let at = self.at;
+                let script = (self.plain("the address of its script")?, at);
+                let own = self.eat("own");
+                if own {
+                    self.expect("address")?;
+                }
+                let at = self.at;
+                let takes = if self.eat("takes") { Some((self.ty()?, at)) } else { None };
+                let mut reaches = vec![];
+                if self.eat("reaches") {
+                    loop {
+                        let at = self.at;
+                        reaches.push((self.plain("a site")?, at));
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                }
+                p.guests.push(Guest { name, s, script, own, takes, reaches });
             }
             "database" => {
                 let (name, s) = self.cased(false, "a name for the database")?;
@@ -1764,8 +1820,13 @@ impl<'s> Parser<'s> {
         self.next();
         let (mut access, mut input) = (None, None);
         let mut uses = Uses { names: vec![], s: (0, 0) };
+        let mut work = None;
         loop {
             let at = self.at;
+            if self.eat("work") {
+                work = Some(at);
+                continue;
+            }
             if (access.is_some() && self.is("access")) || (!uses.names.is_empty() && self.is("uses")) {
                 let f = self.found();
                 self.diag("OP001", format!("This route already has {f}."), at, Some("Write one clause with everything in it."), None);
@@ -1813,7 +1874,7 @@ impl<'s> Parser<'s> {
             uses.s = (self.at.0, self.at.0);
         }
         let (body, end) = self.body()?;
-        Ok(Route { method, path, segs, s, access, input, uses, body, end })
+        Ok(Route { method, path, segs, s, access, work, input, uses, body, end })
     }
 
     // ---- statements ---------------------------------------------------------

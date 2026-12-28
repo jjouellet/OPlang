@@ -555,6 +555,7 @@ route POST "/posts/{id: Id<Post>}/edit" access signed_in(user) form PostInput us
 - For several choices, use a list: `colors: [Color] max 3`, or `tags: [Text max 20] min 1 max 5`. It takes every input with that name, like `{for c in Color.all() { <label><input type="checkbox" name="colors" value={c} checked={c in chosen}/> {c}</label> }}` or a `<select name="colors" multiple>`. Empty ones are left out, and nothing chosen gives an empty list.
 - Text of several lines comes from `<textarea name="body">{post.body}</textarea>`. A page shows its line breaks where the style says `white-space: pre-wrap`.
 - Path parameters are `Id<Table>`, `Int` or `Text`, and fill a whole segment, which is never empty. An Id or an Int only fits a number, and an Int only one within its limits, which it needs: `"/weeks/{n: Int min 1 max 53}"`. What nobody else may see, like a token, does not go in a path, but in `query` or `form`: paths are written to the log when a request fails. A last one of type `[Text]` takes all the rest of the path, at least one segment: `route GET "/docs/{path: [Text]}"`. A link to it can have a list too: `href="/docs/{path}"`. When several routes fit, fixed text wins from a parameter, and a parameter from the rest.
+- **Against programs that fill in forms:** `route POST "/join" access public work form { ... }`. The computer of whoever sends it then has to work for about half a second, once for every time, which the script of a `live` form does by itself. It keeps out programs that run no scripts, and slows down the others. It asks nothing of people, and needs no other service. Every form for that route has to be `live`, and other programs cannot send to it.
 - `access` is required: `public`, `public(visitor)`, `signed_in(user)`, `signed_in(user) when condition`, or `signed_by(...)`, see What other services send.
 - With `public(visitor)` anyone may come in, and `visitor` is `SignedIn?`. Use `if let user = visitor { ... }` for things like a menu or owner controls.
 - Input is one of `query { }` (GET), `form { }` or `body { }` (JSON). Read it as `query.x`, `form.x`, `body.x`. Text needs a `max`, and a number both a `min` and a `max`. Otherwise someone orders -5 pieces, or so many that nothing can add them up. Bad input is answered with 400 before your code runs. An unchecked checkbox is `false`. A Bool also takes `true`, `yes`, `1`, `false`, `no` and `0`. An optional field that is missing or empty (`?q=`, `<option value="">`) is `none`, and so is an `Upload?` when no file was chosen.
@@ -608,7 +609,7 @@ Written in place, like JSX. `<>...</>` groups elements.
 - A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `<button name="to" value={x}>` counts as one too. Inputs that a function makes are not checked, so look at those yourself. A `Secret` needs `type="password"`, and an `Image` or `Upload` `type="file"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
 - **People who cannot see the page** have it read to them, and that needs words. So every field has a label, `<label>Title <input name="title"/></label>`, or `<label for="t">Title</label>` and the `id="t"` on the field. A label is only for the first field in it. Where there is no room for one, use `aria-label="Search"`. A `placeholder` is not enough. Every button and link has text in it, or an `aria-label`. Every `<img>` has an `alt` that says what it shows, and `alt=""` if it is only there for its looks.
 - Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
-- Pages have no scripts of their own. The next part says what there is for that. Also not available: frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
+- Pages have no scripts of their own. The next two parts say what there is for that. Also not available: `on...` attributes, `style` attributes, and frames of any site that is not on the list below. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
 
 ### Pages that change by themselves
@@ -642,8 +643,71 @@ You only write the word `live`. OPlang brings the one script that this takes, an
 
   With several lists in the same form, items can go from one to another. The route gets ids from the browser, so check whose they are, as everywhere.
 - **Without any script:** `<details><summary>More</summary>...</details>` opens and closes, and with the same `name` on several, only one is open. `<button popovertarget="menu">Menu</button> <div id="menu" popover="auto">...</div>` is a menu. `<button commandfor="sure" command="show-modal">Delete</button> <dialog id="sure">...</dialog>` asks something first, and `command="close"` closes it.
-- In a browser without scripts, forms load the next page, and only sorting does not work. Maps, editors for text with markup, and games are not possible.
+- **Where someone is:** `<button type="button" locate="We could not find out where you are.">Near me</button>` in a form fills in its inputs `lat` and `lng`, once the visitor says yes to the browser. The text is what they read when it does not work. The form needs both inputs, like `<input type="hidden" name="lat"/>`. On a form with `live` and without `method="post"`, the page changes at once.
+- **The camera** needs no script: `<input type="file" name="photo" accept="image/*" capture="environment"/>` opens it on a phone.
+- **Without a connection:** if there is a `route GET "/offline" access public`, browsers keep that page, with its styles and pictures, and show it when they cannot reach the site. It is fetched without cookies, so it is the same for everyone. Nothing else works then, and nothing that someone fills in is kept for later.
+- In a browser without scripts, forms load the next page. Sorting, `locate`, `guest` and forms to a route with `work` do not work there.
 - Each open page is a connection, and every change makes each of them ask for the page again, at most about four times a second. Keep such pages cheap: few queries, with a `limit`.
+
+### Maps, charts, editors and scripts of others
+
+A script that is not OPlang's runs in a cage: a frame that gets at nothing of the page, of the visitor's account, or of the site. A program says what it gets, and which sites it may reach.
+
+```
+type Shop { name: Text, lat: Float, lng: Float }
+guest map "/_op/map.js" takes [Shop] reaches "https://tile.openstreetmap.org"
+
+route GET "/shops" access public query { shop: Text? max 40 } uses db.read {
+  let all = [Shop { name: s.name, lat: s.lat, lng: s.lng } for s in db.all(Store order .id limit 200)]
+  return page("Shops", <form action="/shops" live>
+    <guest is="map" class="map" title="Map of our shops" takes={all} name="shop" value={query.shop ?? ""}/>
+    <p id="chosen" live>{query.shop ?? "Choose a shop"}</p>
+  </form>)
+}
+style """ .map { width: 100%; height: 400px } """
+```
+
+- `is` and `title` are required, and `takes` if the guest takes something. It has the type that stands behind `takes`, and can hold what `json(...)` can. Also possible: `id`, `class`, `hidden`, `width`, `height`. Give it a size in a `style`.
+- **What comes back** is the value of one field: `name` puts that field into the form around it, and `value` is what it has at first. In a `live` form without `method="post"`, the page changes at once. In one that posts, nothing is sent until the visitor does so. It comes from the browser, so check it in the route like everything else.
+- With `live` and an `id`, or inside of a part that has them, a guest gets the new data when something changes.
+- **Whatever a guest gets counts as given to whoever wrote its script.** `reaches` stops the usual ways out, but Chrome has one that no site can close (WebRTC). So never give it what the visitor may not see, and leave out what it does not need.
+
+Three come with OPlang, and need no file:
+
+| | `takes` | Gives back |
+| --- | --- | --- |
+| `"/_op/map.js"` | A list of a type with `name: Text`, `lat: Float`, `lng: Float`. The first site after `reaches` has the pictures, at `/zoom/x/y.png`. For a busy site, rent one: OpenStreetMap only allows light use | The `name` that someone clicks on |
+| `"/_op/chart.js"` | A list of a type with `label: Text` and `value: Int`, `Float` or a Decimal: bars. With `line: Text` too: a line for each | The `label` that someone clicks on |
+| `"/_op/editor.js"` | `Html`, which is the text so far with `.markup()` | The text, with markup |
+
+```
+guest editor "/_op/editor.js" takes Html
+<form method="post" action="/posts"><guest is="editor" title="Text" takes={post.body.markup()} name="body" value={post.body}/><button>Save</button></form>
+<article>{post.body.markup()}</article>
+```
+
+`text.markup()` makes `Html` of a Text with `# heading` (also `##` and `###`), `**strong**`, `*other*`, `` `code` ``, `[a link](https://example.com)`, `- item`, `1. item`, `> quote` and lines of code between two lines of three backticks. Nothing else can come out of it, whoever wrote the text. It also works without the editor, with a `<textarea>`.
+
+**A script of your own, or of others**, is a file in `public`, like `guest board "/board.js" takes [Move]`. Never load the script of a service from its own site if there is a file that you can keep. In a cage there is an empty page and `op`:
+
+```js
+op.start((data, value) => { ... });   // now, and each time that they change. `value` is that of the field
+op.give("x");                         // fills in the field
+await op.load("/leaflet.js");         // another file of `public`, or of a site behind `reaches`
+```
+
+It has no cookies and no `localStorage`. One that does not run without those, like the ones of many services, gets an address of its own: `guest pay "/pay.js" own address takes Int reaches "https://js.example.com"`. The server then needs the setting `OP_GUESTS`, and SERVER.md says how. All guests with `own address` share that address, so they can get at each other. For payments, the page of the service itself is better: `redirect_outside(...)`.
+
+**Something that another site shows** needs no script: `<iframe src="https://www.youtube-nocookie.com/embed/{film.code}" title="How to fold it" width="560" height="315"/>`. The address begins with one of these, and that site then sees who looks: `https://www.youtube-nocookie.com/embed/`, `https://player.vimeo.com/video/`, `https://www.google.com/maps/embed` (from "Share", "Embed a map", which needs no key), `https://www.openstreetmap.org/export/embed.html` and `https://open.spotify.com/embed/`.
+
+### Counting visits
+
+```
+table Opened { day: Date, page: Text max 200, site: Text max 100, device: Text max 10, count: Int, unique .day, .page, .site, .device }
+visits Opened keep 90 days
+```
+
+The table needs exactly these columns, under a name that you choose. The server adds to it once a minute: `page` is the path of the route, like `/posts/{id}`, `site` is the name of the site with the link that led there or `""`, and `device` is `phone`, `tablet` or `computer`. The days are in UTC. It sets no cookie, and keeps nothing about who it was, so it cannot say how many different people came. Programs that say what they are do not count. Read it with ordinary queries, in a route that not everyone can open. Google Analytics is not possible.
 
 ### Pages for search engines
 
@@ -1073,12 +1137,14 @@ Nothing of the app runs in the browser. A route reads the database and makes the
 | WebSocket, polling, or loading again after saving | `live` and an `id` on the part that changes |
 | A library to drag items | `sortable` on the list |
 | A modal, a menu, an accordion | `<dialog>`, `popover`, `<details>` |
+| A map, a chart, an editor for text with markup | `guest` with one of those that come with OPlang |
+| A package that draws something, like Leaflet | `guest` with its file in `public`, and a small script that calls it |
 | Redux, Pinia, Context, React Query | Nothing. Every page reads what is in the database now |
 | A router, and a check there who may see a page | Routes, and their `access`. Hiding a link protects nothing |
 | `localStorage` for a choice | A column of the user, or a cookie |
 | An API that only its own pages used | Leave it out. `return json(...)` is for other programs |
 
-What has no place here: components and packages that exist already, maps, editors for text with markup, charts that a script draws, working without a connection, and screens that have to react without asking the server. Tell the person that before you begin, and do not build something else in its place unasked.
+What has no place here: components and packages that make the pages themselves, working on without a connection, messages that arrive when the page is closed, Google Analytics, ads, and a whole app that has to react without asking the server. A game or a drawing board can be a `guest`, but all that comes back from it is one value. Tell the person that before you begin, and do not build something else in its place unasked.
 
 ## Tests
 
@@ -1113,7 +1179,7 @@ test "a note is only for who wrote it" {
 `{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
 
 ```ebnf
-program   = { table | type | enum | settings | database | service | fn | route | job | style | test | "drop" "table" Name [ "as" string ] } ;
+program   = { table | type | enum | settings | database | service | guest | visits | fn | route | job | style | test | "drop" "table" Name [ "as" string ] } ;
 table     = "table" Name [ "as" string | "existing" string [ "in" name ] ] [ "owned" "by" ( name | "nobody" ) ]
             "{" { id | field | ( "index" | "unique" ) columns | line | "drop" "." name [ "as" string ] { "," "." name [ "as" string ] } } "}" ;
 id        = "id" ":" ( "Int" | "Uuid" | "Text" | "none" ) { limit } [ "as" string ] ;    (* only when it is not a number called `id` *)
@@ -1126,6 +1192,8 @@ enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "the
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
+guest     = "guest" name string [ "own" "address" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
+visits    = "visits" Name "keep" int "days" ;
 field     = name ":" kind { limit | "unique" | "cascade" | "in" "any" "order" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
 limit     = ( "min" | "max" ) [ "-" ] ( int | float ) ;
 kind      = ( Name | "Id" "<" Name ">" | "Decimal" "<" int ">" | "Map" "<" kind "," kind ">" | "[" kind { limit } "]" ) [ "?" ] ;
@@ -1135,7 +1203,7 @@ job       = "job" name [ "(" [ name ":" kind { "," name ":" kind } ] ")" ] [ "ev
 often     = "minute" | "hour" | int ( "minutes" | "hours" )
           | ( "day" | "weekday" | "monday" | ... | "sunday" | "month" "on" "day" int ) "at" expr "in" expr ;
 uses      = "uses" effect { "," effect } ;
-route     = "route" METHOD path { access | input | uses } block ;
+route     = "route" METHOD path { access | input | uses | "work" } block ;
 path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
 access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
@@ -1195,4 +1263,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Scripts of your own in the browser, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.
+Scripts of your own in the page itself (only in a cage), messages that arrive when the page is closed, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.

@@ -1,5 +1,5 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import base64, concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, random, re, socket, sys, time, urllib.parse as U
+import base64, concurrent.futures, glob, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, someone, token
 from client import Line, until, waiting
@@ -966,5 +966,32 @@ check("and other sites still send nothing", s == 403, s)
 s, t, r = notes("POST", "/login", {}, headers={"Op-Live": "1", "Content-Type": "application/x-www-form-urlencoded"})
 check("a program without such pages knows no such thing", r.getheader("op-to") is None)
 check("nothing reloads pages in a program that is online", feat("GET", "/_op/reload")[0] == 404)
+
+# ---- scripts of others ----
+s, t, r = feat("GET", "/cages"); csp = r.getheader("content-security-policy")
+check("a page can only show its cages, and what is on the list", "frame-src https://guests.example https://player.vimeo.com 'self'" in csp and "script-src 'sha256-" in csp and "unsafe" not in csp, csp)
+cages = dict(re.findall(r'<iframe title="([^"]*)" sandbox="([^"]*)"', t)); films = re.findall(r'<iframe title="A film" src="([^"]*)" sandbox="([^"]*)"', t)
+check("one without an address of its own has no origin", cages == {"Shops": "allow-scripts allow-same-origin", "Plain": "allow-scripts", "Pay": "allow-scripts allow-same-origin allow-forms allow-popups"} and "https://guests.example/_op/guest/pay?v=" in t, cages)
+check("a frame of another site cannot move the page", len(films) == 1 and "top" not in films[0][1], films)
+check("what a cage gets cannot leave its attribute", 'data-op-takes="[{' in t and "<b>" not in t.split("data-op-takes=")[1].split("></iframe>")[0], t)
+s, t, r = feat("GET", "/_op/guest/plain"); csp = r.getheader("content-security-policy")
+check("a cage can only reach its sites", s == 200 and csp.startswith("sandbox allow-scripts; default-src 'none'; ") and "connect-src https://api.example.com;" in csp and "form-action 'none'" in csp and "same-origin" not in csp and csp.endswith("frame-ancestors 'self'"), csp)
+s, t, r = feat("GET", "/_op/guest/shops"); csp = r.getheader("content-security-policy")
+check("our own map runs nothing but itself, and only fetches pictures", "unsafe-eval" not in csp and re.search(r"script-src 'self' 'sha256-[^' ]+';", csp) and "img-src https://tile.example.com;" in csp and "connect-src" not in csp and csp.startswith("sandbox allow-scripts allow-same-origin; default-src 'none';"), csp)
+check("its script comes from this site", re.search(r'<script src="(/_op/map\.js\?v=[0-9a-f]+)">', t) and fetch(re.search(r'src="(/_op/map\.js\?v=[0-9a-f]+)"', t)[1])[2].getheader("content-type") == "text/javascript; charset=utf-8", t[-200:])
+check("one with an address of its own is not on the site itself", feat("GET", "/_op/guest/pay")[0] == 404 and feat("GET", "/_op/guest/nobody")[0] == 404)
+there = {"Host": "guests.example"}
+s, t, r = feat("GET", "/_op/guest/pay", headers=there); csp = r.getheader("content-security-policy")
+check("but only at that address, and only our pages can show it", s == 200 and "allow-same-origin" in csp and csp.endswith("frame-ancestors https://shop.example") and "connect-src https://pay.example.com https://*.pay.example.net;" in csp, csp)
+check("and there is nothing else of the site there", [feat("GET", p, headers=there)[0] for p in ("/", "/cages", "/who", "/pay.js")] == [404, 404, 404, 200] and feat("POST", "/items", js={"name": "x"}, headers=there)[0] == 404 and feat("GET", "/", headers={"Host": "GUESTS.example"})[0] == 404)
+check("a browser that still has a script for a page without a connection throws it away", "unregister" in feat("GET", "/_op/worker.js")[1])
+# ---- forms that take some work ----
+def worked(path, at=None):
+    at = int(time.time()) if at is None else at
+    return next(f"{at}.{n}" for n in itertools.count() if hashlib.sha256(f"{at}.{n} {path}".encode()).digest()[:2] == b"\0\0")
+def pay(work): return feat("POST", "/cages", {"paid": "yes"}, headers={"Op-Work": work, "Content-Type": "application/x-www-form-urlencoded"} if work else {})[0]
+one, other, old = worked("/cages"), worked("/items"), worked("/cages", int(time.time()) - 3600)
+check("a form that wants some work only takes it once, and only for itself", [pay(w) for w in (None, "x", other, old, one, one)] == [403, 403, 403, 403, 200, 403])
+check("and says since when", re.search(r'data-op-work="\d{10}"', feat("GET", "/cages/form")[1]))
 
 finish("live checks")

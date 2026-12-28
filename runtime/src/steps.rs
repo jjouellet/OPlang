@@ -122,14 +122,19 @@ impl World {
         if method != "GET" {
             ask += &format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len());
         }
-        ask += &format!("\r\n{form}");
-        let answer = (|| {
+        let send = |work: &str| {
+            let ask = format!("{ask}{work}\r\n{form}");
             let mut s = TcpStream::connect(("127.0.0.1", self.port))?;
             s.set_read_timeout(Some(WAIT))?;
             s.write_all(ask.as_bytes())?;
             let mut out = vec![];
             s.read_to_end(&mut out).map(|_| out)
-        })();
+        };
+        let mut answer = send("");
+        // In a browser, our script does that work.
+        if answer.as_ref().is_ok_and(|a| a.windows(crate::work::NEEDED.len()).any(|w| w == crate::work::NEEDED.as_bytes())) {
+            answer = send(&format!("Op-Work: {}\r\n", crate::work::solve(to.split('?').next().unwrap_or(""))));
+        }
         let answer = answer.map_err(|e: std::io::Error| format!("{method} {to}: no answer: {e}"))?;
         let at = answer.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| format!("{method} {to}: no answer"))?;
         let head = String::from_utf8_lossy(&answer[..at]).into_owned();

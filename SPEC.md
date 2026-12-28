@@ -78,7 +78,10 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 
 - **Forms, addresses and JSON are read into declared types.** A wrong kind, a missing or repeated field, or too much of anything is refused before the route runs. A text, a list or a number without a limit does not compile. So nobody has to remember to check.
 - **Pages are made on the server.** That is fast, and there is one place that decides who sees what.
-- **A page can change by itself, without a script of its own.** `live` stands on the part that changes, or on the form. OPlang brings one small script, always the same, and the policy of the page lets a browser run that text and nothing else. We looked at generating JavaScript or WebAssembly instead. Then every app would have code of its own in the browser, with its own mistakes, and a second place that has to keep the rules. The price is that a page can only do what that script can: no maps, no editors, no games.
+- **A page can change by itself, without a script of its own.** `live` stands on the part that changes, or on the form. OPlang brings one small script, always the same, and the policy of the page lets a browser run that text and nothing else. We looked at generating JavaScript or WebAssembly instead. Then every app would have code of its own in the browser, with its own mistakes, and a second place that has to keep the rules. The price is that a page itself can only do what that script can.
+- **Scripts of others run in a cage.** A map, an editor or the script of a service is worth having, and is also the usual way in which sites get robbed: such a script can read and do all that the visitor can. So here each runs in a frame without an origin, with a policy of its own that names the sites it may reach. Data of a declared type goes in. What comes out is the value of one form field, which the route checks like anything from a browser, and a cage can never send a form that changes something. We looked at checking or rewriting such scripts instead. Browsers keep a frame shut far better than we could.
+- **A map, a chart and an editor come with it**, in 40 to 80 lines each and without a library. The map is the only one with the origin of the site, because browsers otherwise do not say who asks for its pictures, and OpenStreetMap then refuses them. It is our own code, and may do less than the others: run nothing but itself, and only fetch pictures. What the editor gives back is text, and the server alone makes the page out of it. So nothing has to be cleaned up afterwards, which is where such editors go wrong.
+- **Visits are counted by the server**, as numbers for each day, page, site and kind of device. They go into a table that the program declares, so nothing is hidden, and the same rules hold for it. There is no number for different people, because that needs something that stands for each of them.
 - **An open page only hears that something changed, never what.** It keeps a connection open at its own address, so its access rule has let it in, and then asks for the page again like anyone else. So nothing has to decide a second time who may see a row, and someone who lost that right gets nothing more. The compiler knows which tables each query reads and changes. The servers of one database tell each other with `LISTEN` and `NOTIFY`. Such a connection has no memory of a request, only the numbers of a few tables.
 - **A test can open pages as different visitors.** It starts the real server with an empty database, so it goes through the same access rules, forms and cookies as people do. It runs in a network that leads nowhere, and settings that a server has to give are made up there. So a test cannot send mail, call a service, or need a key that someone would then write down.
 - **A field, button, link or picture without a text for people who cannot see it does not compile.** Whoever makes the page can see it, and does not notice that something is missing.
@@ -131,7 +134,9 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 
 ### What comes in and what goes out
 
-- **SQL injection and cross-site scripting:** queries and HTML are their own types. Raw text cannot become either. Browsers are also told to run no script at all, or on a page with `live` only the one that OPlang brings, which they know by its fingerprint.
+- **SQL injection and cross-site scripting:** queries and HTML are their own types. Raw text cannot become either. Browsers are also told to run no script at all, or on a page with `live` only the one that OPlang brings, which they know by its fingerprint. The same goes for the one that keeps a page for when there is no connection.
+- **Scripts of others:** they get at nothing of the page, its cookies or its storage, cannot send anything as the visitor, move the page, open windows, or use the camera, and one that runs without end does not stop the page. In the tests, a script tries all of that in Chrome and in Firefox. One with an address of its own can keep things there, and is refused at the address of the site.
+- **Frames of other sites:** only five are possible, and none of them can move the page. `oplang explain` names them.
 - **Text that becomes a header**, in an answer or in mail: a subject is one line, an address is checked, and cookies are encoded.
 - **Forged requests from other sites:** refused by the server. GET routes cannot change anything.
 - **Links that lead people astray:** `redirect` cannot leave the site. Leaving it is another function, with the site written in place or a checked `Url`, and `oplang explain` lists every one. No value in a path changes where it goes: an empty one, `.` or `..` becomes `%00`, which is never found. Browsers get a list of the sites that a form may end up at.
@@ -231,8 +236,16 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - They notice what OPlang programs save, not what another program changes in the tables, nor that time goes by.
 - Whoever has such a page open can tell when something changes in one of its tables, also when that is a row they may not see. They do not hear what, or whose.
 - Every change to a table lets everyone who has a page with it open ask for that page again, also when nothing on theirs is different. With thousands of them and a change every second, that is most of what the server does.
-- The script for them is only tested in Chrome, and not in Firefox or Safari.
+- The script for them is only tested in Chrome. In Firefox only the cage is, and in Safari nothing.
 - `LISTEN` does not work through a connection pooler that gives each transaction another connection. There, changes by other servers do not show up.
+
+**Scripts of others**
+
+- What a cage gets can get out. In Chrome, a script can send it away through WebRTC, although the policy forbids that, and taking that part of the browser away did not hold. So whatever goes in counts as given to whoever wrote the script, and `oplang explain` says so.
+- A script can show whatever it wants inside of its frame, also something that looks like a form for a password. What someone types there goes to the script.
+- Those with an address of their own share it, so they can get at what the others keep there.
+- `work` on a route slows down programs that fill in forms, and does not stop one that is made for it: a fast computer needs far less time than a browser. With several servers for one database, the same work counts once on each.
+- Visits can be made up by anyone who sends requests. For each day, only the first 500 sites that led somewhere are told apart.
 
 **On a server**
 
@@ -245,7 +258,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 
 ## Left out so far
 
-Scripts of your own or of others in the browser, packages, mobile and desktop apps, a program's own tables in another database than Postgres, and calling Rust libraries.
+Scripts of your own in the page itself, messages that arrive when a page is closed (web push), packages, mobile and desktop apps, a program's own tables in another database than Postgres, and calling Rust libraries.
 
 ## The test
 

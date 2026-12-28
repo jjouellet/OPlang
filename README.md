@@ -50,6 +50,9 @@ You do not have to read any of this yourself. `./oplang explain` says in plain E
 - **A database that is there already**, in Postgres, MySQL or MariaDB, with the names that it has there, and with its accounts
 - **Pages, forms and files** from visitors, a JSON API for other programs, feeds, and pages for search engines
 - **Pages that change by themselves:** a chat, a board or a list that shows at once what others do, a search that answers while someone types, and lists to sort by dragging. OPlang brings the one script for that, and the app has none
+- **Maps, charts and an editor**, and scripts of others in a cage: a frame that gets what the app gives it, and nothing else of the site or its visitors
+- **Visits, counted by the server**, without cookies and without following anyone
+- **Forms that programs do not like:** the browser of whoever sends one does a moment of work first. No puzzles, and no other company that watches
 - **Work in the background:** mail, jobs for later or for every night, calls to other services, and messages that those send
 - **Details that often go wrong:** exact money, time zones, and how 94 languages write dates and amounts
 - **A server of your own** with HTTPS, updates that nobody notices, locked backups every day, and moving to another server
@@ -150,7 +153,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 ## What it cannot do yet
 
-- **Run scripts of your own in the browser.** With the word `live`, parts of a page change by themselves, forms are sent without loading a new page, and lists can be sorted by dragging, so a chat or a board works. Maps, editors for text with markup, games, and scripts of others such as Google Analytics do not. How those could run without getting at anything is [the next big part](TODO.md#6a-scripts-of-others-kept-in-a-cage).
+- **Run scripts of your own in the page itself.** Parts of a page can change by themselves, and maps, charts, editors and scripts of others run in a cage, which gives back one value. Google Analytics, ads, and messages that arrive when the page is closed do not work. [TODO.md](TODO.md#6a-scripts-of-others-kept-in-a-cage) says why.
 - **Take over a React or Vue app as it is.** It has to be written again, page by page. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to go about that.
 - **Use packages.** An app has what OPlang has, and can call other services over HTTPS.
 - **Make mobile or desktop apps.** It can be the server for one, with a JSON API.

@@ -136,25 +136,26 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
 
 ## 6a. Scripts of others, kept in a cage
-The next big part. Until now, nobody else's script runs in a page. This keeps it that way, and still makes most things possible that need one. Tried out on 2026-12-28 with a small page in Chrome 159 and Firefox 162, outside of OPlang: a script in a frame with `sandbox="allow-scripts"` and a policy of its own could not read the page, its cookies or its storage, ask the site for anything as the visitor, or send the page elsewhere. When it ran without end, the page went on. In Chrome it could still get out what it was given, through WebRTC. So whatever goes into a cage counts as given to whoever wrote the script.
+Nobody else's script runs in a page. This keeps it that way, and still makes most things possible that need one: such a script runs in a frame that gets at nothing, and all that comes back is the value of one form field.
 
-- [ ] The cage: a program declares a script of someone else, what it gets, what it gives back, and which addresses it may reach. The compiler checks both sides like the fields of a form, and `explain` says what each script gets to know. Leaflet, Chart.js, Quill and React ran in one
-- [ ] The attacks from that trial as a test in `tests/browser.mjs`, in Firefox too
-- [ ] First find out: whether a frame can move itself to another address and take along what it knows, which was only tried with policies that forbid it on both sides. And how to say no to WebRTC, because the policy for that (`webrtc 'block'`) did not stop it in Chrome
-- [ ] A cage with an address of its own, for scripts that do not run without one. The card field of Stripe and Cloudflare's Turnstile loaded that way, and not without. It takes a second domain on the server, and Stripe advises against its fields in a frame, so its own payment page stays the better way
-- [ ] Statistics as a part of OPlang: how often each page was opened, from where, and with what kind of device, counted by the server, without a script and without a cookie that follows people. Decide first what is kept, and for how long
-- [ ] Google Analytics, for whoever needs it. In a cage its script loads, but nobody has seen it measure there yet: that takes a real account. Google does not support this in the similar frames of Shopify, and says that sending from the server is meant to add to its script, and not to replace it
-- [ ] Frames of others that need no script in the page: YouTube (`youtube-nocookie.com`, which has to hear which site shows it) and Google Maps, from a fixed list, and named by `explain`
-- [ ] Ready-made on top of the cage: a map with places of one's own, charts, and an editor for text with markup, whose result is checked on the server
-- [ ] In OPlang's own script: where someone is, the camera, working without a connection, and messages that arrive when the page is closed. On an iPhone, those only come for sites on the home screen
-- [ ] A question that only people can answer, or work for the computer of whoever sends a form, against programs that fill it in. Without anyone else's service
+- [x] The cage (`guest`): a program declares the script, what it gets and which sites it may reach. The compiler checks both sides like the fields of a form, and `explain` says what each script gets to know
+- [x] The attacks as a test, in Chrome and in Firefox
+- [x] Whether a frame can move itself elsewhere with what it knows: no, the policy of the page stops that in both browsers. Whether WebRTC can be stopped: not in Chrome. So whatever goes into a cage counts as given to whoever wrote the script
+- [x] A cage with an address of its own (`own address`, `OP_GUESTS`), for scripts that do not run without one
+- [x] Statistics as a part of OPlang (`visits`), counted by the server without a cookie, in a table of the program
+- [x] Frames of others from a fixed list: YouTube, Vimeo, Google Maps, OpenStreetMap and Spotify
+- [x] Ready-made: a map, a chart and an editor, whose text becomes a page on the server (`.markup()`)
+- [x] In OPlang's own script: where someone is (`locate`), and a page for when there is no connection (`/offline`). The camera needs none (`capture`)
+- [x] Work for the computer of whoever sends a form (`work`), against programs that fill it in
+
+Three things need real accounts or a real site to try them, so they come later, in [part 8](#8-more-of-the-outside-world): messages that arrive when the page is closed, Google Analytics, and Stripe's card field and Cloudflare's Turnstile in a cage.
 
 Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [ ] Send files and JSON in such tests
-- [ ] Try the script for browsers in Firefox and Safari too. The tests only have Chrome
+- [ ] Try all of the script for browsers in Firefox and Safari too. The tests have Chrome, and Firefox only for the cage
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database, like the first pages of a site
 - [x] Live reload while writing (`./oplang run`)
@@ -174,6 +175,9 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 - [ ] A header for one call, such as `Idempotency-Key`, so that a payment cannot be made twice
 - [ ] An `access` for programs that send a key in `Authorization: Bearer`, so that no route can forget to check it
 - [ ] The headers of an answer, such as where the next page of a list is, and services that want every call signed, such as AWS
+- [ ] Messages that arrive when the page is closed (web push). They go through the servers of Google, Mozilla and Apple, so it takes real browsers and a real site to see whether they arrive. On an iPhone, only for sites on the home screen
+- [ ] Google Analytics, for whoever needs it. In a cage its script loads, but nobody has seen it measure there: that takes a real account. Google does not support this in the similar frames of Shopify, and says that sending from the server is meant to add to its script, and not to replace it
+- [ ] Try the card field of Stripe and Cloudflare's Turnstile in a cage with `own address`. In the trial before this was built, both loaded that way
 
 ## Project
 - [ ] Test whether AI can change an app that is there already, as most work is that. Until now it only built new ones. The same change, such as folders for papers that can be shared as a whole, in the OPlang app and in the TypeScript one of `bench/ai/base`, by two models, three times each: 12 runs. Count what works, what broke, who sees what they should not, and minutes and tokens. It needs a new task and new hidden checks

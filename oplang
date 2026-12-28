@@ -66,7 +66,7 @@ for name in $(compgen -e APP_); do more+=(-e "$name"); done
 # What came with a folder could be a ready-made build of something else.
 built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
 run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
-  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
+  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 # Whether a test of the program in $at opens a page. Those need an empty database.
 opens_pages() { grep -rqzsE --include='*.opl' '(^|[[:space:]{])as[[:space:]]+[a-z][a-z0-9_]*[[:space:]]+(get|post|put|patch|delete)[[:space:]"]' "$at"; }
 db=

@@ -65,11 +65,15 @@ for name in $(compgen -e APP_); do more+=(-e "$name"); done
 # A program is built outside its folder, in a place that belongs to this folder alone.
 # What came with a folder could be a ready-made build of something else.
 built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
-run=(docker run --rm -i "${more[@]}" --network host -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
+run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
   -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 case ${1:-} in
   deploy | backup | restore | move | remove) . "$here/deploy/send.sh" ;;
-  run) folder "$@"; kept_out_of_git "$at/.env" ;;
+  run)
+    folder "$@"; kept_out_of_git "$at/.env"
+    # That has a machine of its own, and "host" is its network, not the one of this computer.
+    [ -n "${OPLANG_NETWORK:-}" ] || [ "$(docker info -f '{{.OperatingSystem}}' 2>/dev/null)" != 'Docker Desktop' ] ||
+      echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. demo works without it, and brings a database of its own." >&2 ;;
   changes) shift; compare "$@"; exit ;;
 esac
 exec "${run[@]}" oplang "$@"

@@ -6,10 +6,18 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 cd "${1:-$here/examples/notes}"
 trap 'docker rm -fv oplang-demo-db >/dev/null 2>&1' EXIT
 docker rm -fv oplang-demo-db >/dev/null 2>&1 || true
-docker run -d --name oplang-demo-db -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=demo postgres:17-alpine >/dev/null
-timeout 60 bash -c "until docker exec oplang-demo-db psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done" || { echo "The database did not start."; exit 1; }
-db=$(docker port oplang-demo-db 5432 | head -1)
-export DATABASE_URL=postgres://postgres:demo@$db/postgres PORT=${PORT:-8080} OP_THREADS=${OP_THREADS:-2}
+export PORT=${PORT:-8080} OP_THREADS=${OP_THREADS:-2}
 export OP_URL=${OP_URL:-http://localhost:$PORT}
+# The app uses the network of this computer, so it also gets to what else runs here. With Docker
+# Desktop it cannot, because that has a machine of its own. So there the app shares the network
+# of its database, and only the port of the app leads out.
+out=127.0.0.1::5432 db=
+if [ "$(docker info -f '{{.OperatingSystem}}')" = 'Docker Desktop' ]; then
+  out=${HOST:-127.0.0.1}:$PORT:$PORT db=127.0.0.1
+  export HOST=0.0.0.0 OPLANG_NETWORK=container:oplang-demo-db
+fi
+docker run -d --name oplang-demo-db -p "$out" -e POSTGRES_PASSWORD=demo postgres:17-alpine >/dev/null
+timeout 60 bash -c "until docker exec oplang-demo-db psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done" || { echo "The database did not start."; exit 1; }
+export DATABASE_URL=postgres://postgres:demo@${db:-$(docker port oplang-demo-db 5432 | head -1)}/postgres
 echo "Open http://localhost:$PORT once it says Listening. Ctrl+C stops it and deletes the demo data."
 "$here/oplang" run

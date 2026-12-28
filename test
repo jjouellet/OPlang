@@ -2,7 +2,7 @@
 # Runs every test: the compiler's own, the live attack suite, random programs, and
 # putting a site on throwaway servers.
 # Usage: ./test                           everything
-#        ./test code                      only the own tests of the compiler, the runtime and ./oplang
+#        ./test code                      only the own tests of the compiler, the runtime and ./oplang, and ./demo
 #        ./test live                      only the test programs, attacked while they run
 #        ./test programs                  only random programs and rights, always the same ones
 #        ./test servers [system]          only the throwaway servers: debian:13, ubuntu:26.04 and almalinux:9, or another one
@@ -61,6 +61,7 @@ inside bash -c '
   [ $1 = code ] || CARGO_TARGET_DIR=/t/live tests/live.sh || failed=1
   for each in "${others[@]}"; do wait $each || failed=1; done
   exit $failed' _ $part
+[ $part = live ] || tests/demo.sh
 [ $part = all ] || exit 0
 # Unlike some of those before, these do not mind when the computer is busy.
 tests/deploy.sh & deploy=$!

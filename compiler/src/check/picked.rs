@@ -1565,6 +1565,10 @@ impl<'p> Gen<'p> {
     fn signs_up(&mut self, picks: &Picks<'p>, looks: &Looks<'p>, good: &[&str]) {
         for (i, (_, does, at)) in picks.open.iter().chain(&picks.rest).enumerate() {
             let Does::Saves { q, adds } = *does else { continue };
+            // Nobody gets into a new account without a password but whoever reads its mail.
+            if adds && password(q).is_some_and(|e| never_fits(e, at)) {
+                continue;
+            }
             let (whose, new) = (at.whose(q), picks.address(q, at));
             let back = whose.as_ref().filter(|w| !w.sent.is_empty());
             // Someone who has only opened a mail. If that went to the address that they

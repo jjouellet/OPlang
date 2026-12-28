@@ -786,7 +786,7 @@ route POST "/enter" access public form { token: Text max 100, email: Email, reme
 }
 ```
 
-- **A token shows that someone reads the mail at an address, and not that the account is theirs.** Anyone can have signed up with that address, and knows the password then. So `/enter` takes the password away when nobody has confirmed the address yet, with `confirmed: Bool = false` in `User`. And a route that confirms an address, changes it, or makes someone an admin is only for who is signed in to that account, like `/email/confirm` below.
+- **A token shows that someone reads the mail at an address, and not that the account is theirs.** Anyone can have signed up with that address, and knows the password then. So `/enter` takes the password away when nobody has confirmed the address yet, with `confirmed: Bool = false` in `User`. And a route that confirms an address, changes it, or makes someone an admin is only for who is signed in to that account, like `/email/confirm` below. Only where the token also sets a new password, like in `/reset`, can it confirm that address or make that person an admin as well.
 - `auth.sign_in(user, remember)` signs in a `SignedIn`, which only a token gives, or the session that someone already has. The page says as whom, and because the address is part of what the token is for, that is always true. Otherwise someone could send people a link into an account of their own, and read what they write there.
 - For accounts that only work with such links, let people join in the same way, with `db.insert(User { email: form.email, password: password.none() })` in the place of `db.one(...)`. No password fits that one.
 - `auth.token(user.id, "what it is for", minutes)` makes a token for one person, for at most 30 days. Whoever sends it back got the message that it was in. `auth.redeem(token, "what it is for")` uses it up and gives that person, a `SignedIn?`. A token has 64 letters and digits, works once, and only for the thing in that text, which is written in place and the same on both sides. A new token does not end the ones before it. When a route ends in an error, its token still works.
@@ -818,7 +818,7 @@ route POST "/email/confirm" access signed_in(me) form { token: Text max 100, ema
 - Answer the same whether or not there is an account, as `/forgot` does.
 - Someone who comes back by a link on another site, such as after paying there, is still signed in.
 
-For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`. Where nobody can sign up, put the address of the first one into the settings, and let `/forgot` add that account if it is not there yet, with `password: password.none()`. Only who reads that mail can choose its password.
+For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`. Where nobody can sign up, put the address of the first one into the settings, and let `/forgot` add that account if it is not there yet, with `password: password.none(), admin: true`. Only who reads that mail can choose its password.
 
 ## Settings and secret keys
 

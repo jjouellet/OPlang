@@ -1564,7 +1564,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
         }
         const JOIN: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write { db.update(User any_owner where .email == form.email set .email = form.email) return json(1) }\n";
         const ASK: &str = "settings { owner: Email }\ntable User { email: Email unique password: Password confirmed: Bool = false }\nroute GET \"/login\" access public { return not_found() }\nroute POST \"/join\" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }\nroute POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.email, \"x\", <p>{auth.token(user.id, \"confirm\", 60)}</p>) return json(1) }\nroute GET \"/admin\" access signed_in(user) when user.confirmed and user.email == settings.owner { return json(1) }\n";
-        let all: [Kind; 70] = [
+        let all: [Kind; 71] = [
             ("some of everything", 100, |_| 0, |n| "table User { email: Email unique password: Password }\nroute GET \"/\" access public { return page(\"a\", <a href=\"/t0\">x</a>) }\n".to_string() + &many(n, |i| format!(
                 "enum E{i} {{ A, B }}\ntable T{i} owned by owner {{ owner: Id<User> cascade name: Text max 20 kind: E{i} index .owner, .name desc }}\n\
                  type B{i} {{ name: Text max 20 }}\nfn list{i}(all: [T{i}]) -> Html {{ return <ul>{{for t in all {{ <li>{{t.name}}</li> }}}}</ul> }}\n\
@@ -1632,8 +1632,10 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             ("questions before the one that matters", 100, |_| 1, |n| format!("table Item {{ n: Int = 0 }}\ntable Course {{ taken: Int = 0 }}\nroute GET \"/login\" access public {{ return not_found() }}\nroute POST \"/x/{{id: Id<Course>}}/{{item: Id<Item>}}\" access public uses db.read, db.write {{ {}let course = db.one(Course where .id == id)? if course.taken > 5 {{ return redirect(\"/login\") }} db.update(Course where .id == id set .taken = .taken + 1) return redirect(\"/login\") }}\n", many(n, |i| format!("db.one(Item where .id == item and .n > {i})? ")))),
             ("links that let someone in", 100, |_| 0, |n| ASK.to_string() + &many(n, |i| format!("route POST \"/in{i}\" access public form {{ token: Text max 100 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"confirm\")? if not user.confirmed {{ db.update(User where .id == user.id set .confirmed = true) db.update(User where .id == user.id set .password = password.none()) }} auth.sign_in(user) return json(1) }}\n"))),
             ("routes that confirm an address", 100, |_| 0, |n| ASK.to_string() + &many(n, |i| format!("route POST \"/in{i}\" access signed_in(me) form {{ token: Text max 100 }} uses db.write, auth {{ let user = auth.redeem(form.token, \"confirm\")? if user.id != me.id {{ return forbidden() }} db.update(User where .id == user.id set .confirmed = true) return json(1) }}\n"))),
-            ("changes of a name before someone signs up", 300, |_| 1, |n| format!("{JOIN}route POST \"/x\" access public form {{ email: Email, n: Int min 0 max 9 }} uses db.write, auth {{\nvar yes = false\nif form.email == settings.owner {{ yes = true }}\n{}return json(db.insert(User {{ email: form.email, password: password.none(), confirmed: yes }}) != none) }}\n",
+            ("changes of a name before someone signs up", 300, |_| 1, |n| format!("{JOIN}route POST \"/x\" access public form {{ email: Email, password: Secret min 10, n: Int min 0 max 9 }} uses db.write, auth {{\nvar yes = false\nif form.email == settings.owner {{ yes = true }}\n{}return json(db.insert(User {{ email: form.email, password: password.hash(form.password), confirmed: yes }}) != none) }}\n",
                 many(n, |i| format!("var v{i} = yes\nif form.n == {} {{ yes = not v{i} }}\n", i % 9)))),
+            ("changes of the password that someone signs up with", 75, |_| 1, |n| format!("{JOIN}route POST \"/x\" access public form {{ email: Email, password: Secret min 10, n: Int min 0 max 9 }} uses db.write, auth {{\nvar secret = password.none()\n{}return json(db.insert(User {{ email: form.email, password: secret, confirmed: form.email == settings.owner }}) != none) }}\n",
+                many(n, |i| format!("let v{i} = secret\nif form.n == {} {{ secret = v{i} }}\nif form.n == 9 {{ secret = password.hash(form.password) }}\n", i % 9)))),
             ("elements", 2000, |_| 0, |n| format!("fn f() -> Html {{ return <div>{}</div> }}\n", many(n, |i| format!("<p>{i}</p>")))),
             ("values in a page", 2000, |_| 0, |n| format!("fn f(x: Int) -> Html {{ return <div>{}</div> }}\n", "<p>{x}</p>".repeat(n))),
             ("values in a text", 3000, |_| 0, |n| format!("fn f(x: Int) -> Text {{ return \"{}\" }}\n", " {x}".repeat(n))),
@@ -2748,6 +2750,25 @@ route POST \"/moved\" access signed_in(me) form { token: Text max 100, email: Em
                 assert_eq!(said(&[JOIN, &confirm, &when("user.admin")]), Vec::<String>::new());
             }
         }
+        // Nobody can type `password.none()`. So that account only opens for whoever reads
+        // the mail at that address, and can have everything from the start.
+        const TYPED: &str = "password: password.hash(form.password)";
+        let by_mail = |r: String| r.replace(TYPED, "password: password.none()");
+        for route in [
+            by_mail(new("", "form.email == settings.owner")), by_mail(new("if form.email != settings.owner { return not_found() }", "true")),
+            by_mail(new("let closed = password.none()", "form.email == settings.owner")).replace("password: password.none()", "password: closed"),
+            format!("fn add(e: Email, h: Password) -> Bool uses db.write {{ return db.insert(User {{ email: e, password: h, admin: true }}) != none }}\n{}", by_mail(new("if form.email == settings.owner { return json(add(form.email, password.none())) }", "false"))),
+        ] {
+            assert_eq!(said(&[&route, CONFIRM, &when("user.admin")]), Vec::<String>::new(), "{route}");
+        }
+        // Not when it only sometimes is that one, and not for an account that is there
+        // already: whoever is signed in to that could stay.
+        let some = new("", "form.email == settings.owner").replace(TYPED, "password: if form.id > 5 { password.none() } else { password.hash(form.password) }");
+        let moves = "route POST \"/move\" access signed_in(me) form { email: Email } uses db.write, auth { db.update(User where .id == me.id set .email = form.email, .password = password.none(), .admin = form.email == settings.owner) auth.sign_in(me) return json(1) }";
+        for (route, how) in [(some.as_str(), "sign up with"), (moves, "change to")] {
+            let all = said(&[route, CONFIRM]);
+            assert!(all.iter().any(|a| a.starts_with(&format!("Anyone can {how} this address, and then has `.admin`. "))), "{route}: {all:?}");
+        }
         // A token shows that someone reads the mail, and not that the account is theirs:
         // whoever signed up with that address knows the password.
         const TAKE: &str = "let user = auth.redeem(form.token, \"confirm\")?";
@@ -2816,6 +2837,8 @@ route POST \"/moved\" access signed_in(me) form { token: Text max 100, email: Em
             ("public", "", "if user.email == settings.owner { db.update(User where .id == user.id set .admin = true) }".into(), admin),
             ("public", "", "let end = user.email.split(\"@\").last() db.update(User where .id == user.id set .admin = end == \"example.com\")".into(), admin),
             ("public", "", DROP.replace(".confirmed = true", ".admin = user.email == settings.owner"), None),
+            ("public", pass, "db.update(User where .id == user.id set .password = password.hash(form.password), .admin = user.email == settings.owner)".into(), None),
+            ("public", pass, "let hash = password.hash(form.password) db.update(User where .id == user.id set .password = hash) if user.email == settings.owner { db.update(User where .id == user.id set .admin = true) }".into(), None),
             (me, "", format!("{SAME} db.update(User where .id == user.id set .admin = user.email == settings.owner)"), None),
             ("public", "", "db.update(User where .id == user.id set .trusted = form.token == \"\")".into(), None),
         ] {

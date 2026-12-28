@@ -36,7 +36,7 @@ You need Linux and Docker, nothing else.
 ./test random             # a minute of random programs, new ones each time
 ```
 
-After the first time, all of it takes about 15 minutes on a computer with 16 processors. `./test code` takes about 5 minutes with 2 processors, also the first time. What the tests build stays in the Docker volume `oplang-target`, so that they are faster the next time.
+After the first time, all of it takes about 20 minutes on a computer with 16 processors. `./test code` takes about 5 minutes with 2 processors, also the first time. What the tests build stays in the Docker volume `oplang-target`, so that they are faster the next time.
 
 ## What a change needs
 

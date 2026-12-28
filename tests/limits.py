@@ -1,6 +1,6 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program [-v] [names of checks]"""
-import asyncio, concurrent.futures, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
+import asyncio, concurrent.futures, fcntl, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
 from client import Holding, PG, Server, ask, check, finish, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
@@ -163,6 +163,11 @@ def jobs():
     check("a server can leave jobs to others", left == (0, "1") and "[note] OP_JOBS is 0" in none.said() and until(lambda: ran("for another") == 1), (left, none.said()[-500:], one.said()[-500:]))
     # A visitor has a hundred, and one place is enough for all of them.
     start(one, "many", name="n", n=50); check("one at a time is enough", until(lambda: ran("n %") == 100), ran("n %")); none.stop(); one.stop()
+    # While a site moves, the new server leaves them to the old one, until it is told to begin.
+    told = Server(FEATURES, **more, OP_JOBS_LATER=1); later(told, "when told"); time.sleep(0.5); left = ran("when told"); told.p.send_signal(signal.SIGUSR1)
+    check("or begin with them when it is told to, without a restart", left == 0 and until(lambda: ran("when told") == 1) and told.said().count("Listening") == 1 and "got that signal, and begins" in told.said(), (left, ran("when told"), told.said()[-500:]))
+    waits, none = Server(FEATURES, **more, OP_JOBS_LATER=1), Server(NOTES); none.p.send_signal(signal.SIGUSR1); time.sleep(0.2); began = time.time()
+    check("one that is never told ends in time, and one without jobs does not mind", (told.stop(), waits.stop()) == (0, 0) and time.time() - began < 3 and "OP_JOBS_LATER is 1" in waits.said() and "got that signal" not in waits.said() and none.ask("GET", "/login")[0] == 200 and none.stop() == 0, (time.time() - began, waits.said()[-500:], none.said()[-500:]))
 
 def turns():
     """One place for all jobs, as on a small server. However many someone starts, everyone else gets a turn."""
@@ -380,8 +385,8 @@ def socket_from_systemd():
     # What systemd does: it opens a socket, and wants to hear when the program is ready.
     door, told = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     door.bind("/tmp/door"); door.listen(); told.bind("/tmp/told"); told.settimeout(9)
-    def visit(who, method="GET", form=None):
-        c = http.client.HTTPConnection("x", timeout=20); c.sock = socket.socket(socket.AF_UNIX); c.sock.connect("/tmp/door")
+    def visit(who, method="GET", form=None, wait=20):
+        c = http.client.HTTPConnection("x"); c.sock = socket.socket(socket.AF_UNIX); c.sock.settimeout(wait); c.sock.connect("/tmp/door")
         c.request(method, "/login", form, {"X-Forwarded-For": who, "Content-Type": "application/x-www-form-urlencoded"}); return c.getresponse().read().decode()
     login = lambda who: "wrong" in visit(who, "POST", "email=a%40example.com&password=x")
     ours = dict(stdin=door, NOTIFY_SOCKET="/tmp/told", OP_PROXIES=1, OP_THREADS=2); s = Server(NOTES, **ours)
@@ -393,7 +398,15 @@ def socket_from_systemd():
     with concurrent.futures.ThreadPoolExecutor() as ex:
         crowd = [ex.submit(visit, "198.51.100.3") for _ in range(20)]; again = Server(NOTES, db=s.db, **ours)
         check("visitors wait while it starts again", all("<form" in c.result() for c in crowd), again.said())
-    again.stop()
+    # To stop a program, systemd starts a command that gets the same socket. For that it changes the socket, also for
+    # the program: whoever looks there for the next visitor now waits until one comes. A whole thread did.
+    fcntl.fcntl(door, fcntl.F_SETFL, fcntl.fcntl(door, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+    try: seen = "<form" in visit("198.51.100.4", wait=5)
+    except OSError as e: seen = repr(e)
+    began = time.time(); again.p.terminate()
+    try: end = again.p.wait(5)
+    except subprocess.TimeoutExpired: end = "it does not end"; again.p.kill()
+    check("while systemd stops it, everybody still gets an answer, and it ends in time", seen is True and end == 0 and time.time() - began < 3, (seen, end, time.time() - began))
 
 def sign_up_flood():
     s = Server(NOTES, run=on(0, 1), OP_THREADS=2)
@@ -523,7 +536,7 @@ def server_settings():
     r = start(APP_LINK_KEY="a key of enough letters")
     check("a key is in one place", r.returncode == 1 and "APP_LINK_KEY and APP_LINK_KEY_FILE cannot both be set." in r.stderr, r.stderr)
     # What the server itself can be told. Too much of it used to crash, and nothing of it went unnoticed.
-    odd = {"PORT": "0", "OP_THREADS": "9223372036854775807", "OP_READERS": "18446744073709551615", "OP_WRITERS": "0", "OP_EXTRA_READERS": "-1", "OP_EXTRA_WRITERS": "1025", "OP_MEMORY_MB": "0", "OP_PROXIES": "17", "OP_STALL_SECONDS": "0", "OP_JOBS": "65"}
+    odd = {"PORT": "0", "OP_THREADS": "9223372036854775807", "OP_READERS": "18446744073709551615", "OP_WRITERS": "0", "OP_EXTRA_READERS": "-1", "OP_EXTRA_WRITERS": "1025", "OP_MEMORY_MB": "0", "OP_PROXIES": "17", "OP_STALL_SECONDS": "0", "OP_JOBS": "65", "OP_JOBS_LATER": "2"}
     seen = {k: start(**{k: v}).stderr for k, v in odd.items()}
     check("a setting of the server that makes no sense is refused, with what it can be", all(f"error: {k} has an invalid value. It is a whole number from " in said and "panicked" not in said for k, said in seen.items()), seen)
     # A deploy asks `check` before it changes the database, so that has to say the same.

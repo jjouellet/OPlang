@@ -79,7 +79,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 What has to be there before the repository becomes public. After that, everyone can read it, also everything that was ever in it.
 
 - [x] Every pull request runs `./test` on GitHub, and all 13 systems of `tests/deploy.sh` when it changes something that runs on a server. Those also run once a week, because the systems change by themselves. On a computer of one's own, `./test` takes three of them
-- [ ] A ruleset for `main`: changes only come in through a pull request whose tests have passed, and nobody can delete the branch or change what is already in it
+- [x] A ruleset for `main`: changes only come in through a pull request whose tests have passed, and nobody can delete the branch or change what is already in it
 - [x] The README for someone who has never heard of OPlang: what it is, how to try it, how to have an AI build a site, and what it cannot do yet. What a server needs is in `SERVER.md` now
 - [x] `BEST_PRACTICES.md`: how to get a good and safe site out of an AI with OPlang, what a person has to look at, and what to do before and after it goes online
 - [x] Go over `SPEC.md`: whether every sentence is still true and can be understood without knowing how it came about. One was not true any more. The long tables are short points now
@@ -89,13 +89,13 @@ What has to be there before the repository becomes public. After that, everyone 
 - [ ] A command that writes down those notices for a program
 - [x] Look for known holes in packages on every pull request and once a week (`tests/holes.py`). None in the 416 there are, on 2026-12-28
 - [ ] The same for the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand
-- [ ] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
+- [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
 - [ ] Try it on a Mac, and on Windows with WSL. So far, nobody has
 - [ ] Make it public. Only the owner does that. Then switch on what GitHub only offers for public ones: tests of people from outside wait for a click, warnings about keys, and private reports of holes, which `SECURITY.md` leads to
 
 ## 6. Bigger apps
-- [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found that every update on relatives of Red Hat shut visitors out for a moment, which is repaired
+- [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found three mistakes, which are repaired: every update on relatives of Red Hat shut visitors out for a moment, someone who saved something just when a move ended could get an error, and a program that was stopped while people used it could stand still, and once kept them waiting for 30 seconds
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Browser interactivity
 - [ ] Live updates (server-sent events or WebSockets)
@@ -126,6 +126,7 @@ What has to be there before the repository becomes public. After that, everyone 
 - [x] Reading only the columns that a page uses
 - [ ] A read that comes while a connection is being opened can end up behind a slow one, and then waits as long as that one takes, up to 10 seconds. Seen in 3 of 30 tries where opening one took 0.2 seconds more, as with a database that is far away or very busy. It could open one of its own then
 - [ ] Caching
+- [ ] Someone who starts a program again by hand (`systemctl restart`) can give an error to whoever is saving something at that very moment: 82 of 320 times, with 12 people who save all the time. Updates and moves no longer do this, because they never start a program again that has visitors
 - [ ] SELinux is not on in the servers of the tests, neither here nor on GitHub, because those are containers. So nothing notices when it forbids something that `deploy` does. So far, that was only tried by hand, in a virtual machine
 - [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
 

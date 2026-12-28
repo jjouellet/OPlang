@@ -303,8 +303,17 @@ fn trouble(e: tokio_postgres::Error) -> String {
     format!("jobs: {}", crate::why(&e))
 }
 
-/// Runs jobs until the server stops.
-pub(crate) async fn work<A: App>(at: Database, pool: Rc<Pool>, places: usize, mut stop: watch::Receiver<bool>) {
+/// Runs jobs until the server stops, from when it may begin with them.
+pub(crate) async fn work<A: App>(at: Database, pool: Rc<Pool>, places: usize, mut begins: watch::Receiver<bool>, mut stop: watch::Receiver<bool>) {
+    if !*begins.borrow() {
+        log!("[note] OP_JOBS_LATER is 1, so this server begins with its jobs when it gets the signal USR1.");
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return,
+            _ = begins.wait_for(|b| *b) => {}
+        }
+        log!("[note] This server got that signal, and begins with its jobs.");
+    }
     let plans: Vec<_> = A::schedules().into_iter().map(|(job, every)| (job, every, format!("{job} {every}"))).collect();
     let names = A::JOBS.iter().map(|n| n.to_string()).chain(plans.iter().map(|p| p.2.clone())).collect();
     let boss = Rc::new(Boss {

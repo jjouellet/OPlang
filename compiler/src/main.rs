@@ -664,8 +664,9 @@ fn for_systemd(all: &[(String, String)]) -> String {
     let escaped = |v: &str| v.chars().fold(String::new(), |o, c| if "\"\\$`".contains(c) { o + "\\" + c.encode_utf8(&mut [0; 4]) } else { o + c.encode_utf8(&mut [0; 4]) });
     all.iter().map(|(n, v)| format!("{n}=\"{}\"\n", escaped(v))).collect()
 }
-/// What `deploy` sets itself, because only it knows how visitors get there.
-const DEPLOYED: [&str; 4] = ["HOST", "PORT", "OP_URL", "OP_PROXIES"];
+/// What `deploy` sets itself, because only it knows how visitors get there, and when a
+/// server that a site moves to may begin with its jobs.
+const DEPLOYED: [&str; 5] = ["HOST", "PORT", "OP_URL", "OP_PROXIES", "OP_JOBS_LATER"];
 /// Whether this names the proxy in front of a server: Cloudflare, or the addresses
 /// of another one. Everyone who comes from there may say who a visitor is. So a
 /// range of half the world is a mistake.

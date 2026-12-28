@@ -505,6 +505,8 @@ tell() {
   if [ -e "$was" ]; then mv "$was" "$at"; else rm "${at:?}"; fi
   # The second is how it said that before version 2.11.
   heard caddy | grep '"level":"error"\|^Error: ' >&2 || true
+  # It can have been off before this. Then the old file may still work.
+  systemctl -q is-active caddy || systemctl start caddy 2>/dev/null || say "Caddy does not run, so nobody can reach any site on this server." >&2
   return 1
 }
 # Whether the site answers here, with HTTPS. Without a certificate, it does not.
@@ -893,8 +895,9 @@ if has ufw && [[ $(ufw status) = *"Status: active"* ]]; then
   for each in 80/tcp 443/tcp 443/udp; do quietly ufw allow $each; done
 fi
 if has firewall-cmd && firewall-cmd -q --state 2>/dev/null; then
-  quietly firewall-cmd -q --permanent --add-port=80/tcp --add-port=443/tcp --add-port=443/udp
-  quietly firewall-cmd -q --reload
+  # Now, and after a restart. With --reload, it would let nobody in for a moment, at every
+  # update, and forget what someone has only set for now.
+  for each in "" --permanent; do quietly firewall-cmd -q $each --add-port=80/tcp --add-port=443/tcp --add-port=443/udp; done
 fi
 
 if [ -n "$ours" ]; then

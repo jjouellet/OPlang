@@ -286,7 +286,7 @@ def used():
     check("not while every program can change what Caddy does", code == 1 and "every program on this server" in said and "Checking" not in said, said)
     there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", copied(said), re.M) or [""])[0] + mine)
     # Whom the server asks for addresses, and who does not hear the first question. Fedora only asks for names with a dot.
-    there("cat >/root/names; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
+    there("cat >/root/names; cat /etc/resolv.conf >/root/resolv; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
 use IO::Socket::INET; my $s = IO::Socket::INET->new(Proto => "udp", LocalAddr => "127.0.0.1", LocalPort => 53) or die; my $heard = 0;
 while (my $from = $s->recv(my $q, 999)) {
   next if !$heard++; my $a = unpack("n", substr $q, -4) == 1;
@@ -294,9 +294,13 @@ while (my $from = $s->recv(my $q, 999)) {
 }
 """)
     names(f"{SHOP} www.{SHOP}"); until(lambda: trust() or "BEGIN" in open(f"{W}/root.crt").read()); outside = answers(443)
+    if not APT: there("firewall-cmd -q --add-port=9999/tcp")
     said, code = deploy()
     check("a server with Postgres, Caddy and a firewall", code == 0 and closed("op_shop_internal") and connections() == "100|75" and motto() == "One" and "Installing" not in said and ("Status: active" in there("ufw status") if APT else there("firewall-cmd --state") == "running"), said)
     check("which only opens now", not outside and answers(443) and not answers(5432))
+    # Loading all rules again would shut out everyone who comes in that moment. It also forgets what someone has only set for now, and that shows here.
+    ports = there("ufw status" if APT else "firewall-cmd --permanent --list-ports"), there("ufw status" if APT else "firewall-cmd --list-ports")
+    check("for good, and without loading all rules again", all(each in l for l in ports for each in ("80/tcp", "443/tcp", "443/udp")) and (APT or "9999/tcp" in ports[1]), ports)
     check("and a site of someone else", theirs() == b"near" and mine in there("cat /etc/caddy/Caddyfile"))
 
     # ---- an update while people use the site ----
@@ -379,14 +383,21 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     check("its front page is broken", kept and "[31mfalling over" in said and not re.search("[\x1b\x80-\x9f]", said) and "its front page fails with 500" in said, said)
     said, kept = page("exit"); check("its front page ends the program", kept and "falling over" in said and "its front page does not answer" in said, said)
     # Caddy only looks at the settings again when a site has changed, such as here, where www. leads elsewhere. It works already, but for systemd it is still starting.
-    there("mkdir -p /run/systemd/system/caddy.service.d; cat >/run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload; systemctl restart --no-block caddy", input="[Service]\nExecStartPost=/bin/sh -c 'until [ -e /run/go ]; do sleep 0.1; done'\n"); until(lambda: there("systemctl show -p SubState --value caddy") == "start-post" and motto() == "Two")
+    there("mkdir -p /run/systemd/system/caddy.service.d; cat >/run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload; systemctl restart --no-block caddy", input="[Service]\nTimeoutStartSec=600\nExecStartPost=/bin/sh -c 'until [ -e /run/go ]; do sleep 0.1; done'\n")
+    # Caddy first lets requests come to an end, so this can take 5 seconds longer. A file that is wrong would keep it from starting. The site
+    # is built meanwhile, and Fedora normally ends what has not started after 45 seconds.
+    starting = until(lambda: there("systemctl show -p SubState --value caddy") == "start-post" and motto() == "Two", 30)
     there("printf 'nonsense {\\n' >/etc/caddy/oplang/other; sed 's/ www/\\n127.0.0.9 www/' /etc/hosts >/root/hosts; cat /root/hosts >/etc/hosts"); put(f"{W}/site/.env.{SHOP}", "APP_MOTTO=Three\n")
     p, said = begin("Starting it", "deploy", f"root@{SERVER}", SHOP, "site"); until(lambda: p.poll() is not None or there("pgrep -f 'systemctl start cadd[y]'") != "", 30); there("touch /run/go"); told, code = rest(p); said += told
     there("rm /run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload")
-    check("Caddy refuses", code == 1 and "unrecognized directive" in said and "Caddy does not take the new site. The old version goes on." in said and motto() == "Two" and current() == now, said)
-    there("mv /etc/caddy/oplang/other /root/")
+    check("Caddy refuses", starting and code == 1 and "unrecognized directive" in said and "Caddy does not take the new site. The old version goes on." in said and motto() == "Two" and current() == now, said)
+    there("systemctl stop caddy"); said, code = deploy()
+    check("and does not run either", code == 1 and "unrecognized directive" in said and "Caddy does not run, so nobody can reach any site on this server." in said and current() == now, said)
+    there("mv /etc/caddy/oplang/other /root/; systemctl start caddy")
     answer, took = near.result()
     check("a call finds its way, also when a question gets lost", answer == (200, b'"near"') and took > 4, (answer, took))
+    # That one sends everybody to this server, also whoever looks for packages, as `deploy` does below.
+    there("cat /root/resolv >/etc/resolv.conf; systemctl stop names")
 
     # ---- crashes and lost connections ----
     there(f"systemctl kill -s KILL oplang-{SHOP}@{now}")
@@ -396,8 +407,9 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     saving = ThreadPoolExecutor().submit(ask, "/notes", "POST", {"body": "z"}, cookie); until(lambda: sql("select count(*) from pg_locks where not granted") == "1")
     there(f"systemctl kill -s KILL oplang-{SHOP}@{now}"); other.result()
     check("what a crash interrupts is not done a second time", (saving.result()[0], ask("/notes", cookie=cookie)[1]) == (502, had), (saving.result(), had))
-    there("systemctl kill -s KILL caddy")
-    check("Caddy comes back too", until(lambda: motto() == "Two") and there("systemctl reload caddy && systemctl show -p NRestarts --value caddy") == "1", there("systemctl status caddy | head -n 5"))
+    # The tries from before, when its settings were wrong, still count.
+    tries = int(there("systemctl show -p NRestarts --value caddy")); there("systemctl kill -s KILL caddy")
+    check("Caddy comes back too", until(lambda: motto() == "Two") and there("systemctl reload caddy && systemctl show -p NRestarts --value caddy") == str(tries + 1), there("systemctl status caddy | head -n 5"))
     # ---- Caddy tries to start, again and again ----
     there("cat >/run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload", input="[Service]\nRestartSec=99\n")
     def instead(address):

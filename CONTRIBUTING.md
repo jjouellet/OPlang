@@ -24,7 +24,7 @@ Most of OPlang was written by AI, and yours can be too. But look at it before yo
 
 ## Running the tests
 
-You need Linux and Docker, nothing else.
+You need Linux and Docker. The tests in a browser also need Chrome and Node 22, and Firefox for the one that tries to get out of a cage. Without Chrome or Node, `./test` says that it leaves them out, and GitHub runs them for your pull request.
 
 ```sh
 ./test                    # everything
@@ -43,8 +43,10 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **A new rule:** a case in `tests/cases.opl`, once accepted and once refused.
 - **The language:** also `GUIDE.md`, with its grammar, and `Writer` in `tests/random_programs.py`, which writes programs that have to be accepted. Lines like `read by .paper` go into `tests/rights.py` too. Then run `./test random` a few times. When it finds something, the guide decides who is right.
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
-- **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. It needs Chrome and Node 22 on your computer, and is left out without them. After a change to `live.js` or `reload.js`, their fingerprints in `runtime/src/*.print` have to change too: `./test code` says what to.
+- **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. `tests/browser.sh sort people` only tries those parts. After a change to `live.js`, `reload.js` or `join.js`, their fingerprints (`.print`, next to them) have to change too: `./test code` says what to.
+- **What a script in a cage may do:** another way to try to get out, in `tests/browser/public/steal.js`. Chrome and Firefox both run it.
 - **`./oplang` itself, and `./demo`:** a check in `tests/wrapper.py`. `tests/demo.sh` starts a demo for real. What it does on a server: one in `tests/deploy.py`.
+- **The scripts in `bench/` that sum up measurements:** a check in `tests/measuring.py`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
 
 Write for someone who does not know the code yet, in plain English. That goes for comments, messages of the compiler, and the texts here. A comment says why, and not what.

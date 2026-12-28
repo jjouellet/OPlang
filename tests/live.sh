@@ -9,6 +9,8 @@ export APP_OWNER=Rich@Example.com APP_LINK_KEY=${APP_LINK_KEY:-a-key-that-signs-
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 timeout 60 bash -c "until psql -qc 'select 1' >/dev/null 2>&1; do sleep 0.3; done" || { echo "The test database did not start."; exit 1; }
 base=${CARGO_TARGET_DIR:-$PWD/.target}
+# Where its script of someone else is.
+export OP_GUESTS=https://guests.example
 # Where tests that open pages get a database each.
 export OP_TEST_DATABASE=postgres://postgres:test@127.0.0.1:$PGPORT/postgres?sslmode=disable
 prepare() { # app, name: separate build folders, so both can build at once

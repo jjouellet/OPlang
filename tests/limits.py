@@ -511,6 +511,25 @@ def own_address():
     starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
     check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)
 
+def visits():
+    s = Server(FEATURES, OP_THREADS=2)
+    phone, desk = "Mozilla/5.0 (iPhone; CPU iPhone OS 20_0 like Mac OS X) Mobile/15E148", "Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0"
+    for agent, path, more in [(phone, "/cages/1", {"Referer": "https://www.search.example/?q=ann@example.com"}), (phone, "/cages/2?x=1", {"Referer": "https://search.example/"}), (desk, "/cages/2", {}),
+                              (desk, "/cages/99", {}), (desk, "/who", {}), ("curl/8", "/cages/1", {}), (desk, "/cages/1", {"Sec-Purpose": "prefetch;prerender"}), (desk + " Somebot", "/cages/1", {})]:
+        s.ask("GET", path, headers={"User-Agent": agent, **more})
+    s.ask("POST", "/cages", {"paid": "x"}, headers={"User-Agent": desk})
+    code = s.stop(); seen = s.sql("select page, site, device, count, day = (now() at time zone 'UTC')::date from opened order by device")
+    check("visits are saved when the server stops, without anything about the visitor", code == 0 and seen == "/cages/{id}||computer|1|t\n/cages/{id}|search.example|phone|2|t", (code, seen))
+    again = Server(FEATURES, db=s.db, OP_THREADS=1); again.ask("GET", "/cages/3", headers={"User-Agent": desk}); again.stop()
+    check("and the next one goes on counting", again.sql("select sum(count) from opened") == "4", again.sql("select * from opened"))
+
+def guests():
+    s = Server(FEATURES, OP_THREADS=1)
+    def start(command="check", **env): return subprocess.run([FEATURES, command], env={**s.env, "OP_URL": "https://shop.example", **env}, capture_output=True, text=True, timeout=10)
+    seen = {g: start(OP_GUESTS=g) for g in ("", "https://shop.example", "http://cages.example", "guests.example", "https://a.example/x", "https://a.example; script-src *")}
+    check("scripts of others that need one get an address of their own, or the site does not start", all(r.returncode == 1 and "OP_GUESTS" in r.stderr for r in seen.values()) and start().returncode == 0, seen)
+    s.stop()
+
 def server_settings():
     given = {"APP_MOTTO": "Caf\u00e9 <b>", "APP_OWNER": " Bo@X.nl ", "APP_HELPER": "h@x.nl", "APP_BANNER": "hi", "APP_ROWS": "9", "APP_RATE": "2", "APP_FEE": "9.9", "APP_OPEN": "no", "APP_SINCE": "2024-02-29", "APP_NOON": "13:30", "APP_HOME": "Asia/Calcutta", "APP_SPEAKS": "pt-BR", "APP_MOOD": "Quiet"}
     key = f"/tmp/link-key-{os.getpid()}"
@@ -574,7 +593,7 @@ def open_pages():
     check("nobody who only looks holds up a stop", time.time() - start < 2 and all(l.ended() for l in lines), time.time() - start)
     other.stop()
 
-all_of_them = [open_pages, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [open_pages, visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

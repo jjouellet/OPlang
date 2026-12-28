@@ -1,0 +1,25 @@
+// Scripts of others in a cage, frames of others, forms that take some work, and visits.
+type Shop { name: Text lat: Float lng: Float }
+guest shops "/_op/map.js" takes [Shop] reaches "https://tile.example.com"
+guest plain "/pay.js" reaches "https://api.example.com"
+guest pay "/pay.js" own address reaches "https://pay.example.com", "https://*.pay.example.net"
+route GET "/cages" access public {
+  return page("Guests", <main>
+    <guest is="shops" title="Shops" takes={[Shop { name: "<b>\"'&", lat: 52.0, lng: 5.0 }]}/>
+    <guest is="plain" title="Plain"/>
+    <form method="post" action="/cages" live><guest is="pay" title="Pay" name="paid"/><button>Go</button></form>
+    <iframe src="https://player.vimeo.com/video/1" title="A film"/>
+  </main>)
+}
+route POST "/cages" access public work form { paid: Text max 20 } { return plain_text("got {form.paid}") }
+route GET "/cages/form" access public { return page("Form", <form method="post" action="/cages" live><input type="hidden" name="paid" value="x"/><button>Go</button></form>) }
+route GET "/cages/{id: Int min 1 max 9}" access public { return page("One", <p>{"**{id}** <i>".markup()}</p>) }
+
+table Opened { day: Date page: Text max 200 site: Text max 100 device: Text max 10 count: Int unique .day, .page, .site, .device }
+visits Opened keep 90 days
+test "a form that takes work" {
+  as ann post "/cages" { paid: "yes" }
+  assert status == 200 and text == "got yes"
+  as ann get "/cages/3"
+  assert html contains "<strong>3</strong> &lt;i"
+}

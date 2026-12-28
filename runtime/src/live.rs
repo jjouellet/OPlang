@@ -29,12 +29,22 @@ const RELOAD_PRINT: &str = include_str!("reload.print");
 static WRITING: OnceLock<u64> = OnceLock::new();
 /// Its pages may then run one more script.
 static POLICIES: OnceLock<[&str; 2]> = OnceLock::new();
+/// Lets pages show scripts of others that have an address of their own.
+pub(crate) fn framing(usual: &'static str, live: &'static str, apart: &str) {
+    if !apart.is_empty() {
+        let _ = POLICIES.set([usual, live.replacen("frame-src", &format!("frame-src {apart}"), 1).leak()]);
+    }
+}
 /// `oplang run` holds the other end of our input. When that ends, so does this.
-pub(crate) fn writing(usual: &'static str, live: &'static str) {
+pub(crate) fn writing(usual: &'static str, live: &'static str, apart: &str) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let _ = WRITING.set(now);
     let print = format!("'sha256-{}'", RELOAD_PRINT.trim());
-    let new = [format!("{usual}; script-src {print}; connect-src 'self'"), live.replacen("script-src ", &format!("script-src {print} "), 1)];
+    let live = if apart.is_empty() { live.into() } else { live.replacen("frame-src", &format!("frame-src {apart}"), 1) };
+    let more = |p: &str| p.replacen("script-src ", &format!("script-src {print} "), 1);
+    // One that says it twice only counts the first time.
+    let usual = if usual.contains("script-src ") { more(usual) } else { format!("{usual}; script-src {print}") };
+    let new = [format!("{usual}; connect-src 'self'"), more(&live)];
     let _ = POLICIES.set(new.map(|p| &*p.leak()));
     std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());

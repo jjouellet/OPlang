@@ -1,5 +1,6 @@
 // What tests/browser.sh starts, in a real browser. Usage: browser.mjs chrome folder
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import http from "node:http";
 import { readFileSync, writeFileSync } from "node:fs";
 const [chromeAt, S] = process.argv.slice(2), [A, B, EDIT] = [19444, 19445, 19446].map(p => `http://127.0.0.1:${p}`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -56,7 +57,7 @@ async function talk() {
   return p;
 }
 async function sort() {
-
+  await post(A, "/empty");
   for (const t of ["one", "two", "three"]) await post(A, "/add", "title=" + t);
   const p = await open(A + "/board"); await p.until("document.readyState === 'complete' && document.querySelectorAll('li').length === 3"); await sleep(300);
   const is = want => p.until(`[...document.querySelectorAll('ol')].map(l => [...l.children].map(i => i.firstChild.nodeValue).join()).join(';') === '${want}'`);
@@ -70,9 +71,118 @@ async function sort() {
   await p.run("[...document.querySelectorAll('li')].find(l => l.textContent === 'three').focus()");
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowUp", modifiers: 1 }); check("with the keys", await saved("two;three,one"));
   check("and it keeps the focus", await p.run("document.activeElement.textContent") === "three");
+  await post(A, "/add", "title=four"); await p.until("document.body.textContent.includes('four')"); check("also when someone else changes the list", await p.run("document.activeElement.textContent") === "three");
+  await post(A, "/drop", "title=four"); await is("two;three,one");
   await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowUp", modifiers: 1 }); check("with the keys to the other list", await saved("two,three;one"));
   for (let i = 0; i < 4; i++) await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: i % 2 ? "ArrowDown" : "ArrowUp", modifiers: 1 });
-  await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowUp", modifiers: 1 }); check("quickly after each other, the last one counts", await saved("three,two;one") && await is("three,two;one") !== false);
+  await p.send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowUp", modifiers: 1 }); 
+  const last = await saved("three,two;one") && await is("three,two;one") !== false, seen = async () => [await p.run("[...document.querySelectorAll('ol')].map(l => [...l.children].map(i => i.firstChild.nodeValue).join()).join(';') + ' focus: ' + document.activeElement.nodeName + document.activeElement.textContent + ' busy: ' + document.querySelector('form').dataset.opBusy + ' said: ' + document.querySelector('[data-op-said]')?.textContent"), (await (await fetch(A + "/board")).text()).split("<ol").slice(1).map(l => [...l.matchAll(/<li>(\w+)/g)].map(m => m[1]).join()).join(";")];
+  check("quickly after each other, the last one counts", last, last || [await seen(), await sleep(3000), await seen()]);
+  return p;
+}
+// Scripts of others. One of them tries everything to get out.
+async function caged() {
+  const hits = [], evil = http.createServer((q, r) => { hits.push(q.url); r.setHeader("access-control-allow-origin", "*"); r.end("evil"); }).listen(19448, "127.0.0.1");
+  const p = await open(A + "/"); await p.until("document.readyState === 'complete'"); await p.run(`fetch("/me", { method: "POST", redirect: "manual" }).then(() => 1)`);
+  check("the visitor has a cookie", await p.run(`fetch("/me").then(r => r.text())`) === "ann");
+  await p.send("Page.navigate", { url: A + "/cages" });
+  check("the cage gives something back", await p.until("document.querySelector('[data-op-given]')?.value", 25000) !== false);
+  const out = JSON.parse(await p.run("document.querySelector('[data-op-given]').value || '{}'"));
+  check("it gets what the page gives it, whatever is in there", out.got === 'only-this <"&>', out.got);
+  for (const n of ["page", "cookies", "storage", "site", "post", "picture of the site", "fetch", "socket", "picture", "top", "camera", "worker"]) check(`a script in a cage: ${n}`, out[n] === "refused", out[n]);
+  check("a script in a cage: popup", out.popup === "null", out.popup);
+  await sleep(700); check("nothing got out", !hits.length, hits);
+  check("the page is still there", await p.run("location.pathname") === "/cages");
+  check("and nothing was saved in the name of the visitor", !(await (await fetch(A + "/")).text()).includes("stolen"));
+  const fake = await p.run("(() => { const was = document.querySelector('[data-op-given]').value; postMessage({ gives: 'x' }, '*'); return new Promise(r => setTimeout(() => r(document.querySelector('[data-op-given]').value === was), 200)); })()");
+  check("only the cage itself fills in its field", fake);
+  evil.close();
+  return p;
+}
+// The same script in Firefox. A relay in front of the site sees what it says it could do.
+async function firefox() {
+  const hits = [], asked = [], evil = http.createServer((q, r) => { hits.push(q.url); r.setHeader("access-control-allow-origin", "*"); r.end("evil"); }).listen(19448, "127.0.0.1");
+  const relay = http.createServer((q, r) => {
+    asked.push(q.url);
+    q.pipe(http.request({ host: "127.0.0.1", port: 19444, path: q.url, method: q.method, headers: q.headers }, a => { r.writeHead(a.statusCode, a.headers); a.pipe(r); }).on("error", () => r.destroy()));
+  }).listen(19449, "127.0.0.1");
+  const it = spawn("firefox", ["--headless", "--no-remote", "--profile", S + "/firefox", "http://127.0.0.1:19449/spy"], { stdio: "ignore" });
+  const told = await (async () => { for (let i = 0; i < 600; i++) { const u = asked.find(u => u.startsWith("/spy?report=")); if (u) return new URL(u, A).searchParams.get("report"); await sleep(100); } })();
+  await sleep(1500); it.kill(); evil.close(); relay.close(); evil.closeAllConnections(); relay.closeAllConnections();
+  const out = JSON.parse(told ?? "{}");
+  check("Firefox: the script runs", out.got === "only-this", asked);
+  for (const n of ["page", "cookies", "storage", "site", "post", "picture of the site", "fetch", "socket", "picture", "top", "camera", "worker"]) check(`Firefox: ${n}`, out[n] === "refused", out[n]);
+  check("Firefox: popup", out.popup === "null", out.popup); check("Firefox: nothing got out", !hits.length, hits);
+}
+// What is in a cage can only be looked at from there.
+async function within(name, expression, nth = 0) {
+  const all = (await (await fetch("http://127.0.0.1:19447/json")).json()).filter(t => t.type === "iframe" && t.url.includes(`/_op/guest/${name}?`));
+  if (!all[nth]) return;
+  const ws = new WebSocket(all[nth].webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
+  const got = new Promise(r => ws.onmessage = m => r(JSON.parse(m.data).result?.result?.value));
+  ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
+  const v = await got; ws.close(); return v;
+}
+const soon = async f => { for (let i = 0; i < 100; i++) { const v = await f(); if (v) return v; await sleep(50); } };
+async function ready() {
+  // The map has the origin of the site, so it is not apart in here.
+  const p = await open(A + "/map"), map = e => p.run(`(() => { const document = window.document.querySelector("iframe")?.contentDocument; return document && (${e}); })()`);
+  check("a map shows its places", await soon(() => map("[...document.querySelectorAll('.mark')].map(m => m.textContent).join() === 'Utrecht,Gent' && document.querySelectorAll('img').length > 3")));
+  check("and says which site asks for its pictures", await map("document.referrer !== '' && document.defaultView.origin !== 'null'"));
+  check("nobody else's script runs in there", await map("(() => { const s = document.createElement('script'); s.textContent = 'window.bad = 1'; document.body.append(s); return document.defaultView.bad === undefined; })()"));
+  await map("document.querySelectorAll('.mark')[1].click()");
+  check("and a click on one chooses it", await p.until("document.querySelector('#is').textContent === 'Gent'") !== false);
+  await p.send("Page.navigate", { url: A + "/chart" });
+  check("a chart has a bar for each number", await soon(() => within("chart", "document.querySelectorAll('rect').length === 2 && document.querySelector('table').innerText.includes('June')")));
+  await p.send("Page.navigate", { url: A + "/write" });
+  check("the editor shows the text", await soon(() => within("editor", "document.querySelector('[contenteditable] h2')?.textContent === 'Old'")));
+  await within("editor", `(() => { const e = document.querySelector('[contenteditable]'); e.innerHTML = '<h2>New *one*</h2><p>a <b>b</b> <i>c</i><script>x</scr' + 'ipt></p><ul><li>d</li></ul><p># e</p>'; e.dispatchEvent(new Event('input')); })()`);
+  await p.until("document.querySelector('[data-op-given]').value.includes('New')"); await p.run("document.querySelector('button').click()"); await p.until("document.querySelector('article')");
+  const html = await p.run("document.querySelector('article').innerHTML");
+  check("and the server makes the same page out of it", html === "<h2>New *one*</h2><p>a <strong>b</strong> <em>c</em>x</p><ul><li>d</li></ul><p># e</p>", html);
+  return p;
+}
+async function people() {
+  const p = await open(A + "/join"); await p.until("document.readyState === 'complete'");
+  check("without the work, a form is refused", (await post(A, "/join", "name=bot")).status === 403);
+  const from = performance.now(); await p.run("document.querySelector('button').click()"); const done = await p.until("document.body.textContent.includes('Welcome, ann')", 30000), ms = Math.round(performance.now() - from);
+  check("a browser does the work", done !== false, await p.run("document.body.textContent")); console.log(`     the work of a form took ${ms} ms`);
+  await p.send("Page.navigate", { url: A + "/near" }); await p.until("document.readyState === 'complete' && document.querySelector('[data-op-locate]')"); await sleep(200);
+  await p.send("Browser.setPermission", { permission: { name: "geolocation" }, setting: "denied", origin: A });
+  await p.run("document.querySelector('button').click()"); check("who does not say where they are, hears that it did not work", await p.until("document.querySelector('[data-op-said]')?.textContent === 'We could not find out.'") !== false);
+  await p.send("Browser.setPermission", { permission: { name: "geolocation" }, setting: "granted", origin: A });
+  await p.send("Emulation.setGeolocationOverride", { latitude: 52.5, longitude: 5.25, accuracy: 1 });
+  await p.run("document.querySelector('button').click()"); check("a button fills in where someone is", await p.until("document.querySelector('#is').textContent.startsWith('52.5 5.25')") !== false, await p.run("document.body.innerText"));
+  return p;
+}
+// The second server ends here, so this comes last.
+async function offline() {
+  const p = await open(B + "/chart"); await p.until("navigator.serviceWorker?.controller", 10000);
+  execFileSync("docker", ["exec", "oplang-browser-app", "bash", "-c", "kill -9 $(cat /tmp/second)"]);
+  await p.send("Page.navigate", { url: B + "/board" });
+  check("without a connection, there is a page for that", await p.until("document.querySelector('h1')?.textContent === 'No connection'") !== false, await p.run("document.body.innerText"));
+  return p;
+}
+async function pick() {
+  await post(A, "/clear"); for (const t of ["ann", "bob"]) await post(A, "/say", "text=" + t);
+  const p = await open(A + "/pick"); await p.until("document.readyState === 'complete'"); await sleep(700);
+  const inside = (n, e) => within("pick", e, n);
+  const all = await Promise.all([0, 1].map(n => inside(n, "document.body.innerText")));
+  const names = all.findIndex(t => t?.includes("ann")), yes = 1 - names;
+  check("a cage shows what it gets", names >= 0 && all[yes].includes("yes"), all);
+  await inside(names, "[...document.querySelectorAll('button')].find(b => b.textContent === 'bob').click()");
+  check("a click in a cage is a search", await p.until("document.querySelector('#chosen').textContent === 'Chosen: bob' && location.search === '?who=bob'") !== false, await p.run("document.querySelector('#chosen').textContent"));
+  await post(A, "/say", "text=cas"); await sleep(600);
+  check("and it hears when something changes", (await inside(names, "document.body.innerText"))?.includes("cas"));
+  await inside(yes, "document.querySelectorAll('button')[1].click()"); await sleep(200);
+  check("a cage sends nothing by itself", await p.run("document.querySelector('[method=post] [data-op-given]').value") === "no" && !(await (await fetch(A + "/")).text()).includes(">no<"));
+  await p.run("document.querySelector('[method=post] button').click()"); await sleep(600);
+  check("but a person can", (await (await fetch(A + "/")).text()).includes(">no<"));
+  check("and then it starts again", await p.run("document.querySelector('[method=post] [data-op-given]').value") === "yes");
+  await p.send("Page.navigate", { url: A + "/keep" });
+  check("one with an address of its own can keep things, and still sees nothing of the page", await p.until("document.querySelector('[data-op-given]')?.value") !== false && await p.run("document.querySelector('[data-op-given]').value") === "1 refused ", await p.run("document.querySelector('[data-op-given]')?.value"));
+  const film = await fetch(A + "/film/a%22b"), text = await film.text();
+  check("a frame of another site", film.headers.get("content-security-policy").includes("frame-src https://www.youtube-nocookie.com") && text.includes('src="https://www.youtube-nocookie.com/embed/a%22b" sandbox="'), text);
   return p;
 }
 async function edit_and_look() {
@@ -87,11 +197,15 @@ async function edit_and_look() {
 }
 try {
   for (let i = 0; i < 200; i++) try { await fetch("http://127.0.0.1:19447/json/version"); break; } catch { await sleep(50); }
-  for (const part of [talk, sort, edit_and_look]) {
+  // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
+  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, people })[n]);
+  for (const part of only.length ? only : [talk, sort, caged, pick, ready, people, edit_and_look, offline]) {
     const { logs } = await part();
     // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
-    const odd = logs.filter(l => !/Content Security Policy|400 \(|ERR_|example\.com|\/favicon\.ico$/.test(l));
+    // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.
+    const odd = logs.filter(l => !/^An iframe which has both allow-scripts and allow-same-origin .*\/_op\/guest\/map\?|Content Security Policy|400 \(|ERR_|example\.com|\/favicon\.ico$/.test(l));
     check(`${part.name}: the browser has nothing to complain about`, !odd.length, odd);
   }
+  if (process.argv[4] === "firefox" && !only.length) await firefox();
 } catch (e) { check("the test itself", false, e); } finally { chrome.kill(); await sleep(300); }
 console.log(`${all - bad} of ${all} checks in a browser passed`); process.exit(bad ? 1 : 0);

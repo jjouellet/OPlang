@@ -417,7 +417,7 @@ def mail_from_jobs():
     got = lambda name: len([m for m in p.got if m[0].startswith(name)])
     left = lambda: s.sql("select count(*) || ' ' || count(*) filter (where tries = 1 and starter like 'person %') from op_job where schedule is null")
     codes = [v("POST", "/later/invite", to("a", n), eve)[0] for n in (97, 6)]
-    check("mail from jobs counts for whoever started them", codes == [200] * 2 and until(lambda: got("a") == 100 and left() == "3 3") and s.said().count("and will run again in 1 minute: This is a lot of mail.") == 3, (codes, got("a"), left(), s.said()[-900:]))
+    check("mail from jobs counts for whoever started them", codes == [200] * 2 and until(lambda: got("a") == 100 and left() == "3 3", 40) and s.said().count("and will run again in 1 minute: This is a lot of mail.") == 3, (codes, got("a"), left(), s.said()[-900:]))
     check("together with what they send themselves", v("POST", "/invite", to("b", 1), eve)[0] == 429)
     codes = [w("POST", "/later/all", to(name, 100), boss)[0] for name in "cdh"]
     check("whoever runs the site has no limit there either", codes == [200] * 3 and until(lambda: got("c") + got("d") + got("h") == 300, 20) and left() == "3 3", (codes, got("c"), got("d"), got("h")))

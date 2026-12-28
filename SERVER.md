@@ -10,9 +10,10 @@ You need a server that you can reach with `ssh`, and a domain whose A record has
 
 Where a line begins with `root@203.0.113.7:`, it is that server that says so, and not your own computer. Someone may have broken into it, so think before you do what it asks for.
 
-Run it again to put a new version online. Nobody on the site notices, because the old version goes on until the front page of the new one works. If that never happens, visitors keep the old one, and the database stays as that one needs it, or `deploy` says what is in the way. Only the front page is tried, so write `test` blocks for the rest: when one of them fails, nothing is sent to the server.
+Run it again to put a new version online. Nobody on the site notices, because the old version goes on until the front page of the new one works. If that never happens, visitors keep the old one, and the database stays as that one needs it, or `deploy` says what is in the way. Only the front page is tried, so write `test` blocks for the rest, which can open pages as different visitors. They run on your computer, with an empty database of their own. When one of them fails, nothing is sent to the server.
 
 - **Settings** go in a file `.env.example.com` in the folder of the app. Keep it out of git. The server remembers them, so later the file only needs what changes. `HOST`, `PORT`, `OP_URL`, `OP_PROXIES` and `OP_JOBS_LATER` do not belong in it, because `deploy` knows them. With a `DATABASE_URL`, the app uses that database, and no Postgres is installed. Whoever runs that one then has to make its backups.
+- **Scripts of others with an address of their own** (`own address` in the app): make a second name that leads to the same server, like `guests.example.com`, and put `OP_GUESTS=https://guests.example.com` in the settings. `deploy` sees to HTTPS for it. A whole other domain keeps them further away from the site than a name under the same one.
 - **Several sites** can share a server. Each has users and a database of its own, and cannot get at those of another. Each counts on 60% of the memory, unless you give it less with `OP_MEMORY_MB`.
 - **Another web server**, such as nginx or Apache, cannot be on the same server. A Caddy that is there already keeps its own sites. Only its settings must not be open to every program on the server, as they normally are. `deploy` notices that, and says what to change.
 - **The processor** can be x86-64 or a 64-bit ARM, whatever your computer has.
@@ -64,6 +65,16 @@ As root on the server:
 | Make someone the first admin, if the app has them | `cd / && runuser -u op_example_com -- psql -c "update \"user\" set admin = true where email = 'ann@example.com'"` |
 | Take the site offline, but keep its data. Another `deploy` brings it back | `systemctl disable --now oplang-example.com@{a,b}.{socket,service}`, then `rm /etc/caddy/oplang/example.com` and `systemctl reload caddy` |
 
+## Pages that change by themselves
+
+An app that has `live` in its pages needs nothing else on a server that `deploy` has set up. Elsewhere:
+
+- **Each open page keeps a connection open**, as long as someone looks at it. All of them together get at most half of the connections that the program has room for. The rest is for everything else.
+- **The proxy has to pass on what comes right away**, and not collect it first. Caddy does that by itself. nginx needs `proxy_buffering off`.
+- **Several servers with one database** tell each other what changed, with `LISTEN` and `NOTIFY` of Postgres. That does not work through a connection pooler that gives each transaction another connection, such as PgBouncer with `pool_mode = transaction`. Then an open page only shows what was saved on its own server, until someone loads it again.
+
+When the log says `[later] changes by other servers do not show up in open pages for now`, that connection broke. The program tries again every few seconds.
+
 ## Settings of a server
 
 Without `deploy`, the program that `build` makes is all a server needs, next to Postgres. Run it with `migrate`, which makes and updates its tables, and then with `serve`. For an update without a break, run the new program with `migrate add` first, which leaves what the old one needs in the database, and with `migrate` once the old one has stopped. With `check` it only says whether its settings are right. It takes them from the environment:
@@ -76,8 +87,9 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 | `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080`. With `StandardInput=socket`, systemd can give it a socket that only the proxy may use, as `deploy` does |
 | `OP_MAIL`, `OP_MAIL_FROM` | Only for an app that sends mail: the mail server, such as `smtps://name:password@smtp.example.com` (or `smtp://` for port 587), and whom mail is from, such as `Shop <hello@example.com>`. `OP_MAIL=log` writes mail to the log instead, to try things out. In a password, write `%40` for `@`, `%2F` for `/` and `%25` for `%` |
 | `OP_CA` | Certificates to trust as well, for databases, and for services and mail servers inside a company: the name of a file, or the text itself |
+| `OP_GUESTS` | Only for an app with a `guest` that has an `own address`, and then required: where those scripts run, such as `https://guests.example.com`. That name leads to the same server, and must be another one than that of the site |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
-| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed |
+| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed. An app with `live` pages takes one more, while someone has such a page open or something was just saved |
 | `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait in the middle of saving, for a service or for their turn to hash a password. The second one is about how many people can pay at the same moment |
 | `OP_JOBS`, `OP_JOBS_LATER` | Only for an app with jobs: how many of them run at the same time, normally up to 4. Each needs a database connection. With `0`, this server leaves them all to others that have the same database. With `OP_JOBS_LATER=1`, it begins with them when it gets the signal `USR1`, as the new server does at the end of a `move` |
 | `OP_MEMORY_MB` | How much memory to count on, at least 128. Normally all there is, or the limit of the container |

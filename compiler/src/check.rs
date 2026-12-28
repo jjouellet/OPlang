@@ -10,6 +10,8 @@ use std::rc::Rc;
 
 mod address;
 mod flow;
+mod guests;
+pub use guests::shown_by;
 mod jobs;
 mod loads;
 mod picked;
@@ -217,6 +219,8 @@ pub(crate) struct Gen<'p> {
     taken: BTreeSet<(String, String, bool)>,
     /// Other sites that a form can end up at.
     leaves: BTreeSet<String>,
+    /// Other sites that a page shows in a frame.
+    frames: BTreeSet<String>,
     /// Whether an address is written in full.
     full: bool,
     /// Whether elements are XML here.
@@ -647,6 +651,9 @@ const FLAGS: &str = " hidden required disabled checked selected readonly multipl
 const ADDRESSES: [&str; 5] = ["href", "src", "action", "cite", "poster"];
 /// The fingerprint of the only script that a page can have.
 const PRINT: &str = include_str!("../../runtime/src/live.print");
+/// The one that keeps a page for when there is no connection, and its fingerprint.
+const JOIN: &str = include_str!("../../runtime/src/join.js");
+const JOIN_PRINT: &str = include_str!("../../runtime/src/join.print");
 
 impl<'p> Gen<'p> {
     pub fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) -> &mut Diag {
@@ -3004,17 +3011,21 @@ impl<'p> Gen<'p> {
     /// A value that goes out as JSON.
     fn as_json(&mut self, x: &'p Expr) -> String {
         let (t, v) = self.expr(x, None);
-        self.clear(&t, x.s);
-        self.as_a_whole(&t, true);
-        if let Some(why) = self.no_json(&t) {
+        self.sendable(&t, x.s);
+        v
+    }
+    /// Whether all of that may leave the server.
+    fn sendable(&mut self, t: &Ty, s: Span) {
+        self.clear(t, s);
+        self.as_a_whole(t, true);
+        if let Some(why) = self.no_json(t) {
             let code = if hidden(&why) { "OP302" } else { "OP105" };
-            let part = if why == t { String::new() } else { format!(" because it contains {}", show(&why)) };
-            self.err(code, format!("{} cannot be sent as JSON{part}.", show(&t)), x.s).help =
+            let part = if why == *t { String::new() } else { format!(" because it contains {}", show(&why)) };
+            self.err(code, format!("{} cannot be sent as JSON{part}.", show(t)), s).help =
                 Some(if why == Ty::Token { ONLY_SENT } else { "Declare a `type` with only the fields to send." }.into());
-        } else if self.part(&t, &mut HashSet::new(), &|t| (*t == Ty::Token).then_some(Ty::Token)).is_some() {
+        } else if self.part(t, &mut HashSet::new(), &|t| (*t == Ty::Token).then_some(Ty::Token)).is_some() {
             self.sends_token();
         }
-        v
     }
 
     fn namespace(&mut self, ns: &str, m: &str, a: &'p [Expr], s: Span) -> Typed {
@@ -3481,6 +3492,7 @@ impl<'p> Gen<'p> {
                 ("ends_with", vec![Text], Bool, "{s}.ends_with({0})"),
                 ("replace", vec![Text, Text], Text, "rt::replace(cx, {s}, {0}, {1})"),
                 ("first", vec![Int], Text, "rt::first_chars({s}, {0})"),
+                ("markup", vec![], Html, "rt::markup(cx, {s})"),
                 ("split", vec![Text], list(Text), "rt::split(cx, {s}, {0})"),
                 ("to_int", vec![], opt(Int), "{s}.trim().parse::<i64>().ok()"),
                 ("to_date", vec![], opt(Date), "rt::parse_date({s})"),
@@ -3904,10 +3916,15 @@ impl<'p> Gen<'p> {
 
     #[allow(clippy::too_many_arguments)]
     fn element(&mut self, name: &str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
+        match name {
+            "guest" => return self.guest(s, attrs, kids, o, c, lit),
+            "iframe" => return self.frame(s, attrs, kids, o, c, lit),
+            _ => {}
+        }
         if !ELEMENTS.contains(&format!(" {name} ")) {
             let help = match name {
-                "script" => "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page.",
-                "iframe" | "embed" | "object" => "Link to it instead.",
+                "script" => "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page. A script of someone else runs in a `guest`.",
+                "embed" | "object" => "Link to it instead.",
                 "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
                 "html" | "head" | "body" | "title" | "meta" => "`page(title, body)` writes this for you.",
                 "link" => "`page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.",
@@ -3946,6 +3963,20 @@ impl<'p> Gen<'p> {
                 _ = write!(lit, " data-op-live");
                 flush(o, c, lit);
                 _ = writeln!(c, "cx.live();");
+                continue;
+            }
+            if n == "locate" {
+                match v {
+                    Attr::Str(parts) if name == "button" && !matches!(&parts[..], [Part::Lit(l)] if l.trim().is_empty()) && !parts.is_empty() => {
+                        lit.push_str(" data-op-locate=\"");
+                        self.attr_text(parts, *ns, o, c, lit);
+                        lit.push('"');
+                        flush(o, c, lit);
+                        _ = writeln!(c, "cx.live();");
+                    }
+                    _ => self.err("OP507", "`locate` is for a button, and has what it says when this does not work.", *ns).help =
+                        Some("Like `<button type=\"button\" locate=\"We could not find out where you are.\">Use my location</button>`.".into()),
+                }
                 continue;
             }
             if n == "sortable" {
@@ -4020,6 +4051,12 @@ impl<'p> Gen<'p> {
         let action = if name == "form" { self.action.take() } else { None };
         if action.and_then(|r| r.input.as_ref()).is_some_and(|i| i.cols.iter().any(is_file)) {
             lit.push_str(" enctype=\"multipart/form-data\"");
+        }
+        if action.is_some_and(|r| r.work.is_some()) {
+            lit.push_str(" data-op-work=\"");
+            flush(o, c, lit);
+            _ = writeln!(c, "Put::html(&cx.work_from(), &mut {o});");
+            lit.push('"');
         }
         lit.push('>');
         if VOID.contains(&name) {
@@ -4303,6 +4340,16 @@ impl<'p> Gen<'p> {
         let mut form = Sent { markup: &self.markup, open: false, off: HashSet::new() };
         let found = form.inputs(kids, false);
         let (open, off) = (form.open, form.off);
+        if route.work.is_some() && !(post && attrs.iter().any(|a| a.0 == "live")) {
+            self.err("OP506", format!("`{method} {}` needs `work`, which only a `live` form does.", route.path), *at).help = Some("Write `<form method=\"post\" action=\"...\" live>`.".into());
+        }
+        if let Some(at) = locates(kids) {
+            for n in ["lat", "lng"] {
+                if !open && !found.iter().any(|i| i.name == n) {
+                    self.err("OP507", format!("`locate` fills in `lat` and `lng`, and this form has no `{n}`."), at).help = Some(format!("Add `<input type=\"hidden\" name=\"{n}\"/>`."));
+                }
+            }
+        }
         for i in &found {
             let n = i.name;
             let Some(f) = fields.iter().find(|f| f.called() == n) else {
@@ -4628,8 +4675,8 @@ impl<'p> Sent<'_, 'p> {
                         })
                     };
                     let off = off || get("disabled").is_some_and(|a| !matches!(a.2, Attr::Ex(_)));
-                    if ["input", "textarea", "select", "button"].contains(&name.as_str()) {
-                        let kind = text("type").and_then(|t| t.0).unwrap_or("text");
+                    if ["input", "textarea", "select", "button", "guest"].contains(&name.as_str()) {
+                        let kind = if name == "guest" { "hidden" } else { text("type").and_then(|t| t.0).unwrap_or("text") };
                         match text("name") {
                             Some((Some(n), _)) if off => _ = self.off.insert(n),
                             // These only do something with a script.
@@ -4668,6 +4715,15 @@ fn sorts(v: &Attr) -> Option<&str> {
         },
         _ => None,
     }
+}
+/// Where a form has a button that fills in where someone is.
+fn locates(nodes: &[Node]) -> Option<Span> {
+    nodes.iter().find_map(|n| match n {
+        Node::Elem { attrs, kids, .. } => attrs.iter().find(|a| a.0 == "locate").map(|a| a.1).or_else(|| locates(kids)),
+        Node::For(_, kids) => locates(kids),
+        Node::If(all, no) => all.iter().map(|a| &a.1).chain([no]).find_map(|k| locates(k)),
+        Node::Text(_) | Node::Ex(_) => None,
+    })
 }
 /// All of those in a form, and where they are.
 fn sortables(nodes: &[Node]) -> Vec<(&str, Span)> {
@@ -4730,6 +4786,7 @@ fn settle_all(p: &mut Program, src: &str) {
         }
     }
     p.tables.iter_mut().flat_map(|t| &mut t.cols).chain(&mut p.settings).for_each(|c| settle(&mut c.ty, &enums));
+    p.guests.iter_mut().filter_map(|g| g.takes.as_mut()).for_each(|t| settle(&mut t.0, &enums));
     for f in &mut p.funcs {
         f.params.iter_mut().for_each(|p| settle(&mut p.2, &enums));
         settle(&mut f.ret, &enums);
@@ -4889,6 +4946,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         readable: BTreeSet::new(),
         taken: BTreeSet::new(),
         leaves: BTreeSet::new(),
+        frames: BTreeSet::new(),
         full: false,
         xml: false,
         markup: HashSet::new(),
@@ -4924,6 +4982,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         ret: Ret::Pure,
     };
     g.declarations();
+    g.guests();
     let mut out = String::from(
         "// Generated by oplang. Edit the .opl source instead.\n#![forbid(unsafe_code)]\n#![allow(warnings, arithmetic_overflow, unconditional_panic)]\nuse rt::*;\nuse std::marker::PhantomData;\n\n",
     );
@@ -5291,6 +5350,12 @@ impl<'p> Gen<'p> {
         }
         let what = format!("`{} {}`", r.method, r.path);
         let mut body = String::new();
+        if let Some(s) = r.work {
+            if r.method == "GET" || !matches!(r.access, Some(Access::Public(_))) {
+                self.err("OP300", "`work` is for what anyone can send, so for a POST with `access public`.", s).help = Some("Leave it out here.".into());
+            }
+            body.push_str("cx.worked()?;\n");
+        }
         match &r.access {
             None => {
                 self.err("OP300", format!("{what} does not say who may use it."), r.s).help =
@@ -5458,14 +5523,29 @@ impl<'p> Gen<'p> {
         for f in ["/favicon.ico", "/favicon.png", "/favicon.svg"].iter().filter_map(|f| self.versioned(f)) {
             _ = write!(head, "<link rel=\"icon\" href=\"{f}\"{}>", if f.contains(".ico") { " sizes=\"32x32\"" } else { "" });
         }
-        let files: String = self.files.iter().map(|f| {
-            format!("File {{ path: {0:?}, kind: {1:?}, version: {2:?}, data: include_bytes!({3:?}) }},\n", f.path, f.kind, f.version, format!("../../public{}", f.path))
-        }).collect();
+        let (guests, ready) = self.guests_made();
+        let mut files: Vec<(String, String)> = self.files.iter().map(|f| {
+            (f.path.clone(), format!("File {{ path: {0:?}, kind: {1:?}, version: {2:?}, data: include_bytes!({3:?}) }},\n", f.path, f.kind, f.version, format!("../../public{}", f.path)))
+        }).chain(ready).collect();
+        // The server looks them up by their place.
+        files.sort();
+        let files: String = files.into_iter().map(|f| f.1).collect();
+        let offline = p.routes.iter().any(|r| r.method == "GET" && r.path == "/offline" && matches!(r.access, Some(Access::Public(_))));
+        if offline {
+            _ = write!(head, "<script type=\"module\">{JOIN}</script>");
+        }
         // After a form, Chrome also stops redirects to sites that are not in here.
         let form: String = self.leaves.iter().map(|l| format!(" {l}")).collect();
         let policy = format!("default-src 'none'; style-src 'self'; img-src 'self' https:; media-src 'self' https:; font-src 'self'; form-action 'self'{form}; base-uri 'none'; frame-ancestors 'none'");
+        let shown: String = self.frames.iter().map(|l| format!(" {l}")).collect();
+        let (policy, mut live_policy) = if shown.is_empty() { (policy.clone(), policy) } else { (format!("{policy}; frame-src{shown}"), format!("{policy}; frame-src{shown}")) };
+        // A cage cannot leave this site either.
+        if !p.guests.is_empty() {
+            live_policy = if shown.is_empty() { format!("{live_policy}; frame-src 'self'") } else { format!("{live_policy} 'self'") };
+        }
         // Only our own script, only if it is there word for word, and only on pages that need it.
-        let live_policy = format!("{policy}; script-src 'sha256-{}'; connect-src 'self'", PRINT.trim());
+        let live_policy = format!("{live_policy}; script-src 'sha256-{}'{}; connect-src 'self'", PRINT.trim(), if offline { format!(" 'sha256-{}'; worker-src 'self'", JOIN_PRINT.trim()) } else { String::new() });
+        let policy = if offline { format!("{policy}; script-src 'sha256-{}'; worker-src 'self'", JOIN_PRINT.trim()) } else { policy };
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
         let zones = self.queries.iter().any(|q| q.sql.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
@@ -5499,6 +5579,15 @@ impl<'p> Gen<'p> {
         }
         if p.funcs.iter().any(|f| f.name == "error_page") {
             out.push_str("fn error_page<'a>(cx: &'a Ctx<'a>, status: i64, message: &'a str) -> Option<Reply<'a>> { Some(f_error_page(cx, status, message)) }\n");
+        }
+        if !p.guests.is_empty() {
+            _ = writeln!(out, "const GUESTS: &'static [Guest] = &[{guests}];");
+        }
+        if let Some(visits) = self.visits() {
+            out.push_str(&visits);
+        }
+        if offline {
+            _ = writeln!(out, "const OFFLINE: Option<&'static str> = Some({:?});", version(self.src.as_bytes()));
         }
         if !p.settings.is_empty() {
             self.settings(out);
@@ -5544,6 +5633,14 @@ impl<'p> Gen<'p> {
                 }
             }
             let when = if when.is_empty() { String::new() } else { format!(" if {}", when.join(" && ")) };
+            if p.visits.is_some() && r.method == "GET" {
+                // Without the limits, or a page would count as another one when they change.
+                let path: String = r.segs.iter().map(|s| match s {
+                    Seg::Lit(l) => format!("/{l}"),
+                    Seg::Param(p) => format!("/{{{}}}", p.name),
+                }).collect();
+                _ = write!(parse, "cx.route.set({:?}); ", if path.is_empty() { "/" } else { &path });
+            }
             _ = writeln!(out, "(&Method::{}, [{}]){when} => {{ {parse}r_{i}(cx{args}).await }}", r.method, pat.join(", "));
         }
         out.push_str("_ => Err(Stop::NotFound),\n}\n}\n");

@@ -1193,8 +1193,8 @@ fn f() -> Html { return <img src="https://example.com/a.jpg" alt="A" srcset="/a.
 fn f() -> Html { return <video src="/a.mp4"></video> }
 //# OP001 something in a source
 fn f() -> Html { return <video><source src="https://example.com/a.mp4">x</source></video> }
-//# OP501 another site in a frame
-fn f() -> Html { return <iframe src="https://example.com/"></iframe> }
+//# OP508 another site in a frame
+fn f() -> Html { return <iframe title="x" src="https://example.com/"></iframe> }
 //# ok a style with pictures
 style """
   a { background: url(https://example.com/a.png) } b { background: url("#x") } c { mask: url( '/login' ) }
@@ -5902,3 +5902,108 @@ test "pages" { as ann post "/save" { title: "a", pin: "b", more: 1 } }
 test "pages" { as ann look "/login" }
 //# OP101 what a page says, before one is open
 test "pages" { assert status == 200 }
+
+//# ok the scripts that come with OPlang, and what they give back
+type Place { name: Text lat: Float lng: Float? }
+type Point { label: Text value: Decimal<2> line: Text }
+guest map "/_op/map.js" takes [Place] reaches "https://tile.openstreetmap.org", "https://*.example.com"
+guest chart "/_op/chart.js" takes [Point]
+guest editor "/_op/editor.js" own address takes Html
+route GET "/" access public query { place: Text? max 40 } {
+  let all: [Place] = []
+  let points: [Point] = []
+  return page("x", <main>
+    <form action="/"><guest is="map" title="Shops" class="map" takes={all} name="place" value={query.place ?? ""}/></form>
+    <guest is="chart" id="sales" live title="Sales" takes={points}/>
+    <form method="post" action="/"><guest is="editor" title="Text" takes={"*a*".markup()} name="text" value="*a*"/></form>
+    <iframe src="https://www.youtube-nocookie.com/embed/{"abc"}?rel=0" title="Film" width="560"/>
+    <iframe src="https://www.openstreetmap.org/export/embed.html?bbox=1" title="Map"/>
+  </main>)
+}
+route POST "/" access public form { text: Text max 900 } { return page("x", <p>{form.text.markup()}</p>) }
+
+//# OP503 a script that is not there
+guest a "/a.js"
+
+//# OP503 a script of OPlang that does not exist
+guest a "/_op/maps.js"
+
+//# OP508 a map gets places
+guest map "/_op/map.js" takes [Text] reaches "https://tile.openstreetmap.org"
+
+//# OP508 a map needs pictures
+type Place { name: Text lat: Float lng: Float }
+guest map "/_op/map.js" takes [Place]
+
+//# OP508 only a site can be reached
+guest e "/_op/editor.js" takes Html reaches "https://example.com/path"
+
+//# OP508 not everything on the internet
+guest e "/_op/editor.js" takes Html reaches "https://*"
+
+//# OP102 two guests with one name
+guest e "/_op/editor.js" takes Html
+guest e "/_op/editor.js" takes Html
+
+//# OP508 a guest that nobody declared
+route GET "/" access public { return page("x", <guest is="map" title="x"/>) }
+
+//# OP508 a guest that gets nothing
+guest e "/_op/editor.js" takes Html
+route GET "/" access public { return page("x", <guest is="e" title="x"/>) }
+
+//# OP505 a guest without a title
+guest e "/_op/editor.js" takes Html
+route GET "/" access public { return page("x", <guest is="e" takes={<p>x</p>}/>) }
+
+//# OP506 what a guest gives goes nowhere
+guest e "/_op/editor.js" takes Html
+route GET "/" access public { return page("x", <form method="post" action="/"><guest is="e" title="x" takes={<p>x</p>} name="txt"/></form>) }
+route POST "/" access public form { text: Text? max 9 } { return redirect("/") }
+
+//# OP302 a guest does not get what nobody may see
+type Chart { label: Text value: Int who: Secret }
+guest chart "/_op/chart.js" takes [Chart]
+fn f(all: [Chart]) -> Html { return <guest is="chart" title="x" takes={all}/> }
+
+//# OP508 a frame of any site
+route GET "/" access public { return page("x", <iframe src="https://example.com/" title="x"/>) }
+
+//# OP508 a frame that only looks like one of the list
+route GET "/" access public { return page("x", <iframe src="https://www.google.com/maps/embedded" title="x"/>) }
+
+//# OP508 a frame that somebody chooses
+route GET "/" access public query { u: Text max 9 } { return page("x", <iframe src="https://{query.u}" title="x"/>) }
+
+//# OP502 a frame decides nothing about its cage
+route GET "/" access public { return page("x", <iframe src="https://player.vimeo.com/video/1" title="x" allow="camera"/>) }
+
+//# ok a form that takes a moment of work, and one that knows where someone is
+route GET "/" access public query { lat: Float? min -90 max 90, lng: Float? min -180 max 180 } {
+  return page("x", <main><form method="post" action="/" live><input name="a" aria-label="A"/></form>
+    <form action="/" live><input type="hidden" name="lat"/><input type="hidden" name="lng"/><button type="button" locate="Not found.">Near me</button></form></main>)
+}
+route POST "/" access public work form { a: Text max 9 } { return redirect("/") }
+
+//# OP506 work needs our script
+route GET "/" access public { return page("x", <form method="post" action="/"><input name="a" aria-label="A"/></form>) }
+route POST "/" access public work form { a: Text max 9 } { return redirect("/") }
+
+//# OP300 work to look at a page
+route GET "/" access public work { return page("x", <p>x</p>) }
+
+//# OP507 nowhere to put where someone is
+route GET "/" access public query { lat: Float? min -90 max 90 } { return page("x", <form action="/"><input type="hidden" name="lat"/><button type="button" locate="No.">x</button></form>) }
+
+//# ok visits are counted
+table Visit { day: Date page: Text max 200 site: Text max 100 device: Text max 10 count: Int unique .day, .page, .site, .device }
+visits Visit keep 90 days
+route GET "/" access public uses db.read, clock { return page("x", <p>{db.all(Visit where .day > time.now().date() order .day desc, .id limit 9).len()}</p>) }
+route GET "/offline" access public { return page("x", <p>x</p>) }
+
+//# OP509 a table that visits do not fit in
+table Visit { day: Date page: Text max 20 site: Text max 100 device: Text max 10 count: Int unique .day, .page, .site, .device }
+visits Visit keep 90 days
+
+//# OP101 visits without a table
+visits Visit keep 90 days

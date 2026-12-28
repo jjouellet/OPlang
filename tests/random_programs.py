@@ -82,6 +82,9 @@ route POST "/sheets" access signed_in(user) uses db.write, random { return json(
 route POST "/boxes/{id: Id<Box>}/begin" access public uses db.write { return json(db.update(Box where .id == id and .later == none set .later = Stage.Fresh, .stage = Stage.Old)) }
 route POST "/clubs" access signed_in(user) uses db.write, random { return json(db.insert(Club { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
 job tidy_up every hour uses db.write { db.delete(Part where .name == "") }
+type Bar { label: Text value: Decimal<2> line: Text? }
+guest chart "/_op/chart.js" takes [Bar]
+guest editor "/_op/editor.js" own address takes Html reaches "https://*.example.com"
 fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{if message.matches("[A-Z].*") { message } else { "x" }}</p>) }"""
 COLUMNS = {"name": "Text", "note": "Text?", "n": "Int", "m": "Int?", "f": "Float", "g": "Float?", "price": "Decimal<2>", "rate": "Decimal<4>?", "day": "Date", "due": "Date?",
            "at": "Time", "seen": "Time?", "open": "TimeOfDay", "shut": "TimeOfDay?", "zone": "Zone", "kind": "Color", "other": "Color?", "flag": "Bool",
@@ -664,7 +667,12 @@ class Writer:
             link = f'<a href="/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}&day={{{s.e("Date", 1)}}}&tags={{{s.e("[Text]", 1)}}}&kinds={{{s.e("[Color]", 1)}}}">x</a>'
             form = f"""<form action="/find"{s.r.choice(['', ' live'])}><label>q {{{s.e("Text", 1)}}} <input name="q" value={{{s.e("Text", 1)}}}/></label> <label for="n{{{s.e("Int", 0)}}}">n</label> <input name="n" type="number" aria-label="n {{{s.e("Text", 1)}}}"/>
     {{for c in Color.all() {{ <label><input type="checkbox" name="kinds" value={{c}} checked={{{s.condition(1)}}}/> {{c}}</label> }}}} <button>{{{s.e("Int", 1)}}}</button></form>"""
-            return f"""<>{form}<ul{s.r.choice(['', ' id="all" live'])} class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
+            bars = lambda: f'[Bar {{ label: {s.e("Text", 1)}, value: {s.e("Decimal<2>", 1)}, line: {s.e("Text?", 1, True)} }}]'
+            live = s.r.choice(['', ' id="c" live'])
+            cage = s.pick(lambda: "", lambda: f'<guest is="chart" title="x {{{s.e("Text", 1)}}}" hidden={{{s.condition(1)}}} takes={{{bars()}}}{live}/>',
+                          lambda: f'<form action="/find"><guest is="editor" title="x" takes={{{s.e("Text", 1)}.markup()}} name="q" value={{{s.e("Text", 1)}}}/></form>',
+                          lambda: f'<iframe src="https://www.youtube-nocookie.com/embed/{{{s.e("Text", 1)}}}?start={{{s.e("Int", 1)}}}" title={{{s.e("Text", 1)}}}/><p>{{{s.e("Text", 1)}.markup()}}</p>')
+            return f"""<>{form}{cage}<ul{s.r.choice(['', ' id="all" live'])} class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
     {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul></>"""
         return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
     def signed(s):

@@ -49,6 +49,10 @@ You do not have to read any of this yourself. `./oplang explain` says in plain E
 - **Data** in Postgres: searching, totals, links between tables, a status that only goes the right way, and tables that can change while people use them
 - **A database that is there already**, in Postgres, MySQL or MariaDB, with the names that it has there, and with its accounts
 - **Pages, forms and files** from visitors, a JSON API for other programs, feeds, and pages for search engines
+- **Pages that change by themselves:** a chat, a board or a list that shows at once what others do, a search that answers while someone types, and lists to sort by dragging. OPlang brings the one script for that, and the app has none
+- **Maps, charts and an editor**, and scripts of others in a cage: a frame that gets what the app gives it, and nothing else of the site or its visitors
+- **Visits, counted by the server**, without cookies and without following anyone
+- **Forms that programs do not like:** the browser of whoever sends one does a moment of work first. No puzzles, and no other company that watches
 - **Work in the background:** mail, jobs for later or for every night, calls to other services, and messages that those send
 - **Details that often go wrong:** exact money, time zones, and how 94 languages write dates and amounts
 - **A server of your own** with HTTPS, updates that nobody notices, locked backups every day, and moving to another server
@@ -85,7 +89,8 @@ The first time takes a few minutes, because it builds the compiler and then the 
    can cancel any reservation, and then the member gets a mail.
 
    Run `../OPlang/oplang check --json .` after every change, until there are no problems.
-   Write `test` blocks and run `../OPlang/oplang test .`. When it works, run
+   Write `test` blocks, also ones that open pages as someone who may not see them, and run
+   `../OPlang/oplang test .`. When it works, run
    `../OPlang/oplang explain .`, compare it with what I asked for, and tell me in a few
    words who can see and change what.
    ```
@@ -144,11 +149,11 @@ Requests per second on one laptop core (two hardware threads), 64 connections. M
 
 The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build` and `deploy`, but so far only from one x86-64 processor to another, not with ARM. It was made from two example apps, with and without files and calls to other services, and not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
 
-Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it, and without HTTPS, which Caddy adds in front. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this.
+Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it, and without HTTPS, which Caddy adds in front. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this. The numbers are from before pages could change by themselves, and have not been measured again since.
 
 ## What it cannot do yet
 
-- **Run scripts of your own in the browser.** With the word `live`, parts of a page change by themselves, forms are sent without loading a new page, and lists can be sorted by dragging, so a chat or a board works. Maps, editors for text with markup, and games do not.
+- **Run scripts of your own in the page itself.** Parts of a page can change by themselves, and maps, charts, editors and scripts of others run in a cage, which gives back one value. Google Analytics, ads, and messages that arrive when the page is closed do not work. [TODO.md](TODO.md#6a-scripts-of-others-kept-in-a-cage) says why.
 - **Take over a React or Vue app as it is.** It has to be written again, page by page. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to go about that.
 - **Use packages.** An app has what OPlang has, and can call other services over HTTPS.
 - **Make mobile or desktop apps.** It can be the server for one, with a JSON API.

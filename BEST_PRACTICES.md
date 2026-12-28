@@ -53,15 +53,23 @@ Ask that too when one of these is new: `any_owner`, `owned by nobody`, `in any o
 ### Try it as somebody else
 
 - Sign in as two people, in two browsers, and be a third one who has no account. Copy the address of a page that only one of them may see, and open it as the others.
+- Where a page changes by itself, leave it open in one browser and save something in the other. Look at what shows up, and for whom it does not.
 - Do what you said must never happen. Reserve the same court twice. Order 0 pieces, and a million.
 - Work out two or three results by hand, and ask for `test` blocks with those: three nights at 80, with 10% off, are 216.00. Then no later change can break that without anyone noticing.
 - Look at it on a phone, and use it once with only the keyboard.
+
+### When it has a map, an editor or a script of someone else
+
+- Ask what each script gets. `explain` lists that under `SCRIPTS OF OTHERS`. Whatever is there, whoever wrote the script can have. So a map of customers gets a place and a number, and not their names.
+- Ask for the ones that come with OPlang first. They reach no one, except for the pictures of a map.
+- A film of YouTube, a map of Google or the pictures of OpenStreetMap tell those companies who looks at your page. In many countries you have to say so, or ask first.
+- What such a script gives back can be anything. Look whether the route checks it.
 
 ### If you have the app already, in React, Vue or plain JavaScript
 
 It has to be written again, because nothing of the app runs in the browser here. The old one is a good description of what you want.
 
-- **First look whether it fits.** Maps, editors for text with markup, charts that a script draws, working without a connection, and components or packages that you want to keep are not possible. If the app is about one of those, leave it where it is.
+- **First look whether it fits.** Maps, charts and an editor for text come with OPlang, and a script that draws something can run in a cage. Components that make the pages, working on without a connection, messages that arrive when the page is closed, Google Analytics and ads are not possible. If the app is about one of those, leave it where it is.
 - **Begin with who may do what.** In many of these apps, some of the rules are only in the browser, where anyone can go around them: a button that is hidden, a page that the router keeps back. Have the AI make a list of all rules in the old app and where each is checked, and read that list yourself. Then each of them becomes a line in a table or an `access`, with a test that opens the page as someone who may not.
 - **Go page by page.** For each one: what does it show, and what can people do there? Ask for that, and not for a translation of the components.
 - **Keep the old one running** until you have tried the same things in both. Try the new one with made-up data first.
@@ -121,6 +129,12 @@ It has to be written again, because nothing of the app runs in the browser here.
 - Money is a `Decimal`, a day is a `Date`, and whoever types a time also has a `Zone`.
 - Decide how long things stay. A job with `every day` can delete what nobody needs any more. `cascade` decides what goes along when someone deletes their account. Let them do that.
 - A link that was signed is good forever, unless its last day is part of what was signed.
+
+**Pages that change by themselves**
+
+- `live` goes on the part that changes, and not on the whole page. Every open page asks again when anything in its tables changes, so give it few queries, each with a `limit`.
+- Whoever has such a page open can notice that something was saved in one of its tables, also when they may not see that row. Where that already says too much, leave `live` out.
+- A list that people sort sends all its ids. Look whose each of them is, as with any other form.
 
 **So that it stays good**
 

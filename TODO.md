@@ -102,7 +102,6 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [x] Browser interactivity, without scripts of one's own: `live` forms and searches, `sortable` lists, menus and dialogs
 - [x] Live updates (server-sent events): `live` on a part of a page
-- [ ] More that people do in a browser: maps, an editor for text with markup, charts. Each would be a part of OPlang, not a script of the app
 - [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Database joins, by following a link: `.author.name`
@@ -136,10 +135,27 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] SELinux is not on in the servers of the tests, neither here nor on GitHub, because those are containers. So nothing notices when it forbids something that `deploy` does. So far, that was only tried by hand, in a virtual machine
 - [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
 
+## 6a. Scripts of others, kept in a cage
+Nobody else's script runs in a page. This keeps it that way, and still makes most things possible that need one: such a script runs in a frame that gets at nothing, and all that comes back is the value of one form field.
+
+- [x] The cage (`guest`): a program declares the script, what it gets and which sites it may reach. The compiler checks both sides like the fields of a form, and `explain` says what each script gets to know
+- [x] The attacks as a test, in Chrome and in Firefox
+- [x] Whether a frame can move itself elsewhere with what it knows: no, the policy of the page stops that in both browsers. Whether WebRTC can be stopped: not in Chrome. So whatever goes into a cage counts as given to whoever wrote the script
+- [x] A cage with an address of its own (`own address`, `OP_GUESTS`), for scripts that do not run without one
+- [x] Statistics as a part of OPlang (`visits`), counted by the server without a cookie, in a table of the program
+- [x] Frames of others from a fixed list: YouTube, Vimeo, Google Maps, OpenStreetMap and Spotify
+- [x] Ready-made: a map, a chart and an editor, whose text becomes a page on the server (`.markup()`)
+- [x] In OPlang's own script: where someone is (`locate`), and a page for when there is no connection (`/offline`). The camera needs none (`capture`)
+- [x] Work for the computer of whoever sends a form (`work`), against programs that fill it in
+
+Three things need real accounts or a real site to try them, so they come later, in [part 8](#8-more-of-the-outside-world): messages that arrive when the page is closed, Google Analytics, and Stripe's card field and Cloudflare's Turnstile in a cage.
+
+Not possible: ads of Google AdSense, because its rules forbid them in a frame.
+
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [ ] Send files and JSON in such tests
-- [ ] Try the script for browsers in Firefox and Safari too. The tests only have Chrome
+- [ ] Try all of the script for browsers in Firefox and Safari too. The tests have Chrome, and Firefox only for the cage
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database, like the first pages of a site
 - [x] Live reload while writing (`./oplang run`)
@@ -159,13 +175,16 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [ ] A header for one call, such as `Idempotency-Key`, so that a payment cannot be made twice
 - [ ] An `access` for programs that send a key in `Authorization: Bearer`, so that no route can forget to check it
 - [ ] The headers of an answer, such as where the next page of a list is, and services that want every call signed, such as AWS
+- [ ] Messages that arrive when the page is closed (web push). They go through the servers of Google, Mozilla and Apple, so it takes real browsers and a real site to see whether they arrive. On an iPhone, only for sites on the home screen
+- [ ] Google Analytics, for whoever needs it. In a cage its script loads, but nobody has seen it measure there: that takes a real account. Google does not support this in the similar frames of Shopify, and says that sending from the server is meant to add to its script, and not to replace it
+- [ ] Try the card field of Stripe and Cloudflare's Turnstile in a cage with `own address`. In the trial before this was built, both loaded that way
 
 ## Project
 - [ ] Test whether AI can change an app that is there already, as most work is that. Until now it only built new ones. The same change, such as folders for papers that can be shared as a whole, in the OPlang app and in the TypeScript one of `bench/ai/base`, by two models, three times each: 12 runs. Count what works, what broke, who sees what they should not, and minutes and tokens. It needs a new task and new hidden checks
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] A speed recording for ARM too, and for programs that are built on one kind of processor for the other. It knows functions by names that Rust makes from both, so the one from x86-64 fits none of those programs
 - [ ] The same for programs with MySQL, with passwords of another program, or with patterns in text. They are built from other parts, so no recording fits them yet
-- [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README
+- [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README. The ones there now are from before pages could change by themselves
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
 - [ ] Once a year: compare `deploy/cloudflare` with https://www.cloudflare.com/ips/, and try `tests/deploy.sh` on the newest versions of all systems that `SERVER.md` names, and write new ones into `.github/needed.sh`. The key in `deploy/caddy.repo` ends in October 2028

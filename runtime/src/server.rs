@@ -83,6 +83,12 @@ pub trait App: 'static {
     const LIVE_POLICY: &'static str = "";
     /// The files in the folder `public`, in the order of their paths.
     const FILES: &'static [File] = &[];
+    /// Scripts of others, which only run in a cage.
+    const GUESTS: &'static [crate::cage::Guest] = &[];
+    /// Where visits are counted.
+    const VISITS: Option<crate::Visits> = None;
+    /// Stands for this program, if it has a page for when there is no connection.
+    const OFFLINE: Option<&'static str> = None;
     /// What browsers may do on a page of this site.
     const POLICY: &'static str = "default-src 'none'; style-src 'self'; img-src 'self' https:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
     /// Whether some address is written in full, as in a feed.
@@ -539,11 +545,31 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Op
 
 async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Sure>>) -> Out {
     let (parts, mut body) = req.into_parts();
+    let asked = parts.headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let apart = !A::GUESTS.is_empty() && crate::cage::apart(asked);
+    if let Some((policy, page)) = Some(A::GUESTS).filter(|g| !g.is_empty() && parts.method == Method::GET).and_then(|g| crate::cage::page(g, parts.uri.path(), asked)) {
+        let mut out = respond(200, HTML, "", page.into());
+        if let Ok(p) = HeaderValue::from_str(&policy) {
+            out.headers_mut().insert(header::CONTENT_SECURITY_POLICY, p);
+            return out;
+        }
+    }
     let writes = parts.method != Method::GET && parts.method != Method::HEAD;
     let style: &'static File = const { &A::STYLE };
     let file = Some(style).filter(|f| f.path == parts.uri.path()).or_else(|| file::find(A::FILES, parts.uri.path()));
     if let Some(f) = file.filter(|_| !writes) {
         return send::<A>(f, &parts);
+    }
+    // Nothing else of the site is at the address for scripts of others.
+    if apart {
+        return respond(404, "text/plain; charset=utf-8", A::POLICY, Bytes::from_static(b"Not found."));
+    }
+    if parts.uri.path() == "/_op/worker.js" && !writes {
+        let mut out = respond(200, "text/javascript; charset=utf-8", "default-src 'none'; connect-src 'self'", crate::offline::worker(A::OFFLINE).into());
+        out.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        // It is for all pages, and not only for those under `/_op`.
+        out.headers_mut().insert(HeaderName::from_static("service-worker-allowed"), HeaderValue::from_static("/"));
+        return out;
     }
     let mut req = Req::new(parts, ip, sure);
     if req.parts.uri.path() == "/_op/reload" {
@@ -710,6 +736,9 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             failed(500, WRONG)
         }
     };
+    if A::VISITS.is_some() && out.status() == 200 && *cx.method() == Method::GET && out.headers().get(header::CONTENT_TYPE).is_some_and(|k| k == HTML) {
+        crate::visits::seen(cx.route.get(), cx.req);
+    }
     let h = out.headers_mut();
     // A file says itself how long it may be kept.
     if (cx.private.get() || !ok) && !h.contains_key(header::CACHE_CONTROL) {
@@ -1077,6 +1106,9 @@ fn run<A: App>() -> Result<(), String> {
             crate::alone(A::services)?;
         }
         own_settings()?;
+        if let Some(site) = site()? {
+            crate::cage::start(A::GUESTS, std::env::var("OP_GUESTS").ok(), &site)?;
+        }
     }
     if command == "check" {
         say!("The settings are right.");
@@ -1146,6 +1178,7 @@ fn run<A: App>() -> Result<(), String> {
             format!("http://{addr}")
         }
     };
+    let apart = crate::cage::start(A::GUESTS, std::env::var("OP_GUESTS").ok(), &site)?;
     let _ = crate::reply::SITE.set(site);
     MEMORY.store(number("OP_MEMORY_MB", memory() >> 20)? << 20, Relaxed);
     // During an update, the old version and the new one run side by side.
@@ -1219,7 +1252,9 @@ fn run<A: App>() -> Result<(), String> {
     // The other half is for people who ask for something.
     crate::live::start(A::LIVE, (places * threads / 2).max(1));
     if std::env::var_os("OP_WRITING").is_some() {
-        crate::live::writing(A::POLICY, A::LIVE_POLICY);
+        crate::live::writing(A::POLICY, A::LIVE_POLICY, &apart);
+    } else {
+        crate::live::framing(A::POLICY, A::LIVE_POLICY, &apart);
     }
     let socket = socket();
     let at = match socket.as_ref().and_then(|s| s.local_addr().ok()) {
@@ -1349,8 +1384,13 @@ async fn chores<A: App>(database: &Database, stop: watch::Receiver<bool>) {
             tokio::select! { _ = crate::live::work(database) => {}, _ = stop.wait_for(|s| *s) => {} }
         }
     };
+    let visits = async {
+        if let Some(v) = const { &A::VISITS } {
+            crate::visits::work(database, v, stop.clone()).await;
+        }
+    };
     let mut end = stop.clone();
-    let _ = tokio::join!(mail, live, tidying(database, files, A::MAIL, jobs, two), end.wait_for(|s| *s));
+    let _ = tokio::join!(mail, live, visits, tidying(database, files, A::MAIL, jobs, two), end.wait_for(|s| *s));
 }
 async fn tidying(database: &Database, files: bool, mail: bool, jobs: bool, mut stop: watch::Receiver<bool>) {
     if !files && !mail && !jobs {

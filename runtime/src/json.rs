@@ -20,6 +20,19 @@ pub fn json<'a, T: ToJson>(cx: &Ctx<'a>, v: T) -> Reply<'a> {
     Reply { status: 200, kind: Kind::Json, text: o.into_bump_str() }
 }
 
+/// The same inside of an attribute.
+pub fn put_json<T: ToJson>(cx: &Ctx, to: &mut Buf, v: T) {
+    let mut o = cx.buf();
+    v.json(&mut o, false);
+    crate::esc(to, &o);
+}
+
+/// Only for a script in a cage, which shows it.
+impl ToJson for crate::Html<'_> {
+    fn json(&self, o: &mut Buf, sorted: bool) {
+        self.0.json(o, sorted);
+    }
+}
 impl ToJson for &str {
     fn json(&self, o: &mut Buf, _: bool) {
         o.push('"');

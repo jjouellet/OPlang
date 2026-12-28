@@ -48,10 +48,22 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 36] = [
+const RUNTIME: [(&str, &str); 48] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
+    ("src/cage.js", include_str!("../../runtime/src/cage.js")),
+    ("src/cage.rs", include_str!("../../runtime/src/cage.rs")),
+    ("src/markup.rs", include_str!("../../runtime/src/markup.rs")),
+    ("src/offline.rs", include_str!("../../runtime/src/offline.rs")),
+    ("src/chart.js", include_str!("../../runtime/src/chart.js")),
+    ("src/editor.js", include_str!("../../runtime/src/editor.js")),
+    ("src/join.js", include_str!("../../runtime/src/join.js")),
+    ("src/join.print", include_str!("../../runtime/src/join.print")),
+    ("src/map.js", include_str!("../../runtime/src/map.js")),
+    ("src/worker.js", include_str!("../../runtime/src/worker.js")),
+    ("src/visits.rs", include_str!("../../runtime/src/visits.rs")),
+    ("src/work.rs", include_str!("../../runtime/src/work.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
@@ -672,6 +684,11 @@ fn for_systemd(all: &[(String, String)]) -> String {
 }
 /// What `deploy` sets itself, because only it knows how visitors get there, and when a
 /// server that a site moves to may begin with its jobs.
+/// Whether scripts of others can have this address. It gets into the settings of Caddy.
+fn is_guests(v: &str) -> bool {
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
+    v.strip_prefix("https://").is_some_and(|h| h.len() <= 200 && h.contains('.') && h.split('.').all(label))
+}
 const DEPLOYED: [&str; 5] = ["HOST", "PORT", "OP_URL", "OP_PROXIES", "OP_JOBS_LATER"];
 /// Whether this names the proxy in front of a server: Cloudflare, or the addresses
 /// of another one. Everyone who comes from there may say who a visitor is. So a
@@ -891,6 +908,9 @@ fn run() -> Result<bool, String> {
             })?;
             if let Some((n, _)) = settings.iter().find(|(n, v)| n == "OP_BEHIND" && !v.is_empty() && !is_proxy(v)) {
                 return Err(format!("{n} in {file} has to be cloudflare, or the addresses of the proxy that this site is behind, like 203.0.113.0/24"));
+            }
+            if let Some((n, _)) = settings.iter().find(|(n, v)| n == "OP_GUESTS" && !v.is_empty() && !is_guests(v)) {
+                return Err(format!("{n} in {file} has to be https:// and a name of its own, like https://guests.example.com"));
             }
             // The program does not get to know where its backups are. Whoever breaks
             // into it could remove them all.

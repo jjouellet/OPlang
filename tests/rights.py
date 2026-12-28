@@ -322,6 +322,8 @@ def gains(r, every):
             cols = [c for c in {c for l in there.rules for c in l.cols} if c not in (person, link) and r.random() < .6]
             if x is None or not cols: continue
             p, now, but = x[person], {**x, **{c: w.value(r, there, c) for c in cols}}, (there.name, x["id"])
+            # Whoever owns the list may change it back anyway.
+            if w.owns(p, there, x): continue
             if not any(u != p and w.changes(u, there, x, {c: now[c] for c in cols}) for u in USERS): continue
             before = all_of(p, but, True)
             w.rows[there.name][x["id"]] = now

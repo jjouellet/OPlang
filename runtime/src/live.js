@@ -2,6 +2,8 @@
 // says that something changed, and puts the new `live` parts in the place of the old.
 (() => {
 const page = document, LIVE = "data-op-live";
+// What the server put into a field that a cage has filled in since, and what each cage has.
+const given = new WeakMap(), fed = new WeakMap(), ready = new WeakSet();
 const parts = from => [...from.querySelectorAll(`[${LIVE}][id]`)];
 const later = (least, more) => new Promise(done => setTimeout(done, least + Math.random() * more));
 
@@ -13,9 +15,14 @@ function change(old, now) {
     if (old.nodeValue !== now.nodeValue) old.nodeValue = now.nodeValue;
     return;
   }
-  const opens = n => n === "open" && /^(DETAILS|DIALOG)$/.test(old.nodeName);
+  // `arm` has set these. Without them for a moment, an item would lose the focus.
+  const ours = n => /^(draggable|tabindex)$/.test(n) && old.parentElement?.hasAttribute(SORT);
+  const opens = n => n === "open" && /^(DETAILS|DIALOG)$/.test(old.nodeName) || ours(n);
   for (const { name } of [...old.attributes]) if (!now.hasAttribute(name) && !opens(name)) old.removeAttribute(name);
-  for (const { name, value } of now.attributes) if (old.getAttribute(name) !== value && !opens(name)) old.setAttribute(name, value);
+  // What a cage has filled in stays, until the server says something else.
+  const filledIn = given.has(old) && given.get(old) === now.getAttribute("value");
+  if (!filledIn) given.delete(old);
+  for (const { name, value } of now.attributes) if (!(filledIn && name === "value") && old.getAttribute(name) !== value && !opens(name)) old.setAttribute(name, value);
   let at = old.firstChild;
   for (const next of [...now.childNodes]) {
     let found = at;
@@ -38,6 +45,7 @@ function show(text) {
     if (next) change(old, next);
   }
   arm();
+  feed();
 }
 
 const ask = (to, more = {}) => fetch(to, { cache: "no-store", ...more, headers: { "Op-Live": "1", ...more.headers } });
@@ -46,23 +54,30 @@ let shown = print(page);
 const here = () => location.pathname + location.search;
 let turn = 0;
 // The last one that was asked for wins, in whatever order the answers come.
-async function get(to) {
+async function get(to, wanted = () => true) {
   const mine = ++turn, r = await ask(to, { headers: { Accept: "text/html" } });
   if (mine !== turn) return;
   const leads = r.headers.get("Op-To");
   if (leads) return location.assign(leads);
   // Whoever may not see this any more gets to see that.
   if (r.status < 500 && !r.ok) return location.reload();
-  if (r.ok) show(await r.text());
+  const text = await r.text();
+  if (r.ok && wanted()) show(text);
   return r.ok;
 }
 
 // ---- what others change ----
-let line, tries = 0, busy = false, again = false;
+let line, tries = 0, busy = false, again = false, sends = 0;
 async function refresh() {
   if (busy || held) return void (again = true);
   busy = true;
-  do { again = false; await get(here()).catch(() => {}); await later(100, 200); } while (again);
+  do {
+    again = false;
+    // What was asked before someone changed more here does not have that yet, and would undo it.
+    const was = sends, fits = () => was === sends && !held && !page.querySelector("form[data-op-busy]") || !(again = true);
+    await get(here(), fits).catch(() => {});
+    await later(100, 200);
+  } while (again && !held);
   busy = false;
 }
 function listen() {
@@ -104,21 +119,44 @@ async function search(form) {
   await get(here()).catch(() => {});
   listen();
 }
+// Some forms want a moment of work from this computer, which is a lot for a program that
+// sends thousands of them. How far this clock is from the one of the server, for each.
+const skew = new WeakMap();
+async function work(path, off) {
+  const at = Math.floor(Date.now() / 1000 + off), text = new TextEncoder();
+  for (let n = 0; ; n += 64) {
+    const all = await Promise.all(Array.from({ length: 64 }, (_, i) => crypto.subtle.digest("SHA-256", text.encode(`${at}.${n + i} ${path}`))));
+    const found = all.findIndex(h => new DataView(h).getUint16(0) === 0);
+    if (found >= 0) return `${at}.${n + found}`;
+  }
+}
 async function send(form, button) {
+  if (skew.has(form) && !globalThis.crypto?.subtle) return say(form, "This only works over HTTPS.");
   if (form.dataset.opBusy) return void (lists(form).length && (form.dataset.opBusy = "2"));
   const files = form.enctype === "multipart/form-data", all = new FormData(form, button);
   const sent = filled(form);
   form.dataset.opBusy = "1";
+  sends++;
   try {
-    const r = await ask(button?.hasAttribute("formaction") ? button.formAction : form.action, {
-      method: "POST", body: files ? all : new URLSearchParams(all), headers: { Accept: "application/json" },
-    });
+    const at = button?.hasAttribute("formaction") ? button.formAction : form.action;
+    const more = skew.has(form) ? { "Op-Work": await work(new URL(at).pathname, skew.get(form)) } : {};
+    const r = await ask(at, { method: "POST", body: files ? all : new URLSearchParams(all), headers: { Accept: "application/json", ...more } });
+    // Whatever was asked for until now can still be from before this was saved.
+    sends++;
     const to = r.headers.get("Op-To");
     if (!r.ok) return say(form, (await r.json()).error);
     form.querySelector(":scope > [data-op-said]")?.remove();
     if (to && new URL(to, location).href.split("#")[0] !== location.href.split("#")[0]) return location.assign(to);
     // Someone can have begun with the next one by now.
-    if (filled(form) === sent) form.reset();
+    if (filled(form) === sent) {
+      form.reset();
+      for (const input of form.querySelectorAll("input[data-op-given]")) if (given.has(input)) {
+        input.value = given.get(input);
+        given.delete(input);
+        fed.delete(input.previousElementSibling);
+      }
+      feed();
+    }
     refresh();
   } catch {
     // Nobody knows whether it got there. Sending it again could do it twice.
@@ -143,6 +181,26 @@ page.addEventListener("input", e => {
   typing = setTimeout(() => search(form), 200);
 });
 
+// ---- where someone is ----
+// The browser asks them first. Only once they say yes, it fills in `lat` and `lng`.
+page.addEventListener("click", e => {
+  const button = e.target.closest?.("button[data-op-locate]"), form = button?.form;
+  if (!form) return;
+  e.preventDefault();
+  if (!navigator.geolocation) return say(form, button.dataset.opLocate);
+  button.disabled = true;
+  navigator.geolocation.getCurrentPosition(({ coords }) => {
+    button.disabled = false;
+    form.querySelector(":scope > [data-op-said]")?.remove();
+    for (const [name, value] of [["lat", coords.latitude], ["lng", coords.longitude]]) {
+      const input = form.elements[name];
+      if (!input) continue;
+      input.value = value.toFixed(5);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }, () => { button.disabled = false; say(form, button.dataset.opLocate); }, { timeout: 20000, maximumAge: 60000 });
+});
+
 // ---- lists that people put in order ----
 const SORT = "data-op-sort";
 let held, before;
@@ -150,6 +208,7 @@ const lists = form => [...form.querySelectorAll(`[${SORT}]`)];
 const item = at => { while (at?.parentElement && !at.parentElement.hasAttribute(SORT)) at = at.parentElement; return at?.parentElement ? at : undefined; };
 const order = form => lists(form).map(l => [...l.children].map(i => i.querySelector("input[type=hidden]")?.value).join()).join(";");
 function arm() {
+  for (const form of page.querySelectorAll("form[data-op-work]")) if (!skew.has(form)) skew.set(form, form.dataset.opWork - Date.now() / 1000);
   for (const list of page.querySelectorAll(`form[${LIVE}] [${SORT}]`)) for (const i of list.children) { i.draggable = true; i.tabIndex = 0; }
 }
 // The inputs in an item go by the name of the list that it is in now.
@@ -193,6 +252,37 @@ page.addEventListener("keydown", e => {
   else all[all.indexOf(list) + way]?.[way < 0 ? "append" : "prepend"](i);
   i.focus();
   dropped(form);
+});
+
+// ---- scripts of others, in their cages ----
+// Such a frame gets its data, and can fill in the one field next to it. It has no other
+// way to do something here.
+const cages = () => page.querySelectorAll("iframe[data-op-takes]");
+const field = cage => { const next = cage.nextElementSibling; return next?.hasAttribute("data-op-given") ? next : undefined; };
+function feed(only) {
+  for (const cage of cages()) {
+    if (only && cage !== only) continue;
+    const takes = cage.dataset.opTakes, had = fed.get(cage);
+    if (!ready.has(cage) || had === takes) continue;
+    fed.set(cage, takes);
+    // One that has an address of its own gets it there, and nowhere else.
+    const at = cage.sandbox.contains("allow-same-origin") ? new URL(cage.src).origin : "*";
+    cage.contentWindow.postMessage({ takes: JSON.parse(takes), value: field(cage)?.value ?? "" }, at);
+  }
+}
+addEventListener("message", e => {
+  const cage = [...cages()].find(c => c.contentWindow === e.source);
+  if (!cage || !e.data) return;
+  if (e.data.ready === true) {
+    ready.add(cage);
+    fed.delete(cage);
+    return feed(cage);
+  }
+  const input = field(cage);
+  if (!input || typeof e.data.gives !== "string" || input.value === e.data.gives) return;
+  if (!given.has(input)) given.set(input, input.value);
+  input.value = e.data.gives;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
 });
 arm();
 listen();

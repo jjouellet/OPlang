@@ -382,6 +382,19 @@ wait; chomp(my $heir = <$r>); $SIG{TERM} = sub { wants("MAINPID=$heir"); select 
     seen = [guess("a", {"X-Forwarded-For": f"198.51.100.9, 203.0.113.{n}"}) for n in range(12)], [guess("b", {**claims(n), "X-Forwarded-For": "203.0.113.77"}) for n in range(12)]
     check("only the proxy that is known can", code == 0 and seen == ([400] * 12, [400] * 10 + [429] * 2), (said, seen))
 
+    # ---- another name, for scripts of others ----
+    said, code = deploy(settings="OP_GUESTS=https://guests.example.com; }\n")
+    check("the address for scripts of others is a plain name", code == 1 and "OP_GUESTS" in said and "a name of its own" in said, said)
+    guests = f"guests.{SHOP}"; names(guests)
+    def named():
+        # Until the certificate is made, it is not one that anybody trusts.
+        try: return ask("/", site=guests)[0] == 200
+        except OSError: return False
+    said, code = deploy(settings=f"OP_GUESTS=https://{guests}\n")
+    check("it leads to the same program, over HTTPS", code == 0 and until(named) and ask("/")[0] == 200, said)
+    said, code = deploy(settings="OP_GUESTS=\n")
+    check("and it goes away again", code == 0 and guests not in there(f"cat /etc/caddy/oplang/{SHOP}") and ask("/")[0] == 200, (said, there(f"cat /etc/caddy/oplang/{SHOP}")))
+
     # ---- versions that do not work, while a call to another service takes its time ----
     began, now = time.time(), current(); spare = "ab"[now == "a"]
     near = ThreadPoolExecutor().submit(lambda: (ask("/near")[:2], time.time() - began))

@@ -24,7 +24,8 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang check [path] [--json] [--fix]   find problems (--fix repairs the mechanical ones)
   oplang test [path]                     check, then run the program's tests
   oplang build [path] [-o file]          make one native program, tuned for speed
-  oplang run [path]                      quick build, update the database, serve
+  oplang run [path]                      quick build, update the database, serve, and
+                                         again after every change
                                          (with the settings in the file .env there)
   oplang deploy you@server yourdomain.com [path]
                                          put it on a server, or update it there
@@ -47,7 +48,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 31] = [
+const RUNTIME: [(&str, &str); 36] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -62,6 +63,8 @@ const RUNTIME: [(&str, &str); 31] = [
     ("src/language.rs", include_str!("../../runtime/src/language.rs")),
     ("src/languages.txt", parse::LANGUAGES),
     ("src/limits.rs", include_str!("../../runtime/src/limits.rs")),
+    ("src/live.js", include_str!("../../runtime/src/live.js")),
+    ("src/live.rs", include_str!("../../runtime/src/live.rs")),
     ("src/mail.rs", include_str!("../../runtime/src/mail.rs")),
     ("src/map.rs", include_str!("../../runtime/src/map.rs")),
     ("src/mysql.rs", include_str!("../../runtime/src/mysql.rs")),
@@ -69,10 +72,13 @@ const RUNTIME: [(&str, &str); 31] = [
     ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
     ("src/password.rs", include_str!("../../runtime/src/password.rs")),
     ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
+    ("src/reload.js", include_str!("../../runtime/src/reload.js")),
+    ("src/reload.print", include_str!("../../runtime/src/reload.print")),
     ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
     ("src/schema.rs", include_str!("../../runtime/src/schema.rs")),
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
     ("src/settings.rs", include_str!("../../runtime/src/settings.rs")),
+    ("src/steps.rs", include_str!("../../runtime/src/steps.rs")),
     ("src/time.rs", include_str!("../../runtime/src/time.rs")),
     ("src/tls.rs", include_str!("../../runtime/src/tls.rs")),
     ("src/upload.rs", include_str!("../../runtime/src/upload.rs")),
@@ -702,6 +708,86 @@ fn fits(command: &str, options: &[String]) -> Result<(), String> {
     }
 }
 
+/// Everything that a program is made of, and when that last changed.
+fn state(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
+    let (mut out, mut dirs) = (vec![], vec![root.to_path_buf()]);
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let (path, name) = (e.path(), e.file_name());
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                if !name.to_string_lossy().starts_with('.') || name == ".well-known" {
+                    dirs.push(path);
+                }
+            } else if path.extension().is_some_and(|x| x == "opl") || name == ".env" || path.starts_with(root.join("public")) {
+                out.push((path, m.modified().ok(), m.len()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+/// Builds a program and brings its database up to date. Gives what starts it, or `None`
+/// if the database says no.
+fn ready(s: &Source, made: &Made) -> Result<Option<Command>, String> {
+    // For a program, an empty setting is one that is not there.
+    let local = settings_in(".env", &s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
+    let app = build(s, made, false, None)?;
+    // The next version is built in the same place, while this one still runs.
+    let own = app.with_file_name("app-now");
+    let new = app.with_file_name("app-next");
+    fs::copy(&app, &new).and_then(|_| fs::rename(&new, &own)).map_err(|e| format!("{}: {e}", own.display()))?;
+    let command = |what: &str| {
+        let mut c = Command::new(&own);
+        c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
+        c
+    };
+    if (made.stores || made.away) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
+        return Ok(None);
+    }
+    Ok(Some(command("serve")))
+}
+/// Runs a program, and a new version of it whenever a file changes. One with a mistake
+/// in it changes nothing: the version before goes on.
+fn watch(path: &Path, s: Source, made: Made) -> Result<bool, String> {
+    let root = s.root.clone();
+    let mut seen = state(&root);
+    let Some(first) = ready(&s, &made)? else { return Ok(false) };
+    // It ends when nobody holds the other end of its input any more, so also with us.
+    let start = |mut c: Command| c.env("OP_WRITING", "1").stdin(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string());
+    let mut app = start(first)?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(end) = app.try_wait().map_err(|e| e.to_string())? {
+            return Ok(end.success());
+        }
+        let now = state(&root);
+        if now == seen {
+            continue;
+        }
+        // An editor can still be writing.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if state(&root) != now {
+            continue;
+        }
+        seen = now;
+        let next = load(path).and_then(|s| {
+            let (_, made, diags) = analyze(&s);
+            diags.iter().take(SHOWN).for_each(|d| eprintln!("{}", s.show(d)));
+            if diags.is_empty() { ready(&s, &made) } else { Ok(None) }
+        });
+        match next {
+            Ok(Some(new)) => {
+                drop(app.stdin.take());
+                app.wait().map_err(|e| e.to_string())?;
+                app = start(new)?;
+            }
+            Ok(None) => eprintln!("The version before this change goes on."),
+            Err(e) => eprintln!("error: {e}\nThe version before this change goes on."),
+        }
+    }
+}
+
 fn run() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
@@ -829,19 +915,7 @@ fn run() -> Result<bool, String> {
             }
         }
         "run" => {
-            // For a program, an empty setting is one that is not there.
-            let local = settings_in(".env", &s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
-            let app = build(&s, &made, false, None)?;
-            let command = |what: &str| {
-                let mut c = Command::new(&app);
-                c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
-                c
-            };
-            if (made.stores || made.away) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
-                return Ok(false);
-            }
-            use std::os::unix::process::CommandExt;
-            return Err(command("serve").exec().to_string());
+            return watch(&path, s, made);
         }
         _ => {}
     }

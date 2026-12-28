@@ -225,6 +225,8 @@ pub(crate) struct Gen<'p> {
     markup: HashSet<Span>,
     /// The route that the last `action` leads to.
     action: Option<&'p Route>,
+    /// Whether a part of a page changes by itself.
+    live: bool,
     /// Whether it sends mail.
     mails: bool,
     /// The functions and jobs that do, or that lead to one that does.
@@ -637,12 +639,14 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details dfn div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
-const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang accept capture controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media ";
+const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details dfn dialog div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
+const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang accept capture controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media popover popovertarget popovertargetaction command commandfor closedby ";
 /// Attributes that are there or not. All others have a value.
 const FLAGS: &str = " hidden required disabled checked selected readonly multiple autofocus open controls autoplay loop muted playsinline default download ";
 /// Attributes that hold an address.
 const ADDRESSES: [&str; 5] = ["href", "src", "action", "cite", "poster"];
+/// The fingerprint of the only script that a page can have.
+const PRINT: &str = include_str!("../../runtime/src/live.print");
 
 impl<'p> Gen<'p> {
     pub fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) -> &mut Diag {
@@ -3902,7 +3906,7 @@ impl<'p> Gen<'p> {
     fn element(&mut self, name: &str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
         if !ELEMENTS.contains(&format!(" {name} ")) {
             let help = match name {
-                "script" => "OPlang has no scripts yet. Use links and forms.",
+                "script" => "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page.",
                 "iframe" | "embed" | "object" => "Link to it instead.",
                 "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
                 "html" | "head" | "body" | "title" | "meta" => "`page(title, body)` writes this for you.",
@@ -3929,10 +3933,32 @@ impl<'p> Gen<'p> {
         self.action = None;
         let mut seen = HashSet::new();
         for (n, ns, v) in attrs {
-            let known = ATTRS.contains(&format!(" {n} ")) || n.starts_with("data-") || n.starts_with("aria-");
+            if n == "live" {
+                if !seen.insert(n) {
+                    self.err("OP102", "`live` is set twice.", *ns);
+                }
+                if !matches!(v, Attr::Flag) {
+                    self.err("OP507", "`live` has no value.", *ns).help = Some("Write only the word, like `<ul id=\"messages\" live>`.".into());
+                } else if name != "form" && !attrs.iter().any(|a| a.0 == "id") {
+                    self.err("OP507", "A part that changes by itself needs an `id`, to find it again in the new page.", *ns).help = Some("Give it one that nothing else on the page has, like `<ul id=\"messages\" live>`.".into());
+                }
+                self.live = true;
+                _ = write!(lit, " data-op-live");
+                flush(o, c, lit);
+                _ = writeln!(c, "cx.live();");
+                continue;
+            }
+            if n == "sortable" {
+                match sorts(v) {
+                    Some(name) => _ = write!(lit, " data-op-sort=\"{}\"", escape(name)),
+                    None => self.err("OP507", "`sortable` says in which field the order is sent.", *ns).help = Some("Like `<ol sortable=\"tasks\">`, with `<input type=\"hidden\" name=\"tasks\" value={t.id}/>` in each item.".into()),
+                }
+                continue;
+            }
+            let known = ATTRS.contains(&format!(" {n} ")) || n.starts_with("data-") && !n.starts_with("data-op-") || n.starts_with("aria-");
             if !known {
                 let help = if n.starts_with("on") {
-                    "OPlang has no scripts yet. Use links and forms."
+                    "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page."
                 } else if n == "style" {
                     "Use `class` and a `style` block."
                 } else if n == "enctype" {
@@ -4103,7 +4129,7 @@ impl<'p> Gen<'p> {
             _ => "",
         };
         // These do not end up in a page.
-        let raw = ["redirect", "address"].contains(&place);
+        let raw = ["redirect", "address", "step"].contains(&place);
         let page = method == "GET" && place != "action";
         let only = parts.len() == 1;
         let local = first.starts_with('/') && !first.starts_with("//") && !first.starts_with("/\\");
@@ -4198,8 +4224,17 @@ impl<'p> Gen<'p> {
             segs.clear();
         }
         // Fixed segments win over parameters, as they do in the server.
-        if let Some(r) = self.goes(method, &segs).into_iter().min_by_key(|r| params(r)) {
-            if place == "action" {
+        let mut found = self.goes(method, &segs);
+        if place == "step" && found.is_empty() {
+            // In a test, the first row of a table is always number 1.
+            let fits = |r: &Route| r.segs.len() == segs.len() && r.segs.iter().zip(&segs).all(|(r, (text, values))| match r {
+                Seg::Lit(l) => l == text,
+                Seg::Param(p) => !values.is_empty() || !matches!(p.ty, Ty::Id(_) | Ty::Int) && !text.is_empty() || text.parse::<i64>().is_ok(),
+            });
+            found = self.p.routes.iter().filter(|r| r.method == method && fits(r)).collect();
+        }
+        if let Some(r) = found.into_iter().min_by_key(|r| params(r)) {
+            if ["action", "step"].contains(&place) {
                 self.action = Some(r);
             }
             self.after(r, parts, &lists, place, s);
@@ -4256,6 +4291,14 @@ impl<'p> Gen<'p> {
         if kind == "body" {
             self.err("OP506", "This route expects JSON, which a form cannot send.", s).help = Some("Use `form { ... }` in the route.".into());
             return;
+        }
+        for (n, at) in sortables(kids) {
+            let list = fields.iter().any(|f| f.called() == n && matches!(bare(&f.ty), Ty::List(_)));
+            if !list {
+                self.err("OP507", format!("`{method} {}` has no list named `{n}`, so the order gets lost.", route.path), at).help = Some(format!("Declare it there, like `form {{ {n}: [Id<Task>] max 200 }}`."));
+            } else if !post || !attrs.iter().any(|a| a.0 == "live") {
+                self.err("OP507", "This order is only sent by a form with `method=\"post\"` and `live`.", at).help = Some("Write `<form method=\"post\" action=\"...\" live>`.".into());
+            }
         }
         let mut form = Sent { markup: &self.markup, open: false, off: HashSet::new() };
         let found = form.inputs(kids, false);
@@ -4616,6 +4659,33 @@ impl<'p> Sent<'_, 'p> {
     }
 }
 
+/// The field that a `sortable` names.
+fn sorts(v: &Attr) -> Option<&str> {
+    match v {
+        Attr::Str(p) => match &p[..] {
+            [Part::Lit(name)] if !name.is_empty() => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// All of those in a form, and where they are.
+fn sortables(nodes: &[Node]) -> Vec<(&str, Span)> {
+    let mut out = vec![];
+    for n in nodes {
+        match n {
+            Node::Text(_) | Node::Ex(_) => {}
+            Node::For(_, kids) => out.extend(sortables(kids)),
+            Node::If(turns, no) => out.extend(turns.iter().flat_map(|t| sortables(&t.1)).chain(sortables(no))),
+            Node::Elem { attrs, kids, .. } => {
+                out.extend(attrs.iter().filter(|a| a.0 == "sortable").filter_map(|a| Some((sorts(&a.2)?, a.1))));
+                out.extend(sortables(kids));
+            }
+        }
+    }
+    out
+}
+
 fn awaits(u: &Uses) -> bool {
     u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth", "cookies", "http.read", "http.write", "mail", "jobs"].contains(&n.as_str()))
 }
@@ -4823,6 +4893,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         xml: false,
         markup: HashSet::new(),
         action: None,
+        live: false,
         mails: false,
         mailing: HashSet::new(),
         picks: None,
@@ -4916,7 +4987,21 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         g.ret = Ret::Pure;
         g.names = Names::default();
         let mut b = String::new();
-        for e in asserts {
+        if let Some(s) = asserts.iter().find_map(|a| if let Check::Step { s, .. } = a { Some(*s) } else { None }) {
+            b.push_str("let mut w = rt::World::new::<Program>()?;\n");
+            for (n, ty, none) in [("status", Ty::Int, "0i64"), ("text", Ty::Text, "\"\""), ("html", Ty::Text, "\"\""), ("leads_to", Ty::Text, "\"\"")] {
+                let v = g.declare(n, s, ty, false);
+                _ = writeln!(b, "let mut {v} = {none};");
+            }
+        }
+        for a in asserts {
+            let e = match a {
+                Check::Assert(e) => e,
+                Check::Step { who, method, to, fields, s } => {
+                    g.visit_page(who, method, to, fields, *s, &mut b);
+                    continue;
+                }
+            };
             let c = g.want(e, &Ty::Bool);
             let shown = one_line(src, &p.comments, e.s);
             _ = writeln!(b, "if !({c}) {{ return Err(String::from({:?})); }}", format!("{}: {shown}", place(e.s.0)));
@@ -5037,6 +5122,84 @@ impl<'p> Gen<'p> {
         out.push_str("}\n");
     }
 
+    /// What a setting that has to be given is in a test. That never depends on the server.
+    fn made_up(&self, n: usize, c: &Column) -> Option<(String, String)> {
+        if c.default.is_some() || c.ty != *bare(&c.ty) {
+            return None;
+        }
+        let end = |l: &Option<String>| l.as_ref().and_then(|l| l.parse::<f64>().ok());
+        let (min, max) = (end(&c.limits.min), end(&c.limits.max));
+        let long = |usual: f64| usual.max(min.unwrap_or(0.0)).min(max.unwrap_or(f64::MAX)) as usize;
+        let value = match &c.ty {
+            Ty::Text => "test".chars().cycle().take(long(4.0)).collect(),
+            // Each another one, or a mistake with two of them would work.
+            Ty::SecretKey => char::from(b'a' + (n % 26) as u8).to_string().repeat(long(32.0)),
+            Ty::Email => "test@example.com".into(),
+            Ty::Bool => "false".into(),
+            Ty::Date => "2026-01-01".into(),
+            Ty::TimeOfDay => "12:00".into(),
+            Ty::Zone => "Europe/Paris".into(),
+            Ty::Language => "en".into(),
+            Ty::Enum(e) => self.p.choices(e)?.first()?.name.clone(),
+            // The end that is nearest to 1, as it was written.
+            _ if min.is_some_and(|m| m > 1.0) => c.limits.min.clone()?,
+            _ if max.is_some_and(|m| m < 1.0) => c.limits.max.clone()?,
+            _ => "1".into(),
+        };
+        Some((env_name(&c.name), value))
+    }
+
+    /// Someone in a test opens a page or sends a form.
+    fn visit_page(&mut self, who: &str, method: &str, to: &'p Expr, fields: &'p [(String, Span, Expr)], s: Span, b: &mut String) {
+        let method = method.to_uppercase();
+        b.push_str("{ let mut o = cx.buf();\n");
+        self.action = None;
+        match &to.k {
+            E::Str(parts) if matches!(parts.first(), Some(Part::Lit(_))) => {
+                let mut lit = String::new();
+                self.link(parts, to.s, &method, "step", "o", b, &mut lit);
+                flush("o", b, &mut lit);
+            }
+            _ => {
+                let v = self.want(to, &Ty::Text);
+                _ = writeln!(b, "o.push_str({v});");
+            }
+        }
+        let input = self.action.take().map(|r| (r, r.input.as_ref()));
+        let takes = |n: &str| input.and_then(|i| i.1).filter(|i| i.kind == "form").and_then(|i| i.cols.iter().find(|c| c.called() == n));
+        if let Some((r, Some(i))) = input.filter(|i| i.1.is_some_and(|i| i.kind == "body")) {
+            self.err("OP506", format!("`{} {}` takes JSON, and a test only sends forms.", r.method, r.path), s).help = Some(format!("Put what it does with its {} into a function, and test that.", i.kind));
+        }
+        b.push_str("let mut all: Vec<(&str, &str)> = vec![];\n");
+        for (n, at, e) in fields {
+            if let Some((r, i)) = input {
+                let Some(c) = takes(n) else {
+                    let known: Vec<_> = i.iter().filter(|i| i.kind == "form").flat_map(|i| &i.cols).map(|c| c.called().to_string()).collect();
+                    self.unknown("OP506", &format!("field on `{} {}`", r.method, r.path), n, *at, &known);
+                    continue;
+                };
+                if is_file(c) {
+                    self.err("OP506", "A test cannot send a file.", *at);
+                    continue;
+                }
+            }
+            let (t, v) = self.expr(e, None);
+            let (each, item) = match &t {
+                Ty::List(i) => (format!("for t in {v}.iter().copied()"), (**i).clone()),
+                t => (format!("for t in [{v}]"), t.clone()),
+            };
+            if self.printable(&item, e.s, "a field") {
+                _ = writeln!(b, "{each} {{ let mut o = cx.buf(); Put::text(&t, &mut o); all.push(({n:?}, o.into_bump_str())); }}");
+            }
+        }
+        if let Some((r, Some(i))) = input.filter(|i| i.1.is_some_and(|i| i.kind == "form")) {
+            for c in i.cols.iter().filter(|c| needed(c) && !is_file(c) && !fields.iter().any(|f| f.0 == c.called())) {
+                self.err("OP506", format!("`{} {}` also needs `{}`.", r.method, r.path, c.called()), s);
+            }
+        }
+        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, &all)?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
+    }
+
     /// Tests run without a server, so a setting without a default has no value
     /// there. Looks in the tests, and in every function that they reach.
     fn tested(&mut self) {
@@ -5055,7 +5218,7 @@ impl<'p> Gen<'p> {
             },
             _ => {}
         };
-        for e in p.tests.iter().flat_map(|t| &t.1) {
+        for e in p.tests.iter().flat_map(|t| &t.1).flat_map(Check::exprs) {
             crate::walk::expr(e, &mut |e| look(e, None, &mut next));
         }
         while let Some((f, at)) = next.pop() {
@@ -5301,6 +5464,8 @@ impl<'p> Gen<'p> {
         // After a form, Chrome also stops redirects to sites that are not in here.
         let form: String = self.leaves.iter().map(|l| format!(" {l}")).collect();
         let policy = format!("default-src 'none'; style-src 'self'; img-src 'self' https:; media-src 'self' https:; font-src 'self'; form-action 'self'{form}; base-uri 'none'; frame-ancestors 'none'");
+        // Only our own script, only if it is there word for word, and only on pages that need it.
+        let live_policy = format!("{policy}; script-src 'sha256-{}'; connect-src 'self'", PRINT.trim());
         let login = p.routes.iter().any(|r| r.method == "GET" && r.path == "/login");
         let login = if login { "Some(\"/login\")" } else { "None" };
         let zones = self.queries.iter().any(|q| q.sql.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
@@ -5321,8 +5486,10 @@ impl<'p> Gen<'p> {
         let theirs = p.tables.iter().any(|t| t.theirs && t.place.is_none());
         let of = |away: Option<usize>| self.queries.iter().enumerate().filter(|q| q.1.away == away).map(|(i, _)| format!("&Q{i}, ")).collect::<String>();
         let queries = if theirs { of(None) } else { String::new() };
+        let live: Vec<String> = self.watched().iter().map(|t| t.called()).collect();
+        let made_up: Vec<_> = p.settings.iter().enumerate().filter_map(|(n, c)| self.made_up(n, c)).collect();
         let gone: Vec<&String> = p.gone.iter().map(|g| &g.0).collect();
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst POLICY: &'static str = {policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails, !p.services.is_empty());
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst LIVE: &'static [&'static str] = &{live:?};\nconst MADE_UP: &'static [(&'static str, &'static str)] = &{made_up:?};\nconst POLICY: &'static str = {policy:?};\nconst LIVE_POLICY: &'static str = {live_policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails, !p.services.is_empty());
         if !p.databases.is_empty() {
             let all: String = p.databases.iter().enumerate().map(|(n, d)| {
                 format!("Away {{ name: {:?}, setting: {:?}, tables: &[\n{}], asks: &[{}] }},\n", d.name, env_name(&d.setting.0), sql::schema(p, Some(n)), of(Some(n)))

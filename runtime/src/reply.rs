@@ -101,6 +101,19 @@ pub fn page_about<'a>(cx: &Ctx<'a>, style: &str, title: &str, body: Html, about:
     o.push_str("</title>");
     described(cx, &mut o, title, about);
     o.push_str(style);
+    if let Some(script) = crate::live::reload() {
+        o.push_str("<script type=\"module\">");
+        o.push_str(script);
+        o.push_str("</script>");
+    }
+    if cx.live.get() {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(body.0, &mut h);
+        cx.print.set(std::hash::Hasher::finish(&h));
+        let _ = std::fmt::Write::write_fmt(&mut o, format_args!("<meta name=\"op-live\" content=\"{:x}\"><script type=\"module\">", cx.print.get()));
+        o.push_str(crate::live::SCRIPT);
+        o.push_str("</script>");
+    }
     o.push_str("</head><body>");
     o.push_str(body.0);
     o.push_str("</body></html>");

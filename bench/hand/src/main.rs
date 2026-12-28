@@ -12,8 +12,8 @@ fn note<'a>(a: &'a Bump, r: &DbRow) -> Result<Note<'a>, Stop> {
     Ok(Note { id: col(a, r, 0), title: col(a, r, 1), body: col(a, r, 2) })
 }
 
-static ONE: Query = Query { id: 0, sql: "SELECT id, title, body FROM \"note\" WHERE id = $1::bigint LIMIT 1" };
-static LIST: Query = Query { id: 1, sql: "SELECT id, title, body FROM \"note\" ORDER BY id DESC LIMIT $1::bigint" };
+static ONE: Query = Query { id: 0, sql: "SELECT id, title, body FROM \"note\" WHERE id = $1::bigint LIMIT 1", reads: &[], writes: &[] };
+static LIST: Query = Query { id: 1, sql: "SELECT id, title, body FROM \"note\" ORDER BY id DESC LIMIT $1::bigint", reads: &[], writes: &[] };
 
 struct Hand;
 impl App for Hand {

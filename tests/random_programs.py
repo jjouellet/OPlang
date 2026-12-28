@@ -662,9 +662,9 @@ class Writer:
             loop, new = s.loops(1)
             cells = s.within(new, lambda: "".join(f"<td>{{{n}}}</td>" for n, t in new if t in PLAIN and t not in ("Bool", "Time")) or "<td/>")
             link = f'<a href="/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}&day={{{s.e("Date", 1)}}}&tags={{{s.e("[Text]", 1)}}}&kinds={{{s.e("[Color]", 1)}}}">x</a>'
-            form = f"""<form action="/find"><label>q {{{s.e("Text", 1)}}} <input name="q" value={{{s.e("Text", 1)}}}/></label> <label for="n{{{s.e("Int", 0)}}}">n</label> <input name="n" type="number" aria-label="n {{{s.e("Text", 1)}}}"/>
+            form = f"""<form action="/find"{s.r.choice(['', ' live'])}><label>q {{{s.e("Text", 1)}}} <input name="q" value={{{s.e("Text", 1)}}}/></label> <label for="n{{{s.e("Int", 0)}}}">n</label> <input name="n" type="number" aria-label="n {{{s.e("Text", 1)}}}"/>
     {{for c in Color.all() {{ <label><input type="checkbox" name="kinds" value={{c}} checked={{{s.condition(1)}}}/> {{c}}</label> }}}} <button>{{{s.e("Int", 1)}}}</button></form>"""
-            return f"""<>{form}<ul class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
+            return f"""<>{form}<ul{s.r.choice(['', ' id="all" live'])} class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
     {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul></>"""
         return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
     def signed(s):
@@ -761,7 +761,17 @@ class Writer:
     def program(s):
         return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "query", "db.read", s.several) for n in (5, 6)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3)), *map(s.allowed, range(3)), *map(s.linked, range(3)), *map(s.stepped, range(2)), *map(s.shown, range(2)),
             *[s.route(n, "query", "db.read", s.there(lambda: f"return json({s.read()})")) for n in range(10, 14)], s.route(14, "query", "db.read", s.there(s.several)), *[s.route(n, "form", "db.write", s.there(s.write)) for n in (10, 11)],
-            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2)), *map(s.jobs, range(2))]
+            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2)), *map(s.jobs, range(2)), s.opened()]
+    def opened(s):
+        """A test that opens pages. Only the compiler looks at these."""
+        def step():
+            who = s.r.choice(["ann", "bob"])
+            return f"as {who} " + s.pick(lambda: "get leads_to", lambda: f'get "/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}"', lambda: f'post "/signed" {{ x: {s.e("Text", 1)} }}')
+        def line(): return s.r.choice(["assert status == 200", "assert text contains html", 'assert leads_to != "" or status < 400'])
+        before, s.scope = s.scope, []
+        out = [step()] + [s.r.choice([step, line])() for _ in range(s.r.randrange(5))]
+        s.scope = before
+        return 'test "opened" {\n  ' + "\n  ".join(out) + "\n}"
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
@@ -922,7 +932,7 @@ def sql(dir):
     with open(dir + "/.oplang/src/main.rs", encoding="utf-8") as f: code = f.read()
     if isinstance(made := tables(code), str): return made
     if wrong := foreign(dir, code): return wrong
-    queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT} }};", code)
+    queries = re.findall(rf"Query = Query {{ id: \d+, sql: {TEXT}, reads: &\[[^\]]*\], writes: &\[[^\]]*\] }};", code)
     if len(queries) != code.count("Query = Query {"): return "This test cannot read every query."
     out = ["BEGIN;", f"CREATE SCHEMA random{os.getpid()}; SET LOCAL search_path = random{os.getpid()}, public;", *made[0], *made[1], *[f"PREPARE q{i} AS {read(q)};" for i, q in enumerate(queries)], "ROLLBACK;"]
     with open(dir + "/all.sql", "w", encoding="utf-8") as f: f.write("\n".join(out))

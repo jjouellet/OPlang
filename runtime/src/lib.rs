@@ -30,6 +30,7 @@ mod json;
 mod key;
 mod language;
 mod limits;
+mod live;
 #[cfg(feature = "outside")]
 mod mail;
 mod map;
@@ -46,6 +47,7 @@ mod reply;
 mod schema;
 mod server;
 mod settings;
+mod steps;
 mod time;
 #[cfg(feature = "tls")]
 mod tls;
@@ -57,6 +59,7 @@ pub use bumpalo::Bump;
 pub use bumpalo::collections::String as Buf;
 pub use bumpalo::collections::Vec as List;
 pub use db::*;
+pub use steps::World;
 pub use decimal::*;
 pub use file::File;
 pub use hyper::Method;
@@ -145,6 +148,14 @@ pub struct Ctx<'a> {
     pub(crate) user: Cell<Option<(Who, Option<[u8; 32]>)>>,
     /// How many mails this request has saved, and whether it has started a job.
     pub(crate) mails: Cell<u32>,
+    /// Whether the page has parts that change by themselves, and what stands for all
+    /// that is in it.
+    pub(crate) live: Cell<bool>,
+    pub(crate) print: Cell<u64>,
+    /// The tables that it has read, if it is for someone who waits for changes, and
+    /// those that it has changed.
+    pub(crate) read: RefCell<Option<Vec<u16>>>,
+    pub(crate) wrote: RefCell<Vec<u16>>,
     #[cfg(feature = "jobs")]
     pub(crate) started: Cell<bool>,
     /// The job that this is, if nobody has asked for anything.
@@ -195,6 +206,10 @@ impl<'a> Ctx<'a> {
             steady: Cell::new(None),
             user: Cell::new(None),
             mails: Cell::new(0),
+            live: Cell::new(false),
+            print: Cell::new(0),
+            read: RefCell::default(),
+            wrote: RefCell::default(),
             #[cfg(feature = "jobs")]
             started: Cell::new(false),
             #[cfg(feature = "jobs")]
@@ -208,6 +223,11 @@ impl<'a> Ctx<'a> {
             stride: Cell::new(1),
             looked: Cell::new(None),
         }
+    }
+
+    /// A part of the page changes by itself.
+    pub fn live(&self) {
+        self.live.set(true);
     }
 
     pub fn buf(&self) -> Buf<'a> {
@@ -287,6 +307,7 @@ impl<'a> Ctx<'a> {
     /// Once everything is saved: wakes those who go on with what this has left for
     /// them.
     pub(crate) fn pass_on(&self) {
+        live::changed(&self.wrote.borrow());
         if self.mails.get() > 0 {
             MAILED.notify_one();
         }

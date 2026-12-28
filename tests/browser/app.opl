@@ -1,0 +1,49 @@
+// What tests/browser.mjs opens in a real browser.
+table Room { name: Text max 40 index .name }
+table Message {
+  room: Id<Room> cascade
+  text: Text max 200
+  at: Time = now
+  index .room, .id desc
+}
+table Other { n: Int min 0 max 9 }
+
+route GET "/" access public query { q: Text? max 40 } uses db.read {
+  let q = query.q ?? ""
+  let all = db.all(Message where .text contains q order .id desc limit 50)
+  return page("Chat", <main>
+    <form action="/" live><label>Search <input name="q" value={q}/></label></form>
+    <ul id="messages" live>{for m in all { <li id="m{m.id}">{m.text}</li> }}</ul>
+    <form method="post" action="/say" live><label>Say <input name="text" required/></label><button>Send</button></form>
+    <form method="post" action="/away" live><button id="away">Away</button></form>
+    <button popovertarget="more">More</button><div id="more" popover="auto">Hello</div>
+  </main>)
+}
+route GET "/plain" access public { return page("Plain", <p>Nothing here moves</p>) }
+route POST "/say" access public form { text: Text min 1 max 200 } uses db.write {
+  if form.text == "bad" { return bad_request("Not that word.") }
+  let room = db.insert(Room { name: "one" })
+  db.insert(Message { room: room.id, text: form.text })
+  return redirect("/")
+}
+route POST "/other" access public uses db.write { db.insert(Other { n: 1 }) return redirect("/") }
+route POST "/clear" access public uses db.write { db.delete(Room where .name == "one") return redirect("/") }
+route POST "/away" access public { return redirect_outside("https://example.com/") }
+
+table Task { title: Text max 40 done: Bool = false place: Int = 0 index .place, .id }
+fn items(all: [Task], name: Text) -> Html {
+  return <>{for t in all { <li>{t.title}<input type="hidden" name={name} value={t.id}/></li> }}</>
+}
+route GET "/board" access public uses db.read {
+  let all = db.all(Task order .place, .id limit 200)
+  return page("Board", <form method="post" action="/order" live id="board">
+    <ol id="todo" live sortable="todo">{items([t for t in all if not t.done], "todo")}</ol>
+    <ol id="done" live sortable="done">{items([t for t in all if t.done], "done")}</ol>
+  </form>)
+}
+route POST "/add" access public form { title: Text max 40 } uses db.write { db.insert(Task { title: form.title }) return redirect("/board") }
+route POST "/order" access public form { todo: [Id<Task>] max 200, done: [Id<Task>] max 200 } uses db.write {
+  for n in range(0, form.todo.len()) { if let id = form.todo.get(n) { db.update(Task where .id == id set .place = n, .done = false) } }
+  for n in range(0, form.done.len()) { if let id = form.done.get(n) { db.update(Task where .id == id set .place = n, .done = true) } }
+  return redirect("/board")
+}

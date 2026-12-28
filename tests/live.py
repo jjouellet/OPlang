@@ -1,8 +1,8 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, random, re, socket, sys, time, urllib.parse as U
+import base64, concurrent.futures, glob, hashlib, hmac, html, http.client, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, someone, token
-from client import until, waiting
+from client import Line, until, waiting
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 def notes(*a, **k): return ask(NOTES, *a, **k)
@@ -929,5 +929,42 @@ for app, who in (notes, "cleo"), (track, "olga"), (blog, "wendy"):
     page = app("GET", "/login")[1]
     given = [app("POST", "/login", {"email": f"{who}@example.com", "password": "correct horse", **box})[2].getheader("set-cookie") or "" for box in ({}, {"remember": "on"})]
     check(f"{who} is only remembered if they want that", '<input name="remember" type="checkbox"> Keep me signed in' in page and "Max-Age" not in given[0] and "; Max-Age=2592000;" in given[1] and all("__Host-session=" in g for g in given), (given, page))
+
+# ---- pages that change by themselves ----
+s, t, r = feat("GET", "/wall")
+script = re.search(r"<script[^>]*>(.*?)</script>", t, re.S)
+csp = r.getheader("content-security-policy")
+print_of = lambda t: "'sha256-" + base64.b64encode(hashlib.sha256(t.encode()).digest()).decode() + "'"
+check("only our own script may run, word for word", script and t.count("<script") == 1 and f"script-src {print_of(script[1])}; connect-src 'self'" in csp and "unsafe" not in csp and "default-src 'none'" in csp, csp)
+s, t, r = feat("GET", "/wall/count")
+check("a page that does not change has no script, nor any other", "<script" not in t and "op-live" not in t and "script-src" not in r.getheader("content-security-policy"), t[:300])
+check("nor has a program without such pages", "script-src" not in notes("GET", "/login")[2].getheader("content-security-policy"))
+line = Line(FEATURES, "/wall")
+check("a page that changes keeps a line open", line.open and "cache-control: private, no-store" in line.head, line.head)
+shown = re.search(r'name="op-live" content="([0-9a-f]+)"', feat("GET", "/wall")[1])[1]
+check("which begins with what the page has now", line.until(f"data: {shown}\n\n".encode()), line.got)
+# The server only begins to listen to others now, and then nobody knows what it missed. So there can be news once.
+until(lambda: sql("select count(*) from pg_stat_activity where datname = current_database() and (query like 'LISTEN%' or query like '%pg_notify%') and pid <> pg_backend_pid()", FEATURES) == "1")
+line.news(.5)
+feat("POST", "/wall", {"text": "<i>secret"})
+check("it hears of a change", line.until(b"data: \n\n"))
+check("and nothing of what it is", b"secret" not in line.got and re.fullmatch(rb"[0-9a-f\r\n]*data: \r?\n[\r\n]*", line.got), line.got); line.got = b""
+s = feat("POST", "/items", js={"name": "beside the wall"})[0]; feat("GET", "/wall")
+check("but not of other tables, or of who looks", s == 200 and not line.news(.6), s)
+feat("POST", "/wall/clear")
+check("and of rows that go along with others", line.news())
+check("what is gone is gone", "<li " not in feat("GET", "/wall")[1])
+line.close()
+refused = Line(FEATURES, "/wall/mine")
+check("who may not see a page gets no line", not refused.open and " 200 " not in refused.head[:15], refused.head); refused.close()
+plain = Line(FEATURES, "/wall/count")
+check("a page that does not change has none", not plain.open and " 200 " in plain.head[:15] and "text/html" in plain.head, plain.head); plain.close()
+s, t, r = feat("POST", "/wall", {"text": "a"}, headers={"Op-Live": "1", "Content-Type": "application/x-www-form-urlencoded"})
+check("our script gets to know where a redirect goes", (s, r.getheader("op-to"), r.getheader("location")) == (204, "/wall", None), (s, r.getheaders()))
+s, t, r = feat("POST", "/wall", {"text": "a"}, headers={"Op-Live": "1", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/x-www-form-urlencoded"})
+check("and other sites still send nothing", s == 403, s)
+s, t, r = notes("POST", "/login", {}, headers={"Op-Live": "1", "Content-Type": "application/x-www-form-urlencoded"})
+check("a program without such pages knows no such thing", r.getheader("op-to") is None)
+check("nothing reloads pages in a program that is online", feat("GET", "/_op/reload")[0] == 404)
 
 finish("live checks")

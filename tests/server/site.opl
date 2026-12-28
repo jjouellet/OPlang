@@ -26,4 +26,5 @@ route POST "/notes" access signed_in(user) form { body: Text max 200 } uses db.w
   let note = db.insert(Note { owner: user.id, body: form.body })
   return json(note.id)
 }
+route GET "/live" access public uses db.read { return page("Live", <p id="n" live>{db.count(Note any_owner)}</p>) }
 test "sums" { assert 1 + 1 == 2 }

@@ -1,7 +1,7 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program [-v] [names of checks]"""
 import asyncio, concurrent.futures, fcntl, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
-from client import Holding, PG, Server, ask, check, finish, psql, someone, token, until, waiting
+from client import Holding, Line, PG, Server, ask, check, finish, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
@@ -348,7 +348,7 @@ def nobody_there():
     s.stop()
 
 def few_database_connections():
-    psql("postgres", "create role few login password 'few' connection limit 12")
+    psql("postgres", "create role few login password 'few' connection limit 14")
     psql("postgres", "create database few owner few")
     subprocess.run([FEATURES, "migrate"], env={**os.environ, "DATABASE_URL": f"postgres://few:few@{PG}/few"}, check=True, stdout=subprocess.DEVNULL)
     def rush(versions, **env):
@@ -361,7 +361,7 @@ def few_database_connections():
     seen, done, said = rush(2)
     check("during an update, both versions have enough connections, also for jobs", set(seen) == {200} and done and said.count("with 2 threads") == 2 and "[later]" not in said and "did not work" not in said, (seen, done, said))
     seen, done, said = rush(1, OP_THREADS=9)
-    check("too few connections is busy, not broken", set(seen) <= {200, 503} and "database allows 12" in said, (seen, said))
+    check("too few connections is busy, not broken", set(seen) <= {200, 503} and "database allows 14" in said, (seen, said))
 
 def silent_visitors():
     s = Server(FEATURES, run="ulimit -Sn 256; exec", OP_THREADS=2)
@@ -549,7 +549,32 @@ def server_settings():
     check("and `check` says so too, before anything is changed", right.returncode == 0 and "The settings are right." in right.stdout and all(code == 1 and f"error: {k} " in said and "settings are right" not in said for k, (code, said) in seen.items()), (right.stdout, right.stderr, seen))
     os.remove(key)
 
-all_of_them = [server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+def open_pages():
+    """Pages that change by themselves, each with a connection that stays."""
+    s = Server(FEATURES, run="ulimit -n 256; exec", OP_THREADS=2); other = Server(FEATURES, db=s.db)
+    lines = []
+    while len(lines) < 250:
+        line = Line(s.port, "/wall")
+        if not line.open: break
+        lines.append(line)
+    check("someone who opens many of those pages does not get all connections", 0 < len(lines) < 100 and " 503 " in line.head[:15], (len(lines), line.head))
+    check("and everyone can still ask for something", s.ask("GET", "/who", timeout=5)[0] == 200)
+    lines.pop().close()
+    def again():
+        l = Line(s.port, "/wall"); lines.extend([l] if l.open else []); return l.open
+    check("who leaves makes room", until(again))
+    for l in lines: l.until(b"data: "); l.got = b""
+    # What came before they were open can still be on its way.
+    time.sleep(.5); [l.news(.01) for l in lines]
+    check("a change through another server", other.ask("POST", "/wall", {"text": "a"})[0] == 303 and all(l.news() for l in lines))
+    # The database lets go of everyone, and later there is a change again.
+    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()")
+    check("the others are heard again after the database was gone", until(lambda: other.ask("POST", "/wall", {"text": "b"})[0] == 303 and lines[0].news(.3), 15))
+    start = time.time(); s.stop()
+    check("nobody who only looks holds up a stop", time.time() - start < 2 and all(l.ended() for l in lines), time.time() - start)
+    other.stop()
+
+all_of_them = [open_pages, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

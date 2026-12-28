@@ -1,0 +1,26 @@
+test "a note is only for who wrote it, until it is shared" {
+  as ann post "/register" { name: "Ann <b>", email: "ann@example.com", password: "a long password" }
+  assert leads_to == "/"
+  as ann get leads_to
+  assert text contains "Hello, Ann <b>" and html contains "Ann &lt;b&gt;"
+  as ann post "/notes" { title: "Secret", body: "Nobody knows", color: Color.Blue }
+  assert status == 303
+  as ann get "/notes/1"
+  assert text contains "Nobody knows"
+
+  as bob get "/notes/1"
+  assert leads_to == "/login"
+  as bob post "/register" { name: "Bob", email: "bob@example.com", password: "a long password" }
+  as bob get "/notes/1"
+  assert status == 404 and not (text contains "Nobody knows")
+  as ann post "/notes/1/share" { email: "bob@example.com" }
+  as bob get "/notes/1"
+  assert text contains "Nobody knows"
+  as ann post "/logout"
+  as ann get "/"
+  assert leads_to == "/login"
+}
+test "each test begins with nothing" {
+  as ann post "/login" { email: "ann@example.com", password: "a long password" }
+  assert status == 400 and text contains "wrong"
+}

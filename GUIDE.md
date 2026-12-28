@@ -2,7 +2,7 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, given a Postgres address in `DATABASE_URL`, and what its `settings` ask for.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for.
 
 If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 
@@ -608,8 +608,42 @@ Written in place, like JSX. `<>...</>` groups elements.
 - A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `<button name="to" value={x}>` counts as one too. Inputs that a function makes are not checked, so look at those yourself. A `Secret` needs `type="password"`, and an `Image` or `Upload` `type="file"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
 - **People who cannot see the page** have it read to them, and that needs words. So every field has a label, `<label>Title <input name="title"/></label>`, or `<label for="t">Title</label>` and the `id="t"` on the field. A label is only for the first field in it. Where there is no room for one, use `aria-label="Search"`. A `placeholder` is not enough. Every button and link has text in it, or an `aria-label`. Every `<img>` has an `alt` that says what it shows, and `alt=""` if it is only there for its looks.
 - Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
-- Not available: scripts, frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
+- Pages have no scripts of their own. The next part says what there is for that. Also not available: frames, `on...` attributes, `style` attributes. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
+
+### Pages that change by themselves
+
+```
+route GET "/room/{id: Id<Room>}" access signed_in(user) query { q: Text? max 40 } uses db.read {
+  let q = query.q ?? ""
+  let all = db.all(Message for user where .room == id and .text contains q order .id desc limit 50)
+  return page("Room", <main>
+    <form action="/room/{id}" live><label>Search <input name="q" value={q}/></label></form>
+    <ul id="messages" live>{for m in all { <li id="m{m.id}">{m.text}</li> }}</ul>
+    <form method="post" action="/room/{id}/say" live><label>Message <input name="text" required/></label> <button>Send</button></form>
+  </main>)
+}
+```
+
+You only write the word `live`. OPlang brings the one script that this takes, and the browser runs no other.
+
+- **`live` on an element with an `id`:** when a table that the page reads has changed, everyone who has it open sees the new content of that element, a moment later. What someone types, selects or has open in it stays. Every id is there once on a page. Give the items of a list an `id` too when they can move or go. Only put it on what changes, and not on the whole page.
+- It is the same route that makes the new content, for the same person and with the same access rule. So nothing shows up that they could not see by loading the page again, and there is nothing else to write.
+- It notices what this program saves, on every server with the same database. It does not notice what another program changes in the tables, what another service would answer now, or that time goes by.
+- **`live` on a form with `method="post"`:** it is sent without loading a new page. The route stays as it is. `return redirect(...)` to the page where they are empties the form and brings the `live` parts up to date, and one to another page goes there. The message of `bad_request("...")` appears in the form, and what they typed stays.
+- **`live` on another form:** the `live` parts change while someone types, and the address goes along. The `action` has to be the page itself.
+- **`sortable="tasks"`** on a list lets people drag its items, or move them with Alt and the arrow keys. It goes inside a `live` form with `method="post"`, which is sent after every move. The route takes a list with that name, in the new order: `form { tasks: [Id<Task>] max 200 }`. Each item is directly in the list, and has its own value directly in it:
+
+```
+<form method="post" action="/order" live>
+  <ol id="tasks" live sortable="tasks">{for t in all { <li id="t{t.id}">{t.title}<input type="hidden" name="tasks" value={t.id}/></li> }}</ol>
+</form>
+```
+
+  With several lists in the same form, items can go from one to another. The route gets ids from the browser, so check whose they are, as everywhere.
+- **Without any script:** `<details><summary>More</summary>...</details>` opens and closes, and with the same `name` on several, only one is open. `<button popovertarget="menu">Menu</button> <div id="menu" popover="auto">...</div>` is a menu. `<button commandfor="sure" command="show-modal">Delete</button> <dialog id="sure">...</dialog>` asks something first, and `command="close"` closes it.
+- Everything still works in a browser without scripts: forms load the next page. Maps, editors for text with markup, and games are not possible.
+- Each open page is a connection, and every change makes each of them ask for the page again, at most about four times a second. Keep such pages cheap: few queries, with a `limit`.
 
 ### Pages for search engines
 
@@ -840,7 +874,7 @@ settings {
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
 - `./oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `./oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
 - Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
-- A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter.
+- A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter. In a test that opens pages, it has a value that was made up.
 
 A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
 
@@ -1024,6 +1058,28 @@ Every line on the left is refused. Write the right side.
 
 Also: `${x}` is a dollar sign followed by the value, so write `{x}`. There is no `try`, `null`, `class`, `async`, `await`, `while` or `fetch`.
 
+### Coming from React, Vue or plain JavaScript
+
+Nothing of the app runs in the browser. A route reads the database and makes the page, and the state is in the database and in the address. So do not translate an app component by component: write down what each page shows and what people can do there, and make routes of that.
+
+| There | Here |
+| --- | --- |
+| A component with props | A function that returns `Html`: `fn card(n: Note) -> Html` |
+| `items.map(...)` and `open && <p>` in the markup | `{for n in notes { <li>{n.title}</li> }}` and `{if open { <p>x</p> }}` |
+| `useState`, `ref` or `data` for a filter, a tab or a page number | A field in `query`, and links or a `<form live>` that set it |
+| `useEffect` or `onMounted` with `fetch`, and a spinner | Read it in the route. The page comes with everything in it |
+| A handler with `fetch` that saves something | `<form method="post" action="/notes" live>`, and a route that ends with `redirect` |
+| A search while someone types | `<form action="/notes" live>`, with the word in `query` |
+| WebSocket, polling, or loading again after saving | `live` and an `id` on the part that changes |
+| A library to drag items | `sortable` on the list |
+| A modal, a menu, an accordion | `<dialog>`, `popover`, `<details>` |
+| Redux, Pinia, Context, React Query | Nothing. Every page reads what is in the database now |
+| A router, and a check there who may see a page | Routes, and their `access`. Hiding a link protects nothing |
+| `localStorage` for a choice | A column of the user, or a cookie |
+| An API that only its own pages used | Leave it out. `return json(...)` is for other programs |
+
+What has no place here: components and packages that exist already, maps, editors for text with markup, charts that a script draws, working without a connection, and screens that have to react without asking the server. Tell the person that before you begin, and do not build something else in its place unasked.
+
 ## Tests
 
 ```
@@ -1032,7 +1088,25 @@ test "labels" {
 }
 ```
 
-A test holds nothing but `assert` lines. They can only call functions without effects, so keep logic in such functions.
+An `assert` can only call functions without effects, so keep logic in such functions. A test can also open pages, as different visitors:
+
+```
+test "a note is only for who wrote it" {
+  as ann post "/register" { name: "Ann", email: "ann@example.com", password: "a long password" }
+  as ann post "/notes" { title: "Secret", body: "Nobody knows", color: Color.Blue }
+  assert status == 303
+  as ann get leads_to
+  assert text contains "Nobody knows"
+  as bob get "/notes/1"
+  assert leads_to == "/login"
+}
+```
+
+- `as ann` is a visitor with a name that you make up. Each has a browser of their own, which keeps its cookies until the end of the test.
+- Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. Files and JSON cannot be sent.
+- After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
+- Every test begins with an empty database, so the first row of a table has the id 1. `./oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, and mail is not sent. Programs with tables of another program cannot do this.
+- **Write one for every rule about who may see or change what**, with someone who may and someone who may not.
 
 ## Grammar
 
@@ -1066,7 +1140,7 @@ path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a k
 access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
-test      = "test" string "{" { "assert" expr } "}" ;
+test      = "test" string "{" { "assert" expr | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ name ":" expr { "," name ":" expr } ] "}" ] } "}" ;
 
 block     = "{" { statement } "}" ;
 statement = ( "let" | "var" ) name [ ":" kind ] "=" expr
@@ -1121,4 +1195,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Browser scripts, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.
+Scripts of your own in the browser, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.

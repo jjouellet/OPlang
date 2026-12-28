@@ -61,6 +61,21 @@ os.chdir(f"{WORK}/shop"); inside, WORK = WORK, f"{WORK}/shop"; there = built()
 os.chdir(inside); WORK = inside
 check("programs are built outside their folder, each folder in a place of its own", re.fullmatch("OPLANG_BUILD=/build/[0-9a-f]{16}", here[0]) and here[1] and there[1] and here == built() and there[0] != here[0], (here, there))
 
+# ---- tests that open pages get an empty database, and no way to the outside ----
+def asked_for(*args, **env):
+    for n in ("started", "rm"):
+        if os.path.exists(f"{W}/{n}"): os.remove(f"{W}/{n}")
+    _, given, asked = oplang(*args, **env)
+    db, gone = (open(f"{W}/{n}").read().split("\0")[:-1] if os.path.exists(f"{W}/{n}") else None for n in ("started", "rm"))
+    return given, asked and asked[asked.index("--network") + 1], db, gone, asked
+for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('settings { a: Text as "get" }', False)]:
+    put(f"{WORK}/pages/a.opl", text)
+    given, network, db, gone, asked = asked_for("test", "pages", DATABASE_URL="postgres://real")
+    name = db and db[db.index("--name") + 1]
+    check(f"a database for {text!r}: {opens}", given == ["test", "pages"] and (network == f"container:{name}" and db[db.index("--network") + 1] == "none" and gone == ["rm", "-fv", name] if opens else (network, db, gone) == ("host", None, None)), (given, network, db, gone))
+put(f"{WORK}/pages/a.opl", 'test "a" { as ann get "/" }')
+check("only tests get one", all(asked_for(c, "pages")[1:4] == ("host", None, None) for c in ("check", "build", "explain")))
+
 # ---- ./demo, for a program in any folder ----
 def demo(**env):
     """How it ended, what Docker is asked for the program and for its database, and where each of them is."""
@@ -146,6 +161,9 @@ check("which file the settings go in", "Put it in the file shop/.env.shop.exampl
 for name, what, env in [("a kind of processor that nothing is built for", "a 64-bit ARM processor, and this one has another kind (riscv64)", {"WHO": "0 riscv64"}), ("no bash there", "this server has no bash", {"LOOK": "127"}), ("a server that will not do", "", {"LOOK": "1"}), ("sudo without a terminal", "sudo wants your password", {"WHO": "1000 x86_64"})]:
     said, given, _, curl = deploy("me@server", "shop.example", "shop", **env)
     check(name, what in said and given is None and curl == [] and "Checking" not in said, (said, given))
+said, given, _, _ = deploy("me@server", "shop.example", "pages")
+asked = open(f"{W}/run").read().split("\0")
+check("deploy tests pages too, with a database of its own", given == ["deploy", "pages", "--site", "shop.example", "-o", "/out"] and asked[asked.index("--network") + 1].startswith("container:oplang-pages-") and any(a.endswith(":/out") for a in asked), (said, asked))
 said, given, _, _ = deploy("me@server", "shop.example", "shop", WHO="0 aarch64")
 made = open(f"{W}/build").read().split("\0")
 check("for a server with the other kind of processor, another toolchain builds", "is online" in said and given == ["deploy", "shop", "--site", "shop.example", "--for", "aarch64", "-o", "/out"] and "oplang-both" in open(f"{W}/run").read().split("\0") and made[made.index("--target") + 1] == "both" and "oplang-both" in made and any(a.startswith("oplang.sources=") for a in made), (said, given, made))

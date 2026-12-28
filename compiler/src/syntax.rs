@@ -70,6 +70,22 @@ pub enum Ty {
     Err,
 }
 
+/// A line of a test.
+#[derive(Debug, Clone)]
+pub enum Check {
+    Assert(Expr),
+    /// `as ann post "/notes" { title: "A" }`
+    Step { who: String, method: &'static str, to: Expr, fields: Vec<(String, Span, Expr)>, s: Span },
+}
+impl Check {
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Check::Assert(e) => vec![e],
+            Check::Step { to, fields, .. } => std::iter::once(to).chain(fields.iter().map(|f| &f.2)).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Expr {
     pub s: Span,
@@ -581,7 +597,7 @@ pub struct Program {
     pub databases: Vec<Elsewhere>,
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
-    pub tests: Vec<(String, Vec<Expr>)>,
+    pub tests: Vec<(String, Vec<Check>)>,
     /// Where the text of each `style` block is.
     pub styles: Vec<Span>,
     /// `drop table Draft`: tables that it had, by their names in the database, which
@@ -1102,8 +1118,30 @@ impl<'s> Parser<'s> {
                 self.expect("{")?;
                 let mut asserts = vec![];
                 while !self.eat("}") {
-                    self.expect("assert")?;
-                    asserts.push(self.expr()?);
+                    if self.eat("assert") {
+                        asserts.push(Check::Assert(self.expr()?));
+                        continue;
+                    }
+                    if !self.eat("as") {
+                        let f = self.found();
+                        return self.fail(format!("Expected `assert`, or someone who opens a page, like `as ann get \"/\"`, found {f}."));
+                    }
+                    let (who, _) = self.cased(false, "a name for a visitor")?;
+                    let s = self.at;
+                    let method = ["get", "post", "put", "patch", "delete"].into_iter().find(|m| self.eat(m));
+                    let Some(method) = method else {
+                        return self.fail("Expected `get`, `post`, `put`, `patch` or `delete`.");
+                    };
+                    let (to, mut fields) = (self.expr()?, vec![]);
+                    if self.eat("{") {
+                        while !self.eat("}") {
+                            let (name, s) = self.cased(false, "the name of a field")?;
+                            self.expect(":")?;
+                            fields.push((name, s, self.expr()?));
+                            self.eat(",");
+                        }
+                    }
+                    asserts.push(Check::Step { who, method, to, fields, s });
                 }
                 p.tests.push((name, asserts));
             }

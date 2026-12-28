@@ -57,6 +57,18 @@ Ask that too when one of these is new: `any_owner`, `owned by nobody`, `in any o
 - Work out two or three results by hand, and ask for `test` blocks with those: three nights at 80, with 10% off, are 216.00. Then no later change can break that without anyone noticing.
 - Look at it on a phone, and use it once with only the keyboard.
 
+### If you have the app already, in React, Vue or plain JavaScript
+
+It has to be written again, because nothing of the app runs in the browser here. The old one is a good description of what you want.
+
+- **First look whether it fits.** Maps, editors for text with markup, charts that a script draws, working without a connection, and components or packages that you want to keep are not possible. If the app is about one of those, leave it where it is.
+- **Begin with who may do what.** In many of these apps, some of the rules are only in the browser, where anyone can go around them: a button that is hidden, a page that the router keeps back. Have the AI make a list of all rules in the old app and where each is checked, and read that list yourself. Then each of them becomes a line in a table or an `access`, with a test that opens the page as someone who may not.
+- **Go page by page.** For each one: what does it show, and what can people do there? Ask for that, and not for a translation of the components.
+- **Keep the old one running** until you have tried the same things in both. Try the new one with made-up data first.
+- **What people have saved** can stay in its database, if that is Postgres, MySQL or MariaDB: OPlang can work with tables of other programs. Make a backup before the new app writes to it.
+
+`GUIDE.md` has a table for the AI, with what takes the place of what.
+
 ### Before it goes online
 
 - [ ] `check` and `test` have nothing to say, and you have read `explain`.
@@ -112,6 +124,7 @@ Ask that too when one of these is new: `any_owner`, `owned by nobody`, `in any o
 
 **So that it stays good**
 
+- Write a test that opens pages for every rule about who may see or change what: `as ann post ...`, and then `as bob get ...`, who may not.
 - Put what can be worked out into functions without effects, and test them where it gets difficult: with nothing, with 0, with the last day of February, with the night when the clocks change.
 - One function for the layout of all pages, one `type` for fields that two routes share, and one name for the rows that a list, its count and its total have in common.
 - Write a comment where someone would ask why, and not where the code says what.

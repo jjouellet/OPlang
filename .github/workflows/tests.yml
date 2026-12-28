@@ -1,0 +1,93 @@
+# Runs the tests for every pull request, and once a week, because the systems of the servers
+# and what is known about the packages change by themselves. Each part has a computer of its own.
+name: Tests
+on:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+# Nothing here can change anything, and there are no keys that someone could get at.
+permissions:
+  contents: read
+# A newer version of a change makes the tests of the older one pointless.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  needed:
+    name: what this change needs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+      systems: ${{ steps.look.outputs.systems }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: look
+        # Not through a pipe, which would hide that it failed.
+        run: |
+          .github/needed.sh >>"$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+  parts:
+    name: ${{ matrix.part }}
+    needs: needed
+    if: needs.needed.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [code, live, programs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: nproc; free -m; df -h /
+      - run: ./test "$PART"
+        env:
+          PART: ${{ matrix.part }}
+      - if: always()
+        run: free -m; df -h /
+  servers:
+    name: a server with ${{ matrix.system }}
+    needs: needed
+    if: needs.needed.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.needed.outputs.systems) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./test servers "$SYSTEM"
+        env:
+          SYSTEM: ${{ matrix.system }}
+  holes:
+    name: known holes in packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tests/holes.py
+  # The only one that the rules for `main` have to know. It knows what it wants to see, so that
+  # tests that never ran, for whatever reason, do not count as passed.
+  passed:
+    name: tests passed
+    needs: [needed, parts, servers, holes]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "$ALL"
+          [ "$ALL" = "true: success success success success" ] || [ "$ALL" = "false: success skipped skipped success" ]
+        env:
+          ALL: "${{ needs.needed.outputs.code }}: ${{ needs.needed.result }} ${{ needs.parts.result }} ${{ needs.servers.result }} ${{ needs.holes.result }}"

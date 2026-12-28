@@ -1,31 +1,46 @@
 #!/bin/bash
 # Runs every test: the compiler's own, the live attack suite, random programs, and
-# putting a site on two throwaway servers.
+# putting a site on throwaway servers.
 # Usage: ./test                           everything
-#        ./test random [seconds] [seed]   only random programs and rights, new ones each time
+#        ./test code                      only the own tests of the compiler, the runtime and ./oplang
+#        ./test live                      only the test programs, attacked while they run
+#        ./test programs                  only random programs and rights, always the same ones
+#        ./test servers [system]          only the throwaway servers: debian:13, ubuntu:26.04 and almalinux:9, or another one
+#        ./test random [seconds] [seed]   random programs and rights, new ones each time
 set -eu
 cd "$(dirname "$0")"
+part=${1:-all}
+case $part in
+  all | code | live | programs | random) ;;
+  servers) exec tests/deploy.sh "${@:2:1}" ;;
+  *) sed -n 's/^# Usage: /Usage: /p; s/^#  /  /p' test >&2; exit 2 ;;
+esac
 docker build -q --target dev -t oplang-dev . >/dev/null
+# At most so many processors, and never more than there are: Docker refuses that.
+there=$(docker info -f '{{.NCPU}}')
+most() { echo $((there < $1 ? there : $1)); }
 deploy=
 # With -v, what they saved goes too.
 gone() { docker rm -fv oplang-test-db oplang-test-mariadb oplang-test-mysql >/dev/null 2>&1 || true; }
 trap '{ kill $deploy; gone; } 2>/dev/null || true' EXIT
 gone
 # These ports are below the ones that Linux gives to outgoing connections.
-docker run -d --name oplang-test-db --network host --cpus 2 -m 1g -e POSTGRES_PASSWORD=test \
-  postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
-# Two more, with tables that another program takes care of.
-docker run -d --name oplang-test-mariadb --network host --cpus 2 -m 1g -e MARIADB_ROOT_PASSWORD=test \
-  mariadb:11 --port=19441 --bind-address=127.0.0.1 >/dev/null
-docker run -d --name oplang-test-mysql --network host --cpus 2 -m 1500m -e MYSQL_ROOT_PASSWORD=test \
-  mysql:8 --port=19442 --bind-address=127.0.0.1 --mysqlx=OFF >/dev/null
-inside() { docker run --rm --init --network host --cpus 8 -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
+if [ $part != code ]; then
+  docker run -d --name oplang-test-db --network host --cpus $(most 2) -m 1g -e POSTGRES_PASSWORD=test \
+    postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
+  # Two more, with tables that another program takes care of.
+  docker run -d --name oplang-test-mariadb --network host --cpus $(most 2) -m 1g -e MARIADB_ROOT_PASSWORD=test \
+    mariadb:11 --port=19441 --bind-address=127.0.0.1 >/dev/null
+  docker run -d --name oplang-test-mysql --network host --cpus $(most 2) -m 1500m -e MYSQL_ROOT_PASSWORD=test \
+    mysql:8 --port=19442 --bind-address=127.0.0.1 --mysqlx=OFF >/dev/null
+fi
+inside() { docker run --rm --init --network host --cpus $(most 8) -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
 # Programs that have to be accepted, and what queries `for` someone find.
 random() { inside bash -c 'python3 tests/random_programs.py "$@" & a=$!; python3 tests/rights.py "$@" & b=$!; wait $a; a=$?; wait $b && exit $a' _ "$@"; }
-if [ "${1:-}" = random ]; then
-  random "${2:-60}" "${3:-$RANDOM}"
-  exit
-fi
+case $part in
+  random) random "${2:-60}" "${3:-$RANDOM}"; exit ;;
+  programs) random; exit ;;
+esac
 inside bash -c '
   own() { # folder, build folder: its own tests
     cd /w/$1 && export CARGO_TARGET_DIR=/t/$2 && cargo test --quiet --locked --all-features
@@ -33,15 +48,20 @@ inside bash -c '
   clippy() { # and no warnings
     cd /w/$1 && export CARGO_TARGET_DIR=/t/$2 && cargo clippy --quiet --locked --all-targets --all-features -- -D warnings
   }
-  # First, and alone: one of these compares computing times, and those say
-  # nothing while everything else is being built.
-  (own compiler c); own=$?
-  (clippy compiler c) & a=$!
-  (own runtime rt && clippy runtime rt) & b=$!
-  (own bench/hand hand && clippy bench/hand hand) & c=$!
-  python3 tests/wrapper.py & d=$!
-  CARGO_TARGET_DIR=/t/live tests/live.sh; live=$?
-  wait $a && wait $b && wait $c && wait $d && [ $own = 0 ] && [ $live = 0 ]'
+  failed=0 others=()
+  if [ $1 != live ]; then
+    # First, and alone: one of these compares computing times, and those say
+    # nothing while everything else is being built.
+    (own compiler c) || failed=1
+    (clippy compiler c) & others+=($!)
+    (own runtime rt && clippy runtime rt) & others+=($!)
+    (own bench/hand hand && clippy bench/hand hand) & others+=($!)
+    python3 tests/wrapper.py & others+=($!)
+  fi
+  [ $1 = code ] || CARGO_TARGET_DIR=/t/live tests/live.sh || failed=1
+  for each in "${others[@]}"; do wait $each || failed=1; done
+  exit $failed' _ $part
+[ $part = all ] || exit 0
 # Unlike some of those before, these do not mind when the computer is busy.
 tests/deploy.sh & deploy=$!
 random

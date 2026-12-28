@@ -1,0 +1,118 @@
+# Best practices
+
+How to get a good and safe site out of an AI with OPlang. The first part is for whoever asks for the site. You do not have to read code for it. [The second part](#for-the-ai-and-for-whoever-reads-its-code) is for the AI, and for whoever reads what it wrote: what the compiler accepts, and can still be wrong.
+
+The compiler finds a page that forgot to ask whose data it shows. It cannot know what you wanted. So these two things stay with you: saying it, and looking whether it came out.
+
+## For whoever asks for the site
+
+### Say who may do what
+
+Most of what goes wrong is about that, and an AI fills in what you leave out.
+
+| Instead of | Say |
+| --- | --- |
+| "A site to reserve tennis courts" | "Members sign in and reserve a court for an hour, at most two weeks ahead. Everyone who is signed in sees who has reserved what. Only the board can cancel what someone else has reserved" |
+| "With an admin page" | "Ann is the first admin. An admin can make someone else an admin, and sees names, but not what people write to each other" |
+| "People can share a list" | "Whoever made a list can let others read it, or also change it, and can take that back. They cannot pass it on" |
+
+- **Say what must never happen:** a court that is reserved twice, an invoice that changes after it was paid. That can go into the tables, and then no page can break it.
+- **Say how much there will be.** A page for 50 orders looks different from one for 50,000.
+- **Ask for one thing at a time**, and commit in between, with git. Then you can always go back, and `./oplang changes` has something to compare with.
+- **Never give an AI a key, a password or real data of people.** It does not need them. It can say which setting needs a key, and `openssl rand -hex 32` makes one.
+
+### Look at what `explain` says
+
+`./oplang explain <folder>` says what the app can do. The compiler makes that from the code itself, so it is true whatever the AI says about it. For each of the three examples, that is about 100 lines:
+
+| Part | Ask yourself |
+| --- | --- |
+| `DATA` | Does the site need all of this about people? What it does not keep cannot get out |
+| `PAGES AND ACTIONS` | Does it say `who: anyone` where only some should get in? |
+| `WHO ELSE MAY DO WHAT` | Did you ask for each of these lines? `everyone` is the whole internet |
+| `CROSSES ACCOUNTS` | Each of these looks at the data of all people. Who gets to that page, and what does it show? |
+| `WHAT CAN BECOME WHAT` | Can something that is paid become unpaid again? |
+| `LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT` | Do these mails go to the address of that same account? |
+| `SENDS MAIL`, `OTHER SERVICES`, `SENDS PEOPLE TO OTHER SITES`, `COOKIES`, `JOBS` | Do you know what each of them is for? |
+| `FILES THAT ANYONE CAN OPEN` | Is something in there that is not for everyone? |
+
+### After every change, look at what is different
+
+`./oplang changes <folder>` compares with the last commit. Say you asked for a nicer list of notes, and this comes out:
+
+```
+WHO ELSE MAY DO WHAT (worth a human look)
+  changed: Note
+    new: everyone with an account may read it (data.opl:18)
+```
+
+The site works, the list is nicer, and everybody can read the notes of everybody else. It was one line in a table. This is the moment to ask why.
+
+Ask that too when one of these is new: `any_owner`, `owned by nobody`, `in any order`, `read by everyone`, or a route that is `public`. Each of them is right sometimes. But they also make an error of the compiler go away, and then they are wrong.
+
+### Try it as somebody else
+
+- Sign in as two people, in two browsers, and be a third one who has no account. Copy the address of a page that only one of them may see, and open it as the others.
+- Do what you said must never happen. Reserve the same court twice. Order 0 pieces, and a million.
+- Work out two or three results by hand, and ask for `test` blocks with those: three nights at 80, with 10% off, are 216.00. Then no later change can break that without anyone noticing.
+- Look at it on a phone, and use it once with only the keyboard.
+
+### Before it goes online
+
+- [ ] `check` and `test` have nothing to say, and you have read `explain`.
+- [ ] As long as the README calls OPlang an early version: nothing in there would hurt someone if it got lost or out.
+- [ ] The settings are in `.env.example.com`, and git ignores that file. Every key was made with `openssl rand -hex 32`, and is used for one thing only.
+- [ ] Backups go to another place, with `OP_BACKUP`, and you have the key for them somewhere else too.
+- [ ] You have put a backup back once, while nothing was at stake.
+- [ ] Mail arrives. Try "I forgot my password" with an address of your own.
+- [ ] Someone who knows the law in your country has said what the site needs: often a privacy statement, and a way to see and delete what is kept about someone. OPlang does not know that, and neither does an AI.
+
+### Once it is online
+
+- **Small steps:** change one thing, read `changes`, try it, `deploy`. When something is wrong, go back to the commit before, and `deploy` that.
+- **Update OPlang** now and then: `git pull` in its folder, then `check`, `test` and `deploy` for each site. Its web server is a part of your program, so when a hole in it is fixed, your site only has that after a new `deploy`.
+- **Update the server too**, such as with `apt update && apt upgrade`. `deploy` does not do that for you.
+- **Read the log** once in a while. [SERVER.md](SERVER.md#looking-after-it) says how.
+- **When someone got in, or sees what they should not:** take the site offline first, as it says there, and look for the reason after that. Then give it new keys and passwords. If it was the server itself that someone broke into, start with a new one.
+
+## For the AI, and for whoever reads its code
+
+[GUIDE.md](GUIDE.md) is the whole language. All of the following compiles, so nobody but you will notice it.
+
+**Who may do what**
+
+- Say it in the table, and not in each route. An `any_owner` needs a reason that a line in the table cannot give, such as an account that is looked up by its address, or a total for admins.
+- Whoever may change a column that a line goes by can move the row to where they have more rights. Whoever can set `.role` in their own account gives it to themselves. `explain` says `So they can change who may do what`, and `which anyone can get with POST /...`. Read each of those.
+- A page that only shows fewer buttons protects nothing. The route that they lead to has to refuse.
+- Give the same answer whether or not there is an account, a code or an invitation. Otherwise the answer tells who is a member.
+- Load only what a page shows, with `into`, when a row has more in it than this person should know.
+
+**Two people at the same moment**
+
+- Let the database decide: `unique` in the table, or a condition in the `where` of the update, and look whether it changed 1 row. Only where that is not enough, use `lock`, on the row that everyone needs who looks at the same.
+- A status is an `enum` with `then`, and not three columns with yes or no that can contradict each other.
+- What may happen only once, such as paying out, has to be saved in the same request that finds out that it had not happened yet.
+- In a form that someone can have open for an hour, send a `version` along.
+
+**Other services and mail**
+
+- Call a service last, and save what came out of it before anything else can go wrong. Give it an id of your own, so that it recognizes the same order when it gets that twice.
+- What nobody waits for belongs in a job. A job can run a second time after a crash, so doing it twice must not do harm.
+- Services send their messages again, and in another order. Look at what the message says, and not at how many there were.
+
+**What people send, and what the site keeps**
+
+- Give each number the limits that it has in real life, and not just some limits. `max 99` for how many tickets someone can order is an answer to a question.
+- Nothing that others may not see belongs in a path, because paths end up in the log. Use `query` or `form`.
+- The compiler compares the inputs of a form with the route that it goes to, but not those that a function makes. Compare them yourself.
+- A photo from a phone can say where it was taken. Tell people, when others can open it.
+- Money is a `Decimal`, a day is a `Date`, and whoever types a time also has a `Zone`.
+- Decide how long things stay. A job with `every day` can delete what nobody needs any more. `cascade` decides what goes along when someone deletes their account. Let them do that.
+- A link that was signed is good forever, unless its last day is part of what was signed.
+
+**So that it stays good**
+
+- Put what can be worked out into functions without effects, and test them where it gets difficult: with nothing, with 0, with the last day of February, with the night when the clocks change.
+- One function for the layout of all pages, one `type` for fields that two routes share, and one name for the rows that a list, its count and its total have in common.
+- Write a comment where someone would ask why, and not where the code says what.
+- Before you say that it is done, run `explain`, and compare it with what the person asked for, line by line. Say what is not in there, too.

@@ -371,7 +371,7 @@ backups() {
   if ! backed_up "$1"; then
     off "$daily.timer"
     if stored "$1"; then
-      say "Note: nothing makes backups of $domain by itself yet. README.md says how to set that up, with OP_BACKUP."
+      say "Note: nothing makes backups of $domain by itself yet. SERVER.md says how to set that up, with OP_BACKUP."
     elif [ -n "$(setting OP_BACKUP "$home/backup")" ]; then
       say "Note: OP_BACKUP does nothing here, because $domain has no database on this server. If it is somewhere else, it needs backups there."
     fi
@@ -505,6 +505,8 @@ tell() {
   if [ -e "$was" ]; then mv "$was" "$at"; else rm "${at:?}"; fi
   # The second is how it said that before version 2.11.
   heard caddy | grep '"level":"error"\|^Error: ' >&2 || true
+  # It can have been off before this. Then the old file may still work.
+  systemctl -q is-active caddy || systemctl start caddy 2>/dev/null || say "Caddy does not run, so nobody can reach any site on this server." >&2
   return 1
 }
 # Whether the site answers here, with HTTPS. Without a certificate, it does not.
@@ -708,9 +710,10 @@ END
     exit
     ;;
   stay)
-    # From here on, it also does its jobs. Whoever comes now waits until it is back.
+    # From here on, it also does its jobs. It begins when it is told to, because people are
+    # there already. A restart would end connections that Caddy is just about to use.
     rm -f "${home:?}/coming"
-    systemctl restart "$unit$old.service" || true
+    systemctl kill -s USR1 "$unit$old.service" || true
     why=$(trouble "$old")
     [ -z "$why" ] || { heard "$unit$old.*" | tail -n 15 >&2 || true; wrong="$domain has moved here, but $why"; }
     backups "$old"
@@ -749,7 +752,7 @@ accounts
 [ -z "$old" ] || chgrp "$(user "$old")" "$home/$old/app"
 mkdir -p "$to"
 # Until a move is done, the old server still does all jobs. Here, each would run twice.
-if [ -n "$moving" ]; then echo OP_JOBS=0 >"$home/coming"; else rm -f "${home:?}/coming"; fi
+if [ -n "$moving" ]; then echo OP_JOBS_LATER=1 >"$home/coming"; else rm -f "${home:?}/coming"; fi
 # Only its own user has to run it.
 install -m 750 -g "$(user $new)" app "$to/app"
 # What the file does not mention stays as it is. With other names than those that
@@ -893,8 +896,9 @@ if has ufw && [[ $(ufw status) = *"Status: active"* ]]; then
   for each in 80/tcp 443/tcp 443/udp; do quietly ufw allow $each; done
 fi
 if has firewall-cmd && firewall-cmd -q --state 2>/dev/null; then
-  quietly firewall-cmd -q --permanent --add-port=80/tcp --add-port=443/tcp --add-port=443/udp
-  quietly firewall-cmd -q --reload
+  # Now, and after a restart. With --reload, it would let nobody in for a moment, at every
+  # update, and forget what someone has only set for now.
+  for each in "" --permanent; do quietly firewall-cmd -q $each --add-port=80/tcp --add-port=443/tcp --add-port=443/udp; done
 fi
 
 if [ -n "$ours" ]; then

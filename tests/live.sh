@@ -180,12 +180,18 @@ timeout 30 bash -c "until curl -s -o /dev/null http://127.0.0.1:19209/; do sleep
 curl -s -XPOST -H 'content-type: application/json' -d '{"name":"x"}' http://127.0.0.1:19209/items >/dev/null; kill $s
 expect "own schema" "$(ask rules "select count(*) from apart.item")/$(ask rules "select count(*) from public.item")" 1/0
 ln -s /tmp/t19201 /tmp/notes; ln -s /tmp/t19202 /tmp/features
-python3 tests/limits.py /tmp/notes /tmp/features & limits=$!
-python3 tests/outside.py /tmp/outside & outside=$!
-python3 tests/databases.py run & databases=$!
-failed=0
-python3 tests/live.py 19201 19202 19203 19204 || { failed=1; tail -n 5 /tmp/t19*.log; }
-wait $limits || { failed=1; tail -n 5 /tmp/limits*.log; }
-wait $outside || failed=1
-wait $databases || failed=1
+suite() {
+  case $1 in
+    live) python3 tests/live.py 19201 19202 19203 19204 || { tail -n 5 /tmp/t19*.log; return 1; } ;;
+    limits) python3 tests/limits.py /tmp/notes /tmp/features || { tail -n 5 /tmp/limits*.log; return 1; } ;;
+    outside) python3 tests/outside.py /tmp/outside ;;
+    databases) python3 tests/databases.py run ;;
+  esac
+}
+failed=0 others=()
+for each in limits outside databases live; do
+  # Some checks measure how long something takes. So these only run side by side where there is room for it.
+  if [ $(nproc) -ge 8 ]; then suite $each & others+=($!); else suite $each || failed=1; fi
+done
+for each in "${others[@]}"; do wait $each || failed=1; done
 exit $failed

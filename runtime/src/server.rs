@@ -738,6 +738,11 @@ fn port(addr: SocketAddr, alone: bool) -> std::io::Result<std::net::TcpListener>
 fn socket() -> Option<std::os::unix::net::UnixListener> {
     let s = socket2::Socket::from(std::io::stdin().as_fd().try_clone_to_owned().ok()?);
     let ours = s.is_listener().ok()? && s.local_addr().ok()?.is_unix() && s.set_nonblocking(true).is_ok();
+    // Each command that systemd starts for this program, like `ExecStop`, gets the same
+    // socket. For that, systemd undoes the line above, also here. Then looking for the next
+    // visitor would keep a whole thread, and everyone it serves, until somebody comes. So
+    // that may only take a moment.
+    let ours = ours && s.set_read_timeout(Some(Duration::from_millis(1))).is_ok();
     ours.then(|| s.into())
 }
 /// Tells systemd that visitors can come, if it wants to know (`Type=notify`).
@@ -949,7 +954,7 @@ const MOST: usize = 1024;
 /// has to leave room for everything else.
 const LEAST_MB: usize = MAX_ARENA >> 19;
 /// Every number that the server can be told, with the least and the most.
-const NUMBERS: [(&str, usize, usize); 10] = [
+const NUMBERS: [(&str, usize, usize); 11] = [
     ("PORT", 1, 65535),
     ("OP_MEMORY_MB", LEAST_MB, 1 << 24),
     ("OP_THREADS", 1, MOST),
@@ -958,6 +963,7 @@ const NUMBERS: [(&str, usize, usize); 10] = [
     ("OP_EXTRA_READERS", 0, MOST),
     ("OP_EXTRA_WRITERS", 0, MOST),
     ("OP_JOBS", 0, 64),
+    ("OP_JOBS_LATER", 0, 1),
     ("OP_STALL_SECONDS", 1, 3600),
     ("OP_PROXIES", 0, 16),
 ];
@@ -1086,6 +1092,10 @@ fn run<A: App>() -> Result<(), String> {
     let jobs = number("OP_JOBS", 4.min(room / 4).min(there / 2).min(share(8) / MAX_ARENA).max(1))?;
     #[cfg(not(feature = "jobs"))]
     let jobs = 0;
+    // While a site moves to this server, the one where it was still does the jobs. This
+    // one begins when it gets the signal USR1. Starting it again instead would end
+    // connections on which someone is just about to ask something.
+    let (begin, begins) = watch::channel(number("OP_JOBS_LATER", 0)? == 0);
     // One more takes the next job, and says what became of those that failed.
     let theirs = if jobs > 0 { jobs + 1 } else { 0 };
     let room = room.saturating_sub(theirs).max(2);
@@ -1180,6 +1190,13 @@ fn run<A: App>() -> Result<(), String> {
             tokio::task::LocalSet::new().block_on(&rt, work::<A>(door, w, places, limit, stop))
         });
     }
+    use tokio::signal::unix::{signal, SignalKind};
+    // Also without jobs, or that signal would end the program.
+    let inside = main.enter();
+    let mut called = signal(SignalKind::user_defined1()).map_err(|e| e.to_string())?;
+    drop(inside);
+    #[cfg(not(feature = "jobs"))]
+    drop(begins);
     #[cfg(feature = "jobs")]
     if jobs == 0 {
         log!("[note] OP_JOBS is 0, so this server runs no jobs. They wait for another one.");
@@ -1190,17 +1207,22 @@ fn run<A: App>() -> Result<(), String> {
             let pool = Pool::new(longer, 1, 0, jobs, 0);
             #[cfg(feature = "mysql")]
             let _ = pool.away.set(crate::mysql::Pool::all(&away, Some(jobs)));
-            tokio::task::LocalSet::new().block_on(&rt, crate::jobs::work::<A>(database, pool, jobs, stop))
+            tokio::task::LocalSet::new().block_on(&rt, crate::jobs::work::<A>(database, pool, jobs, begins, stop))
         });
     }
     say!("Listening on {at} with {threads} threads");
     started();
     let done = main.block_on(async {
-        use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
         let mut told = async || tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} };
         let mut chores = Box::pin(chores::<A>(&database, stopping));
-        let broken = tokio::select! { _ = told() => false, _ = &mut chores => false, _ = BROKEN.notified() => true };
+        let calls = async {
+            while called.recv().await.is_some() {
+                begin.send_replace(true);
+            }
+            std::future::pending::<()>().await
+        };
+        let broken = tokio::select! { _ = told() => false, _ = &mut chores => false, _ = calls => false, _ = BROKEN.notified() => true };
         stop.send_replace(true);
         // Until every thread is done, or someone insists. `chores` moves in here,
         // because `stop` waits for it too, until its time is up and it is dropped.

@@ -1,0 +1,55 @@
+# Helping with OPlang
+
+## What helps most
+
+- **Have an AI build something with it**, and tell us where it got stuck, or where the compiler refused something that was right. The smallest program that shows it is worth more than a long story.
+- **Find something that the compiler accepts and should refuse.** If someone could use that to get at what is not theirs, it is a security hole. Then please go to [SECURITY.md](SECURITY.md) first.
+- **Take something from [TODO.md](TODO.md).** Say so in an issue, so that nobody does it twice.
+
+Please open an issue before you change the language or add a package. The rules that settle most arguments are at the top of [SPEC.md](SPEC.md): the compiler is the reviewer, secure by default, one way to do each thing, and syntax that a model already knows. So something that can be written already does not get a second way, also if that would be shorter.
+
+Most of OPlang was written by AI, and yours can be too. But look at it before you send it, know why each line is there, and say in the pull request that an AI wrote it.
+
+## Where things are
+
+| | |
+| --- | --- |
+| `compiler/` | Reads `.opl` files, checks them, and writes Rust |
+| `runtime/` | The web server, the database access and the sign-in that every program is built with |
+| `deploy/` | Puts a program on a server. `send.sh` runs here, `server.sh` there |
+| `oplang`, `demo`, `test` | Scripts that run all of that in Docker |
+| `tests/` | See below |
+| `examples/` | Three complete apps, which are tested too |
+| `bench/` | The speed test, the speed recording, and the test with AI |
+
+## Running the tests
+
+You need Linux and Docker, nothing else.
+
+```sh
+./test                    # everything
+./test code               # only the own tests of the compiler, the runtime and ./oplang
+./test live               # only the test programs, attacked while they run
+./test programs           # only random programs, which have to be accepted, and random rights
+./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
+./test servers fedora:43  # or with another system. .github/needed.sh has all 13
+./test random             # a minute of random programs, new ones each time
+```
+
+After the first time, all of it takes about 20 minutes on a computer with 16 processors. `./test code` takes about 5 minutes with 2 processors, also the first time. What the tests build stays in the Docker volume `oplang-target`, so that they are faster the next time.
+
+## What a change needs
+
+- **A new rule:** a case in `tests/cases.opl`, once accepted and once refused.
+- **The language:** also `GUIDE.md`, with its grammar, and `Writer` in `tests/random_programs.py`, which writes programs that have to be accepted. Lines like `read by .paper` go into `tests/rights.py` too. Then run `./test random` a few times. When it finds something, the guide decides who is right.
+- **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
+- **`./oplang` itself:** a check in `tests/wrapper.py`. What it does on a server: one in `tests/deploy.py`.
+- **A mistake that you repair:** first a check that fails because of it, and then the repair.
+
+Write for someone who does not know the code yet, in plain English. That goes for comments, messages of the compiler, and the texts here. A comment says why, and not what.
+
+## How it gets in
+
+Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. When the check `tests passed` is green, a maintainer looks at it and merges it.
+
+By sending something, you agree that it comes under the same [Apache License 2.0](LICENSE) as the rest. Only send what is yours to give.

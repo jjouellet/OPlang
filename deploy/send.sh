@@ -110,7 +110,7 @@ look() {
   heard $1 <"$tmp/said" >&2
   [ $code = 0 ] || exit 1
   said=$(on $1 bash -s look $does <"$here/deploy/server.sh") || {
-    [ $? != 127 ] || stop "this server has no bash. README.md says which systems will do."
+    [ $? != 127 ] || stop "this server has no bash. SERVER.md says which systems will do."
     exit 1
   }
   read -r _ user cpu <<<"$(grep '^oplang ' <<<"$said" || true)"
@@ -246,7 +246,7 @@ The program runs on the server, but https://$domain does not lead to it yet:
   $why
 Where you manage the domain, make an $record record for $domain with the address of the server ($address), and take out others for that name, also $other records.
 If there is a firewall in front of the server, it has to let ports 80 and 443 through.
-If the domain is at Cloudflare, switch its proxy off for this name (DNS only) until this works. README.md says how to switch it on again.
+If the domain is at Cloudflare, switch its proxy off for this name (DNS only) until this works. SERVER.md says how to switch it on again.
 Then run this again, which also gets the certificate for HTTPS right away.
 END
     exit 1

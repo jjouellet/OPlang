@@ -1,6 +1,6 @@
 """Checks ./oplang itself, with a `docker`, `git`, `ssh` and `curl` that only write
-down what they are asked. Usage: wrapper.py, from the folder of the project"""
-import fcntl, gzip, os, pty, re, shutil, struct, subprocess, tempfile, termios
+down what they are asked, and which tests a pull request gets. Usage: wrapper.py, from the folder of the project"""
+import fcntl, gzip, itertools, json, os, pty, re, shutil, struct, subprocess, tempfile, termios
 from client import check, finish
 
 W = tempfile.mkdtemp()
@@ -10,9 +10,10 @@ def put(path, text, mode=0o644):
     with open(path, "w") as f: f.write(text)
     os.chmod(path, mode)
 for name in ("Dockerfile", "GUIDE.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
-shutil.copy("oplang", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy"); left_out = open(".dockerignore").read().split()
+shutil.copy("oplang", PROJECT); shutil.copy("demo", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy"); left_out = open(".dockerignore").read().split()
+NEEDED = os.path.abspath(".github/needed.sh"); steps = re.findall(r"run: \|\n((?: {10}.*\n)+)", open(".github/workflows/tests.yml").read())
 # The ones for `deploy` are in another part of it, and only go to a server.
-known = set(re.findall(r"`(OP_[A-Z_]+)`", open("README.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
+known = set(re.findall(r"`(OP_[A-Z_]+)`", open("SERVER.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
 case "$1 $*" in image*Architecture*) echo amd64 ;; image*) ;; *) printf '%s\\0' "$@" >"{W}/$1" ;; esac
@@ -48,7 +49,7 @@ check("git is asked about the right file", open(f"{W}/git").read() == "-C shop -
 # ---- the settings of the program ----
 said, _, asked = oplang("run", "shop", APP_B_KEY="hunter2 b", APP_NAME="", DATABASE_URL="hunter2 c", OP_MAIL="smtps://me:hunter2@x", OTHER="d")
 named = [b for a, b in zip(asked, asked[1:]) if a == "-e"]
-check("every setting in the README goes along", len(known) > 10 and known <= set(named), known - set(named))
+check("every setting in SERVER.md goes along", len(known) > 10 and known <= set(named), known - set(named))
 check("settings go along by name, so that no list of programs shows a key", {"APP_B_KEY", "APP_NAME", "DATABASE_URL"} <= set(named) and "OTHER" not in named and "hunter2" not in " ".join(asked) + said, asked)
 
 # ---- a program is built outside its folder, so a build that came with the folder is never used ----
@@ -59,6 +60,10 @@ here = built()
 os.chdir(f"{WORK}/shop"); inside, WORK = WORK, f"{WORK}/shop"; there = built()
 os.chdir(inside); WORK = inside
 check("programs are built outside their folder, each folder in a place of its own", re.fullmatch("OPLANG_BUILD=/build/[0-9a-f]{16}", here[0]) and here[1] and there[1] and here == built() and there[0] != here[0], (here, there))
+
+# ---- ./demo, for a program in any folder ----
+r = subprocess.run([f"{PROJECT}/demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128"}); asked = open(f"{W}/run").read().split("\0")[:-1]
+check("./demo runs a program that is somewhere else", r.returncode == 0 and f"{WORK}/shop:/work" in asked and asked[-2:] == ["oplang", "run"], (r, asked))
 
 # ---- when to build the toolchain again ----
 before = sources()
@@ -256,5 +261,27 @@ for does, want in (("changes", False), ("run", True)):
     said, given, _ = changes("lazy", does=does)
     check(f"nor does {does} get anything that is missing there", (given is not None) == want == ("git does not have all of that version" not in said) and not os.path.exists(ran), (said, given, os.path.exists(ran)))
     if os.path.exists(ran): os.remove(ran)
+
+# ---- which tests a pull request gets. Without them, a change would look as if it had passed ----
+PULL = f"{WORK}/pull"; put(f"{PULL}/README.md", "")
+def on_github(run, **env):
+    """How GitHub runs a step: `bash -e`, so what fails before a | goes unseen."""
+    r = subprocess.run(["bash", "-e", "-c", run], cwd=PULL, capture_output=True, text=True, env={"PATH": os.environ["PATH"], **env}); return r.returncode == 0, r.stdout
+def needed(*files, event="pull_request"):
+    for f in files: put(f"{PULL}/{f}", f"{f} {os.urandom(4).hex()}")
+    git("add", "-A", at=PULL); git("commit", "--allow-empty", "-m", "x", at=PULL)
+    ok, said = on_github(NEEDED, GITHUB_EVENT_NAME=event); said = dict(l.split("=", 1) for l in said.splitlines())
+    return ok, said.get("code"), len(json.loads(said.get("systems", "[]")))
+git("init", at=PULL); check("a change that cannot be looked at stops there", needed() == (False, None, 0))
+for files, want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], ("false", 1)), (["README.md", "GUIDE.md"], ("true", 1)), (["SERVER.md"], ("true", 1)), (["examples/README.md"], ("true", 1)), (["compiler/src/main.rs"], ("true", 1)), ([], ("true", 1)),
+                    (["README.md", "deploy/server.sh"], ("true", 13)), (["tests/client.py"], ("true", 13)), ([".github/needed.sh"], ("true", 13)), ([".github/workflows/tests.yml"], ("true", 13))]:
+    got = needed(*files); check(f"what a change of {' and '.join(files) or 'nothing'} needs", got == (True, *want), got)
+got = needed("README.md", event="schedule"); check("and everything once a week", got == (True, "true", 13), got)
+put(f"{PULL}/.github/needed.sh", "#!/bin/bash\nexit 1\n", 0o755)
+check("when that fails, it is seen", len(steps) == 2 and not on_github(steps[0], GITHUB_OUTPUT=f"{W}/said")[0], steps)
+every = itertools.product(("", "true", "false"), *[("success", "skipped")] * 4)
+every = [f"{code}: {' '.join(r)}" for code, *r in every] + [f"{code}: {' '.join('success' if j != i else bad for j in range(4))}" for code in ("true", "false") for bad in ("failure", "cancelled", "") for i in range(4)]
+passed = [a for a in every if on_github(steps[-1], ALL=a)[0]]
+check("only what ran and passed counts as passed, or what a text does not need", passed == ["true: success success success success", "false: success skipped skipped success"], passed)
 
 finish("checks of ./oplang")

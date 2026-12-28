@@ -125,9 +125,9 @@ def remains(site):
 def saved(site, when="last"):
     """What the copies have in them that `remove` or `restore` made here."""
     return [gzip.open(f"{W}/{n}", "rt", encoding="utf-8").read() for n in sorted(os.listdir(W)) if n.startswith(f"{site}-") and n.endswith(f"-{when}.sql.gz")]
-def readme(about):
-    """Does what README.md says there, with the names of this site."""
-    row = next(l for l in open("README.md", encoding="utf-8") if l.startswith(f"| {about}"))
+def advice(about):
+    """Does what SERVER.md says there, with the names of this site."""
+    row = next(l for l in open("SERVER.md", encoding="utf-8") if l.startswith(f"| {about}"))
     return "\n".join(there(c.replace("example.com", SHOP).replace("example_com", SHOP.replace(".", "_"))) for c in re.findall("`([^`]{9,})`", row.split(" | ")[1])).strip()
 def closed(name): return there(f"for how in http://127.0.0.1:2019 '--unix-socket /var/lib/caddy/admin.sock http://localhost'; do runuser -u {name} -- curl -s -m 5 $how/config/; echo $?; done; runuser -u {name} -- flock -n /run/oplang-deploy.lock true 2>/dev/null; echo $?") == "7\n7\n66"
 def sql(query, at=SERVER, db="op_shop_internal", who="postgres"): return there(f"cd /; runuser -u {who} -- psql -d {db} -tA -c \"{query}\"", at=at)
@@ -150,10 +150,10 @@ def new():
 
     # ---- the first time ----
     there("mkdir /var/tmp/oplang.aaaaaaaaaa /var/tmp/oplang.bbbbbbbbbb && touch -d '2 days ago' /var/tmp/oplang.aaaaaaaaaa")
-    said, code = deploy(settings=f"# mine\nAPP_MOTTO='{MOTTO}'\nAPP_LINK_KEY={KEY}\nPORT=1\nLD_PRELOAD=/x.so\n")
+    said, code = deploy(settings=f"# mine\nAPP_MOTTO='{MOTTO}'\nAPP_LINK_KEY={KEY}\nPORT=1\nLD_PRELOAD=/x.so\nOP_JOBS_LATER=1\n")
     check("what a broken line left behind goes, and what someone is just sending stays", there("ls -d /var/tmp/oplang.*; rmdir /var/tmp/oplang.bbbbbbbbbb") == "/var/tmp/oplang.bbbbbbbbbb")
     check("runs, and says what is left to do", code == 1 and "Could not resolve host" in said and f"an A record for {SHOP}" in said and SERVER in said, said)
-    check("some things are not for the file", "PORT in .env.shop.internal is left out" in said and "line 5: this is left out" in said, said)
+    check("some things are not for the file", all(f"{n} in .env.shop.internal is left out" in said for n in ("PORT", "OP_JOBS_LATER")) and "line 5: this is left out" in said, said)
     # This time from a computer with the wrong date: what it sends looks older than a day at once.
     trust(); os.remove(f"{W}/site/.env.{SHOP}"); said, code = deploy(CLOCK="2 days ago")
     check("online, but not known everywhere yet", code == 0 and "is online. This computer does not know the address yet" in said and "Installing" not in said, said)
@@ -226,15 +226,15 @@ def new():
     check("each with users of its own", len(users) == 6 and max(map(len, users)) <= 32 and [gets_in(w) for w in users].count(True) == 3 and there(f"id -nu $(stat -c %u /proc/$(systemctl show -p MainPID --value oplang-{OTHER}@a))") in users, users)
     check("and its own database", there("cd /; runuser -u postgres -- psql -tAc \"select string_agg(datname, ' ' order by datname) from pg_database where datname ~ '^(op_|mine)'\"; runuser -u postgres -- psql -d mine -tAc 'select count(*) from note'") == "mine op_shop_internal\n0")
 
-    check("the log", f"Listening on /run/oplang/{name}." in readme("Read the log"))
+    check("the log", f"Listening on /run/oplang/{name}." in advice("Read the log"))
     # This app has no admins.
-    check("a look into the database", readme("Look into the database") == "" and 'column "admin" of relation "user" does not exist' in readme("Make someone the first admin"))
+    check("a look into the database", advice("Look into the database") == "" and 'column "admin" of relation "user" does not exist' in advice("Make someone the first admin"))
 
     # ---- the server starts again ----
     reboot()
     check("a restart of the server brings everything back", until(lambda: (motto(), motto(OTHER)) == ("One", "Other"), 40) and ask("/notes", cookie=cookie)[1] == b"1", (motto(), motto(OTHER)))
     check("only one of each", sorted(re.findall(r"oplang-\S+@[ab]\.(\w+)", there("systemctl list-units --no-legend 'oplang-*@*'"))) == ["service"] * 2 + ["socket"] * 2, there("systemctl list-units --no-legend 'oplang-*'"))
-    said = readme("Take the site offline")
+    said = advice("Take the site offline")
     check("one site can go offline, and the other stays", gone() and motto(OTHER) == "Other", (said, motto(), motto(OTHER)))
     said, code = deploy()
     check("and comes back with all it had", code == 0 and motto() == "One" and ask("/notes", cookie=cookie)[1] == b"1", said)
@@ -286,7 +286,7 @@ def used():
     check("not while every program can change what Caddy does", code == 1 and "every program on this server" in said and "Checking" not in said, said)
     there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", copied(said), re.M) or [""])[0] + mine)
     # Whom the server asks for addresses, and who does not hear the first question. Fedora only asks for names with a dot.
-    there("cat >/root/names; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
+    there("cat >/root/names; cat /etc/resolv.conf >/root/resolv; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
 use IO::Socket::INET; my $s = IO::Socket::INET->new(Proto => "udp", LocalAddr => "127.0.0.1", LocalPort => 53) or die; my $heard = 0;
 while (my $from = $s->recv(my $q, 999)) {
   next if !$heard++; my $a = unpack("n", substr $q, -4) == 1;
@@ -294,9 +294,13 @@ while (my $from = $s->recv(my $q, 999)) {
 }
 """)
     names(f"{SHOP} www.{SHOP}"); until(lambda: trust() or "BEGIN" in open(f"{W}/root.crt").read()); outside = answers(443)
+    if not APT: there("firewall-cmd -q --add-port=9999/tcp")
     said, code = deploy()
     check("a server with Postgres, Caddy and a firewall", code == 0 and closed("op_shop_internal") and connections() == "100|75" and motto() == "One" and "Installing" not in said and ("Status: active" in there("ufw status") if APT else there("firewall-cmd --state") == "running"), said)
     check("which only opens now", not outside and answers(443) and not answers(5432))
+    # Loading all rules again would shut out everyone who comes in that moment. It also forgets what someone has only set for now, and that shows here.
+    ports = there("ufw status" if APT else "firewall-cmd --permanent --list-ports"), there("ufw status" if APT else "firewall-cmd --list-ports")
+    check("for good, and without loading all rules again", all(each in l for l in ports for each in ("80/tcp", "443/tcp", "443/udp")) and (APT or "9999/tcp" in ports[1]), ports)
     check("and a site of someone else", theirs() == b"near" and mine in there("cat /etc/caddy/Caddyfile"))
 
     # ---- an update while people use the site ----
@@ -379,14 +383,21 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     check("its front page is broken", kept and "[31mfalling over" in said and not re.search("[\x1b\x80-\x9f]", said) and "its front page fails with 500" in said, said)
     said, kept = page("exit"); check("its front page ends the program", kept and "falling over" in said and "its front page does not answer" in said, said)
     # Caddy only looks at the settings again when a site has changed, such as here, where www. leads elsewhere. It works already, but for systemd it is still starting.
-    there("mkdir -p /run/systemd/system/caddy.service.d; cat >/run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload; systemctl restart --no-block caddy", input="[Service]\nExecStartPost=/bin/sh -c 'until [ -e /run/go ]; do sleep 0.1; done'\n"); until(lambda: there("systemctl show -p SubState --value caddy") == "start-post" and motto() == "Two")
+    there("mkdir -p /run/systemd/system/caddy.service.d; cat >/run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload; systemctl restart --no-block caddy", input="[Service]\nTimeoutStartSec=600\nExecStartPost=/bin/sh -c 'until [ -e /run/go ]; do sleep 0.1; done'\n")
+    # Caddy first lets requests come to an end, so this can take 5 seconds longer. A file that is wrong would keep it from starting. The site
+    # is built meanwhile, and Fedora normally ends what has not started after 45 seconds.
+    starting = until(lambda: there("systemctl show -p SubState --value caddy") == "start-post" and motto() == "Two", 30)
     there("printf 'nonsense {\\n' >/etc/caddy/oplang/other; sed 's/ www/\\n127.0.0.9 www/' /etc/hosts >/root/hosts; cat /root/hosts >/etc/hosts"); put(f"{W}/site/.env.{SHOP}", "APP_MOTTO=Three\n")
     p, said = begin("Starting it", "deploy", f"root@{SERVER}", SHOP, "site"); until(lambda: p.poll() is not None or there("pgrep -f 'systemctl start cadd[y]'") != "", 30); there("touch /run/go"); told, code = rest(p); said += told
     there("rm /run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload")
-    check("Caddy refuses", code == 1 and "unrecognized directive" in said and "Caddy does not take the new site. The old version goes on." in said and motto() == "Two" and current() == now, said)
-    there("mv /etc/caddy/oplang/other /root/")
+    check("Caddy refuses", starting and code == 1 and "unrecognized directive" in said and "Caddy does not take the new site. The old version goes on." in said and motto() == "Two" and current() == now, said)
+    there("systemctl stop caddy"); said, code = deploy()
+    check("and does not run either", code == 1 and "unrecognized directive" in said and "Caddy does not run, so nobody can reach any site on this server." in said and current() == now, said)
+    there("mv /etc/caddy/oplang/other /root/; systemctl start caddy")
     answer, took = near.result()
     check("a call finds its way, also when a question gets lost", answer == (200, b'"near"') and took > 4, (answer, took))
+    # That one sends everybody to this server, also whoever looks for packages, as `deploy` does below.
+    there("cat /root/resolv >/etc/resolv.conf; systemctl stop names")
 
     # ---- crashes and lost connections ----
     there(f"systemctl kill -s KILL oplang-{SHOP}@{now}")
@@ -396,8 +407,9 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     saving = ThreadPoolExecutor().submit(ask, "/notes", "POST", {"body": "z"}, cookie); until(lambda: sql("select count(*) from pg_locks where not granted") == "1")
     there(f"systemctl kill -s KILL oplang-{SHOP}@{now}"); other.result()
     check("what a crash interrupts is not done a second time", (saving.result()[0], ask("/notes", cookie=cookie)[1]) == (502, had), (saving.result(), had))
-    there("systemctl kill -s KILL caddy")
-    check("Caddy comes back too", until(lambda: motto() == "Two") and there("systemctl reload caddy && systemctl show -p NRestarts --value caddy") == "1", there("systemctl status caddy | head -n 5"))
+    # The tries from before, when its settings were wrong, still count.
+    tries = int(there("systemctl show -p NRestarts --value caddy")); there("systemctl kill -s KILL caddy")
+    check("Caddy comes back too", until(lambda: motto() == "Two") and there("systemctl reload caddy && systemctl show -p NRestarts --value caddy") == str(tries + 1), there("systemctl status caddy | head -n 5"))
     # ---- Caddy tries to start, again and again ----
     there("cat >/run/systemd/system/caddy.service.d/slow.conf; systemctl daemon-reload", input="[Service]\nRestartSec=99\n")
     def instead(address):
@@ -616,13 +628,13 @@ def move():
     check("a site", code in (0, 1) and motto() == "One" and ask("/notes", "POST", {"body": "x"}, cookie)[1] == b"1", said)
     sql("create table op_mail (id int); insert into op_mail values (1); create table op_token (id int); insert into op_token values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who="op_shop_internal")
     going = [f"root@{SERVER}", f"root@{SECOND}", SHOP, "site"]
-    tells = lambda: there(f"tr '\\0' '\\n' </proc/$(systemctl show -p MainPID --value oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).service)/environ | grep -E '^OP_(JOBS|PROXIES)=' | sort", at=SECOND)
+    tells = lambda: there(f"tr '\\0' '\\n' </proc/$(systemctl show -p MainPID --value oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).service)/environ | grep -E '^OP_(JOBS_LATER|PROXIES)=' | sort", at=SECOND)
     check("not to where it is", "the same server twice" in oplang("move", going[0], going[0], SHOP, "site")[0])
     # Here Caddy makes its certificates itself, and the servers do not know it yet.
     said, code = oplang("move", *going)
     check("when the old server does not get to the new one, nothing changes", code == 1 and "does not get to the new one" in said and "Nothing has changed for visitors" in said and "Closing" not in said and motto() == "One", said)
     check("nor does the new one let anybody save something that the last copy replaces", ask("/motto", at=SECOND)[0] == ask("/notes", "POST", {"body": "x"}, cookie, at=SECOND)[0] == 503, motto(at=SECOND))
-    check("and it runs no jobs, because the old one still does", tells() == "OP_JOBS=0\nOP_PROXIES=1", tells())
+    check("and it runs no jobs, because the old one still does", tells() == "OP_JOBS_LATER=1\nOP_PROXIES=1", tells())
     there("cat >/usr/local/share/ca-certificates/caddy.crt && update-ca-certificates" if APT else "cat >/etc/pki/ca-trust/source/anchors/caddy.pem && update-ca-trust", input=open(f"{W}/root.crt").read()); there("systemctl restart caddy")
 
     # ---- someone broke into the old server, and would like to have the new one and this computer too ----
@@ -675,8 +687,12 @@ def move():
     check("and when there is none to take it off again, it is there until there is", "No space left" in said[0] and [s[-6:] for s in said] == ["code 1", "code 0"] and shut == 503 and works == motto() == "One", (said, shut, works))
 
     # With its database somewhere else, both servers have the same one. The old one has to be able to go on up to the end.
-    said = [half(*args, files={"app": SERVES.replace("ALSO", ""), "settings": 'DATABASE_URL="postgres://x@192.0.2.1/x"\n', "stores": ""}, at=SECOND) for args in (("put", "far.internal", "1", "moving"), ("take", "far.internal", SERVER), ("stay", "far.internal"))]
+    begins = SERVES.replace("ALSO", '$SIG{USR1} = sub { print STDERR "asked: jobs.\\n" }')
+    said = [half(*args, files={"app": begins, "settings": 'DATABASE_URL="postgres://x@192.0.2.1/x"\n', "stores": ""}, at=SECOND) for args in (("put", "far.internal", "1", "moving"), ("take", "far.internal", SERVER), ("stay", "far.internal"))]
     check("a database that both use only loses the old rules at the end", [re.findall(r"asked: (migrate.*)\.", s) for s in said] == [["migrate add"], [], ["migrate"]] and all(s.endswith("code 0") for s in said), said)
+    # A restart at the end would now and then break off what somebody just saves.
+    heard = re.findall(r"asked: (\w+)\.", there("journalctl -o cat -u 'oplang-far.internal@*'", at=SECOND))
+    check("and the new one is told to begin with the jobs, and not started again", heard.count("jobs") == 1 and heard[-1] == "jobs", heard)
 
     # ---- and now for real ----
     busy, results, saved = [True], [], []
@@ -696,9 +712,11 @@ def move():
     # In the instant when Caddy gets other settings, it ends connections that are just
     # made. What was asked on them has not been done either, which the next check shows.
     ended = [k for _, k in results if "RemoteDisconnected" in str(k) or "ConnectionReset" in str(k)]
-    check("visitors only wait a moment, or see that page", set(kinds) - set(ended) <= {200, 503} and len(ended) <= 2 * len(crowd) and max(shut) - min(shut) < 30, (kinds, max(shut) - min(shut)))
+    fine = set(kinds) - set(ended) <= {200, 503} and len(ended) <= 2 * len(crowd) and max(shut) - min(shut) < 30
+    seen = "" if fine else [there("journalctl -u caddy -o short-precise | grep '\"level\":\"error\"' | tail -n 3 | cut -c1-400", at=at) for at in (SERVER, SECOND)]
+    check("visitors only wait a moment, or see that page", fine, (kinds, max(shut) - min(shut), seen))
     check("nothing that they saved is lost, and they are still signed in", ask("/notes", cookie=cookie)[1] == str(len(saved) + 1).encode() and len(saved) > 20, (ask("/notes", cookie=cookie), len(saved)))
-    check("mail that still has to go out goes along, and so do links that work once, and all jobs, which run there now", sql("select count(*) from op_mail", at=SECOND) == sql("select count(*) from op_token", at=SECOND) == "1" and sql("select count(*) from op_job", at=SECOND) == "2" and tells() == "OP_PROXIES=1", tells())
+    check("mail that still has to go out goes along, and so do links that work once, and all jobs, which run there now, also after a restart", sql("select count(*) from op_mail", at=SECOND) == sql("select count(*) from op_token", at=SECOND) == "1" and sql("select count(*) from op_job", at=SECOND) == "2" and tells() == "OP_JOBS_LATER=1\nOP_PROXIES=1" and there(f"ls /opt/oplang/{SHOP}/coming 2>/dev/null; true", at=SECOND) == "", tells())
     check("both servers lead to it, with its certificate", motto(at=SERVER) == motto(at=SECOND) == "Two" and there(f"cat /opt/oplang/{SHOP}/current/settings", at=SECOND) == f'APP_LINK_KEY="{KEY}"\nAPP_MOTTO="Two"')
     # Or it would send the mail that is still in its database once more, when the server starts again.
     check("the old one has stopped for good", set(there(f"for f in is-active is-enabled; do systemctl $f oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).{{socket,service}}; done").split()) == {"inactive", "disabled"})

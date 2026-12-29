@@ -92,29 +92,29 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
 - [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
-- [ ] Try it on a real Mac. GitHub does that with Colima (`a Mac` in the tests), but nobody has with Docker Desktop, or with an Apple processor
+- [ ] Try it on a real Mac. GitHub does that with Colima (`a Mac` in the tests), once a week and when a change can matter there, but nobody has with Docker Desktop, or with an Apple processor
 - [x] Try it on Windows with WSL and Docker Desktop. Someone did: `demo` could not reach its database, and with the repair it works there
 - [ ] Try `oplang run` with Docker Desktop and its setting for the network of the computer. Docker says that this is enough, but nobody has tried it
 - [x] Docker without root. There, nothing could write into the folder of a program, so `run`, `build` and `test` did not work (`./test rootless`)
 - [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
 ## 5b. Install it like any other tool
-Until the first release, everyone has to clone this repository, let it build a Docker image, and write `../OPlang/oplang` for every command. It should be like Composer or Lando: install it once, and then `oplang` works in every folder.
+Before this, everyone had to clone this repository, let it build a Docker image, and write `../OPlang/oplang` for every command. Now it is like Composer or Lando: install it once, and then `oplang` works in every folder. The first preview came out on 2026-12-29.
 
 Measured on 2026-12-29: the compiler alone is one file of 7 MB that needs neither Docker nor Rust, and `check` takes 0.006 s with it, instead of 0.44 s through Docker. Only what makes a program out of it (`run`, `test`, `build`, `deploy`) needs the image with Rust, which is about 390 MB to download, and Postgres with 120 MB.
 
 First, what makes it one tool:
 - [x] One file `oplang` that has the compiler, the guide and the scripts for Docker, git and ssh (`compiler/src/alone.rs` and `tool/`). 7 MB for Intel and AMD, and 6 MB for ARM. The tests build it for this computer, and try it with a real Docker
-- [x] Build it for Linux and Mac, each for Intel/AMD and ARM, together with the release (`.github/release.sh`). On Windows it runs in WSL
+- [x] Build it for Linux and Mac, each for Intel/AMD and ARM, together with the release (`.github/release.sh`). On GitHub, the ones for Linux were tried on both processors, and the one for a Mac on an Intel. On Windows it runs in WSL
 - [x] `check`, `explain`, `changes` and `guide` run right in there, without Docker. So an AI can also use them where there is no Docker, as in many places where AI works
-- [x] The image with Rust ready to download, for both kinds of processor, from GitHub's own registry (ghcr.io). `oplang` gets it when a command first needs it, says how big it is, and only takes the exact one that it was made with. Tried with a registry on one computer. On GitHub it begins with the first preview
+- [x] The image with Rust ready to download, for both kinds of processor, from GitHub's own registry (ghcr.io). `oplang` gets it when a command first needs it, says how big it is, and only takes the exact one that it was made with. The one of the first preview was tried from there
 - [x] `oplang new my-shop`: a folder with a first page, a `.gitignore` that leaves out `.env`, and an `AGENTS.md` that sends an AI to `oplang guide`. `oplang practices` has the part of `BEST_PRACTICES.md` for the AI. And `oplang demo` instead of a script of its own
 - [x] In this repository, `./oplang` still builds everything from what is there, for whoever changes OPlang itself
 
 Then, how it gets to people:
 - [x] Versions with three numbers, like 0.2.1, and `oplang version`. The last one goes up for repairs, and the middle one for something new or when a program may have to change, which the list of what is new then says first. 1.0 comes when that no longer happens without a big reason
 - [x] Not every merge is a release, because many only change a text. Every other one makes a preview by itself. What is merged has passed the tests exactly as it is then, because a branch has to be up to date. A release is made when someone starts it on GitHub and says whether it has repairs or something new. That decides the number. It makes the list of what is new from the titles of the merged pull requests.
-- [ ] The first release. Before that: a new speed recording (see "Project"), look at what the first preview made, and make the two images public on GitHub, which only the owner can do. After that: the README, `SECURITY.md` and `BEST_PRACTICES.md` say how to install it, and no longer how to clone it
+- [ ] The first release. What it needs is there: a new speed recording, a preview that was installed and tried from GitHub, both images public, and texts that say how to install it. What is left is for the owner to start it: Actions, Release, Run workflow
 - [x] GitHub builds all of it, and a release only after a person has clicked. The jobs that put it out are the only ones that may write anything, and never run for a pull request. Every file gets a checksum and a proof of where it was built
 - [x] Install it with one line (`curl … | sh`), which checks the checksum, needs no root, and says how to take it off again (`install.sh`)
 - [ ] And with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
@@ -219,7 +219,7 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 - [x] Build apps with a ready-made recording of real use (PGO)
 - [ ] A speed recording for ARM too, and for programs that are built on one kind of processor for the other. It knows functions by names that Rust makes from both, so the one from x86-64 fits none of those programs
 - [ ] The same for programs with MySQL, with passwords of another program, or with patterns in text. They are built from other parts, so no recording fits them yet
-- [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README. The ones there now are from before pages could change by themselves
+- [ ] Before every release, or after changing the Rust version: run `bench/record.sh`, then `./test` and `bench/run.sh`, and update the numbers in the README. Last done on 2026-12-29, for 0.1.0
 - [ ] A few times a year: take over the new rules for time zones (`tzdb_data` in `runtime/Cargo.toml`, then `runtime/src/zones.txt` and `compiler/app.lock`), because countries change their clocks. Apps get them when they are built again. In the same way, take over whom to trust for HTTPS (`webpki-roots`)
 - [ ] Once a year: take over how languages write dates and amounts, with `node runtime/languages.mjs > runtime/src/languages.txt` and a new version of Node.js. It compares everything with what Node.js makes of it
 - [ ] Once a year: compare `deploy/cloudflare` with https://www.cloudflare.com/ips/, and try `tests/deploy.sh` on the newest versions of all systems that `SERVER.md` names, and write new ones into `.github/needed.sh`. The key in `deploy/caddy.repo` ends in October 2028

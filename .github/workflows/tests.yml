@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.look.outputs.code }}
+      mac: ${{ steps.look.outputs.mac }}
       systems: ${{ steps.look.outputs.systems }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -96,15 +97,14 @@ jobs:
   mac:
     name: a Mac
     needs: needed
-    if: needs.needed.outputs.code == 'true'
+    if: needs.needed.outputs.mac == 'true'
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install --quiet colima docker docker-buildx
-      - run: mkdir -p ~/.docker/cli-plugins && ln -sfn "$(brew --prefix)/opt/docker-buildx/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
+      - run: .github/mac.sh
       - run: colima start --cpu 3 --memory 8 --disk 40
       # The one that people install. It takes the toolchain that ./oplang makes here.
       - run: rustup toolchain install 1.100.1 --profile minimal

@@ -18,12 +18,12 @@ Most of what goes wrong is about that, and an AI fills in what you leave out.
 
 - **Say what must never happen:** a court that is reserved twice, an invoice that changes after it was paid. That can go into the tables, and then no page can break it.
 - **Say how much there will be.** A page for 50 orders looks different from one for 50,000.
-- **Ask for one thing at a time**, and commit in between, with git. Then you can always go back, and `./oplang changes` has something to compare with.
+- **Ask for one thing at a time**, and commit in between, with git. Then you can always go back, and `oplang changes` has something to compare with.
 - **Never give an AI a key, a password or real data of people.** It does not need them. It can say which setting needs a key, and `openssl rand -hex 32` makes one.
 
 ### Look at what `explain` says
 
-`./oplang explain <folder>` says what the app can do. The compiler makes that from the code itself, so it is true whatever the AI says about it. For each of the three examples, that is about 100 lines:
+`oplang explain <folder>` says what the app can do. The compiler makes that from the code itself, so it is true whatever the AI says about it. For each of the three examples, that is about 100 lines:
 
 | Part | Ask yourself |
 | --- | --- |
@@ -38,7 +38,7 @@ Most of what goes wrong is about that, and an AI fills in what you leave out.
 
 ### After every change, look at what is different
 
-`./oplang changes <folder>` compares with the last commit. Say you asked for a nicer list of notes, and this comes out:
+`oplang changes <folder>` compares with the last commit. Say you asked for a nicer list of notes, and this comes out:
 
 ```
 WHO ELSE MAY DO WHAT (worth a human look)
@@ -90,7 +90,7 @@ It has to be written again, because nothing of the app runs in the browser here.
 ### Once it is online
 
 - **Small steps:** change one thing, read `changes`, try it, `deploy`. When something is wrong, go back to the commit before, and `deploy` that.
-- **Update OPlang** now and then: `git pull` in its folder, or `oplang update` if you have installed it, then `check`, `test` and `deploy` for each site. Its web server is a part of your program, so when a hole in it is fixed, your site only has that after a new `deploy`.
+- **Update OPlang** now and then: `oplang update`, then `check`, `test` and `deploy` for each site. Its web server is a part of your program, so when a hole in it is fixed, your site only has that after a new `deploy`.
 - **Update the server too**, such as with `apt update && apt upgrade`. `deploy` does not do that for you.
 - **Read the log** once in a while. [SERVER.md](SERVER.md#looking-after-it) says how.
 - **When someone got in, or sees what they should not:** take the site offline first, as it says there, and look for the reason after that. Then give it new keys and passwords. If it was the server itself that someone broke into, start with a new one.

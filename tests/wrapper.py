@@ -327,12 +327,13 @@ def needed(*files, event="pull_request"):
     for f in files: put(f"{PULL}/{f}", f"{f} {os.urandom(4).hex()}")
     git("add", "-A", at=PULL); git("commit", "--allow-empty", "-m", "x", at=PULL)
     ok, said = on_github(NEEDED, GITHUB_EVENT_NAME=event); said = dict(l.split("=", 1) for l in said.splitlines())
-    return ok, said.get("code"), len(json.loads(said.get("systems", "[]")))
-git("init", at=PULL); check("a change that cannot be looked at stops there", needed() == (False, None, 0))
-for files, want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], ("false", 1)), (["README.md", "GUIDE.md"], ("true", 1)), (["SERVER.md"], ("true", 1)), (["BEST_PRACTICES.md"], ("true", 1)), (["tool/run.sh"], ("true", 13)), (["examples/README.md"], ("true", 1)), (["compiler/src/main.rs"], ("true", 1)), ([], ("true", 1)),
-                    (["README.md", "deploy/server.sh"], ("true", 13)), (["tests/client.py"], ("true", 13)), ([".github/needed.sh"], ("true", 13)), ([".github/workflows/tests.yml"], ("true", 13))]:
+    return ok, said.get("code"), said.get("mac"), len(json.loads(said.get("systems", "[]")))
+git("init", at=PULL); check("a change that cannot be looked at stops there", needed() == (False, None, None, 0))
+for files, *want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], "false", "false", 1), (["README.md", "GUIDE.md"], "true", "false", 1), (["SERVER.md"], "true", "false", 1), (["BEST_PRACTICES.md"], "true", "false", 1),
+                     (["tool/run.sh"], "true", "true", 13), (["examples/README.md"], "true", "false", 1), (["compiler/src/main.rs"], "true", "false", 1), (["compiler/src/alone.rs"], "true", "true", 1), (["tests/apart.sh"], "true", "true", 1), (["README.md", ".github/mac.sh"], "true", "true", 1), ([], "true", "false", 1),
+                     (["README.md", "deploy/server.sh"], "true", "true", 13), (["tests/client.py"], "true", "false", 13), ([".github/needed.sh"], "true", "true", 13), ([".github/workflows/tests.yml"], "true", "true", 13), ([".github/workflows/release.yml"], "true", "false", 13)]:
     got = needed(*files); check(f"what a change of {' and '.join(files) or 'nothing'} needs", got == (True, *want), got)
-got = needed("README.md", event="schedule"); check("and everything once a week", got == (True, "true", 13), got)
+got = needed("README.md", event="schedule"); check("and everything once a week", got == (True, "true", "true", 13), got)
 put(f"{PULL}/.github/needed.sh", "#!/bin/bash\nexit 1\n", 0o755)
 check("when that fails, it is seen", len(steps) == 2 and not on_github(steps[0], GITHUB_OUTPUT=f"{W}/said")[0], steps)
 every = itertools.product(("", "true", "false"), *[("success", "skipped")] * 4)

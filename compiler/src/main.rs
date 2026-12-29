@@ -1,5 +1,7 @@
 //! The `oplang` command.
 #![forbid(unsafe_code)]
+#[cfg(feature = "alone")]
+mod alone;
 mod check;
 mod explain;
 mod keys;
@@ -45,7 +47,10 @@ const HELP: &str = "oplang: a language and web framework for AI to write
                                          the last commit, and the other way around
   oplang notices [path] [-o file]        write down the licenses of all that is built into
                                          the program, for when you give it to others
+  oplang demo [path]                     run it with a throwaway database of its own
   oplang guide                           print the language guide
+  oplang practices                       print what compiles and can still be wrong
+  oplang version                         say which version this is
 
 path is a folder of .opl files or a single file. The default is this folder.
 ";
@@ -105,11 +110,14 @@ const LOCK: &str = include_str!("../app.lock");
 /// How often each part of the runtime ran in two example apps, as they are and
 /// with bench/more.opl. Release builds use it to put the busy parts together.
 /// bench/record.sh makes it.
-const RECORDING: &[u8] = include_bytes!("../app.profdata");
+const RECORDING: &[u8] = if cfg!(feature = "alone") { &[] } else { include_bytes!("../app.profdata") };
 /// The Rust version it is for, a hash of the code it was made from, and the kind of
 /// computer it was made on.
 const RECORDED: &str = include_str!("../app.profdata.txt");
 const GUIDE: &str = include_str!("../../GUIDE.md");
+/// The release sets this.
+const VERSION: Option<&str> = option_env!("OPLANG_VERSION");
+const PRACTICES: &str = include_str!("../../BEST_PRACTICES.md");
 const MANIFEST: &str = r#"[package]
 name = "app"
 version = "0.1.0"
@@ -816,6 +824,15 @@ fn watch(path: &Path, s: Source, made: Made) -> Result<bool, String> {
 fn run() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
+    #[cfg(feature = "alone")]
+    if let Some(done) = alone::run(&command)? {
+        return Ok(done);
+    }
+    // For the release, which puts them next to the file.
+    if command == "notices" && std::env::args().nth(2).as_deref() == Some("--own") {
+        print!("{}", notices::own(Path::new(&std::env::args().nth(3).ok_or("Usage: oplang notices --own folder")?))?);
+        return Ok(true);
+    }
     let (mut json, mut fix, mut output, mut site, mut processor, mut paths) = (false, false, None, None, None, vec![]);
     let mut options = vec![];
     while let Some(a) = args.next() {
@@ -826,7 +843,7 @@ fn run() -> Result<bool, String> {
             "--json" => json = true,
             "--fix" => fix = true,
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o needs a file name")?)),
-            // For the script ./oplang, whose other half needs ssh.
+            // For tool/run.sh, whose other half needs ssh.
             "--site" => site = args.next(),
             "--for" => processor = args.next(),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
@@ -835,17 +852,28 @@ fn run() -> Result<bool, String> {
     }
     match command.as_str() {
         "check" | "test" | "build" | "run" | "explain" | "notices" => {}
-        // The script ./oplang gets the older version out of git.
+        // tool/run.sh gets the older version out of git.
         "changes" if paths.len() == 2 && paths.iter().all(|p| p.exists()) => {}
         "changes" => return Err("`changes` is a part of the script ./oplang, because it needs git. Run that, or give this the folders of both versions, the older one first".into()),
         "deploy" if site.is_some() && output.is_some() => {}
-        c @ ("deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs ssh. Run that")),
+        c @ ("demo" | "deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs more than there is in here. Run that")),
         "guide" => {
             print!("{GUIDE}");
             return Ok(true);
         }
+        // Only the part for whoever writes the code. The rest is for people.
+        "practices" => {
+            print!("{}", &PRACTICES[PRACTICES.find("## For the AI").unwrap_or(0)..]);
+            return Ok(true);
+        }
+        "version" | "--version" | "-V" => {
+            println!("oplang {}", VERSION.unwrap_or("from its sources"));
+            return Ok(true);
+        }
         "" | "help" | "--help" | "-h" => {
             print!("{HELP}");
+            #[cfg(feature = "alone")]
+            print!("{}", alone::HELP);
             return Ok(true);
         }
         c => return Err(format!("unknown command `{c}`. Run `oplang help`.")),

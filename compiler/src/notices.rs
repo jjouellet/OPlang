@@ -7,6 +7,8 @@ use std::process::Command;
 
 const OURS: &str = include_str!("../../LICENSE");
 const UNICODE: &str = include_str!("../../LICENSE-UNICODE");
+/// A part of Rust's own library on some systems, whose page does not have it. From Debian.
+const MUSL: &str = include_str!("../musl.txt");
 /// Programs are built for servers of both kinds.
 const SERVERS: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 /// The licenses of what is in Rust's own library itself. Its packages bring theirs along.
@@ -96,6 +98,13 @@ fn of_rust(html: &str) -> Option<(String, Vec<Package>)> {
 
 /// All of it, for the program whose Rust project is in `dir`.
 pub fn all(dir: &Path) -> Result<String, String> {
+    of(dir, 20, "This program was made with OPlang, and these are the notices of the open-source software in it.\nWhat is in the folder of the program itself, like pictures and scripts, is not in this list.", &[])
+}
+/// The same for an `oplang` that people install, whose sources are in `dir`.
+pub fn own(dir: &Path) -> Result<String, String> {
+    of(dir, 3, "These are the notices of the open-source software in the program `oplang`.\nWhat it builds has more in it: `oplang notices` says what.", &[("musl, in the ones for Linux", MUSL)])
+}
+fn of(dir: &Path, least: usize, about: &str, more: &[(&str, &str)]) -> Result<String, String> {
     let manifest = dir.join("Cargo.toml");
     ask(Command::new("cargo").args(["fetch", "--quiet", "--locked", "--manifest-path"]).arg(&manifest))?;
     let mut tree = Command::new("cargo");
@@ -109,12 +118,12 @@ pub fn all(dir: &Path) -> Result<String, String> {
         let (what, license, from) = (parts.next()?, parts.next()?, parts.next()?);
         let (name, version) = what.split_once(' ')?;
         let version = version.split(' ').next()?.strip_prefix('v')?;
-        // These two are what we made, and stand at the top.
-        (!["app", "oplang-rt"].contains(&name)).then_some((name, version, license, from))
+        // These are what we made, and stand at the top.
+        (!["app", "oplang-rt", "oplang"].contains(&name)).then_some((name, version, license, from))
     }).collect();
     packages.sort();
     packages.dedup();
-    if packages.len() < 20 {
+    if packages.len() < least {
         return Err(format!("only {} packages were found, so something is wrong with this list", packages.len()));
     }
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo"))).ok_or("nobody says where cargo keeps its packages")?;
@@ -123,6 +132,7 @@ pub fn all(dir: &Path) -> Result<String, String> {
     let mut texts = Texts::default();
     texts.add("OPlang", OURS);
     texts.add("OPlang, for how dates and amounts look (Unicode CLDR)", UNICODE);
+    more.iter().for_each(|(who, text)| texts.add(who, text));
     let mut list = String::new();
     for (name, version, license, from) in &packages {
         let who = format!("{name} {version}");
@@ -150,7 +160,7 @@ pub fn all(dir: &Path) -> Result<String, String> {
         }
     }
     let line = "=".repeat(80);
-    let mut out = format!("This program was made with OPlang, and these are the notices of the open-source software in it.\nWhat is in the folder of the program itself, like pictures and scripts, is not in this list.\n\nOPlang\n  Copyright 2026 the OPlang authors: Apache-2.0\n    https://github.com/labboy0276/OPlang\n\nPackages\n{list}\nThe library of Rust ({})\n", version.trim());
+    let mut out = format!("{about}\n\nOPlang\n  Copyright 2026 the OPlang authors: Apache-2.0\n    https://github.com/labboy0276/OPlang\n\nPackages\n{list}\nThe library of Rust ({})\n", version.trim());
     own.lines().for_each(|l| out += &format!("  {l}\n"));
     out += "  Packages in there, some of them only for other systems:\n";
     others.iter().for_each(|o| out += &format!("    {}\n", o.0));

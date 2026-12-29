@@ -1,9 +1,8 @@
-# The half of `./oplang deploy` that runs on your computer, and of backup, restore,
-# move and remove. The script ./oplang reads this file, and has `run`, `image`,
+# The half of `oplang deploy` that runs on your computer, and of backup, restore,
+# move and remove. tool/run.sh reads this file, and has `run`, `image`,
 # `folder`, `new_folder` and `kept_out_of_git` for it. The other half is server.sh. It needs ssh,
 # so it is not in Docker: your keys stay out of there.
 set -o pipefail
-stop() { echo "error: $*" >&2; exit 1; }
 does=$1; shift
 to=("${1:-}")
 case $does in
@@ -13,7 +12,7 @@ case $does in
   remove) usage="you@server yourdomain.com"; [ $# = 2 ] || set -- ;;
   move) usage="you@server you@another yourdomain.com [folder]"; to+=("${2:-}"); [ $# = 0 ] || shift ;;
 esac
-usage="Usage: ./oplang $does $usage"
+usage="Usage: $me $does $usage"
 [ $# = 2 ] || [ $# = 3 ] || stop "$usage"
 domain=$(printf %s "$2" | tr A-Z a-z) more=${3:-}
 # Whether $1 looks like $2. In the language of many computers, a-z has letters like é in it.
@@ -170,7 +169,7 @@ bring() {
   local code=0
   save "$(copy_name before)" before || code=$?
   [ $code != 5 ] || return 0
-  [ $code = 0 ] || stop "what $domain had before did not get here, so nothing was taken off the server. To try again: ./oplang restore ${to[0]} $domain"
+  [ $code = 0 ] || stop "what $domain had before did not get here, so nothing was taken off the server. To try again: $me restore ${to[0]} $domain"
   as_root show 0 forget "$domain" || exit 1
 }
 # What comes next cannot be taken back.
@@ -182,18 +181,18 @@ sure() {
 }
 # Checks, tests and builds the program for server $1, in $tmp/out.
 make() {
-  local mine with=oplang other=()
-  mine=$(docker image inspect -f '{{.Architecture}}' oplang)
+  local mine with=$toolchain other=()
+  mine=$(docker image inspect -f '{{.Architecture}}' "$toolchain")
   case $mine/${kind[$1]} in
     amd64/x86_64 | arm64/aarch64) ;;
     # The same toolchain, with what it takes to build for the other kind.
-    amd64/aarch64 | arm64/x86_64) with=oplang-both other=(--for "${kind[$1]}"); image both $with ;;
+    amd64/aarch64 | arm64/x86_64) with=$both other=(--for "${kind[$1]}"); image both "$with" ;;
     *) stop "programs run on servers with an x86-64 or a 64-bit ARM processor, and this one has another kind (${kind[$1]})." ;;
   esac
   echo "Checking, testing and building the program..."
   (umask 077; mkdir "$tmp/out")
   local mounts=(-v "$tmp/out":/out) args=(deploy "$at" --site "$domain" ${other[@]+"${other[@]}"} -o /out)
-  if opens_pages; then with_db "${args[@]}" || exit 1; else "${run[@]}" "${mounts[@]}" $with "${args[@]}" || exit 1; fi
+  if opens_pages; then with_db "${args[@]}" || exit 1; else "${run[@]}" "${mounts[@]}" "$with" "${args[@]}" || exit 1; fi
 }
 missing() { echo "Put it in the file $at/.env.$domain, with one line for each, like APP_NAME=value. Then run this again." >&2; exit 1; }
 # The address of server $1, as this computer knows it.
@@ -271,7 +270,7 @@ END
     if [ -z "$more" ]; then
       echo "The backups of $domain, with the time in UTC:"
       as_root show 0 list "$domain" || exit 1
-      echo "To put one back: ./oplang restore ${to[0]} $domain, and then the letters and digits in front of it."
+      echo "To put one back: $me restore ${to[0]} $domain, and then the letters and digits in front of it."
       exit
     fi
     sure "$domain gets the data that is in $from. What it has up to then comes to this computer, and is not on the server any more. Everyone has to sign in again."
@@ -292,7 +291,7 @@ END
     case $code in
       0) copy=saved ;;
       5) copy= ;;
-      *) stop "$domain has stopped, but what it has did not get here, so nothing was taken off the server. Run this again, or ./oplang deploy if it should go on." ;;
+      *) stop "$domain has stopped, but what it has did not get here, so nothing was taken off the server. Run this again, or $me deploy if it should go on." ;;
     esac
     as_root show 0 remove "$domain" $copy || stop "some of $domain can still be on the server, so run this again.${copy:+ Keep the file with the copy, because it has what is gone.}"
     echo "$domain is not on ${to[0]} any more."
@@ -334,7 +333,7 @@ END
     cat <<END
 $domain is on ${to[1]} now. People who still come to the old server get there through that one.
 Where you manage the domain, change its records that have the address of the old server ($(address 0)) to the new one ($new), also for www.$domain if there is one.
-A day after that, take off what is left on the old server: ./oplang remove ${to[0]} $domain
+A day after that, take off what is left on the old server: $me remove ${to[0]} $domain
 END
     exit $code
     ;;

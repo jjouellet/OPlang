@@ -59,21 +59,25 @@ You do not have to read any of this yourself. `./oplang explain` says in plain E
 
 ## Try it
 
-You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. So far it has mostly been tried on Linux.
+You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. It has mostly been tried on Linux. It also works on Windows in WSL, and on a Mac with Colima, which the tests on GitHub use.
 
 ```sh
 git clone https://github.com/labboy0276/OPlang
 cd OPlang
-./demo                     # a notes app with accounts and sharing
+./oplang demo examples/notes      # a notes app with accounts and sharing
 ```
 
 The first time takes a few minutes, because it builds the compiler and then the app. Once it says `Listening`, open http://localhost:8080. Make two accounts in two different browsers, and share a note from one to the other. Ctrl+C stops it, and everything in there is gone.
 
 ```sh
-./demo examples/tracker    # an issue tracker, mostly written by an AI that had only read GUIDE.md
-./demo examples/blog       # a blog with drafts and search, also written by an AI from GUIDE.md
-./oplang explain examples/notes    # what the app can do, in plain English
+./oplang demo examples/tracker    # an issue tracker, mostly written by an AI that had only read GUIDE.md
+./oplang demo examples/blog       # a blog with drafts and search, also written by an AI from GUIDE.md
+./oplang explain examples/notes   # what the app can do, in plain English
 ```
+
+`./oplang help` lists all commands. To get the newest version later: `git pull` in this folder.
+
+**Soon without this folder:** from the first release on, `oplang` is one file to install, like Composer or Lando, with `oplang new` to begin a site and `oplang update` for a newer version. It is built already, but there is no release yet. [TODO.md](TODO.md#5b-install-it-like-any-other-tool) says what is missing.
 
 ## Have AI build your site
 
@@ -95,16 +99,16 @@ The first time takes a few minutes, because it builds the compiler and then the 
    words who can see and change what.
    ```
 
-3. Try it with `../OPlang/demo .`, and look at what `../OPlang/oplang explain .` says.
+3. Try it with `../OPlang/oplang demo .`, and look at what `../OPlang/oplang explain .` says.
 4. Commit it. After the next change, `../OPlang/oplang changes .` says what is different.
 
 In a chat app that cannot run commands, attach `GUIDE.md`, save what it writes, and give it back what `check` says. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to ask, what to look at yourself, and what to do before a site goes online.
 
-While you try a site out, `oplang run` and `demo` start it again after every change to a file, and the pages that you have open then show the new version. They read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
+While you try a site out, `oplang run` and `oplang demo` start it again after every change to a file, and the pages that you have open then show the new version. They read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
 
-With Docker Desktop, a site in `demo` gets to a database on your own computer at `host.docker.internal`, not at `localhost`. And `oplang run` needs a setting there: Settings → Resources → Network → **Enable host networking**.
+With Docker Desktop, a site in `oplang demo` gets to a database on your own computer at `host.docker.internal`, not at `localhost`. And `oplang run` needs a setting there: Settings → Resources → Network → **Enable host networking**.
 
-Other kinds of Docker on a Mac, like Colima, and Docker without root also have a network of their own. There `demo` works as it is. `oplang run` works too, but gets to no database on your own computer.
+Other kinds of Docker on a Mac, like Colima, and Docker without root also have a network of their own. There `oplang demo` works as it is. `oplang run` works too, but gets to no database on your own computer.
 
 ## Put it online
 
@@ -166,13 +170,14 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 ## How it works
 
-`.opl` files → the OPlang compiler checks them → Rust → one native program. All of it happens in Docker. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
+`.opl` files → the OPlang compiler checks them → Rust → one native program. In this folder, all of it happens in Docker. The `oplang` that people will install checks and explains programs by itself, and only needs Docker for the rest. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
 
 | To read | |
 | --- | --- |
 | [GUIDE.md](GUIDE.md) | The whole language, in one file. Written for AI, but people can read it too |
 | [BEST_PRACTICES.md](BEST_PRACTICES.md) | How to get a good and safe site out of an AI, and what to look at yourself |
 | [SERVER.md](SERVER.md) | Putting a site online, looking after it, backups and settings |
+| [TODO.md](TODO.md) | What is done, and what comes next |
 | [SPEC.md](SPEC.md) | Why it is the way it is, what it protects against, the known gaps, and how well AI does with it |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to change OPlang itself, and how to run its tests |
 | [SECURITY.md](SECURITY.md) | Where to go with a security hole, without telling everyone |

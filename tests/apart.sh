@@ -1,8 +1,10 @@
 #!/bin/bash
-# Tries ./oplang and ./demo where Docker has a network of its own: without root, and on a Mac. It
-# uses the Docker that is there, and only what a Mac has too. Usage: tests/apart.sh
+# Tries oplang where Docker has a network of its own: without root, and on a Mac. It
+# uses the Docker that is there, and only what a Mac has too. Usage: tests/apart.sh [oplang]
+# With the path of an installed `oplang`, it tries that one.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
+oplang=${1:-$here/oplang}
 # Not in a folder for temporary files: on a Mac, Docker may only see those of who uses it.
 tmp=$(mktemp -d "$HOME/oplang-try.XXXXXXXX") failed=0; trap 'rm -rf "${tmp:?}"' EXIT
 cd "$tmp"
@@ -32,14 +34,14 @@ test "a page" {
   assert text contains "works"
 }
 END
-older() { git init -q small && git -C small add a.opl && git -C small -c user.name=a -c user.email=a@example.com commit -qm one && echo 'route GET "/two" access public { return plain_text("2") }' >>small/a.opl && "$here/oplang" changes small >out && cat out && grep -q /two out; }
-notices() { "$here/oplang" notices small -o small/notices.txt && grep -q '^  tokio [0-9.]*: MIT' small/notices.txt && grep -q '^The library of Rust' small/notices.txt; }
-built() { "$here/oplang" build small -o small/app && [ -O small/app ] && touch small/.oplang/mine; }
-check "tests, with a database for the pages" "$here/oplang" test small
+older() { git init -q small && git -C small add a.opl && git -C small -c user.name=a -c user.email=a@example.com commit -qm one && echo 'route GET "/two" access public { return plain_text("2") }' >>small/a.opl && "$oplang" changes small >out && cat out && grep -q /two out; }
+notices() { "$oplang" notices small -o small/notices.txt && grep -q '^  tokio [0-9.]*: MIT' small/notices.txt && grep -q '^The library of Rust' small/notices.txt; }
+built() { "$oplang" build small -o small/app && [ -O small/app ] && touch small/.oplang/mine; }
+check "tests, with a database for the pages" "$oplang" test small
 check "a program is there, and belongs to whoever built it" built
 check "the notices of what is in it" notices
 check "what is new since the last commit" older
-check "run, and a browser gets to it" page 8123 / "It works" "$here/oplang" run small
-check "demo" page 8124 /login "<form" "$here/demo" notes
+check "run, and a browser gets to it" page 8123 / "It works" "$oplang" run small
+check "demo" page 8124 /login "<form" "$oplang" demo notes
 [ -z "$(docker ps -aq -f name='^oplang-demo-db$')" ] || { echo "FAIL demo leaves its database behind"; failed=1; }
 exit $failed

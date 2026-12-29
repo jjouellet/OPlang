@@ -1,0 +1,14 @@
+// The first page. A program is all .opl files in this folder, whatever their names are.
+fn layout(title: Text, content: Html) -> Reply {
+  return page(title, <main><h1>{title}</h1>{content}</main>)
+}
+
+route GET "/" access public {
+  return layout("It works", <p>Now tell your AI what this site should be.</p>)
+}
+
+test "the first page is there" {
+  as ann
+  get "/"
+  assert text contains "It works"
+}

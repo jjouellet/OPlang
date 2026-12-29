@@ -98,6 +98,40 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] Docker without root. There, nothing could write into the folder of a program, so `run`, `build` and `test` did not work (`./test rootless`)
 - [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
+## 5b. Install it like any other tool
+Until the first release, everyone has to clone this repository, let it build a Docker image, and write `../OPlang/oplang` for every command. It should be like Composer or Lando: install it once, and then `oplang` works in every folder.
+
+Measured on 2026-12-29: the compiler alone is one file of 7 MB that needs neither Docker nor Rust, and `check` takes 0.006 s with it, instead of 0.44 s through Docker. Only what makes a program out of it (`run`, `test`, `build`, `deploy`) needs the image with Rust, which is about 390 MB to download, and Postgres with 120 MB.
+
+First, what makes it one tool:
+- [x] One file `oplang` that has the compiler, the guide and the scripts for Docker, git and ssh (`compiler/src/alone.rs` and `tool/`). 7 MB for Intel and AMD, and 6 MB for ARM. The tests build it for this computer, and try it with a real Docker
+- [x] Build it for Linux and Mac, each for Intel/AMD and ARM, together with the release (`.github/release.sh`). On Windows it runs in WSL
+- [x] `check`, `explain`, `changes` and `guide` run right in there, without Docker. So an AI can also use them where there is no Docker, as in many places where AI works
+- [x] The image with Rust ready to download, for both kinds of processor, from GitHub's own registry (ghcr.io). `oplang` gets it when a command first needs it, says how big it is, and only takes the exact one that it was made with. Tried with a registry on one computer. On GitHub it begins with the first preview
+- [x] `oplang new my-shop`: a folder with a first page, a `.gitignore` that leaves out `.env`, and an `AGENTS.md` that sends an AI to `oplang guide`. `oplang practices` has the part of `BEST_PRACTICES.md` for the AI. And `oplang demo` instead of a script of its own
+- [x] In this repository, `./oplang` still builds everything from what is there, for whoever changes OPlang itself
+
+Then, how it gets to people:
+- [x] Versions with three numbers, like 0.2.1, and `oplang version`. The last one goes up for repairs, and the middle one for something new or when a program may have to change, which the list of what is new then says first. 1.0 comes when that no longer happens without a big reason
+- [x] Not every merge is a release, because many only change a text. Every other one makes a preview by itself. What is merged has passed the tests exactly as it is then, because a branch has to be up to date. A release is made when someone starts it on GitHub and says whether it has repairs or something new. That decides the number. It makes the list of what is new from the titles of the merged pull requests.
+- [ ] The first release. Before that: a new speed recording (see "Project"), look at what the first preview made, and make the two images public on GitHub, which only the owner can do. After that: the README, `SECURITY.md` and `BEST_PRACTICES.md` say how to install it, and no longer how to clone it
+- [x] GitHub builds all of it, and a release only after a person has clicked. The jobs that put it out are the only ones that may write anything, and never run for a pull request. Every file gets a checksum and a proof of where it was built
+- [x] Install it with one line (`curl … | sh`), which checks the checksum, needs no root, and says how to take it off again (`install.sh`)
+- [ ] And with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
+- [x] `oplang update`, as with Lando: it gets the newest release, checks its checksum, and only then puts it in place of the old one, all at once, so that a lost connection breaks nothing. Where GitHub's own tool `gh` is there and signed in, that also checks that GitHub built it from this code. It says where to read what is new. `oplang update 0.2.1` goes back to an older one, and `oplang update --preview` takes the newest preview. The image with Rust comes along, and the old one goes. When Homebrew installed it, it says to use `brew upgrade`
+- [ ] The same check without `gh`, so that everyone has it
+- [ ] Say it louder when a newer release closes a security hole
+- [x] `oplang` says when there is a newer release. It looks at most once a day, only when a person is at the terminal, sends nothing about them or their site, and a setting switches it off. It never updates by itself
+- [x] After an update, sites that are online still run what they were built with. So `oplang update` says that they need a `deploy` to get it
+- [x] The notices of what is in the file, next to it in each release (`NOTICES.txt`)
+- [ ] The same for the image, because then we are the ones who give it to others. Each package in there has its license along. It also has programs under the GPL, such as gcc: find out what that asks for
+- [ ] Follow the README again as a stranger, on a computer that never had OPlang
+
+Later:
+- [ ] A site says which version of OPlang it was made with, and `oplang` uses that one, so that it still builds the same in two years. Decide what happens when that version has a known hole
+- [ ] Without Docker at all: `oplang` gets Rust and Postgres by itself. That takes a version of both for every system, so first see whether anyone misses it
+- [ ] Windows without WSL. For that, the scripts have to become a part of the compiler
+
 ## 6. Bigger apps
 - [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found three mistakes, which are repaired: every update on relatives of Red Hat shut visitors out for a moment, someone who saved something just when a move ended could get an error, and a program that was stopped while people used it could stand still, and once kept them waiting for 30 seconds
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer

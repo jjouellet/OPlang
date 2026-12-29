@@ -1,11 +1,11 @@
 #!/bin/bash
-# Starts ./demo as someone new does, opens a page from this computer, and stops it with Ctrl+C.
+# Starts `./oplang demo` as someone new does, opens a page from this computer, and stops it with Ctrl+C.
 # Once as it is, and once as with Docker Desktop, which has a machine of its own.
 # Usage: tests/demo.sh
 set -eu
 cd "$(dirname "$0")/.."
 # Whoever is looking at a demo would lose what is in there.
-[ -z "$(docker ps -q -f name='^oplang-demo-db$')" ] || { echo "./demo is running, so nothing tries it now."; exit 0; }
+[ -z "$(docker ps -q -f name='^oplang-demo-db$')" ] || { echo "A demo is running, so nothing tries it now."; exit 0; }
 tmp=$(mktemp -d) port=19460 failed=0
 trap 'rm -rf "$tmp"; docker rm -fv oplang-demo-machine >/dev/null 2>&1' EXIT
 # The real Docker, but with that name, and "host" is the network of another machine.
@@ -20,13 +20,13 @@ chmod +x "$tmp/docker"
 # What a browser on this computer gets.
 page() { (exec 3<>/dev/tcp/127.0.0.1/$port && printf 'GET /login HTTP/1.0\r\nHost: localhost:%s\r\n\r\n' $port >&3 && timeout 10 cat <&3) 2>/dev/null; }
 try() { # what it is like, and where it finds Docker
-  PATH=$2 PORT=$port setsid ./demo >"$tmp/said" 2>&1 & local p=$! got= left=
+  PATH=$2 PORT=$port setsid ./oplang demo examples/notes >"$tmp/said" 2>&1 & local p=$! got= left=
   timeout 900 bash -c "until grep -q 'Listening on' '$tmp/said' || ! kill -0 $p 2>/dev/null; do sleep 0.2; done" || true
   got=$(page) || true
   kill -INT -- -$p 2>/dev/null || true; wait $p || true
   left=$(docker ps -aq -f name='^oplang-demo-db$')
-  if [[ $got == *' 200 OK'*'<form'* && -z $left ]]; then echo "./demo works $1"; return; fi
-  echo "FAIL ./demo $1${left:+, which leaves its database behind}: ${got:0:200}"; tail -n 20 "$tmp/said"; failed=1
+  if [[ $got == *' 200 OK'*'<form'* && -z $left ]]; then echo "./oplang demo works $1"; return; fi
+  echo "FAIL ./oplang demo $1${left:+, which leaves its database behind}: ${got:0:200}"; tail -n 20 "$tmp/said"; failed=1
 }
 try "on this computer" "$PATH"
 try "as with Docker Desktop" "$tmp:$PATH"

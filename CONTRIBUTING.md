@@ -17,7 +17,10 @@ Most of OPlang was written by AI, and yours can be too. But look at it before yo
 | `compiler/` | Reads `.opl` files, checks them, and writes Rust |
 | `runtime/` | The web server, the database access and the sign-in that every program is built with |
 | `deploy/` | Puts a program on a server. `send.sh` runs here, `server.sh` there |
-| `oplang`, `demo`, `test` | Scripts that run all of that in Docker |
+| `oplang`, `test` | Scripts that run all of that in Docker |
+| `tool/` | What `oplang` does with Docker, git and ssh: `run.sh` for everyone, and `alone.sh` for an `oplang` that someone installed, which has these scripts inside |
+| `install.sh` | Installs `oplang`, and updates it |
+| `.github/` | The tests for pull requests, and the releases |
 | `tests/` | See below |
 | `examples/` | Three complete apps, which are tested too |
 | `bench/` | The speed test, the speed recording, and the test with AI |
@@ -28,12 +31,12 @@ You need Linux and Docker. The tests in a browser also need Chrome and Node 22, 
 
 ```sh
 ./test                    # everything
-./test code               # only the own tests of the compiler, the runtime and ./oplang, and ./demo
+./test code               # only the own tests of the compiler, the runtime and ./oplang
 ./test live               # only the test programs, attacked while they run, and opened in Chrome
 ./test programs           # only random programs, which have to be accepted, and random rights
 ./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
 ./test servers fedora:43  # or with another system. .github/needed.sh has all 13
-./test rootless           # only ./oplang and ./demo with a Docker that runs without root
+./test rootless           # only ./oplang with a Docker that runs without root
 ./test random             # a minute of random programs, new ones each time
 ```
 
@@ -46,7 +49,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
 - **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. `tests/browser.sh sort people` only tries those parts. After a change to `live.js`, `reload.js` or `join.js`, their fingerprints (`.print`, next to them) have to change too: `./test code` says what to.
 - **What a script in a cage may do:** another way to try to get out, in `tests/browser/public/steal.js`. Chrome and Firefox both run it.
-- **`./oplang` itself, and `./demo`:** a check in `tests/wrapper.py`. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries both where Docker has a network of its own: without root, and on GitHub also on a Mac. They have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`.
+- **`./oplang` itself, and the one that people install:** a check in `tests/wrapper.py`. The second one is the compiler with the feature `alone` (`compiler/src/alone.rs`), and `tests/apart.sh <path of it>` tries it with a real Docker. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries `./oplang` where Docker has a network of its own: without root, and on GitHub also on a Mac. The scripts have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`.
 - **The scripts in `bench/` that sum up measurements:** a check in `tests/measuring.py`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
 
@@ -57,5 +60,14 @@ Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`
 ## How it gets in
 
 Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. When the check `tests passed` is green, a maintainer looks at it and merges it.
+
+## How it gets to people
+
+`.github/workflows/release.yml` builds the one file `oplang` for Linux and Mac, and the Docker image that it takes. Its steps are in `.github/release.sh`, which also runs on your own computer.
+
+- **A preview**, like `0.2.1-preview.12`, comes by itself after every merge that changes more than texts. The five newest stay.
+- **A release** comes when a maintainer starts it: on GitHub under Actions, Release, Run workflow. `repairs` makes 0.2.1 out of 0.2.0. `new` makes 0.3.0 out of it, and is also for when programs may have to change. The list of what is new has the titles of the merged pull requests, so write those for the people who read them. Say it first there when a program may have to change.
+
+Run `bench/record.sh` before a release, and `./test` after that.
 
 By sending something, you agree that it comes under the same [Apache License 2.0](LICENSE) as the rest. Only send what is yours to give.

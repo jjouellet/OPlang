@@ -105,6 +105,14 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 - **One command puts a site online**, over `ssh` on a plain server: Caddy for HTTPS, Postgres, and systemd, which keeps the program running. That takes no account with anyone, and nothing else to learn or install.
 - **A new version starts next to the old one.** With each request, Caddy looks up in a small file which of them is the current one. Telling Caddy about every update would cut off visitors who are just connecting.
 
+### On your own computer
+
+- **`oplang` is one file.** It has the compiler, the guide and the scripts for Docker, git and ssh inside. So the guide that an AI reads is always the one of the compiler that checks its code.
+- **What only reads a program needs no Docker**, like `check` and `explain`. An AI often works where there is none, and runs these after every change.
+- **Building needs Rust, a linker and Postgres, so that happens in Docker.** The image with them belongs to one version of `oplang`, and each `oplang` takes exactly that one. So the same version builds the same on every computer.
+- **It never updates by itself.** A new version can refuse what the old one accepted, and a site is only as new as its last `deploy`. So a person decides when.
+- **In the repository, `./oplang` builds the compiler and the image from what is there.** Both use the same script, `tool/run.sh`.
+
 ## What it protects against
 
 ### Who sees and changes what
@@ -168,6 +176,8 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
   - Only the Rust that oplang wrote is built. Whatever else is in `.oplang`, such as a `build.rs`, is removed first.
   - No `.opl` file is read or fixed through a link that leaves the folder, and nothing of the build is written through one. `.oplang` itself can only be a link into the folder that `CARGO_TARGET_DIR` names, which no program's folder can set, and there only to a folder that is empty or that oplang built in before.
   - `./oplang` lets cargo keep its work outside of the folder, in a Docker volume, and removes a `target` that is in `.oplang`. A ready-made build could have come with the folder, and cargo takes that for its own work when the dates fit. Whoever runs the compiler without `./oplang` and without `CARGO_TARGET_DIR` builds in `.oplang/target`, and has to know where the folder came from.
+  - An installed `oplang` checks and explains a program without Docker, so it could read other files of yours. It only reads and writes what is in the folder of the program, as above. git only gets old versions out of a repository, and starts none of the programs that a repository can name.
+- **An `oplang` that someone has changed on its way to you:** the installer and `oplang update` only use HTTPS, compare a checksum, and try the new file before it takes the place of the old one. The file names the Docker image that it takes by its content, so no other one can pass for it. A release is built on GitHub from what is on `main`, and GitHub signs what it built and from what. The jobs that can put something out never run for a pull request.
 - **An AI that does more than it was asked:** effects are declared on every function, route and job, and `oplang explain` lists them. `oplang changes` compares two versions, and says in plain words what the new one can do that the old one could not: who gets in, what it reads and saves, whom it sends mail to, and which rights changed. It also names every part whose code is different, because plain words do not say all of it. It does not stop anything by itself.
 - **Poisoned packages:** there are no packages yet. When there are: no install scripts, and no access unless granted.
 - **Memory bugs:** there is no unsafe code in the language.
@@ -253,6 +263,12 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - Caddy does not limit how many connections one visitor has, as the program itself does.
 - The sites on one server share its disk, its processors and Postgres. One that is taken over can still fill those up, and then the others are slow or stand still.
 - Whoever takes over the whole server can also remove its backups, unless the place where they are keeps for a while what is removed.
+
+**On your own computer**
+
+- The checksum of `oplang` is in the same place as `oplang` itself. So whoever can put out a release in our name can change both. Only the signature of GitHub says more, and `oplang update` only looks at that where GitHub's tool `gh` is there and signed in.
+- Nothing says when a release closes a security hole. `oplang` only says that there is a newer one, and only to a person at a terminal. For that it asks GitHub at most once a day, which then sees the address of that computer. `OPLANG_NO_UPDATES=1` switches it off.
+- Whoever can start containers on your computer can do everything there, unless Docker runs without root. That is how Docker is, and `oplang` needs it to build.
 
 **Not covered at all:** wrong business rules, stolen passwords, bugs in the operating system, Rust or Postgres, and mistakes in our own compiler. No language can promise "secure against everything."
 

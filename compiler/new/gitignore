@@ -1,0 +1,5 @@
+# Settings with keys in them, what OPlang builds, and what `oplang backup` saves.
+.env
+.env.*
+.oplang/
+*.sql.gz

@@ -90,7 +90,7 @@ It has to be written again, because nothing of the app runs in the browser here.
 ### Once it is online
 
 - **Small steps:** change one thing, read `changes`, try it, `deploy`. When something is wrong, go back to the commit before, and `deploy` that.
-- **Update OPlang** now and then: `git pull` in its folder, then `check`, `test` and `deploy` for each site. Its web server is a part of your program, so when a hole in it is fixed, your site only has that after a new `deploy`.
+- **Update OPlang** now and then: `git pull` in its folder, or `oplang update` if you have installed it, then `check`, `test` and `deploy` for each site. Its web server is a part of your program, so when a hole in it is fixed, your site only has that after a new `deploy`.
 - **Update the server too**, such as with `apt update && apt upgrade`. `deploy` does not do that for you.
 - **Read the log** once in a while. [SERVER.md](SERVER.md#looking-after-it) says how.
 - **When someone got in, or sees what they should not:** take the site offline first, as it says there, and look for the reason after that. Then give it new keys and passwords. If it was the server itself that someone broke into, start with a new one.

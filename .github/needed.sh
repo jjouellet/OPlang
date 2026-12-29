@@ -1,5 +1,5 @@
 #!/bin/bash
-# Says which tests a change needs, for .github/workflows/tests.yml.
+# Says which tests a change needs, for .github/workflows/tests.yml, and for the previews of release.yml.
 # Usage: needed.sh, in a checkout that has the commit before this one too
 set -eu
 new='debian:13' # with every change
@@ -10,10 +10,10 @@ list() { printf '"%s",' "$@" | sed 's/^/systems=[/; s/,$/]\n/'; }
 if [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then echo code=true; list $new $others; exit; fi
 # What GitHub checks out is the change as it would be merged. The first parent is where it goes.
 changed=$(git diff --name-only HEAD^1 HEAD)
-# These are only texts. GUIDE.md is not, because the compiler has it inside, and neither is SERVER.md, because two tests read it.
-if ! grep -qvE '^(AGENTS|BEST_PRACTICES|CLAUDE|CONTRIBUTING|README|SECURITY|SPEC|TODO)\.md$|^LICENSE|^\.github/(ISSUE_TEMPLATE/|.*\.md$)|^bench/ai/README\.md$' <<<"$changed"; then
+# These are only texts. GUIDE.md and BEST_PRACTICES.md are not, because the compiler has them inside, and neither is SERVER.md, because two tests read it.
+if ! grep -qvE '^(AGENTS|CLAUDE|CONTRIBUTING|README|SECURITY|SPEC|TODO)\.md$|^LICENSE|^\.github/(ISSUE_TEMPLATE/|.*\.md$)|^bench/ai/README\.md$' <<<"$changed"; then
   echo code=false; list $new; exit
 fi
 echo code=true
 # What runs on a server, and what tests that.
-if grep -qE '^(deploy/|oplang$|test$|Dockerfile$|tests/(deploy\.|server/|client\.py)|\.github/(needed\.sh|workflows/))' <<<"$changed"; then list $new $others; else list $new; fi
+if grep -qE '^(deploy/|tool/|install\.sh$|oplang$|test$|Dockerfile$|tests/(deploy\.|server/|client\.py)|\.github/(needed\.sh|workflows/))' <<<"$changed"; then list $new $others; else list $new; fi

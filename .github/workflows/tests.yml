@@ -106,7 +106,14 @@ jobs:
       - run: brew install --quiet colima docker docker-buildx
       - run: mkdir -p ~/.docker/cli-plugins && ln -sfn "$(brew --prefix)/opt/docker-buildx/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
       - run: colima start --cpu 3 --memory 8 --disk 40
-      - run: tests/apart.sh
+      # The one that people install. It takes the toolchain that ./oplang makes here.
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 build --release --locked --manifest-path compiler/Cargo.toml --features alone
+        env:
+          OPLANG_IMAGE: oplang
+          OPLANG_IMAGE_BOTH: oplang-both
+      - run: ./oplang version
+      - run: tests/apart.sh "$PWD/compiler/target/release/oplang"
   # The only one that the rules for `main` have to know. It knows what it wants to see, so that
   # tests that never ran, for whatever reason, do not count as passed.
   passed:

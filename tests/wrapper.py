@@ -1,22 +1,23 @@
 """Checks ./oplang itself, with a `docker`, `git`, `ssh` and `curl` that only write
 down what they are asked, and which tests a pull request gets. Usage: wrapper.py, from the folder of the project"""
-import fcntl, gzip, itertools, json, os, pty, re, shutil, struct, subprocess, tempfile, termios
+import fcntl, gzip, hashlib, itertools, json, os, pty, re, shutil, struct, subprocess, tempfile, termios, time
 from client import check, finish
 
 W = tempfile.mkdtemp()
+REPOSITORY = os.getcwd()
 PROJECT, WORK, BIN = (f"{W}/{n}" for n in ("project", "work", "bin"))
 def put(path, text, mode=0o644):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f: f.write(text)
     os.chmod(path, mode)
-for name in ("Dockerfile", "GUIDE.md", "LICENSE", "LICENSE-UNICODE", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
-shutil.copy("oplang", PROJECT); shutil.copy("demo", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy"); left_out = open(".dockerignore").read().split()
+for name in ("Dockerfile", "GUIDE.md", "LICENSE", "LICENSE-UNICODE", "BEST_PRACTICES.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
+shutil.copy("oplang", PROJECT); [shutil.copytree(n, f"{PROJECT}/{n}") for n in ("deploy", "tool")]; left_out = open(".dockerignore").read().split()
 NEEDED = os.path.abspath(".github/needed.sh"); steps = re.findall(r"run: \|\n((?: {10}.*\n)+)", open(".github/workflows/tests.yml").read())
 # The ones for `deploy` are in another part of it, and only go to a server.
 known = set(re.findall(r"`(OP_[A-Z_]+)`", open("SERVER.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
-case "$1 $*" in image*Architecture*) echo amd64 ;; image*) ;; info*) echo "$SYSTEM" ;; run*" -d "*) printf '%s\\0' "$@" >"{W}/started" ;; *) printf '%s\\0' "$@" >"{W}/$1"; echo "$HOST $DATABASE_URL" >"{W}/given" ;; esac
+case "$1 $*" in image*Architecture*) echo amd64 ;; image*) [ "$2" != rm ] || echo "$2 ${{*:3}}" >>"{W}/images"; exit "${{MISSING:-0}}" ;; info*) echo "$SYSTEM" ;; run*" -d "*) printf '%s\\0' "$@" >"{W}/started" ;; *) printf '%s\\0' "$@" >"{W}/$1"; echo "$HOST $DATABASE_URL" >"{W}/given" ;; esac
 """, 0o755)
 put(f"{BIN}/git", f"""#!/bin/bash
 printf '%s ' "$@" >"{W}/git"; exit "$GIT"
@@ -76,14 +77,14 @@ for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as a
 put(f"{WORK}/pages/a.opl", 'test "a" { as ann get "/" }')
 check("only tests get one", all(asked_for(c, "pages")[1:4] == ("host", None, None) for c in ("check", "build", "explain")))
 
-# ---- ./demo, for a program in any folder ----
+# ---- demo, for a program in any folder ----
 def demo(**env):
     """How it ended, what Docker is asked for the program and for its database, and where each of them is."""
-    r = subprocess.run([f"{PROJECT}/demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128", **env})
+    r = subprocess.run([f"{PROJECT}/oplang", "demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128", **env})
     asked, db = (open(f"{W}/{n}").read().split("\0")[:-1] for n in ("run", "started"))
     return r, asked, (asked[asked.index("--network") + 1], db[db.index("-p") + 1], open(f"{W}/given").read().strip())
 r, asked, where = demo()
-check("./demo runs a program that is somewhere else", r.returncode == 0 and f"{WORK}/shop:/work" in asked and asked[-2:] == ["oplang", "run"], (r, asked))
+check("demo runs a program that is somewhere else", r.returncode == 0 and f"{WORK}/shop:/work" in asked and asked[-2:] == ["oplang", "run"], (r, asked))
 # Then the program also gets to what else is there, like the database of another program.
 check("in the network of this computer", where == ("host", "127.0.0.1::5432", "postgres://postgres:demo@/postgres"), where)
 # That has a machine of its own, and "host" is the network of that one.
@@ -106,7 +107,7 @@ put(f"{WORK}/ported/.env", "APP_A=1\nPORT='8123'\n"); put(f"{WORK}/ported/a.opl"
 at = lambda *a, **env: after(oplang("run", *a, KERNEL="Darwin", HOME=W, **env)[2], "-p")
 check("the port can be in the settings", [at("ported", SYSTEM="Ubuntu 24.04 []"), at("ported", SYSTEM="Ubuntu 24.04 []", PORT="9000", HOST="0.0.0.0")] == [["127.0.0.1:8123:8123"], ["0.0.0.0:9000:9000"]])
 check("on a Mac too, unless its Docker can do without", [at("plain", SYSTEM=s) for s in ("Ubuntu 24.04 []", "OrbStack []", "Docker Desktop []")] == [["127.0.0.1:8080:8080"], [], []])
-check("./demo there", [demo(SYSTEM=s, KERNEL=k)[2][0] for s, k in ((ROOTLESS, "Linux"), ("Ubuntu 24.04 []", "Darwin"), ("Ubuntu 24.04 []", "Linux"))] == ["container:oplang-demo-db"] * 2 + ["host"])
+check("demo there", [demo(SYSTEM=s, KERNEL=k)[2][0] for s, k in ((ROOTLESS, "Linux"), ("Ubuntu 24.04 []", "Darwin"), ("Ubuntu 24.04 []", "Linux"))] == ["container:oplang-demo-db"] * 2 + ["host"])
 # The commands that a Mac does not have, and a sum with another name.
 few = f"{W}/few"; os.makedirs(few)
 for each in {n for d in os.environ["PATH"].split(":") if os.path.isdir(d) for n in os.listdir(d)} - {"timeout", "sha256sum", "docker", "git", "uname"}:
@@ -114,8 +115,8 @@ for each in {n for d in os.environ["PATH"].split(":") if os.path.isdir(d) for n 
 if not shutil.which("shasum"): put(f"{few}/shasum", f"#!/bin/bash\n[ \"$1 $2\" = '-a 256' ] && shift 2 && exec {shutil.which('sha256sum')} \"$@\"\n", 0o755)
 usual = sources(); r = subprocess.run([f"{PROJECT}/oplang", "check"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{few}", "GIT": "128"})
 check("without `timeout` and `sha256sum`, the same", r.returncode == 0 and not r.stderr.replace("Building the toolchain (needed once per version)...\n", "") and sources() == usual, r)
-r = subprocess.run([f"{PROJECT}/demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{few}", "GIT": "128"})
-check("and ./demo", r.returncode == 0 and "command not found" not in r.stderr, r)
+r = subprocess.run([f"{PROJECT}/oplang", "demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{few}", "GIT": "128"})
+check("and demo", r.returncode == 0 and "command not found" not in r.stderr, r)
 
 # ---- when to build the toolchain again ----
 before = sources()
@@ -328,7 +329,7 @@ def needed(*files, event="pull_request"):
     ok, said = on_github(NEEDED, GITHUB_EVENT_NAME=event); said = dict(l.split("=", 1) for l in said.splitlines())
     return ok, said.get("code"), len(json.loads(said.get("systems", "[]")))
 git("init", at=PULL); check("a change that cannot be looked at stops there", needed() == (False, None, 0))
-for files, want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], ("false", 1)), (["README.md", "GUIDE.md"], ("true", 1)), (["SERVER.md"], ("true", 1)), (["examples/README.md"], ("true", 1)), (["compiler/src/main.rs"], ("true", 1)), ([], ("true", 1)),
+for files, want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], ("false", 1)), (["README.md", "GUIDE.md"], ("true", 1)), (["SERVER.md"], ("true", 1)), (["BEST_PRACTICES.md"], ("true", 1)), (["tool/run.sh"], ("true", 13)), (["examples/README.md"], ("true", 1)), (["compiler/src/main.rs"], ("true", 1)), ([], ("true", 1)),
                     (["README.md", "deploy/server.sh"], ("true", 13)), (["tests/client.py"], ("true", 13)), ([".github/needed.sh"], ("true", 13)), ([".github/workflows/tests.yml"], ("true", 13))]:
     got = needed(*files); check(f"what a change of {' and '.join(files) or 'nothing'} needs", got == (True, *want), got)
 got = needed("README.md", event="schedule"); check("and everything once a week", got == (True, "true", 13), got)
@@ -338,5 +339,124 @@ every = itertools.product(("", "true", "false"), *[("success", "skipped")] * 4)
 every = [f"{code}: {' '.join(r)}" for code, *r in every] + [f"{code}: {' '.join('success' if j != i else bad for j in range(4))}" for code in ("true", "false") for bad in ("failure", "cancelled", "") for i in range(4)]
 passed = [a for a in every if on_github(steps[-1], ALL=a)[0]]
 check("only what ran and passed counts as passed, or what a text does not need", passed == ["true: success success success success", "false: success skipped skipped success"], passed)
+
+# ---- the one that someone installs: the same scripts, but with the compiler inside, and a ready-made toolchain ----
+built = subprocess.run(["cargo", "build", "--quiet", "--locked", "--features", "alone", "--target-dir", os.environ.get("ALONE", f"{W}/alone")], cwd=f"{REPOSITORY}/compiler", env={**os.environ, "OPLANG_VERSION": "0.2.9", "OPLANG_IMAGE": "example.com/oplang@sha256:1", "OPLANG_IMAGE_BOTH": "example.com/both@sha256:2"}, capture_output=True, text=True)
+os.makedirs(f"{W}/installed"); shutil.copy(f"{os.environ.get('ALONE', f'{W}/alone')}/debug/oplang", f"{W}/installed/oplang")
+def installed(*args, at=WORK, path=f"{BIN}:{os.environ['PATH']}", **env):
+    """How it ends, what it says, and what Docker is asked."""
+    for n in ("run", "pull", "started"):
+        if os.path.exists(f"{W}/{n}"): os.remove(f"{W}/{n}")
+    r = subprocess.run([f"{W}/installed/oplang", *args], cwd=at, capture_output=True, text=True, env={"PATH": path, "HOME": f"{W}/home", "GIT": "128", **env})
+    return r.returncode, r.stdout + r.stderr, *(open(f"{W}/{n}").read().split("\0")[:-1] if os.path.exists(f"{W}/{n}") else None for n in ("run", "pull"))
+# Here is no Docker, and no bash.
+os.makedirs(f"{W}/empty"); nothing = f"{W}/empty"
+check("installed, it makes a new site", installed("new", "site", path=nothing)[0] == 0 and {"AGENTS.md", "CLAUDE.md", ".gitignore", "site.opl"} == set(os.listdir(f"{WORK}/site")), built)
+r = [installed(*a, path=nothing) for a in (["check", "site"], ["check", "--json", "site"], ["explain", "site"], ["guide"], ["practices"], ["version"], ["help"])]
+check("which it checks and explains without Docker", {a[0] for a in r} == {0} and "No problems" in r[0][1] and "GET /" in r[2][1] and "oplang new" in r[6][1], r)
+check("an AI gets to know what to run", (t := open(f"{WORK}/site/AGENTS.md").read()).count("oplang guide") == 1 and "./oplang" not in t and not [c for c in re.findall("`oplang ([a-z]+)", t) if f"\n  oplang {c} " not in r[6][1]], t)
+had = os.listdir(f"{WORK}/shop"); r2 = [installed("new", *a, path=nothing)[0] for a in (["shop"], [], ["--x"])]
+check("in a folder with something in it, nothing changes", r2 == [2, 2, 2] and os.listdir(f"{WORK}/shop") == had, r2)
+r = installed("test", "site", path=nothing); check("without bash it says so", r[0] == 2 and "needs bash" in r[1], r)
+for name in ("bash", "git", "dirname", "sha256sum", "cat"): os.symlink(shutil.which(name), f"{W}/empty/{name}")
+r = installed("test", "site", path=nothing); check("and without Docker, and what does without", r[0] == 1 and "`test` needs Docker" in r[1] and "these do without: check" in r[1], r)
+code, said, asked, pulled = installed("build", "site", "-o", "x", MISSING="1")
+check("it gets the toolchain that it was made with, and no other", code == 0 and pulled == ["pull", "example.com/oplang@sha256:1"] and asked[-5:] == ["example.com/oplang@sha256:1", "build", "site", "-o", "x"] and "about 400 MB" in said, (said, asked, pulled))
+code, said, asked, _ = installed("demo", "site"); check("demo starts itself again", code == 0 and asked[-2:] == ["example.com/oplang@sha256:1", "run"] and f"{WORK}/site:/work" in asked, (said, asked))
+code, said, asked, _ = installed("test", "site"); check("a test with pages gets a database", code == 0 and asked[-3:] == ["example.com/oplang@sha256:1", "test", "site"] and "container:oplang-pages-" in " ".join(asked), (said, asked))
+code, said, asked, _ = installed("backup", "x"); check("what goes to a server is there", "Usage: oplang backup you@server" in said and asked is None, said)
+os.remove(f"{W}/sent"); code, said, asked, _ = installed("deploy", "me@server", "shop.example", "site", FOUND="https"); sent = open(f"{W}/sent").read().split()
+check("deploy builds with that toolchain, and sends the other half of the script", "example.com/oplang@sha256:1" in asked and "deploy" in asked and {"./server.sh", "./backup.sh", "./cloudflare"} <= set(sent), (code, said, asked, sent))
+git("init", at=f"{WORK}/site"); git("add", "-A", at=f"{WORK}/site"); git("commit", "-m", "x", at=f"{WORK}/site")
+put(f"{WORK}/site/b.opl", 'route GET "/two" access public { return plain_text("2") }')
+code, said, asked, _ = installed("changes", "site", path=os.environ["PATH"]); check("it compares two versions without Docker", code == 0 and "new: GET /two" in said and asked is None, said)
+at = f"{W}/home/.local/share/oplang"; scripts = f"{at}/{os.listdir(at)[0]}"
+check("nobody else can change its scripts", oct(os.stat(scripts).st_mode)[-3:] == "700" and len(os.listdir(at)) == 1, os.listdir(at))
+put(f"{scripts}/tool/run.sh", f"touch {ran}\n"); r = installed("backup", "x"); check("and what is not as it was made is written again", "Usage: oplang backup" in r[1] and not os.path.exists(ran), r)
+
+# ---- installing and updating it, from something that answers like GitHub ----
+NET, HOME = f"{W}/net", f"{W}/home"
+put(f"{NET}/bin/curl", f"""#!/bin/bash
+echo "$*" >>"{NET}/asked"; o= was=; for a; do [ "$was" != -o ] || o=$a; was=$a; done
+case "$*" in *"--proto =https"*) ;; *) exit 9 ;; esac
+case $a in
+  */releases/latest) printf %s "$NEWEST" ;;
+  https://api.github.com/*) printf '[\\n  {{\\n    "tag_name": "v0.3.1-preview.12",\\n  }}, {{\\n    "tag_name": "v0.3.0",\\n  }}\\n]' ;;
+  https://github.com/labboy0276/OPlang/releases/download/v*) f="{NET}/files/${{a#*/download/}}"; [ -e "$f" ] && cp "$f" "$o" || exit 22 ;;
+  *) exit 6 ;;
+esac
+""", 0o755)
+put(f"{NET}/bin/uname", """#!/bin/bash
+case "$*" in -s) echo ${SYS:-Linux} ;; -m) echo ${CPU:-x86_64} ;; *) echo Linux ;; esac
+""", 0o755)
+def release(version, says=None, sums=None):
+    """Puts a version there: a program that only says who it is, and which toolchain it has."""
+    text = f'#!/bin/bash\ncase "$*" in version) echo "oplang {says or version}" ;; "update --toolchain") docker pull new-{version} >&2; echo new-{version} ;; esac\n'
+    for kind in ("linux-x86_64", "macos-aarch64"): put(f"{NET}/files/v{version}/oplang-{kind}", text)
+    put(f"{NET}/files/v{version}/SHA256SUMS", "".join(f"{sums or hashlib.sha256(text.encode()).hexdigest()}  oplang-{kind}\n" for kind in ("linux-x86_64", "macos-aarch64")))
+at_github = "https://github.com/labboy0276/OPlang/releases/tag/v"
+def install(*args, script=f"{REPOSITORY}/install.sh", dir=f"{HOME}/.local/bin", newest="0.3.0", **env):
+    r = subprocess.run(["sh", script, *args], cwd=W, capture_output=True, text=True, env={"PATH": f"{NET}/bin:{os.environ['PATH']}", "HOME": HOME, "OPLANG_DIR": dir, "NEWEST": at_github + newest, **env})
+    there = open(f"{dir}/oplang").read() if os.path.exists(f"{dir}/oplang") else ""
+    return r.returncode, r.stdout + r.stderr, re.findall(r'version\) echo "oplang (.*?)"', there), [n for n in (os.listdir(dir) if os.path.isdir(dir) else []) if n != "oplang"]
+whole = open(f"{REPOSITORY}/install.sh").read()
+half = []
+for part in range(1, 12): put(f"{W}/half.sh", whole[:len(whole) * part // 12]); half.append(install(script=f"{W}/half.sh")[2:])
+check("half of the installer does nothing", half == [([], [])] * 11 and not os.path.exists(f"{NET}/asked"), half)
+release("0.3.0"); release("0.2.1"); release("0.3.1-preview.12"); release("0.4.0", sums="0" * 64); release("0.5.0", says="0.4.9")
+r = install(); check("it installs the newest release, and says what else to do", r[0] == 0 and r[2:] == (["0.3.0"], []) and "export PATH=" in r[1] and "To take it off again: rm " in r[1], r)
+check("which can run", os.access(f"{HOME}/.local/bin/oplang", os.X_OK))
+r = install("0.4.0"); check("what is not what was put there changes nothing", r[0] == 1 and "nothing has changed" in r[1] and r[2:] == (["0.3.0"], []), r)
+r = install("0.5.0"); check("and neither does one that says something else", r[0] == 1 and "nothing has changed" in r[1] and r[2:] == (["0.3.0"], []), r)
+r = [install(*a, **e) for a, e in ((["0.9.9"], {}), (["../0.2.1"], {}), (["1.0; id"], {}), (["--x"], {}), (["0.2.1", "0.3.0"], {}), ([], {"newest": "../../x"}), ([], {"NEWEST": "https://github.com/labboy0276/OPlang/releases"}), ([], {"SYS": "FreeBSD"}))]
+check("nor does what cannot be", {a[0] for a in r} == {1} and {a[2][0] for a in r} == {"0.3.0"} and "no release yet" in r[6][1] and not {n for a in r for n in a[3]}, r)
+r = [install("0.2.1"), install("v0.2.1"), install("--preview")]; check("an older one, and a preview", [a[2] for a in r] == [["0.2.1"], ["0.2.1"], ["0.3.1-preview.12"]], r)
+r = install(SYS="Darwin", CPU="arm64", dir=f"{W}/mac"); check("a Mac gets its own", r[0] == 0 and "macos-aarch64" in r[1], r)
+put(f"{NET}/gh/gh", f'#!/bin/bash\necho "$*" >>"{W}/gh"; case "$*" in *--help | "auth status") ;; *) echo "no attestation"; exit $SIGNED ;; esac\n', 0o755)
+r = [install("0.2.1", PATH=f"{NET}/gh:{NET}/bin:{os.environ['PATH']}", SIGNED=s, dir=f"{W}/signed{s}") for s in ("0", "1")]
+check("where GitHub's own tool is, it says whether GitHub built it", [a[0] for a in r] == [0, 1] and r[1][2] == [] and "GitHub says that it built this" in r[0][1] and "--signer-workflow labboy0276/OPlang/.github/workflows/release.yml" in open(f"{W}/gh").read(), r)
+
+def update(*args, newest="0.3.0", **env):
+    """`oplang update` of a fresh copy: how it ends, what it says, which version is there then, and what Docker does."""
+    shutil.copy(f"{W}/alone-built", f"{W}/installed/oplang")
+    for n in ("image", "pull"): open(f"{W}/{n}", "w").close()
+    r = installed("update", *args, path=f"{NET}/bin:{BIN}:{os.environ['PATH']}", NEWEST=at_github + newest, **env)
+    now = subprocess.run([f"{W}/installed/oplang", "version"], capture_output=True, text=True).stdout.strip()
+    return r[0], r[1], now, open(f"{W}/images").read() if os.path.exists(f"{W}/images") else ""
+shutil.copy(f"{W}/installed/oplang", f"{W}/alone-built")
+r = update(); check("oplang update puts the newest in its place, with its toolchain, and the old one goes", r[0] == 0 and r[2] == "oplang 0.3.0" and "oplang deploy" in r[1] and "rm example.com/oplang@sha256:1 example.com/both@sha256:2" in r[3] and "To begin" not in r[1], r)
+r = update("0.2.1", MISSING="1"); check("back to an older one, and without a toolchain, none comes", r[0] == 0 and r[2] == "oplang 0.2.1" and not os.path.exists(f"{W}/pull"), r)
+r = update("0.4.0"); check("when that goes wrong, the old one stays", r[0] == 1 and r[2] == "oplang 0.2.9", r)
+r = [update(newest="0.2.9"), update("0.2.9")]; check("the same one is left alone", [(a[0], a[2]) for a in r] == [(0, "oplang 0.2.9")] * 2 and "it is the newest" in r[0][1] and "You have oplang 0.2.9 already." in r[1][1], r)
+said = oplang("update")[0]; check("in the repository, git does that", "git pull" in said, said)
+def at_terminal(**env):
+    """What a person sees who runs something that needs the scripts, and what GitHub is asked."""
+    if os.path.exists(f"{NET}/asked"): os.remove(f"{NET}/asked")
+    main, screen = pty.openpty(); shutil.copy(f"{W}/alone-built", f"{W}/installed/oplang")
+    p = subprocess.Popen([f"{W}/installed/oplang", "build", "site"], cwd=WORK, stdin=screen, stdout=screen, stderr=screen, env={"PATH": f"{NET}/bin:{BIN}:{os.environ['PATH']}", "HOME": HOME, "GIT": "128", **env}); os.close(screen); out = b""
+    try:
+        while some := os.read(main, 65536): out += some
+    except OSError: pass
+    p.wait(); os.close(main); end = time.time() + 5
+    newest = f"{HOME}/.local/share/oplang/newest"
+    while time.time() < end and "NEWEST" in env and not (os.path.exists(newest) and env["NEWEST"].endswith("v" + (open(newest).read().strip() or "-"))): time.sleep(0.05)
+    return "there is oplang 0.3.0, and this is 0.2.9" in out.decode(), os.path.exists(f"{NET}/asked")
+newest = f"{HOME}/.local/share/oplang/newest"
+installed("build", "site", path=f"{NET}/bin:{BIN}:{os.environ['PATH']}"); check("where nobody looks, nothing asks for a newer one", not os.path.exists(newest))
+off = at_terminal(OPLANG_NO_UPDATES="1"), at_terminal(CI="true"); check("nor when that is switched off", off == ((False, False),) * 2 and not os.path.exists(newest), off)
+r = at_terminal(NEWEST=at_github + "0.3.0"), at_terminal(NEWEST=at_github + "0.3.0"); check("a person hears of it the next time, and GitHub is asked once a day", r == ((False, True), (True, False)), r)
+seen = []
+for there in ("0.2.9", "0.2.8", "0.1.99", "0.2.10", "1.0.0", "0.3.0", "x; id", ""): put(newest, there); seen.append(at_terminal()[0])
+check("only of a newer one", seen == [False, False, False, False, False, True, False, False], seen)
+for a, b, want in [("0.2.10", "0.2.9", 0), ("1.0.0", "0.9.9", 0), ("0.2.9", "0.2.9", 1), ("0.2.8", "0.2.9", 1), ("0.2.9", "0.2.9-preview.3", 0), ("0.2.8", "0.2.9-preview.3", 1), ("0.9.0", "1.0.0", 1), ("0.10.0", "0.9.9", 0)]:
+    r = subprocess.run(["bash", "-c", f"{re.search('(?ms)^newer[(][)] {.*?^}', open(f'{REPOSITORY}/tool/alone.sh').read())[0]}; newer {a} {b}"]); check(f"{a} is {'' if want == 0 else 'not '}newer than {b}", r.returncode == want, r)
+
+# ---- which version comes next ----
+TAGS = f"{WORK}/tags"; os.makedirs(TAGS); git("init", at=TAGS); git("commit", "--allow-empty", "-m", "x", at=TAGS)
+following = lambda *a: subprocess.run([f"{REPOSITORY}/.github/release.sh", "number", *a], cwd=TAGS, capture_output=True, text=True).stdout.strip()
+got = [following("repairs"), following("preview", "4")]
+for t in ("v0.1.0", "v0.9.0", "v0.10.2", "v0.10.3-preview.8", "vx", "v9"): git("tag", t, at=TAGS)
+got += [following("repairs"), following("new"), following("preview", "9"), following("x")]
+check("which version comes next", got == ["0.1.0", "0.1.0-preview.4", "0.10.3", "0.11.0", "0.10.3-preview.9", ""], got)
 
 finish("checks of ./oplang")

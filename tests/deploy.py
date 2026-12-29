@@ -69,8 +69,9 @@ def names(all):
     there(f"echo '127.0.0.1 {all}' >>/etc/hosts")
 def wait_at(name, what):
     """This command on the server now waits for `go` when it is about that."""
-    there("rm -f /root/go"); there(f"cat >/usr/local/bin/{name}; chmod 755 /usr/local/bin/{name}", input=f"#!/bin/sh\ncase $* in *'{what}'*) for n in $(seq 200); do [ ! -e /root/go ] || break; sleep 0.1; done ;; esac\nexec /usr/bin/{name} \"$@\"\n")
-def go(name): there(f"touch /root/go; rm /usr/local/bin/{name}")
+    there(f"rm -f /root/go-{name}; cat >/usr/local/bin/{name}; chmod 755 /usr/local/bin/{name}", input=f"#!/bin/sh\ncase $* in *'{what}'*) for n in $(seq 200); do [ ! -e /root/go-{name} ] || break; sleep 0.1; done ;; esac\nexec /usr/bin/{name} \"$@\"\n")
+# What stands in for the command stays, and lets everything through from now on. If it went, it could be gone just when something has started it.
+def go(name): there(f"touch /root/go-{name}")
 def cut(name, what):
     """This command on the server fails when it is about that, and what it was for breaks off there."""
     there(f"cat >/usr/local/bin/{name}; chmod 755 /usr/local/bin/{name}", input=f"#!/bin/sh\ncase $* in *'{what}'*) echo cut off >&2; exit 1 ;; esac\nPATH=/usr/sbin:/usr/bin; exec {name} \"$@\"\n")
@@ -140,6 +141,8 @@ def answers(port):
 def new():
     # ---- a server that will not do, and settings that are missing ----
     ports = lambda: {int(l.split()[1].split(":")[1], 16) for l in there("cat /proc/net/tcp /proc/net/tcp6").splitlines() if l.split()[3] == "0A"}
+    # ssh is there before the server has started everything else, such as the name service of Ubuntu.
+    check("the server has started", until(lambda: there("systemctl is-system-running", away=True).endswith(("running", "degraded")), 60), there("systemctl list-jobs"))
     first = ports()
     there("systemd-run -q --unit other perl -MIO::Socket::INET -e 'IO::Socket::INET->new(Listen => 5, LocalPort => 80) and sleep 1000'")
     said, code = deploy()

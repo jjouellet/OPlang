@@ -105,24 +105,28 @@ impl<'p> Gen<'p> {
     /// Sessions belong to a browser too, wherever a job gets to one.
     pub(super) fn no_sessions(&mut self) {
         let mut found = vec![];
-        for job in self.p.funcs.iter().filter(|f| f.job.is_some() && uses(&f.uses, "auth")) {
-            // What is left to look at, and where the job calls the first of them.
-            let (mut next, mut seen) = (vec![(job, None)], HashSet::new());
-            while let Some((f, by)) = next.pop() {
-                for s in &f.body {
+        let p = self.p;
+        let jobs = p.funcs.iter().filter(|f| f.job.is_some() && uses(&f.uses, "auth")).map(|f| (f.body.iter().collect::<Vec<_>>(), false));
+        let lines = p.tests.iter().map(|t| (t.1.iter().filter_map(|c| if let Check::Do(s, _) = c { Some(s) } else { None }).collect(), true));
+        for (body, test) in jobs.chain(lines) {
+            // What is left to look at, and where the first of them is called.
+            let (mut next, mut seen) = (vec![(body, None::<(Span, &String)>)], HashSet::new());
+            while let Some((body, by)) = next.pop() {
+                for s in body {
                     crate::walk::stmt(s, &mut |e| if let E::Call(c, _) = &e.k {
                         match &c.k {
-                            E::Field(on, m, _) if SESSIONS.contains(&m.as_str()) && matches!(&on.k, E::Name(n) if n == "auth") => found.push((m, by.unwrap_or(e.s), by.map(|_| &f.name))),
-                            E::Name(n) => next.extend(self.by_func.get(n.as_str()).filter(|f| f.job.is_none() && uses(&f.uses, "auth") && seen.insert(&f.name)).map(|f| (*f, by.or(Some(e.s))))),
+                            E::Field(on, m, _) if SESSIONS.contains(&m.as_str()) && matches!(&on.k, E::Name(n) if n == "auth") => found.push((m, by.map_or(e.s, |b| b.0), by.map(|b| b.1), test)),
+                            E::Name(n) => next.extend(self.by_func.get(n.as_str()).filter(|f| f.job.is_none() && uses(&f.uses, "auth") && seen.insert(&f.name)).map(|f| (f.body.iter().collect(), Some((by.map_or(e.s, |b| b.0), &f.name))))),
                             _ => {}
                         }
                     });
                 }
             }
         }
-        for (m, s, within) in found {
+        for (m, s, within, test) in found {
             let what = within.map_or(format!("`auth.{m}` is"), |f| format!("`{f}` has `auth.{m}` in it, which is"));
-            self.err("OP204", format!("{what} about the session of a browser, and a job has none."), s).help = Some("Do that in the route.".into());
+            let (who, help) = if test { ("a test", "Let a visitor do it, like `as ann post \"/login\" { email: \"ann@example.com\", password: \"a long password\" }`.") } else { ("a job", "Do that in the route.") };
+            self.err("OP204", format!("{what} about the session of a browser, and {who} has none."), s).help = Some(help.into());
         }
     }
 

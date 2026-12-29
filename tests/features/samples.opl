@@ -1,0 +1,38 @@
+// Rows that a test adds itself, before it opens a page that shows them. A program that goes
+// online has nothing of this: tests/live.sh looks for `sample-` in there.
+fn sold(who: Id<User>, all: [Text]) uses db.write {
+  for item in all { db.insert(Sale any_owner { who: who, item: item, day: date("2026-02-03"), cents: 100 }) }
+}
+test "rows that nobody typed" {
+  let ann = db.insert(User { email: "Sample-Ann@example.com", password: password.hash("a long password"), name: "Ann" })?
+  let bob = db.insert(User { email: "sample-bob@example.com", password: password.none() })?
+  db.insert(Sale { who: ann.id, item: "sample-one", day: date("2026-02-01"), cents: 250, rate: 1.5 })
+  db.insert(Sale { who: bob.id, item: "of bob", day: date("2026-02-01"), cents: 1 })
+  sold(ann.id, ["two", "three"])
+  var cents = 0
+  for n in range(1, 40) { db.insert(Sale { who: ann.id, item: "old {n}", day: date("2025-01-01").plus_days(n), cents: n }) cents = cents + n }
+  as ann get "/sales?from={date("2026-02-01")}"
+  assert status != 200
+  as ann post "/session" { email: "sample-ann@example.com", password: "a long password" }
+  assert text == "true"
+  as ann get "/sales?from={date("2026-02-01")}"
+  assert text contains "sample-one 2026-02-01" and text contains "two 2026-02-03" and text contains "three 2026-02-03" and not (text contains "of bob")
+  as ann get "/sales/all"
+  assert text contains "\"n\":42" and text contains "\"cents\":{(cents + 450) * 2}"
+  // Once a page is open, more can come.
+  sold(ann.id, ["late"])
+  as ann get "/sales?from={date("2026-02-02")}"
+  assert text contains "late" and not (text contains "sample-one")
+  as bob post "/session" { email: "sample-bob@example.com", password: "" }
+  assert text == "false"
+}
+test "a row can be in any state" {
+  let paid = db.insert(Claim { name: "sample-claim", stage: Stage.Paid })
+  if paid.stage == Stage.Paid { db.insert(ClaimNote { claim: paid.id, from: Stage.Sent, to: Stage.Paid }) }
+  as ann get "/claims/1"
+  assert text contains "sample-claim" and text contains "it's paid"
+}
+test "and the next test has none of them" {
+  as ann get "/claims/1"
+  assert status == 404
+}

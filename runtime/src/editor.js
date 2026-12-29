@@ -1,7 +1,7 @@
 // An editor for text with markup. What it gives back is the text that `.markup()` shows.
 const css = document.createElement("style");
-css.textContent = `body { display: flex; flex-direction: column; font: 16px/1.5 system-ui; border: 1px solid #94a3b8; box-sizing: border-box } .tools { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px; border-bottom: 1px solid #cbd5e1 }
-  .tools button { min-width: 32px; min-height: 32px; font: inherit } [contenteditable] { flex: 1; overflow: auto; padding: 8px; outline: none } [contenteditable]:focus { box-shadow: inset 0 0 0 2px #2563eb }`;
+css.textContent = `body { display: flex; flex-direction: column; font: 16px/1.5 system-ui; border: 1px solid #94a3b8; box-sizing: border-box } .tools { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px; border-bottom: 1px solid #94a3b8 }
+  .tools button { min-width: 32px; min-height: 32px; font: inherit } [contenteditable] { flex: 1; overflow: auto; padding: 8px; outline: none } [contenteditable]:focus { box-shadow: inset 0 0 0 2px #3b82f6 }`;
 const text = document.createElement("div"); text.contentEditable = "true"; text.role = "textbox"; text.ariaMultiLine = "true"; text.ariaLabel = "Text";
 const run = (name, value) => { text.focus(); document.execCommand(name, false, value); changed(); };
 const TOOLS = [["B", "Bold", () => run("bold")], ["I", "Italic", () => run("italic")], ["H", "Heading", () => run("formatBlock", getSelection().anchorNode?.parentElement?.closest("h2") ? "p" : "h2")], ["•", "List", () => run("insertUnorderedList")], ["1.", "Numbered list", () => run("insertOrderedList")], ["❝", "Quote", () => run("formatBlock", "blockquote")]];

@@ -5902,6 +5902,55 @@ test "pages" { as ann post "/save" { title: "a", pin: "b", more: 1 } }
 test "pages" { as ann look "/login" }
 //# OP101 what a page says, before one is open
 test "pages" { assert status == 200 }
+//# ok rows that are there before a page is opened
+fn many(who: Id<User>, all: [Text]) uses db.write { for t in all { db.insert(Note any_owner { owner: who, title: t }) } }
+enum Step { New then Sent, Sent }
+table Bill { step: Step = Step.New title: Text max 9 }
+test "pages" {
+  let ann = db.insert(User { email: "Ann@example.com", password: password.hash("a long password"), name: "Ann" })?
+  let bob = db.insert(User { email: "bob@example.com", password: password.none(), name: "Bob" })?
+  let paper = db.insert(Paper { owner: ann.id, title: "x" })
+  db.insert(Share { paper: paper.id, person: bob.id })?
+  db.insert(Bill { title: "x", step: Step.Sent })
+  var n = 0
+  for t in ["a", "b"] { if t == "a" { db.insert(Note { owner: bob.id, title: t, created: time.now().plus_days(-n) }) } n = n + 1 }
+  many(ann.id, ["c", "d"])
+  as ann get "/notes/1"
+  assert text contains "a" and n == 2
+  db.insert(Tag { name: "later" })?
+  as ann get "/login"
+}
+test "values" { let step: Step = Step.New let all = [1, 2] assert all.first()? == 1 and step == Step.New }
+//# OP204 OP204 rows that no page shows
+test "a" { db.insert(Tag { name: "x" })? }
+test "b" { as ann get "/login" db.insert(Tag { name: "x" })? }
+//# OP204 OP204 OP204 OP204 a test looks at pages, and not into the database
+test "a" { as ann get "/login" assert db.count(Tag) == 0 }
+test "b" { let t = db.one(Tag where .name == "x") as ann get "/login" }
+test "c" { db.delete(Tag where .name == "x") as ann get "/login" }
+test "d" { assert db.insert(Tag { name: "x" }) != none as ann get "/login" }
+//# OP301 OP301 nobody asks in a test
+test "a" { db.insert(Note any_owner { owner: "1".to_id(User)?, title: "x" }) as ann get "/login" }
+test "b" { let u = db.insert(User { email: "a@example.com", password: password.none(), name: "x" })? db.insert(Note for u { owner: u.id, title: "x" }) as ann get "/login" }
+//# OP107 a row that can be there already, without saying what then
+test "a" { db.insert(Tag { name: "x" }) as ann get "/login" }
+//# OP204 OP204 a session without a browser
+fn enter() uses auth { auth.logout() }
+test "a" { auth.logout() as ann get "/login" }
+test "b" { enter() as ann get "/login" }
+//# OP204 OP204 OP204 what a test has no part in
+service api "https://example.com"
+fn far() uses http.read, log { let a = api.get("/x") log.info("x") }
+job later uses log { log.info("x") }
+test "a" { far() }
+test "b" { jobs.start(later()) }
+test "c" { mail.send("ann@example.com", "x", <p>y</p>) }
+//# OP105 an address that is none
+test "a" { db.insert(User { email: "ann", password: password.none(), name: "x" })? as ann get "/login" }
+//# OP001 a test that ends itself
+test "a" { return }
+//# OP001 a value alone, which says nothing
+test "a" { 1 == 2 }
 
 //# ok the scripts that come with OPlang, and what they give back
 type Place { name: Text lat: Float lng: Float? }
@@ -6166,3 +6215,36 @@ route GET "/a" access public { return page("A", <main><p id="x" live>1</p><div><
 route GET "/a" access public { return page("A", <main>{for n in range(0, 3) { <p id="x" live>{n}</p> }}</main>) }
 //# ok one id on each way
 route GET "/a" access public query { n: Int? min 0 max 9 } { return page("A", <main>{if query.n == 3 { <p id="x" live>1</p> } else { <p id="x" live>2</p> }}{for n in range(0, 3) { <p id="x{n}" live>{n}</p> }}</main>) }
+
+//# ok a drawing in a page, and an input that suggests something
+fn cross() -> Html { return <svg viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg> }
+fn names(id: Text) -> Html { return <datalist id={id}><option value="Ann" label="Ann B."/></datalist> }
+route GET "/" access public query { q: Text? max 9, color: Text? max 9 } {
+  return page("x", <main>
+    <button aria-label="Close">{cross()}</button> <a href="/"><svg viewBox="0 0 1 1"><title>Home</title><circle r="1"/></svg></a>
+    <svg id="sales" live role="img" aria-label="Sales" viewBox="0 0 100 {10 * 2}">
+      {for n in range(0, 3) { <g transform="translate({n} 0)"><rect x={n} width={1.5} height="4" fill={query.color ?? "red"} stroke="#{query.color ?? "fff"}"/><text x="1" font-size="3">{n}</text></g> }}
+      {if query.q == none { <line x1="0" x2="1" stroke="rgb(0 0 0 / 50%)"/> } else { <polyline points="0,1 2,3"/> }}
+    </svg>
+    <form action="/" live><label>Name <input name="q" list="names"/></label>{names("names")}<input name="color" aria-label="Color" list="colors"/><datalist id="colors" live>{for c in ["red"] { <option value={c}/> }}</datalist></form>
+  </main>)
+}
+//# OP501 OP501 OP501 OP501 OP501 what a drawing cannot have in it
+fn f() -> Html { return <svg><script>x</script></svg> }
+fn g() -> Html { return <svg><a href="/login">x<path/></a></svg> }
+fn h() -> Html { return <svg><foreignObject><p>x</p></foreignObject></svg> }
+fn i() -> Html { return <svg><use/></svg> }
+fn j() -> Html { return <svg><style>x</style></svg> }
+//# OP501 a shape without a drawing
+fn f() -> Html { return <p><path d="M0 0"/></p> }
+//# OP501 a part of a page in a drawing
+fn mark() -> Html { return <b>x</b> }
+fn f() -> Html { return <svg>{mark()}</svg> }
+//# OP502 OP502 OP502 OP502 OP502 attributes that a drawing does not have
+fn f() -> Html { return <svg xmlns="http://www.w3.org/2000/svg" viewbox="0 0 1 1"><path strokeWidth="2" onclick="x" style="fill: red"/></svg> }
+//# OP504 OP504 OP504 a color that loads something, or is none
+fn f() -> Html { return <svg><path fill="url(https://example.com/a.svg#b)"/><path stroke=""/><path fill/></svg> }
+//# OP505 a button with only a drawing in it
+fn f() -> Html { return <button><svg viewBox="0 0 1 1"><path d="M0 0"/></svg></button> }
+//# OP502 OP502 a list that is nowhere, and one for something else
+fn f() -> Html { return <form action="/login"><input aria-label="A" list="cites"/><datalist id="cities"><option value="Ghent"/></datalist><select aria-label="B" list="cities"></select></form> }

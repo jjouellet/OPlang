@@ -192,7 +192,8 @@ impl<'p> Gen<'p> {
     /// another row had.
     pub(crate) fn first_choice(&mut self, t: &'p Table, c: &'p Column, e: &'p Expr) {
         let Ty::Enum(n) = bare(&c.ty) else { return };
-        let Some(of) = self.p.find_enum(n).filter(|of| of.has_steps() && c.free.is_none()) else { return };
+        // A test is about rows that got there somehow, and no visitor chooses for it.
+        let Some(of) = self.p.find_enum(n).filter(|of| of.has_steps() && c.free.is_none() && self.ret != Ret::Test) else { return };
         if choices_in(e).is_none() && self.moves().set.contains(&(t.name.as_str(), c.name.as_str())) {
             let first = of.choices.first().map_or("", |c| &c.name);
             self.err("OP408", format!("A new row starts with a choice that is written here, because `enum {n}` says which one may follow which."), e.s).help =
@@ -217,9 +218,9 @@ impl<'p> Gen<'p> {
         let Ty::Enum(n) = bare(&c.ty) else { return None };
         let of = self.p.find_enum(n)?;
         let (to, from) = (choices_in(e), q.filter.as_ref().and_then(|f| named(f, &c.name)));
-        // Such a row has nothing there yet, and starts like a new one. And a test cannot
-        // change anything, which is an error of its own.
-        if of.free.or(c.free).is_some() || to.is_some() && from.as_ref().is_some_and(|f| f.iter().all(Option::is_none)) || self.ret == Ret::Pure {
+        // Such a row has nothing there yet, and starts like a new one. And a test only
+        // adds rows, so this is an error of its own.
+        if of.free.or(c.free).is_some() || to.is_some() && from.as_ref().is_some_and(|f| f.iter().all(Option::is_none)) || self.ret == Ret::Test {
             return None;
         }
         if !of.has_steps() {
@@ -306,8 +307,8 @@ impl<'p> Gen<'p> {
     /// The database keeps a record as one value and does not look into it, so no choice
     /// in there goes by steps. Whoever writes the program has to know that.
     pub(crate) fn unwatched(&mut self, t: &'p Table, q: &'p Query) {
-        // A test cannot change anything, which is an error of its own.
-        let all = if self.ret == Ret::Pure { vec![] } else { in_records(self.p, t, q) };
+        // A test only adds rows, so this is an error of its own.
+        let all = if self.ret == Ret::Test { vec![] } else { in_records(self.p, t, q) };
         for (within, c, s) in all {
             let Ty::Enum(n) = bare(&c.ty) else { continue };
             let Some(of) = self.p.find_enum(n).filter(|of| of.free.or(c.free).is_none()) else { continue };

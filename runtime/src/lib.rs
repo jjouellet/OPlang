@@ -67,7 +67,7 @@ pub use cage::{guest, Guest, READY_CHART, READY_EDITOR, READY_MAP};
 pub use markup::markup;
 pub use visits::Visits;
 pub use db::*;
-pub use steps::World;
+pub use steps::{ended, nothing, untrue, World};
 pub use decimal::*;
 pub use file::File;
 pub use hyper::Method;

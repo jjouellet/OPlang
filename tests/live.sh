@@ -23,8 +23,28 @@ prepare tests/features t19202 & b=$!
 prepare examples/tracker t19203 & c=$!
 prepare examples/blog t19204 & d=$!
 prepare tests/outside outside & e=$!
+# Tests that go wrong in all the ways that they can.
+mkdir -p /tmp/wrong && cat >/tmp/wrong/a.opl <<'END'
+table Shop { name: Text max 9 unique open: Bool = false }
+fn first(l: [Int]) -> Int? { return l.first()? }
+route GET "/" access public uses db.read { return page("x", <p>{db.count(Shop)} shops</p>) }
+test "false" { db.insert(Shop { name: "a" })? as ann get "/" assert text contains "2 shops" }
+test "taken" { db.insert(Shop { name: "a" })? db.insert(Shop { name: "a" })? as ann get "/" }
+test "too long" {
+  let name = "much too long"
+  db.insert(Shop { name: name })?
+  as ann get "/"
+}
+test "nothing" { let n = first([])? assert n == 1 }
+test "nothing in an assert" { assert first([])? == 1 }
+fn big(n: Int) -> Int { return 9_000_000_000_000_000_000 * n }
+test "too large" { assert big(2) == 1 }
+test "right" { for n in ["a", "b"] { db.insert(Shop { name: n })? } as ann get "/" assert text contains "2 shops" }
+END
+CARGO_TARGET_DIR=$base-wrong oplang test /tmp/wrong >/tmp/wrong.log 2>&1 & g=$!
 CARGO_TARGET_DIR=$base python3 tests/databases.py build & f=$!
 wait $a; wait $b; wait $c; wait $d; wait $e; wait $f
+wait $g && { echo "FAIL tests that go wrong pass"; exit 1; }
 for port in 19201 19202 19203 19204; do
   db=t$port
   # Text in the order of English, to notice where a program leaves that to the database.
@@ -39,13 +59,26 @@ for port in 19201 19202 19203 19204; do
   timeout 30 bash -c "until curl -s -o /dev/null http://127.0.0.1:$port/; do sleep 0.05; done" || { echo "FAIL the server on port $port did not start"; cat /tmp/t$port.log; exit 1; }
 done
 expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', got '$2'"; exit 1; }; }
+expect "a test says where it ended, and why" "$(grep -v '^error' /tmp/wrong.log | sed 's|/tmp/wrong/||')" 'FAIL  false: a.opl:4: text contains "2 shops"
+FAIL  taken: a.opl:5: db.insert(Shop { name: "a" })?: something here has to be unique, and is taken already
+FAIL  too long: a.opl:8: db.insert(Shop { name: name })?: name must be at most 9 characters.
+FAIL  nothing: a.opl:11: let n = first([])?: there is nothing before the `?`
+FAIL  nothing in an assert: a.opl:12: first([])? == 1: there is nothing before the `?`
+FAIL  too large: crashed: attempt to multiply with overflow
+pass  right
+1 passed, 6 failed'
+# The rows of a test, and its people, are not in the program that goes online. The last
+# word says that this search finds them where they are. An older build can be there too.
+expect "a program that goes online has no tests" "$(for p in t19202 outside; do grep -aciE 'sample-(ann|one|claim|boss)' /tmp/$p; done | tr '\n' ' ')$(find $base-t19202/debug -maxdepth 1 -type f -executable | xargs cat | grep -aqiE 'sample-ann' && echo found)" "0 0 found"
+expect "and says so" "$(/tmp/t19202 test 2>&1; echo $?)" 'error: this program was built to go online, so its tests are not in it. `oplang test` runs them
+1'
 ask() { psql -d $1 -qtAXc "$2"; }
 
 export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/t19202
 # What is wrong with its settings is said before anything else happens.
 expect "missing settings" "$(env -u APP_OWNER APP_LINK_KEY=short DATABASE_URL=x /tmp/t19202 serve 2>&1 | tr '\n' ' ')" "error: some settings are missing or wrong:   APP_OWNER is required.   APP_LINK_KEY must be at least 16 characters. "
 expect "only looks at the settings" "$(DATABASE_URL=x /tmp/t19202 check) $(env -u APP_OWNER /tmp/t19202 check 2>&1 | tr '\n' ' ')" "The settings are right. error: some settings are missing or wrong:   APP_OWNER is required. "
-expect "only the server needs settings" "$(env -u APP_OWNER -u APP_LINK_KEY /tmp/t19202 migrate) $(env -u APP_OWNER -u APP_LINK_KEY APP_MOTTO=x /tmp/t19202 test | tail -1 | cut -d' ' -f2-)" "The database is up to date. passed, 0 failed"
+expect "only the server needs settings" "$(env -u APP_OWNER -u APP_LINK_KEY /tmp/t19202 migrate)" "The database is up to date."
 # A second server must not quietly share a port that is taken.
 expect "port in use" "$(PORT=19202 timeout 2 /tmp/t19202 serve 2>&1 | grep -c 'cannot listen')" 1
 # `oplang run` gives a program what is in `.env`, but what is set already wins.

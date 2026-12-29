@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 mod address;
+mod drawn;
 mod flow;
 mod guests;
 pub use guests::shown_by;
@@ -177,7 +178,7 @@ enum Ret {
     Route,
     Func { ty: Ty, awaits: bool },
     Job,
-    Pure,
+    Test,
 }
 
 pub(crate) struct Gen<'p> {
@@ -225,6 +226,11 @@ pub(crate) struct Gen<'p> {
     full: bool,
     /// Whether elements are XML here.
     xml: bool,
+    /// Whether this is in an `<svg>`, and belongs there. What is in something that does
+    /// not is no mistake of its own.
+    drawn: Option<bool>,
+    /// The lists that inputs suggest something from, and those that there are.
+    lists: (Vec<(&'p str, Span)>, Vec<spoken::Id<'p>>),
     /// The values in pages that are markup themselves.
     markup: HashSet<Span>,
     /// The route that the last `action` leads to.
@@ -286,6 +292,8 @@ pub(crate) struct Gen<'p> {
     loops: usize,
     count: usize,
     ret: Ret,
+    /// Whether this is a line of a test that can add rows.
+    adds: bool,
 }
 
 /// A function or a route that declares more than it seems to need.
@@ -643,12 +651,15 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details dfn dialog div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
-const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang accept capture controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media popover popovertarget popovertargetaction command commandfor closedby ";
+const ELEMENTS: &str = " a abbr address article aside audio b blockquote br button caption cite code col colgroup dd del details datalist dfn dialog div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label legend li main mark meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr track u ul var video wbr ";
+const ATTRS: &str = " id class title lang dir hidden role tabindex href target rel src alt width height loading action method name value type placeholder required disabled checked selected readonly multiple min max minlength maxlength step pattern autocomplete autofocus for rows cols colspan rowspan scope open datetime cite label download hreflang list accept capture controls autoplay loop muted poster preload playsinline kind srclang default srcset sizes media popover popovertarget popovertargetaction command commandfor closedby ";
 /// Attributes that are there or not. All others have a value.
 const FLAGS: &str = " hidden required disabled checked selected readonly multiple autofocus open controls autoplay loop muted playsinline default download ";
 /// Attributes that hold an address.
 const ADDRESSES: [&str; 5] = ["href", "src", "action", "cite", "poster"];
+/// What a line of a test can use before it opens a page. `db.read` and `log` only come
+/// with a function of the program.
+const IN_TESTS: [&str; 6] = ["db.read", "db.write", "auth", "clock", "random", "log"];
 /// The fingerprint of the only script that a page can have.
 const PRINT: &str = include_str!("../../runtime/src/live.print");
 /// The one that keeps a page for when there is no connection, and its fingerprint.
@@ -707,6 +718,10 @@ impl<'p> Gen<'p> {
     }
     fn is_table(&self, n: &str) -> bool {
         self.table(n).is_some_and(|t| t.stored)
+    }
+    /// Whether this is a test, and a query that no test asks: they only add rows.
+    pub fn not_in_tests(&self, op: &str) -> bool {
+        self.ret == Ret::Test && !(self.adds && op == "insert")
     }
     pub fn use_effect(&mut self, e: &'static str, s: Span) {
         self.used.entry(e).or_insert(s);
@@ -1791,7 +1806,7 @@ impl<'p> Gen<'p> {
                 let (want, wrap) = match &self.ret {
                     Ret::Route => (Ty::Reply, true),
                     Ret::Func { ty, awaits } => (ty.clone(), *awaits),
-                    Ret::Job | Ret::Pure => (Ty::Err, false),
+                    Ret::Job | Ret::Test => (Ty::Err, false),
                 };
                 let later = |e: &Expr| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Name(n) if n == "try_later"));
                 let c = match e {
@@ -1883,6 +1898,7 @@ impl<'p> Gen<'p> {
     pub(crate) fn suit(&mut self, e: &Expr, got: Ty, c: String, t: &Ty) -> String {
         let (n, divided) = (self.diags.len(), matches!(got, Ty::Opt(_)) && divides(e));
         let known = literal(e).filter(|_| got == Ty::Text && *bare(t) == Ty::Email);
+        let (got, c) = self.person(e, (got, c), Some(t));
         let c = self.fit(got, c, t, e.s);
         if let Some(d) = self.diags.get_mut(n) {
             if divided {
@@ -1890,11 +1906,19 @@ impl<'p> Gen<'p> {
             } else if let Some(address) = known {
                 let small: String = parse::small(address).collect();
                 let like = if parse::email(&small) { &small } else { "ann@example.com" };
-                let how = format!("An address that the program knows is a setting: `settings {{ office: Email = {like:?} }}`. Here that is `settings.office`.");
+                let how = if self.ret == Ret::Test { format!("Write an address, like {like:?}.") } else { format!("An address that the program knows is a setting: `settings {{ office: Email = {like:?} }}`. Here that is `settings.office`.") };
                 d.help = Some(address::other_letters(address).map_or(how, String::from));
             }
         }
         c
+    }
+    /// A test makes up its people, so there an address is written in place.
+    fn person(&self, e: &Expr, (got, c): Typed, t: Option<&Ty>) -> Typed {
+        let fits = || literal(e).is_none_or(|a| parse::email(&parse::small(a).collect::<String>()));
+        if self.ret == Ret::Test && got == Ty::Text && t.map(bare) == Some(&Ty::Email) && fits() {
+            return (Ty::Email, format!("rt::in_email(cx.arena, {c})?"));
+        }
+        (got, c)
     }
     /// Whether a value of the type `got` can stand where `t` is expected.
     fn fits(&mut self, got: &Ty, t: &Ty) -> bool {
@@ -2108,10 +2132,12 @@ impl<'p> Gen<'p> {
                 }
                 let bail = match &self.ret {
                     Ret::Route | Ret::Job => "return Err(Stop::NotFound)",
+                    Ret::Test if adds(x) => "return Err(Stop::Conflict)",
+                    Ret::Test => "return Err(rt::nothing())",
                     Ret::Func { ty: Ty::Opt(_), awaits: true } => "return Ok(None)",
                     Ret::Func { ty: Ty::Opt(_), awaits: false } => "return None",
                     _ => {
-                        self.err("OP105", "`?` works in a route, in a job, or in a function that returns an optional.", e.s);
+                        self.err("OP105", "`?` works in a route, a job or a test, or in a function that returns an optional.", e.s);
                         ""
                     }
                 };
@@ -2130,7 +2156,10 @@ impl<'p> Gen<'p> {
             E::Rec(n, fields) => self.record(n, fields, e.s),
             E::List(all) => {
                 let item = if let Some(Ty::List(t)) = want.map(bare) { Some(&**t) } else { None };
-                let (t, codes) = self.alike(&all.iter().collect::<Vec<_>>(), item, |g, e, _, t| g.expr(e, t));
+                let (t, codes) = self.alike(&all.iter().collect::<Vec<_>>(), item, |g, e, _, t| {
+                    let got = g.expr(e, t);
+                    g.person(e, got, t)
+                });
                 let code = if all.is_empty() { "&[]".into() } else { format!("(&*cx.arena.alloc_slice_copy(&[{}]))", codes.join(", ")) };
                 (list(if all.is_empty() { Ty::Never } else { t }), code)
             }
@@ -3084,6 +3113,8 @@ impl<'p> Gen<'p> {
             self.use_effect(e, s);
         }
         let name = format!("{ns}.{m}");
+        // What someone types is a text in a test, because nobody types it there.
+        let sig = if code == "hash" && self.ret == Ret::Test { &[Ty::Text][..] } else { sig };
         let Some(a) = (if code == "mail" { self.sends(|g| g.args(&name, sig, a, s)) } else { self.args(&name, sig, a, s) }) else { return (ret, String::new()) };
         let code = match code {
             "mail" => {
@@ -3118,7 +3149,7 @@ impl<'p> Gen<'p> {
                 ));
                 format!("{{ let u = {}; cx.sign_in(&Q{start}, u.c_id, u.c_password, {}).await? }}", a[0], a.get(1).map_or("false", |a| a))
             }
-            "hash" => format!("cx.hash_password({}, Kept::{}).await?", a[0], self.table("User").map_or("Argon2", sql::new_passwords)),
+            "hash" => format!("cx.hash_password({}, Kept::{}).await?", if self.ret == Ret::Test { format!("rt::in_secret({})?", a[0]) } else { a[0].clone() }, self.table("User").map_or("Argon2", sql::new_passwords)),
             "logout" => {
                 self.needs_user(s);
                 format!("cx.logout(&Q{}).await?", self.query("DELETE FROM op_session WHERE token = $1".into()))
@@ -3853,6 +3884,9 @@ impl<'p> Gen<'p> {
                     if matches!(t, Ty::Html | Ty::Err) {
                         self.markup.insert(e.s);
                     }
+                    if self.drawn == Some(true) && t == Ty::Html {
+                        self.not_in_a_drawing(e);
+                    }
                     flush(o, c, lit);
                     let kind = if self.xml { "xml" } else { "html" };
                     if t == if self.xml { Ty::Xml } else { Ty::Html } {
@@ -3923,18 +3957,22 @@ impl<'p> Gen<'p> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn element(&mut self, name: &str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
+    fn element(&mut self, name: &'p str, s: Span, attrs: &'p [(String, Span, Attr)], kids: &'p [Node], o: &str, c: &mut String, lit: &mut String) {
+        let shape = drawn::is(name);
+        let drawn = shape || name == "svg";
         match name {
+            _ if self.drawn == Some(true) => self.shape(name, s),
             "guest" => return self.guest(s, attrs, kids, o, c, lit),
             "iframe" => return self.frame(s, attrs, kids, o, c, lit),
             _ => {}
         }
-        if !ELEMENTS.contains(&format!(" {name} ")) {
+        if self.drawn.is_none() && name != "svg" && !ELEMENTS.contains(&format!(" {name} ")) {
             let help = match name {
                 "script" => "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page. A script of someone else runs in a `guest`.",
                 "embed" | "object" => "Link to it instead.",
                 "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
                 "html" | "head" | "body" | "title" | "meta" => "`page(title, body)` writes this for you.",
+                _ if shape => "It goes in an `<svg>`.",
                 "link" => "`page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.",
                 _ => "Check the spelling, or use a `div`.",
             };
@@ -3955,6 +3993,12 @@ impl<'p> Gen<'p> {
         }
         lit.push('<');
         lit.push_str(name);
+        if name == "svg" && self.drawn.is_none() {
+            lit.push_str(Self::heard(attrs, kids));
+        }
+        if name == "datalist" {
+            self.lists.1.extend(spoken::id_in(attrs, "id"));
+        }
         self.action = None;
         let mut seen = HashSet::new();
         for (n, ns, v) in attrs {
@@ -3994,9 +4038,19 @@ impl<'p> Gen<'p> {
                 }
                 continue;
             }
-            let known = ATTRS.contains(&format!(" {n} ")) || n.starts_with("data-") && !n.starts_with("data-op-") || n.starts_with("aria-");
-            if !known {
-                let help = if n.starts_with("on") {
+            let known = if drawn { Self::draws(n) } else { ATTRS.contains(&format!(" {n} ")) } || n.starts_with("data-") && !n.starts_with("data-op-") || n.starts_with("aria-");
+            if !known && drawn {
+                self.not_drawn(n, *ns);
+                continue;
+            }
+            // What does not belong in an `<svg>` has an error already, and maybe only a typo in its name.
+            if !known && self.drawn.is_some() {
+                continue;
+            }
+            if !known || n == "list" && name != "input" {
+                let help = if n == "list" {
+                    "Only an `<input>` suggests something from a list, like `<input name=\"city\" list=\"cities\"/>` with a `<datalist id=\"cities\">` on the page."
+                } else if n.starts_with("on") {
                     "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page."
                 } else if n == "style" {
                     "Use `class` and a `style` block."
@@ -4014,6 +4068,13 @@ impl<'p> Gen<'p> {
             if n == "srcset" {
                 self.srcset(v, *ns, lit);
                 continue;
+            }
+            if drawn && ["fill", "stroke"].contains(&n.as_str()) {
+                self.paint(n, v, *ns, o, c, lit);
+                continue;
+            }
+            if n == "list" {
+                self.lists.0.extend(fixed("list").map(|l| (l, *ns)));
             }
             if ADDRESSES.contains(&n.as_str()) {
                 _ = write!(lit, " {n}=\"");
@@ -4071,6 +4132,9 @@ impl<'p> Gen<'p> {
         if action.is_some_and(|r| r.work.is_some()) {
             lit.push_str(" data-op-work");
         }
+        if drawn && kids.is_empty() {
+            return lit.push_str("/>");
+        }
         lit.push('>');
         if VOID.contains(&name) {
             if !kids.is_empty() {
@@ -4078,7 +4142,12 @@ impl<'p> Gen<'p> {
             }
             return;
         }
+        let around = self.drawn;
+        if around != Some(false) && (around.is_some() || drawn) {
+            self.drawn = Some(drawn);
+        }
         self.nodes(kids, o, c, lit);
+        self.drawn = around;
         _ = write!(lit, "</{name}>");
         if name == "form" {
             self.form(attrs, post, kids, action, s);
@@ -4812,6 +4881,11 @@ fn settle_all(p: &mut Program, src: &str) {
         r.input.iter_mut().flat_map(|i| &mut i.cols).for_each(|c| settle(&mut c.ty, &enums));
         stmts(&mut r.body, &enums);
     }
+    for c in p.tests.iter_mut().flat_map(|t| &mut t.1) {
+        if let Check::Do(s, _) = c {
+            stmts(std::slice::from_mut(s), &enums);
+        }
+    }
 }
 
 /// The function that reads one value from text.
@@ -4965,6 +5039,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         markup: HashSet::new(),
         action: None,
         live: false,
+        drawn: None,
+        lists: (vec![], vec![]),
         mails: false,
         mailing: HashSet::new(),
         picks: None,
@@ -4992,7 +5068,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         spare: vec![],
         loops: 0,
         count: 0,
-        ret: Ret::Pure,
+        ret: Ret::Test,
+        adds: false,
     };
     g.declarations();
     g.guests();
@@ -5051,41 +5128,76 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.confirmed();
     g.indexes();
     g.spoken();
+    g.suggested();
     g.dispatch(&mut out);
 
-    out.push_str("fn tests() -> Vec<(&'static str, fn(&Ctx) -> Result<(), String>)> { vec![");
-    let mut bodies = String::new();
-    for (i, (name, asserts)) in p.tests.iter().enumerate() {
-        g.ret = Ret::Pure;
+    // The rows that a test adds, and the people that it makes up, are not in the program
+    // that goes online. That one is built without all of this.
+    const ONLY_TESTS: &str = "#[cfg(debug_assertions)]\n";
+    let (mut names, mut turns, mut bodies) = (String::new(), String::new(), String::new());
+    for (i, (name, lines)) in p.tests.iter().enumerate() {
+        g.ret = Ret::Test;
+        g.writes = true;
         g.names = Names::default();
+        g.here = Some(loads::Place::Test(i));
         let mut b = String::new();
-        if let Some(s) = asserts.iter().find_map(|a| if let Check::Step { s, .. } = a { Some(*s) } else { None }) {
-            b.push_str("let mut w = rt::World::new::<Program>()?;\n");
+        let first = lines.iter().find_map(|a| if let Check::Step { s, .. } = a { Some(*s) } else { None });
+        if let Some(s) = first {
+            b.push_str("let w = w.as_mut().expect(\"a test that opens pages has a server\");\n");
             for (n, ty, none) in [("status", Ty::Int, "0i64"), ("text", Ty::Text, "\"\""), ("html", Ty::Text, "\"\""), ("leads_to", Ty::Text, "\"\"")] {
                 let v = g.declare(n, s, ty, false);
                 _ = writeln!(b, "let mut {v} = {none};");
             }
         }
-        for a in asserts {
-            let e = match a {
-                Check::Assert(e) => e,
-                Check::Step { who, method, to, fields, s } => {
-                    g.visit_page(who, method, to, fields, *s, &mut b);
-                    continue;
+        // Rows that no page has shown yet, and where the first of them comes from.
+        let mut unseen = None;
+        for a in lines {
+            // What ends the test there says which line it was.
+            let mut at = |s: Span, text: &str| _ = writeln!(b, "at = {:?};", format!("{}: {text}", place(s.0)));
+            match a {
+                Check::Assert(e) => {
+                    at(e.s, &one_line(src, &p.comments, e.s));
+                    let c = g.want(e, &Ty::Bool);
+                    _ = writeln!(b, "if !({c}) {{ return Err(rt::untrue()); }}");
                 }
-            };
-            let c = g.want(e, &Ty::Bool);
-            let shown = one_line(src, &p.comments, e.s);
-            _ = writeln!(b, "if !({c}) {{ return Err(String::from({:?})); }}", format!("{}: {shown}", place(e.s.0)));
+                Check::Step { who, method, to, fields, s } => {
+                    at(*s, &one_line(src, &p.comments, (s.0, to.s.1)));
+                    g.visit_page(who, method, to, fields, *s, &mut b);
+                    unseen = None;
+                }
+                Check::Do(line, s) => {
+                    at(*s, &one_line(src, &p.comments, *s).chars().take(200).collect::<String>());
+                    g.adds = true;
+                    let code = g.stmt(line);
+                    g.adds = false;
+                    b.push_str(&code);
+                    let used = std::mem::take(&mut g.used);
+                    unseen = unseen.or(used.iter().find(|u| u.0.starts_with("db.")).map(|u| *u.1));
+                    for (e, s) in used.into_iter().filter(|u| !IN_TESTS.contains(&u.0)) {
+                        g.err("OP204", format!("A test cannot use `{e}`. Before it opens a page, it only works out values and adds rows."), s);
+                    }
+                }
+            }
+            for (e, s) in std::mem::take(&mut g.used) {
+                g.err("OP204", format!("An `assert` cannot use `{e}`. It looks at what a page says, or at a function that only computes."), s);
+            }
         }
-        for (e, s) in std::mem::take(&mut g.used) {
-            g.err("OP204", format!("Tests cannot use `{e}`. Test functions that only compute."), s);
+        if let Some(s) = unseen {
+            g.err("OP204", "No page is opened after this, so nothing shows whether these rows are right.", s).help = Some("Open one, like `as ann get \"/\"`, and look at its `text`.".into());
         }
-        _ = write!(out, "({:?}, |cx| test_{i}(cx)), ", flat(name));
-        _ = write!(bodies, "fn test_{i}<'a>(cx: &'a Ctx<'a>) -> Result<(), String> {{\n{b}Ok(())\n}}\n");
+        _ = write!(names, "({:?}, {}), ", flat(name), first.is_some());
+        _ = write!(turns, "{i} => test_{i}(cx, w).await, ");
+        let body = format!(
+            "{ONLY_TESTS}async fn test_{i}<'a>(cx: &'a Ctx<'a>, w: &mut Option<rt::World>) -> Result<(), String> {{\nlet mut at = \"\";\nlet done: Result<(), Stop> = async {{\n{b}Ok(())\n}}.await;\ndone.map_err(|why| rt::ended(at, why))\n}}\n"
+        );
+        g.done(&body);
+        bodies.push_str(&body);
     }
     g.tested();
-    out.push_str("] }\n}\n");
+    if !names.is_empty() {
+        _ = write!(out, "{ONLY_TESTS}const TESTS: &'static [(&'static str, bool)] = &[{names}];\n{ONLY_TESTS}async fn test<'a>(cx: &'a Ctx<'a>, n: usize, w: &mut Option<rt::World>) -> Result<(), String> {{ match n {{ {turns}_ => Ok(()) }} }}\n");
+    }
+    out.push_str("}\n");
     out.push_str(&bodies);
     for (i, (text, whole, steps)) in g.patterns.iter().enumerate() {
         _ = writeln!(out, "static P{i}: LazyLock<Pattern> = LazyLock::new(|| rt::pattern({text:?}, {whole}, {steps}));");
@@ -5254,6 +5366,12 @@ impl<'p> Gen<'p> {
         let (min, max) = (end(&c.limits.min), end(&c.limits.max));
         let long = |usual: f64| usual.max(min.unwrap_or(0.0)).min(max.unwrap_or(f64::MAX)) as usize;
         let value = match &c.ty {
+            Ty::Text if self.p.services.iter().any(|s| server_says(&s.address) && matches!(&s.address.k, E::Field(_, n, _) if *n == c.name)) => {
+                // The address of a service, which is one that nobody ever has.
+                let all = ["https://test.invalid", "https://a.invalid", "https://a"];
+                let fits = all.into_iter().find(|a| max.is_none_or(|m| a.len() as f64 <= m))?;
+                format!("{fits}{}", "/".chars().chain("a".chars().cycle()).take((min.unwrap_or(0.0) as usize).saturating_sub(fits.len())).collect::<String>())
+            }
             Ty::Text => "test".chars().cycle().take(long(4.0)).collect(),
             // Each another one, or a mistake with two of them would work.
             Ty::SecretKey => char::from(b'a' + (n % 26) as u8).to_string().repeat(long(32.0)),
@@ -5320,7 +5438,7 @@ impl<'p> Gen<'p> {
                 self.err("OP506", format!("`{} {}` also needs `{}`.", r.method, r.path, c.called()), s);
             }
         }
-        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, &all)?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
+        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, &all).await?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
     }
 
     /// Tests run without a server, so a setting without a default has no value
@@ -5341,9 +5459,7 @@ impl<'p> Gen<'p> {
             },
             _ => {}
         };
-        for e in p.tests.iter().flat_map(|t| &t.1).flat_map(Check::exprs) {
-            crate::walk::expr(e, &mut |e| look(e, None, &mut next));
-        }
+        p.tests.iter().flat_map(|t| &t.1).for_each(|c| crate::walk::check(c, &mut |e| look(e, None, &mut next)));
         while let Some((f, at)) = next.pop() {
             f.body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| look(e, Some((f, at)), &mut next)));
         }

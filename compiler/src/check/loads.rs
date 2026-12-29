@@ -56,6 +56,7 @@ impl Body {
 pub(super) enum Place {
     Route(usize),
     Func(String),
+    Test(usize),
 }
 
 impl<'p> Gen<'p> {

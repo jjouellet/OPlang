@@ -108,8 +108,12 @@ pub(crate) fn page(all: &[Guest], path: &str, asked: Option<&str>) -> Option<(St
     // Only letters, digits and `:/.*-` are in there.
     let sites: Vec<_> = r.split(' ').filter(|s| !s.is_empty()).map(|s| format!("{s:?}")).collect();
     let script = SCRIPT.replace("REACHES", &format!("Object.freeze([{}])", sites.join(", ")));
+    // A chart and an editor are as dark as the part of the page that they are in. What
+    // others have made may have dark letters whatever that is, so it stays on white, and a
+    // map is always light.
+    let theme = if g.script.starts_with("/_op/") && !g.script.starts_with(MAP) { "<meta name=\"color-scheme\" content=\"light dark\">" } else { "" };
     let html = format!(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>html, body {{ margin: 0; height: 100% }}</style><body><script>{script}</script><script src=\"{}\"></script></body></html>",
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">{theme}<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>html, body {{ margin: 0; height: 100% }}</style><body><script>{script}</script><script src=\"{}\"></script></body></html>",
         g.name, g.script
     );
     if !g.own && g.script.starts_with(MAP) {

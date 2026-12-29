@@ -2,8 +2,9 @@
 //! visitors who each have their own cookies.
 use crate::server::App;
 use crate::tls::Database;
-use crate::Ctx;
+use crate::{Bump, Ctx, Pool, Req, Stop};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
@@ -49,6 +50,57 @@ fn within(url: &str, name: &str) -> Option<String> {
 
 /// What a server says when someone else has its port.
 const TAKEN: &str = "in use";
+
+/// Runs one test. A test that opens pages can add rows before that, in the database that
+/// its server has, which is one that nothing else uses.
+pub(crate) fn run<A: App>(n: usize, pages: bool) -> Result<(), String> {
+    // It makes and removes that database itself, so it comes before what follows and goes
+    // after it.
+    let mut w = if pages { Some(World::new::<A>()?) } else { None };
+    let to = match w.as_ref().and_then(|w| w.database.as_ref()) {
+        Some((url, _)) => Database::new(url)?,
+        None => Database::none(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    // Only what changes something is saved in one go.
+    let (parts, _) = hyper::Request::post("/").body(()).map_err(|e| e.to_string())?.into_parts();
+    let req = Req::new(parts, [127, 0, 0, 1].into(), None);
+    let arena = Bump::new();
+    tokio::task::LocalSet::new().block_on(&rt, async {
+        let pool = Pool::new(to, 1, 0, 1, 0);
+        let cx = Ctx::new(&arena, &req, &pool);
+        waiting(&cx, A::test(&cx, n, &mut w)).await
+    })
+}
+/// Waiting for the database or a page is no work of a loop, as in `guarded`.
+async fn waiting<T>(cx: &Ctx<'_>, f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|c| {
+        cx.paused();
+        f.as_mut().poll(c)
+    })
+    .await
+}
+/// An `assert` that is not true. The line says the rest.
+pub fn untrue() -> Stop {
+    Stop::Internal(String::new())
+}
+/// A `?` after something that is not there.
+pub fn nothing() -> Stop {
+    Stop::Internal("there is nothing before the `?`".into())
+}
+/// Which line ended a test, and why.
+pub fn ended(at: &str, why: Stop) -> String {
+    let why = match why {
+        Stop::Internal(why) | Stop::Invalid(why) => why,
+        Stop::Refused(_, why) => why.into(),
+        Stop::NotFound => "this ends in 404".into(),
+        Stop::Conflict => "something here has to be unique, and is taken already".into(),
+        Stop::Busy => "the database gives no answer".into(),
+        Stop::Forbidden | Stop::SignIn => "nobody is signed in here".into(),
+    };
+    if why.is_empty() { at.into() } else { format!("{at}: {why}") }
+}
 
 impl World {
     pub fn new<A: App>() -> Result<World, String> {
@@ -114,7 +166,15 @@ impl World {
     }
 
     /// Someone asks for a page, or sends a form.
-    pub fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, String> {
+    pub async fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, Stop> {
+        // The server only sees rows once they are saved.
+        cx.end(true, WAIT).await?;
+        let seen = self.ask(cx, who, method, to, fields).map_err(Stop::Internal);
+        // That was waiting too, and all in one turn.
+        cx.paused();
+        seen
+    }
+    fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, String> {
         let to = to.split('#').next().unwrap_or("");
         let own = format!("http://127.0.0.1:{}", self.port);
         let to = to.strip_prefix(&own).unwrap_or(to);
@@ -227,6 +287,51 @@ fn readable(html: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A loop that adds rows waits most of the time, and that is no reason to stop it.
+    #[test]
+    fn waiting_is_no_work() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        crate::testing(|cx| {
+            rt.block_on(waiting(cx, async {
+                cx.tick();
+                tokio::time::sleep(crate::LOOP_TIME + Duration::from_millis(100)).await;
+                cx.tick();
+            }));
+        });
+    }
+    /// Neither is a page that takes long.
+    #[test]
+    fn a_slow_page_is_no_work() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let slow = std::thread::spawn(move || {
+            let mut one = site.accept().unwrap().0;
+            let _ = one.read(&mut [0; 4096]);
+            std::thread::sleep(crate::LOOP_TIME + Duration::from_millis(100));
+            one.write_all(b"HTTP/1.1 200 OK\r\n\r\nslow").unwrap();
+        });
+        let log = std::env::temp_dir().join(format!("op_slow_{port}"));
+        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log };
+        crate::testing(|cx| {
+            rt.block_on(waiting(cx, async {
+                cx.tick();
+                let seen = w.step(cx, "ann", "GET", "/", &[]).await.unwrap_or_else(|why| panic!("{}", ended("", why)));
+                assert_eq!((seen.status, seen.text), (200, "slow"));
+                cx.tick();
+            }));
+        });
+        slow.join().unwrap();
+    }
+    /// Every way in which a line can end a test says something.
+    #[test]
+    fn why_a_test_ended() {
+        assert_eq!(ended("a.opl:1: x", untrue()), "a.opl:1: x");
+        for why in [nothing(), Stop::NotFound, Stop::Conflict, Stop::Busy, Stop::SignIn, Stop::Forbidden, Stop::Invalid("too long".into())] {
+            let said = ended("a.opl:1: x", why);
+            assert!(said.strip_prefix("a.opl:1: x: ").is_some_and(|w| w.len() > 5), "{said}");
+        }
+    }
     #[test]
     fn what_a_person_reads() {
         let page = "<title>A &amp; B</title><script type=\"module\">if (a < b) x()</script><h1>Hello, <b>Ann</b>!</h1><p>1 &lt; 2</p>\n <p>&amp;lt;</p>";

@@ -2,17 +2,25 @@
 
 **The Overpowered Programming Language**
 
-Built for AI to write. Engineered for speed. The compiler is the reviewer.
+Built for AI to write. Engineered for speed.
 
 [![Tests](https://github.com/labboy0276/OPlang/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/labboy0276/OPlang/actions/workflows/tests.yml)
 
-OPlang is a programming language and web framework, built as one thing. When AI writes the code, often nobody reads it. So the compiler refuses whole kinds of mistakes, like a page that shows one customer what belongs to another. What is left becomes one fast program, and one command puts it on a server of your own.
+OPlang is a programming language and web framework for building web apps with AI. Describe the app you want, including who should have access to what. The AI writes the code, and the compiler flags mistakes like a database query that forgets to check who owns a record.
+
+OPlang compiles your app to Rust, then builds a single native executable. You can deploy it to your own server with one command.
 
 **[Try it](#try-it)** · [Have AI build your site](#have-ai-build-your-site) · [Put it online](#put-it-online) · [What does not compile](#what-does-not-compile) · [Speed](#speed) · [What it cannot do yet](#what-it-cannot-do-yet)
 
-> **Status:** an early version that works. It has not been used in production or reviewed by a security expert. Do not put real people's data in it yet.
+> **Early preview**
+>
+> OPlang hasn't been used in production or independently reviewed by a security expert. Use test data only.
 
-## The idea
+## The compiler is the reviewer
+
+Imagine you're building a notes app. Alice signs in and opens a note. If she changes the note ID in the URL, what stops her from reading Bob's private notes?
+
+The key is `for user` in the database query below.
 
 ```
 route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
@@ -21,14 +29,18 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 }
 ```
 
-Take out `for user`, and anyone with an account could read every note by changing the number in the address. In most languages such a page looks fine, until someone finds out. Here it does not compile:
+Here, `access signed_in(user)` requires Alice to sign in. The query uses `for user` to look for the note among those Alice is allowed to read.
+
+If the AI leaves out `for user`, the compiler rejects the query and explains how to fix it.
 
 ```
 notes.opl:2:14: OP301: Note rows belong to `owner`, but this does not limit itself to the signed-in user.
     help: Write `Note for user`, or `Note any_owner` if this is meant to cross accounts. If others may do this too, say who in the table, like `read by everyone where .published`.
 ```
 
-Who else may read or change a row is said once, in the table, and then no page can forget it:
+### Define sharing rules once
+
+What if Bob wants to share a note with Alice? You can define that policy on the `Note` table so every route uses the same rules.
 
 ```
 table Note owned by owner {
@@ -40,22 +52,26 @@ table Note owned by owner {
 }
 ```
 
-You do not have to read any of this yourself. `oplang explain` says in plain English what an app can do: which data it keeps, who gets to see and change what, whom it sends mail to. After a change, `oplang changes` says what it can do now that it could not do before.
+When Bob shares a note with Alice, she can read it. She can edit the title and body only if Bob grants her editing permission (`can_edit`). The route above stays exactly the same.
 
-## What an app can have
+### Review what the AI built
 
-- **Accounts:** signing up and in, forgotten passwords, addresses that are confirmed, links to sign in by mail
-- **Rights:** what is private, shared with some, public, for a team, for admins, or for whoever has a secret link
-- **Data** in Postgres: searching, totals, links between tables, a status that only goes the right way, and tables that can change while people use them
-- **A database that is there already**, in Postgres, MySQL or MariaDB, with the names that it has there, and with its accounts
-- **Pages, forms and files** from visitors, a JSON API for other programs, feeds, and pages for search engines
-- **Pages that change by themselves:** a chat, a board or a list that shows at once what others do, a search that answers while someone types, and lists to sort by dragging. OPlang brings the one script for that, and the app has none
-- **Maps, charts and an editor**, and scripts of others in a cage: a frame that gets what the app gives it, and nothing else of the site or its visitors
-- **Visits, counted by the server**, without cookies and without following anyone
-- **Forms that programs do not like:** the browser of whoever sends one does a moment of work first. No puzzles, and no other company that watches
-- **Work in the background:** mail, jobs for later or for every night, calls to other services, and messages that those send
-- **Details that often go wrong:** exact money, time zones, and how 94 languages write dates and amounts
-- **A server of your own** with HTTPS, updates that nobody notices, locked backups every day, and moving to another server
+You can check who has access without reading every line of code.
+
+- `oplang explain` describes what data the app stores, who can read or change it, and who receives email.
+- `oplang changes` compares versions so you can spot changes in behavior, including newly granted permissions.
+
+## What's built in
+
+- **Accounts and permissions** — Sign-up, sign-in, password resets, email verification, and sign-in links. Keep data private, share it with individuals or teams, or grant access to admins, the public, or anyone with a secret link.
+- **Databases** — Store app data in PostgreSQL with search, totals, table relationships, and rules for status changes. Update schemas while the app runs, or connect to existing PostgreSQL, MySQL, and MariaDB tables and user accounts.
+- **Pages and APIs** — Build server-rendered pages, forms, file uploads, JSON APIs, feeds, and sitemaps.
+- **Live updates** — Build chat, shared boards, search as you type, and drag-and-drop lists without writing your own JavaScript. OPlang supplies the browser code.
+- **Interactive components** — Add maps, charts, and a text editor. Run third-party scripts in isolated frames with the data you choose to share.
+- **Analytics and spam prevention** — Count visits on the server without tracking cookies. Deter automated form submissions with a short browser calculation instead of a CAPTCHA.
+- **Background work** — Send email, schedule recurring jobs, call external APIs, and receive webhooks.
+- **Money, dates, and time** — Use exact decimal arithmetic, handle time zones, and format dates and amounts in 94 languages.
+- **Self-hosting** — Deploy with HTTPS, roll out updates without downtime, keep encrypted daily backups, and move your app to another server.
 
 ## Try it
 

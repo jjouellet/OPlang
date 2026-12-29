@@ -873,7 +873,7 @@ all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: acco
 def run(f):
     start = time.time()
     try: f()
-    except Exception as e: check(f.__name__, False, f"{type(e).__name__}: {e} in line {e.__traceback__.tb_next.tb_lineno}")
+    except Exception as e: check(f.__name__, False, f"{type(e).__name__}: {e} in line {e.__traceback__.tb_next.tb_lineno}, and these servers are gone: {Server.gone()}")
     if "-v" in sys.argv: print(f"{f.__code__.co_names[0]}: {time.time() - start:.1f} s")
 with concurrent.futures.ThreadPoolExecutor(len(all_of_them)) as ex: list(ex.map(run, all_of_them))
 run(lambda: mailing(s, p))

@@ -113,6 +113,13 @@ pub fn put_url(o: &mut Buf, u: Url) {
     esc(o, u.0)
 }
 
+/// A color that the program got from somewhere, or nothing if it could be more than that.
+pub fn put_paint(o: &mut Buf, s: &str) {
+    if crate::parse::paint(s) {
+        esc(o, s);
+    }
+}
+
 /// The values of one parameter in an address: `a&tag=b` after `tag=`.
 pub fn put_all<T: Put>(o: &mut Buf, l: &[T], next: &str) {
     for (i, v) in l.iter().enumerate() {

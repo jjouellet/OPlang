@@ -63,8 +63,6 @@ pub(crate) const STOP_TIME: Duration = Duration::from_secs(8);
 /// as any of them can have left.
 pub(crate) const LAST_TIME: Duration = Duration::from_secs(70);
 
-pub type Test = (&'static str, fn(&Ctx) -> Result<(), String>);
-
 /// What the compiler generates for a program.
 pub trait App: 'static {
     /// Its tables.
@@ -131,8 +129,13 @@ pub trait App: 'static {
     fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
         None
     }
-    /// Runs the program's tests. Returns (name, failure).
-    fn tests() -> Vec<Test>;
+    /// The names of its tests, and whether each of them opens pages. The program that
+    /// goes online has none.
+    const TESTS: &'static [(&'static str, bool)] = &[];
+    /// Runs one of them. Fails with what is not as it should be.
+    fn test<'a>(_: &'a Ctx<'a>, _n: usize, _: &mut Option<crate::World>) -> impl Future<Output = Result<(), String>> {
+        async { Ok(()) }
+    }
 }
 
 pub struct Req {
@@ -1488,13 +1491,18 @@ fn settings_of_the_server_have_a_range() {
 }
 
 fn test<A: App>() -> Result<(), String> {
-    std::panic::set_hook(Box::new(|_| {}));
+    // What crashed, for the line that says which test it was.
+    static WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    std::panic::set_hook(Box::new(|p| *WHY.lock().unwrap_or_else(|e| e.into_inner()) = p.payload_as_str().unwrap_or("").into()));
     // Only the defaults, so that a test gives the same on every computer.
     A::settings(&Settings::new([]));
-    let tests = A::tests();
+    if !cfg!(debug_assertions) {
+        return Err("this program was built to go online, so its tests are not in it. `oplang test` runs them".into());
+    }
+    let tests = A::TESTS;
     let mut failed = 0;
-    for (name, f) in &tests {
-        let r = catch_unwind(AssertUnwindSafe(|| crate::alone(f))).unwrap_or_else(|_| Err("crashed".into()));
+    for (n, (name, pages)) in tests.iter().enumerate() {
+        let r = catch_unwind(AssertUnwindSafe(|| crate::steps::run::<A>(n, *pages))).unwrap_or_else(|_| Err(format!("crashed: {}", WHY.lock().unwrap_or_else(|e| e.into_inner()))));
         match r {
             Ok(()) => say!("pass  {name}"),
             Err(e) => {

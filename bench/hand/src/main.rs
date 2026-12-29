@@ -64,9 +64,6 @@ impl App for Hand {
             _ => Err(Stop::NotFound),
         }
     }
-    fn tests() -> Vec<(&'static str, fn(&Ctx) -> Result<(), String>)> {
-        vec![]
-    }
 }
 fn main() -> std::process::ExitCode {
     rt::main::<Hand>()

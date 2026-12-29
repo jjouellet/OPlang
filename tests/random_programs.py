@@ -125,7 +125,7 @@ class Writer:
     """Each method gives a piece of a program. `d` is how much deeper it may go, and `known`
     says that its place already tells the type, so that `[]`, `{}` and `none` are fine there."""
     def __init__(s, r):
-        s.r, s.names, s.functions = r, 0, []
+        s.r, s.names, s.functions, s.unset = r, 0, [], set()
         s.table, s.new, s.looping = "Item", "Part", False  # what `where` is about, and where new rows go
         s.scope = [(f"settings.{n}", t) for n, t in SETTINGS.items()] if r.random() < .5 else []  # every name that can be used here, with its type
     def name(s):
@@ -653,6 +653,7 @@ class Writer:
         name, takes, t = f"f{len(s.functions)}", [(s.name(), s.r.choice(TYPES)) for _ in range(s.r.randrange(5))], s.r.choice(TYPES)
         text = f"fn {name}({', '.join(f'{n}: {u}' for n, u in takes)}) -> {t}" + s.within(takes, lambda: s.body(t)) if takes else f"fn {name}() -> {t}{s.body(t)}"
         s.functions.append((name, [u for _, u in takes], t))
+        if "settings.mail" in text or any(f"{n}(" in text for n in s.unset): s.unset.add(name)
         return text
     def route(s, n, kind, uses, write):
         inputs = s.r.sample(sorted(INPUTS), s.r.randrange(1, 5))
@@ -673,7 +674,16 @@ class Writer:
             cage = s.pick(lambda: "", lambda: f'<guest is="chart" title="x {{{s.e("Text", 1)}}}" hidden={{{s.condition(1)}}} takes={{{bars()}}}{live}/>',
                           lambda: f'<form action="/find"><guest is="editor" title="x" takes={{{s.e("Text", 1)}.markup()}} name="q" value={{{s.e("Text", 1)}}}/></form>',
                           lambda: f'<iframe src="https://www.youtube-nocookie.com/embed/{{{s.e("Text", 1)}}}?start={{{s.e("Int", 1)}}}" title={{{s.e("Text", 1)}}}/><p>{{{s.e("Text", 1)}.markup()}}</p>')
-            return f"""<>{form}{cage}<ul{s.r.choice(['', ' id="all" live'])} class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
+            size = lambda: s.e(s.r.choice(["Int", "Float", "Decimal<2>"]), 1)
+            shape = lambda: s.pick(lambda: f'<path d="M0 0 {{{size()}}} 9" stroke="currentColor" stroke-width={{{size()}}}/>', lambda: f'<circle cx={{{size()}}} r="1.5" fill="{{{s.e("Text", 1)}}}"/>', lambda: f'<text x="{{{size()}}}">{{{s.e("Text", 1)}}}<tspan fill="#{{{s.e("Text", 1)}}}">x</tspan></text>',
+                                   lambda: f'<g class="{{{s.e("Text", 1)}}}" transform="scale({{{size()}}})"><rect width="1" height="2"/></g>')
+            again, more = s.loops(1)
+            both = lambda: f'{{{again} {{ {s.within(more, shape)} }}}}{{if {s.condition(1)} {{ {shape()} }} else {{ {shape()} }}}}'
+            is_live = s.r.choice(['', ' id="d" live', ' role="img"'])
+            drawn = s.pick(lambda: "", lambda: f'<svg viewBox="0 0 {{{size()}}} 9"{is_live} aria-label="x {{{s.e("Text", 1)}}}">{shape()}{both()}</svg>',
+                           lambda: f'<svg>{{match {s.e("Color", 1)} {{ Color.Red => {shape()}, else => <>{shape()}{shape()}</> }}}}</svg>',
+                           lambda: f'<label>x <input list="l1"/></label><datalist id="l{{{s.e("Int", 1)}}}">{{for x in {s.e("[Text]", 1)} {{ <option value={{x}} label="a {{x}}"/> }}}}</datalist>')
+            return f"""<>{form}{cage}{drawn}<ul{s.r.choice(['', ' id="all" live'])} class="a {{{s.e("Text", 1)}}}">{{for l in lines {{ <li title={{l.name}} hidden={{{s.condition(1)}}} aria-current={{{s.condition(1)}}}>{{l.price}} {{if let x = l.note {{ x }} else {{ <b>{{l.color}}</b> }}}}</li> }}}}
     {{{loop} {{ <tr>{cells}</tr> }}}} {link} {{if {s.condition(2)} {{ <i>{{{s.e("Text", 2)}}}</i> }}}}</ul></>"""
         return f"fn show({', '.join(f'{n}: {t}' for n, t in takes)}) -> Html {{\n  return {s.within(takes, body)}\n}}"
     def signed(s):
@@ -777,9 +787,23 @@ class Writer:
             who = s.r.choice(["ann", "bob"])
             return f"as {who} " + s.pick(lambda: "get leads_to", lambda: f'get "/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}"', lambda: f'post "/signed" {{ x: {s.e("Text", 1)} }}')
         def line(): return s.r.choice(["assert status == 200", "assert text contains html", 'assert leads_to != "" or status < 400'])
-        before, s.scope = s.scope, []
-        out = [step()] + [s.r.choice([step, line])() for _ in range(s.r.randrange(5))]
-        s.scope = before
+        # What only a server sets has no value in a test, also not through a function.
+        before, s.scope, all_of_them = s.scope, [], s.functions
+        s.functions = [f for f in all_of_them if f[0] not in s.unset]
+        # Rows that are there before a page is opened, and values for them.
+        fields = {"note": "Text?", "kind": "Color", "days": "[Date]", "zone": "Zone?", "at": "Time", "lang": "Language"}
+        def row(): return f"db.insert(Part {{ name: {s.e('Text', 2)}, price: {s.e('Decimal<2>', 2, True)}" + "".join(f", {k}: {s.e(fields[k], 1, True)}" for k in s.r.sample(sorted(fields), s.r.randrange(4))) + " })"
+        def new(t): v, value = s.name(), s.e(t, 2, True); s.scope.append((v, t)); return f"let {v}: {t} = {value}"
+        def turns(): again, more = s.loops(2); return f"{again} {{ {s.within(more, row)}? }}"
+        def person():
+            v, mail, word = s.name(), s.r.choice(['"A@example.com"', f'"{{{s.e("Text", 1)}}}@example.com"']), s.r.choice(["none()", f"hash({s.e('Text', 1)})"])
+            return f"let {v} = db.insert(User {{ email: {mail}, password: password.{word}, stage: {s.r.choice(['Stage.Old', 'Stage.Gone'])} }})?\n  db.insert(Mine {{ who: {v}.id, name: {s.e('Text', 1)}, n: {s.e('Int', 1)} }})"
+        def adds():
+            return s.pick(lambda: row() + "?", lambda: new(s.r.choice(TYPES)), turns, person, lambda: f"if {s.condition(1)} {{ {row()}? }} else {{ {row()}? }}", lambda: f"if let {s.name()} = {row()} {{ {row()}? }}",
+                          lambda: (lambda v: f"var {v} = {s.e('Int', 1)}\n  {v} = {v} + {s.e('Int', 1)}")(s.name()))
+        out = [adds() for _ in range(s.r.randrange(4))] + [step()] + [s.r.choice([step, line])() for _ in range(s.r.randrange(5))]
+        if s.r.random() < .3: out += [adds(), step()]
+        s.scope, s.functions = before, all_of_them
         return 'test "opened" {\n  ' + "\n  ".join(out) + "\n}"
 
 # ---- judging them ----

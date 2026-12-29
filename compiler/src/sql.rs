@@ -1937,6 +1937,11 @@ impl<'p> Gen<'p> {
     fn one_query(&mut self, op: &str, q: &'p Query, s: Span) -> (Ty, String) {
         let bad = (Ty::Err, String::new());
         let unused = std::mem::take(&mut self.unused);
+        if self.not_in_tests(op) {
+            let d = self.err("OP204", "A test only adds rows, on a line of its own, and then looks at pages.", s);
+            d.help = Some(if op == "insert" { "Write it before the `assert`, like `let note = db.insert(...)`." } else { "Open the page that shows this, like `as ann get \"/notes\"`, and look at its `text`." }.into());
+            return bad;
+        }
         self.use_effect(if ["insert", "update", "delete"].contains(&op) { "db.write" } else { "db.read" }, s);
         let Some(t) = self.table(&q.table).filter(|t| t.stored) else {
             let known = self.others(self.p.tables.iter().filter(|t| t.stored).map(|t| &t.name));

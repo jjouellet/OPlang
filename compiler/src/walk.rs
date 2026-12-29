@@ -27,6 +27,15 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
     });
 }
 
+/// Every expression in a line of a test.
+pub fn check<'p>(c: &'p Check, f: &mut dyn FnMut(&'p Expr)) {
+    match c {
+        Check::Assert(e) => expr(e, f),
+        Check::Step { to, fields, .. } => [to].into_iter().chain(fields.iter().map(|x| &x.2)).for_each(|e| expr(e, f)),
+        Check::Do(s, _) => stmt(s, f),
+    }
+}
+
 /// The same, but only goes into an expression if `f` says so.
 pub fn stmt_if<'p>(s: &'p Stmt, f: &mut dyn FnMut(&'p Expr) -> bool) {
     match s {

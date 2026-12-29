@@ -25,6 +25,18 @@ Most of OPlang was written by AI, and yours can be too. But look at it before yo
 | `examples/` | Three complete apps, which are tested too |
 | `bench/` | The speed test, the speed recording, and the test with AI |
 
+## Trying your change
+
+You need git and [Docker](https://docs.docker.com/get-started/get-docker/).
+
+```sh
+git clone https://github.com/labboy0276/OPlang
+cd OPlang
+./oplang demo examples/notes
+```
+
+`./oplang` knows the same commands as an installed `oplang`, but builds the compiler and the Docker image from what is in this folder. So the first time takes a few minutes, and so does the first time after a change. `git pull` takes the place of `oplang update`.
+
 ## Running the tests
 
 You need Linux and Docker. The tests in a browser also need Chrome and Node 22, and Firefox for the one that tries to get out of a cage. Without Chrome or Node, `./test` says that it leaves them out, and GitHub runs them for your pull request.
@@ -59,7 +71,7 @@ Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`
 
 ## How it gets in
 
-Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. When the check `tests passed` is green, a maintainer looks at it and merges it.
+Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. It also tries a Mac when the change can matter there (`.github/needed.sh` decides, and `.github/mac.sh` puts Docker on it). That one takes the longest, and `tests passed` does not wait for it. When the check `tests passed` is green, a maintainer looks at it and merges it.
 
 ## How it gets to people
 

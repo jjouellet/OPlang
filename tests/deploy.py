@@ -212,7 +212,8 @@ def new():
     pid, tty = pty.fork()
     if pid == 0: os.chdir(W); os.execvpe(COMMAND[0], [*COMMAND, f"ann@{SERVER}", OTHER, "site"], ENV)
     said, last, asked = "", "", []
-    while select.select([tty], [], [], 60)[0]:
+    # Building the program says nothing, and takes minutes when nothing of it is there yet.
+    while select.select([tty], [], [], 900)[0]:
         try: part = os.read(tty, 9999).decode(errors="replace")
         except OSError: break
         said += part; last += part

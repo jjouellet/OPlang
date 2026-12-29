@@ -15,4 +15,4 @@ about: The compiler, a program that it made, or putting a site on a server
 **What should have happened**
 
 
-**Which version** (`oplang version`, or `git log -1 --format=%h` in the folder of OPlang), and which system
+**Which version** (`oplang version`, or `git log -1 --format=%h` if you use `./oplang` in this repository), and which system

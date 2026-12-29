@@ -1,11 +1,11 @@
 # A site on your own server
 
-What `./oplang deploy` and its relatives do, how to look after a site, and which settings a program takes. All of these change a real server or hold what people have saved. So when an AI works for you, it should only run them when you ask for it.
+What `oplang deploy` and its relatives do, how to look after a site, and which settings a program takes. All of these change a real server or hold what people have saved. So when an AI works for you, it should only run them when you ask for it.
 
-Here it is always `./oplang`, as in the folder of OPlang. If you have installed it, write `oplang`, in any folder.
+`deploy` and `move` need the app itself. They take the folder that you are in, or the one that you put at the end.
 
 ```sh
-./oplang deploy root@203.0.113.7 example.com examples/blog
+oplang deploy root@203.0.113.7 example.com
 ```
 
 You need a server that you can reach with `ssh`, and a domain whose A record has the address of that server. The server can have Debian 12, Ubuntu 22.04, AlmaLinux 9, Rocky Linux 9 or CentOS Stream 9, or a newer one of these, or Fedora. This tests the app, builds it, and sets up the rest: [Caddy](https://caddyserver.com) for HTTPS, Postgres, and a service that starts again after a crash or a restart. The first time takes a few minutes. If `ssh` needs another port or key for that server, put those in your `~/.ssh/config`.
@@ -25,8 +25,8 @@ Run it again to put a new version online. Nobody on the site notices, because th
 ## Backups
 
 ```sh
-./oplang backup root@203.0.113.7 example.com            # all that the site keeps, in a file on this computer
-./oplang restore root@203.0.113.7 example.com file      # puts that back
+oplang backup root@203.0.113.7 example.com            # all that the site keeps, in a file on this computer
+oplang restore root@203.0.113.7 example.com file      # puts that back
 ```
 
 That is what the site has in the Postgres on its server. A database of another program is not in there, and neither is one that `DATABASE_URL` names.
@@ -39,21 +39,21 @@ The server also makes one by itself every day, if you say where to. Not on that 
 | `OP_BACKUP_KEY` | They are locked with this before they leave the server: `openssl rand -hex 32` makes a good one. **Keep it somewhere else too.** Without it nobody can open them, also not you |
 | `OP_BACKUP_USER`, `OP_BACKUP_PASSWORD` | The name and the password for that storage. S3 calls them access key and secret key |
 
-It keeps the newest 7, and one for each of the last 7 days, 5 weeks and 12 months. Everything about the people who use the site is in there, so older ones go. `./oplang restore root@203.0.113.7 example.com` shows them all, and with the name of one behind it, it puts that one back. It asks first, and what the site had up to then comes to your computer. When Postgres on the server has not been updated since August 2025, it only says how to do that, because a backup that someone has changed could do more there than fill a database. Everyone has to sign in again after that, because a session that someone ended since could be in there. Links that work once, such as for a new password, stop working too, because someone may have used them. Mail that had not gone out yet is left out, and so are jobs whose time has come since, or both would happen twice.
+It keeps the newest 7, and one for each of the last 7 days, 5 weeks and 12 months. Everything about the people who use the site is in there, so older ones go. `oplang restore root@203.0.113.7 example.com` shows them all, and with the name of one behind it, it puts that one back. It asks first, and what the site had up to then comes to your computer. When Postgres on the server has not been updated since August 2025, it only says how to do that, because a backup that someone has changed could do more there than fill a database. Everyone has to sign in again after that, because a session that someone ended since could be in there. Links that work once, such as for a new password, stop working too, because someone may have used them. Mail that had not gone out yet is left out, and so are jobs whose time has come since, or both would happen twice.
 
 The app does not know where its backups are, so whoever breaks into it cannot get at them. [restic](https://restic.net) makes them, so they can be opened without OPlang too.
 
 ## Another server
 
 ```sh
-./oplang move root@203.0.113.7 root@198.51.100.9 example.com examples/blog
+oplang move root@203.0.113.7 root@198.51.100.9 example.com
 ```
 
 This sets the site up on the new server with all it has, and tries it there. Then the old one shows a page for a moment that says so, while the last of the data goes over. After that it sends everyone on to the new one, so the site works before and after you change the domain. Up to then, only the old one runs its jobs. If anything goes wrong on the way, the site goes on where it was.
 
 If someone broke into the old server, do not move the site, because its settings and its data come along, and both could have been changed. Put it on a new one with `deploy`, with new keys and passwords in `.env.example.com`, and then `restore` a backup from before that.
 
-To take a site off a server, with its database: `./oplang remove root@203.0.113.7 example.com`. It asks first, stops the site, and saves all that it has on your computer before anything goes. If it breaks off halfway, run it again. Caddy and Postgres stay.
+To take a site off a server, with its database: `oplang remove root@203.0.113.7 example.com`. It asks first, stops the site, and saves all that it has on your computer before anything goes. If it breaks off halfway, run it again. Caddy and Postgres stay.
 
 ## Looking after it
 

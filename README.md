@@ -40,7 +40,7 @@ table Note owned by owner {
 }
 ```
 
-You do not have to read any of this yourself. `./oplang explain` says in plain English what an app can do: which data it keeps, who gets to see and change what, whom it sends mail to. After a change, `./oplang changes` says what it can do now that it could not do before.
+You do not have to read any of this yourself. `oplang explain` says in plain English what an app can do: which data it keeps, who gets to see and change what, whom it sends mail to. After a change, `oplang changes` says what it can do now that it could not do before.
 
 ## What an app can have
 
@@ -59,61 +59,54 @@ You do not have to read any of this yourself. `./oplang explain` says in plain E
 
 ## Try it
 
-You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. It has mostly been tried on Linux. It also works on Windows in WSL, and on a Mac with Colima, which the tests on GitHub use.
+You need [Docker](https://docs.docker.com/get-started/get-docker/). It works on Linux, on a Mac, and on Windows in WSL. It was tried the most on Linux. On a Mac, so far only with an Intel processor and [Colima](https://github.com/abiosoft/colima).
+
+```sh
+curl -fsSL https://github.com/labboy0276/OPlang/releases/latest/download/install.sh | sh
+oplang new my-shop
+cd my-shop
+oplang demo
+```
+
+The first line puts one file, `oplang`, into `~/.local/bin`. It needs no root, and says what to do when your terminal does not find it. `oplang demo` downloads about 500 MB the first time: Rust and Postgres, in Docker. Once it says `Listening`, open http://localhost:8080. Ctrl+C stops it, and what was saved in there is gone.
+
+So far that is one empty page. Next, an AI makes a site out of it. Or look at one that is finished: a [notes app](examples/notes) with accounts and sharing, an [issue tracker](examples/tracker), and a [blog](examples/blog) with drafts and search. An AI wrote most of the last two, after reading only the guide.
 
 ```sh
 git clone https://github.com/labboy0276/OPlang
-cd OPlang
-./oplang demo examples/notes      # a notes app with accounts and sharing
+oplang demo OPlang/examples/notes      # make two accounts in two browsers, and share a note
+oplang explain OPlang/examples/notes   # what the app can do, in plain English
 ```
 
-The first time takes a few minutes, because it builds the compiler and then the app. Once it says `Listening`, open http://localhost:8080. Make two accounts in two different browsers, and share a note from one to the other. Ctrl+C stops it, and everything in there is gone.
-
-```sh
-./oplang demo examples/tracker    # an issue tracker, mostly written by an AI that had only read GUIDE.md
-./oplang demo examples/blog       # a blog with drafts and search, also written by an AI from GUIDE.md
-./oplang explain examples/notes   # what the app can do, in plain English
-```
-
-`./oplang help` lists all commands. To get the newest version later: `git pull` in this folder.
-
-**Soon without this folder:** from the first release on, `oplang` is one file to install, like Composer or Lando, with `oplang new` to begin a site and `oplang update` for a newer version. It is built already, but there is no release yet. [TODO.md](TODO.md#5b-install-it-like-any-other-tool) says what is missing.
+`oplang help` lists all commands. `oplang update` gets the newest version, and never runs by itself. [All versions](https://github.com/labboy0276/OPlang/releases) are on GitHub, with what is new in each.
 
 ## Have AI build your site
 
-1. Make a folder for it next to `OPlang`, and run `git init` in there. Then OPlang can compare versions later.
-2. Start an AI in that folder that can run commands, such as Claude Code, and give it this, with your own words in the middle:
+1. Run `git init` in the folder that `oplang new` made. Then OPlang can compare versions later.
+2. Start an AI there that can run commands, such as Claude Code, and say what you want:
 
    ```
-   Read ../OPlang/GUIDE.md first, all of it. It is a language that you have not seen before.
-   Then build this site with it, in this folder:
+   Read AGENTS.md first. Then build this site:
 
    A site for our tennis club. Members sign in and reserve a court for an hour, at most
    two weeks ahead. They see who has reserved what, but only change their own. The board
    can cancel any reservation, and then the member gets a mail.
-
-   Run `../OPlang/oplang check --json .` after every change, until there are no problems.
-   Write `test` blocks, also ones that open pages as someone who may not see them, and run
-   `../OPlang/oplang test .`. When it works, run
-   `../OPlang/oplang explain .`, compare it with what I asked for, and tell me in a few
-   words who can see and change what.
    ```
 
-3. Try it with `../OPlang/oplang demo .`, and look at what `../OPlang/oplang explain .` says.
-4. Commit it. After the next change, `../OPlang/oplang changes .` says what is different.
+   `AGENTS.md` came with the folder. It tells the AI how to learn OPlang, to check its work after every change, and to test that nobody sees what they should not.
+3. Try it with `oplang demo`, and look at what `oplang explain` says.
+4. Commit it. After the next change, `oplang changes` says what is different.
 
-In a chat app that cannot run commands, attach `GUIDE.md`, save what it writes, and give it back what `check` says. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to ask, what to look at yourself, and what to do before a site goes online.
+In a chat app that cannot run commands, attach [GUIDE.md](GUIDE.md), save what it writes, and give it back what `oplang check` says. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to ask, what to look at yourself, and what to do before a site goes online.
 
-While you try a site out, `oplang run` and `oplang demo` start it again after every change to a file, and the pages that you have open then show the new version. They read its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git. `openssl rand -hex 32` makes a good secret key.
+While you try a site out, `oplang demo` starts it again after every change to a file, and the pages that you have open then show the new version. It reads its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git, as the `.gitignore` in there does. `openssl rand -hex 32` makes a good secret key.
 
-With Docker Desktop, a site in `oplang demo` gets to a database on your own computer at `host.docker.internal`, not at `localhost`. And `oplang run` needs a setting there: Settings → Resources → Network → **Enable host networking**.
-
-Other kinds of Docker on a Mac, like Colima, and Docker without root also have a network of their own. There `oplang demo` works as it is. `oplang run` works too, but gets to no database on your own computer.
+`oplang run` does the same with a database of your own, so what is saved stays. With Docker Desktop, that needs a setting: Settings → Resources → Network → **Enable host networking**. In `oplang demo`, a site gets to a database on your own computer at `host.docker.internal` there, not at `localhost`.
 
 ## Put it online
 
 ```sh
-./oplang deploy root@203.0.113.7 example.com examples/blog
+oplang deploy root@203.0.113.7 example.com
 ```
 
 You need a server that you can reach with `ssh`, and a domain that leads to it. Debian, Ubuntu, AlmaLinux, Rocky Linux, CentOS Stream and Fedora will do. This tests the app, builds it, and sets up the rest: HTTPS, Postgres, and a service that starts again after a crash. Run it again for a new version. Visitors do not notice, and when the new one does not work, they keep the old one.
@@ -146,16 +139,16 @@ Requests per second on one laptop core (two hardware threads), 64 connections. M
 
 | | No database | One row | 50 rows |
 | --- | --- | --- | --- |
-| **OPlang** | **148,094** | **88,717** | **22,834** |
-| OPlang without its speed recording | 120,813 | 76,228 | 21,785 |
-| The same design, hand-written in Rust | 122,982 | 77,917 | 21,575 |
-| Rust: Axum, tuned database access | 118,174 | 55,419 | 20,799 |
-| Rust: Axum + sqlx, as usually written | 115,274 | 26,389 | 12,090 |
-| Node: Fastify + pg | 31,115 | 12,390 | 3,743 |
+| **OPlang** | **143,242** | **84,411** | **22,683** |
+| OPlang without its speed recording | 120,134 | 73,765 | 21,941 |
+| The same design, hand-written in Rust | 119,576 | 74,812 | 21,297 |
+| Rust: Axum, tuned database access | 114,141 | 54,455 | 19,959 |
+| Rust: Axum + sqlx, as usually written | 116,618 | 25,933 | 11,780 |
+| Node: Fastify + pg | 31,250 | 12,769 | 3,781 |
 
-The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `./oplang build` and `deploy`, but so far only from one x86-64 processor to another, not with ARM. It was made from two example apps, with and without files and calls to other services, and not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
+The speed recording (profile-guided optimization, PGO) comes with OPlang and is used by every `oplang build` and `deploy`, but so far only from one x86-64 processor to another, not with ARM. It was made from two example apps, with and without files and calls to other services, and not from these pages. The other Rust programs here do not use PGO. They could, and would probably gain from it too, so compare them with the second row.
 
-Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it, and without HTTPS, which Caddy adds in front. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this. The numbers are from before pages could change by themselves, and have not been measured again since.
+Read this with care. These are three small read-only pages, measured by the author of the language, on one machine with the database next to it, and without HTTPS, which Caddy adds in front. The same program can vary by 15% between runs, so ignore small differences. In a real app, slow queries matter more than any of this. Measured on 2026-12-29, for version 0.1.0.
 
 ## What it cannot do yet
 
@@ -170,7 +163,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 ## How it works
 
-`.opl` files → the OPlang compiler checks them → Rust → one native program. In this folder, all of it happens in Docker. The `oplang` that people will install checks and explains programs by itself, and only needs Docker for the rest. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
+`.opl` files → the OPlang compiler checks them → Rust → one native program. `oplang` checks and explains programs by itself, and does the rest in Docker. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
 
 | To read | |
 | --- | --- |
@@ -186,4 +179,4 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 Copyright 2026 the OPlang authors. OPlang is free software under the [Apache License 2.0](LICENSE). How dates and amounts look in each language comes from the Unicode CLDR, which has [a license of its own](LICENSE-UNICODE).
 
-A program that you build contains OPlang's runtime and about 100 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it. `./oplang notices <folder> -o NOTICES.txt` writes them down.
+A program that you build contains OPlang's runtime and about 100 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it. `oplang notices <folder> -o NOTICES.txt` writes them down.

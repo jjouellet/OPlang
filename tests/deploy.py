@@ -33,7 +33,8 @@ os.makedirs(f"{BUILT}/site", exist_ok=True); os.symlink(f"{BUILT}/site", f"{W}/s
 COMMAND, ENV = ["/w/oplang", "deploy"], {**os.environ, "PATH": f"{W}/bin:{os.environ['PATH']}", "CURL_CA_BUNDLE": f"{W}/root.crt", "LANG": "nl_NL.UTF-8", "LC_CTYPE": "UTF-8"}
 # Whether the server has the packages of Debian. Otherwise it has those of Red Hat.
 APT = True
-LINE = ["-o", "ControlMaster=auto", "-o", f"ControlPath={W}/line-%r-%h", "-o", "ControlPersist=60"]
+# One line for all questions. It stays open: when it closes just as the next one comes, ssh adds a message of its own to the answer.
+LINE = ["-o", "ControlMaster=auto", "-o", f"ControlPath={W}/line-%r-%h", "-o", "ControlPersist=yes"]
 
 def deploy(site=SHOP, settings=None, who="root", **more):
     """What it says, and how it ends."""

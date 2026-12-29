@@ -7,6 +7,11 @@ license = "Apache-2.0"
 description = "Compiler for OPlang, a language and web framework for AI to write"
 publish = false
 
+[features]
+# What an `oplang` needs that someone installs, and that has no Rust next to it: the scripts for
+# what it does with Docker, git and ssh. In the Docker image it is without.
+alone = []
+
 [dependencies]
 # Checks patterns the way the runtime uses them, so keep the features the same.
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-gencat", "unicode-perl"] }

@@ -2,11 +2,11 @@
 # Runs every test: the compiler's own, the live attack suite, random programs, and
 # putting a site on throwaway servers.
 # Usage: ./test                           everything
-#        ./test code                      only the own tests of the compiler, the runtime and ./oplang, and ./demo
+#        ./test code                      only the own tests of the compiler, the runtime and ./oplang
 #        ./test live                      only the test programs, attacked while they run, and opened in Chrome
 #        ./test programs                  only random programs and rights, always the same ones
 #        ./test servers [system]          only the throwaway servers: debian:13, ubuntu:26.04 and almalinux:9, or another one
-#        ./test rootless                  only ./oplang and ./demo with a Docker that runs without root
+#        ./test rootless                  only ./oplang with a Docker that runs without root
 #        ./test random [seconds] [seed]   random programs and rights, new ones each time
 set -eu
 cd "$(dirname "$0")"
@@ -58,7 +58,7 @@ inside bash -c '
     (clippy compiler c) & others+=($!)
     (own runtime rt && clippy runtime rt) & others+=($!)
     (own bench/hand hand && clippy bench/hand hand) & others+=($!)
-    python3 tests/wrapper.py & others+=($!)
+    ALONE=/t/alone python3 tests/wrapper.py & others+=($!)
     python3 tests/measuring.py & others+=($!)
   fi
   [ $1 = code ] || CARGO_TARGET_DIR=/t/live tests/live.sh || failed=1

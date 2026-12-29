@@ -1,0 +1,168 @@
+# Puts out what people install: a preview after each merge that changes more than a text, and a
+# release when someone starts it here. Whatever is on `main` has passed all tests exactly as it
+# is there, because the rules for `main` only let in what is up to date.
+# Jobs that can write something do not run code of others outside of Docker, and nothing here
+# ever runs for a pull request.
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      what:
+        description: What is in this release?
+        type: choice
+        options: [repairs, new]
+        default: repairs
+permissions:
+  contents: read
+concurrency:
+  group: release
+jobs:
+  number:
+    name: which version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      go: ${{ steps.next.outputs.go }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: next
+        env:
+          WHAT: ${{ inputs.what || 'preview' }}
+          RUN: ${{ github.run_number }}
+        run: |
+          version=$(.github/release.sh number "$WHAT" "$RUN")
+          go=true
+          if [ "$WHAT" = preview ]; then
+            needed=$(GITHUB_EVENT_NAME=pull_request .github/needed.sh)
+            go=$(sed -n 's/^code=//p' <<<"$needed")
+          fi
+          echo "$version: $go"
+          printf 'version=%s\ngo=%s\n' "$version" "$go" >>"$GITHUB_OUTPUT"
+  images:
+    name: the toolchain, ${{ matrix.on }}
+    needs: number
+    if: needs.number.outputs.go == 'true'
+    strategy:
+      matrix:
+        on: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.number.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+        env:
+          TOKEN: ${{ github.token }}
+      - run: .github/release.sh image "$VERSION"
+  toolchain:
+    name: the toolchain, for both
+    needs: [number, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.join.outputs.image }}
+      both: ${{ steps.join.outputs.both }}
+    env:
+      VERSION: ${{ needs.number.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+        env:
+          TOKEN: ${{ github.token }}
+      - id: join
+        run: .github/release.sh join "$VERSION" >>"$GITHUB_OUTPUT"
+      - run: .github/release.sh public
+        env:
+          OPLANG_IMAGE: ${{ steps.join.outputs.image }}
+          OPLANG_IMAGE_BOTH: ${{ steps.join.outputs.both }}
+  files:
+    name: the files for ${{ matrix.kind }}
+    needs: [number, toolchain]
+    strategy:
+      matrix:
+        include:
+          - { kind: linux, on: ubuntu-24.04 }
+          - { kind: mac, on: macos-15 }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.number.outputs.version }}
+      KIND: ${{ matrix.kind }}
+      OPLANG_IMAGE: ${{ needs.toolchain.outputs.image }}
+      OPLANG_IMAGE_BOTH: ${{ needs.toolchain.outputs.both }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/release.sh "$KIND" "$VERSION" out
+      - run: ls -l out; for f in out/oplang-*-"$(uname -m | sed s/arm64/aarch64/)"; do [ "$("$f" version)" = "oplang $VERSION" ] && "$f" new site && "$f" check site; done
+      # As people get it: a file that they never had, and a toolchain that it gets by itself.
+      - if: matrix.kind == 'linux'
+        run: tests/apart.sh "$PWD/out/oplang-linux-x86_64"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-${{ matrix.kind }}
+          path: out
+          if-no-files-found: error
+          retention-days: 5
+  arm:
+    name: try the one for ARM
+    needs: files
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files-linux
+          path: out
+      # What goes through there and back is not allowed to run any more.
+      - run: chmod +x out/oplang-linux-aarch64 && tests/apart.sh "$PWD/out/oplang-linux-aarch64"
+  publish:
+    name: put it out
+    needs: [number, files, arm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.number.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - run: cp install.sh out/ && cd out && sha256sum * >../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
+      # Says to everyone from which code, and by which of these steps, the files were made.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - run: .github/release.sh publish "$VERSION" out
+        env:
+          GH_TOKEN: ${{ github.token }}

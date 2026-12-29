@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tries ./oplang and ./demo with a Docker that runs without root. There, only root in a container
+# Tries ./oplang with a Docker that runs without root. There, only root in a container
 # is whoever started it, and "host" is a network of its own. Usage: tests/rootless.sh
 set -eu
 cd "$(dirname "$0")/.."
@@ -20,4 +20,4 @@ docker image inspect postgres:17-alpine >/dev/null 2>&1 || docker pull -q postgr
 docker save oplang postgres:17-alpine | inside docker load -q >/dev/null
 [[ $(inside docker info -f '{{.SecurityOptions}}') = *name=rootless* ]] || { echo "FAIL this Docker has root"; exit 1; }
 inside /project/tests/apart.sh
-echo "./oplang and ./demo work with a Docker without root"
+echo "./oplang works with a Docker without root"

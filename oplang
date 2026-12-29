@@ -1,127 +1,18 @@
 #!/bin/bash
-# Runs the OPlang compiler in Docker, so nothing has to be installed.
+# Runs OPlang from what is in this folder: the compiler is built in Docker, so nothing has to be installed.
 # Usage: ./oplang check examples/notes      (see ./oplang help)
 set -eu
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # On a Mac it has another name.
 sum=(sha256sum); command -v sha256sum >/dev/null || sum=(shasum -a 256)
 # Rebuild whenever the compiler's sources differ from the ones in the image.
-want=$(cd "$here" && find Dockerfile GUIDE.md LICENSE LICENSE-UNICODE runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | sort -z | xargs -0 "${sum[@]}" | "${sum[@]}" | cut -c1-32)
-# Builds stage $1 of the Dockerfile as $2, unless that is there.
+want=$(cd "$here" && find Dockerfile GUIDE.md LICENSE LICENSE-UNICODE BEST_PRACTICES.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | sort -z | xargs -0 "${sum[@]}" | "${sum[@]}" | cut -c1-32)
+# Gets the image $2: here, by building stage $1 of the Dockerfile, unless that is there.
 image() {
   [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' "$2" 2>/dev/null)" != "$want" ] || return 0
   echo "Building the toolchain (needed once per version)..." >&2
   docker build -q --target "$1" --label "oplang.sources=$want" -t "$2" "$here" >/dev/null
 }
-image oplang oplang
-# What Docker is like: the system that it runs on, and whether it does without root.
-like=$(docker info -f '{{.OperatingSystem}} {{.SecurityOptions}}' 2>/dev/null) || like=
-# Without root, whoever started Docker is root in there. Anyone else could not write here.
-who=$(id -u):$(id -g); case $like in *name=rootless*) who=0:0 ;; esac
-# Whether "host" is not the network of this computer. With Docker Desktop, that can be switched on.
-apart=
-case $like in
-  'Docker Desktop'* | OrbStack*) ;;
-  *name=rootless*) apart=yes ;;
-  # There, Docker always runs in a machine of its own. That one only sees the folders of who uses it.
-  *) [ "$(uname)" != Darwin ] || { apart=yes; export TMPDIR=$HOME/Library/Caches; } ;;
-esac
-new_folder() { mktemp -d "${TMPDIR:-/tmp}/oplang.XXXXXXXXXX"; }
-# The folder that a command is about. As in the compiler, options can be anywhere.
-folder() {
-  shift; at=.
-  for a; do case $a in -*) ;; *) at=$a ;; esac; done
-  # A file of the program stands for its folder. A name that is not there stays, to be refused.
-  [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
-}
-# A folder can be from someone else, with a .git that names a program for getting what is
-# missing in there. So git gets nothing from anywhere here. Older ones only know the second.
-export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none
-# Keys in these files must not end up in the repository. Only git knows about that.
-kept_out_of_git() {
-  [ -f "$1" ] || return 0
-  # 1 means no. Everything else: there is no git here, or no repository.
-  git -C "$(dirname "$1")" -c core.fsmonitor=false check-ignore -q "$(basename "$1")" 2>/dev/null && said=0 || said=$?
-  [ $said = 1 ] || return 0
-  # Every backup has another name, and one line will do for all of them.
-  line=$(basename "$1"); case $line in *.sql.gz) line='*.sql.gz' ;; esac
-  echo "Note: git does not ignore $1, so the keys in it can end up in the repository. Add a line $line to .gitignore. If git has the file already, git rm --cached takes it out." >&2
-}
-# Compares a program with an older version of it, which git still has.
-compare() {
-  stop() { echo "error: $*" >&2; exit 1; }
-  for a; do case $a in -*) stop "Usage: ./oplang changes [folder] [commit]" ;; esac; done
-  at=${1:-.} since=${2:-}
-  # In the folder of the program, the commit alone is enough.
-  [ -n "$since" ] || [ -e "$at" ] || { since=$at; at=.; }
-  since=${since:-HEAD}
-  [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
-  [ -d "$at" ] || stop "there is no folder $at."
-  # What a repository says about itself can name programs that git should run. None of these do that.
-  ours() { git -C "$at" -c core.fsmonitor=false -c log.showSignature=false "$@"; }
-  ours rev-parse --git-dir >/dev/null 2>&1 || stop "git knows nothing about $at, so there is no older version to compare with."
-  commit=$(ours rev-parse -q --verify "$since^{commit}" 2>/dev/null) || stop "git has no commit $since here."
-  old=$(new_folder); trap 'rm -rf "$old"' EXIT
-  while IFS= read -r -d '' line; do
-    name=${line#*$'\t'} kind=${line%%$'\t'*}
-    case $kind-/$name/ in *-*/../*) continue ;; 100*.opl/ | 100*-/public/*) ;; *) continue ;; esac
-    case $name in */*) mkdir -p "$old/${name%/*}" ;; esac
-    ours cat-file blob "${kind##* }" >"$old/$name" || stop "git does not have all of that version on this computer. If this copy of the repository is your own, this gets the rest: git fetch --refetch --no-filter"
-  done < <(ours ls-tree -r -z "$commit")
-  [ -n "$(ls "$old")" ] || stop "there was no program in $at at that time, so all of it is new. ./oplang explain $at says what it does."
-  # What someone wrote there does not get to do anything to this terminal. The newer control
-  # characters are two bytes, and go all at once, or two halves could meet after that.
-  echo "Compared with $(ours log -1 --format='%h of %cs, "%s"' "$commit" | LC_ALL=C tr -d '[:cntrl:]' | LC_ALL=C sed -E $'s/\xc2+[\x80-\x9f]+//g')"; echo
-  "${run[@]}" -v "$old":/old:ro oplang changes /old "$at"
-}
-more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
-# The settings of the program itself.
-for name in $(compgen -e APP_); do more+=(-e "$name"); done
-# A program is built outside its folder, in a place that belongs to this folder alone.
-# What came with a folder could be a ready-made build of something else.
-built=/build/$(printf %s "$PWD" | "${sum[@]}" | cut -c1-16)
-run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$who" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
-  -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
-# Whether a test of the program in $at opens a page. Those need an empty database.
-# It can go over several lines, so all of it becomes one. With -q, nobody would read to the end.
-opens_pages() {
-  { find "$at" -name '*.opl' -type f -exec cat {} + 2>/dev/null || true; } | LC_ALL=C tr '\n' ' ' |
-    LC_ALL=C grep -E '(^|[[:space:]{])as[[:space:]]+[a-z][a-z0-9_]*[[:space:]]+(get|post|put|patch|delete)[[:space:]"(]' >/dev/null
-}
-db=
-no_db() { [ -z "$db" ] || docker rm -fv "$db" >/dev/null 2>&1 || true; db=; }
-# Runs our toolchain ($with) next to a database of its own, in a network that leads nowhere.
-# So no test can send real mail, or call a real service.
-with_db() {
-  local i end code=0 inside=("${run[@]}")
-  db=oplang-pages-$$
-  docker run -d --name "$db" --network none -m 1g -e POSTGRES_PASSWORD=test postgres:17-alpine -c fsync=off >/dev/null
-  # Not with `timeout`, which a Mac does not have.
-  end=$((SECONDS + 60))
-  until docker exec "$db" psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
-    [ $SECONDS -ge $end ] || { sleep 0.2; continue; }
-    echo "error: the database for the tests did not start." >&2; no_db; return 1
-  done
-  for i in "${!inside[@]}"; do [ "${inside[i]}" != --network ] || inside[i + 1]=container:$db; done
-  "${inside[@]}" -e OP_TEST_DATABASE='postgres://postgres:test@127.0.0.1/postgres?sslmode=disable' ${mounts[@]+"${mounts[@]}"} "${with:-oplang}" "$@" || code=$?
-  no_db
-  return $code
-}
-case ${1:-} in
-  deploy | backup | restore | move | remove) . "$here/deploy/send.sh" ;;
-  run)
-    folder "$@"; kept_out_of_git "$at/.env"
-    # The network of "host" is another one than that of this computer.
-    if [ -n "${OPLANG_NETWORK:-}" ]; then :; elif [ -n "$apart" ]; then
-      [ -n "${PORT:-}" ] || PORT=$(sed -n 's/^PORT=["'\'']\{0,1\}\([0-9]\{1,5\}\).*/\1/p' "$at/.env" 2>/dev/null | tail -n 1) || true
-      export PORT=${PORT:-8080}
-      for i in "${!run[@]}"; do [ "${run[i]}" != --network ] || run[i + 1]=bridge; done
-      run+=(-p "${HOST:-127.0.0.1}:$PORT:$PORT"); export HOST=0.0.0.0
-      echo "Note: Docker has a network of its own here. So for the app, localhost is not this computer, and it gets to no database there. demo brings a database of its own." >&2
-    elif [ "${like#Docker Desktop}" != "$like" ]; then
-      echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. demo works without it, and brings a database of its own." >&2
-    fi ;;
-  test) folder "$@"; if opens_pages; then trap no_db EXIT; with_db "$@"; exit; fi ;;
-  changes) shift; compare "$@"; exit ;;
-esac
-exec "${run[@]}" oplang "$@"
+# What the other half calls this script, and what else it needs from here.
+me=./oplang toolchain=oplang both=oplang-both again=("$here/oplang") alone=
+. "$here/tool/run.sh"

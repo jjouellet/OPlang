@@ -3,8 +3,10 @@
 # Usage: ./oplang check examples/notes      (see ./oplang help)
 set -eu
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+# On a Mac it has another name.
+sum=(sha256sum); command -v sha256sum >/dev/null || sum=(shasum -a 256)
 # Rebuild whenever the compiler's sources differ from the ones in the image.
-want=$(cd "$here" && find Dockerfile GUIDE.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32)
+want=$(cd "$here" && find Dockerfile GUIDE.md LICENSE LICENSE-UNICODE runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | sort -z | xargs -0 "${sum[@]}" | "${sum[@]}" | cut -c1-32)
 # Builds stage $1 of the Dockerfile as $2, unless that is there.
 image() {
   [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' "$2" 2>/dev/null)" != "$want" ] || return 0
@@ -12,6 +14,19 @@ image() {
   docker build -q --target "$1" --label "oplang.sources=$want" -t "$2" "$here" >/dev/null
 }
 image oplang oplang
+# What Docker is like: the system that it runs on, and whether it does without root.
+like=$(docker info -f '{{.OperatingSystem}} {{.SecurityOptions}}' 2>/dev/null) || like=
+# Without root, whoever started Docker is root in there. Anyone else could not write here.
+who=$(id -u):$(id -g); case $like in *name=rootless*) who=0:0 ;; esac
+# Whether "host" is not the network of this computer. With Docker Desktop, that can be switched on.
+apart=
+case $like in
+  'Docker Desktop'* | OrbStack*) ;;
+  *name=rootless*) apart=yes ;;
+  # There, Docker always runs in a machine of its own. That one only sees the folders of who uses it.
+  *) [ "$(uname)" != Darwin ] || { apart=yes; export TMPDIR=$HOME/Library/Caches; } ;;
+esac
+new_folder() { mktemp -d "${TMPDIR:-/tmp}/oplang.XXXXXXXXXX"; }
 # The folder that a command is about. As in the compiler, options can be anywhere.
 folder() {
   shift; at=.
@@ -46,7 +61,7 @@ compare() {
   ours() { git -C "$at" -c core.fsmonitor=false -c log.showSignature=false "$@"; }
   ours rev-parse --git-dir >/dev/null 2>&1 || stop "git knows nothing about $at, so there is no older version to compare with."
   commit=$(ours rev-parse -q --verify "$since^{commit}" 2>/dev/null) || stop "git has no commit $since here."
-  old=$(mktemp -d); trap 'rm -rf "$old"' EXIT
+  old=$(new_folder); trap 'rm -rf "$old"' EXIT
   while IFS= read -r -d '' line; do
     name=${line#*$'\t'} kind=${line%%$'\t'*}
     case $kind-/$name/ in *-*/../*) continue ;; 100*.opl/ | 100*-/public/*) ;; *) continue ;; esac
@@ -64,21 +79,29 @@ more=(--init); [ -t 0 ] && [ -t 1 ] && more+=(-t)
 for name in $(compgen -e APP_); do more+=(-e "$name"); done
 # A program is built outside its folder, in a place that belongs to this folder alone.
 # What came with a folder could be a ready-made build of something else.
-built=/build/$(printf %s "$PWD" | sha256sum | cut -c1-16)
-run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$(id -u):$(id -g)" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
+built=/build/$(printf %s "$PWD" | "${sum[@]}" | cut -c1-16)
+run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$who" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
   -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 # Whether a test of the program in $at opens a page. Those need an empty database.
-opens_pages() { grep -rqzsE --include='*.opl' '(^|[[:space:]{])as[[:space:]]+[a-z][a-z0-9_]*[[:space:]]+(get|post|put|patch|delete)[[:space:]"(]' "$at"; }
+# It can go over several lines, so all of it becomes one. With -q, nobody would read to the end.
+opens_pages() {
+  { find "$at" -name '*.opl' -type f -exec cat {} + 2>/dev/null || true; } | LC_ALL=C tr '\n' ' ' |
+    LC_ALL=C grep -E '(^|[[:space:]{])as[[:space:]]+[a-z][a-z0-9_]*[[:space:]]+(get|post|put|patch|delete)[[:space:]"(]' >/dev/null
+}
 db=
 no_db() { [ -z "$db" ] || docker rm -fv "$db" >/dev/null 2>&1 || true; db=; }
 # Runs our toolchain ($with) next to a database of its own, in a network that leads nowhere.
 # So no test can send real mail, or call a real service.
 with_db() {
-  local i code=0 inside=("${run[@]}")
+  local i end code=0 inside=("${run[@]}")
   db=oplang-pages-$$
   docker run -d --name "$db" --network none -m 1g -e POSTGRES_PASSWORD=test postgres:17-alpine -c fsync=off >/dev/null
-  timeout 60 bash -c "until docker exec $db psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 0.2; done" ||
-    { echo "error: the database for the tests did not start." >&2; no_db; return 1; }
+  # Not with `timeout`, which a Mac does not have.
+  end=$((SECONDS + 60))
+  until docker exec "$db" psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
+    [ $SECONDS -ge $end ] || { sleep 0.2; continue; }
+    echo "error: the database for the tests did not start." >&2; no_db; return 1
+  done
   for i in "${!inside[@]}"; do [ "${inside[i]}" != --network ] || inside[i + 1]=container:$db; done
   "${inside[@]}" -e OP_TEST_DATABASE='postgres://postgres:test@127.0.0.1/postgres?sslmode=disable' ${mounts[@]+"${mounts[@]}"} "${with:-oplang}" "$@" || code=$?
   no_db
@@ -88,9 +111,16 @@ case ${1:-} in
   deploy | backup | restore | move | remove) . "$here/deploy/send.sh" ;;
   run)
     folder "$@"; kept_out_of_git "$at/.env"
-    # That has a machine of its own, and "host" is its network, not the one of this computer.
-    [ -n "${OPLANG_NETWORK:-}" ] || [ "$(docker info -f '{{.OperatingSystem}}' 2>/dev/null)" != 'Docker Desktop' ] ||
-      echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. demo works without it, and brings a database of its own." >&2 ;;
+    # The network of "host" is another one than that of this computer.
+    if [ -n "${OPLANG_NETWORK:-}" ]; then :; elif [ -n "$apart" ]; then
+      [ -n "${PORT:-}" ] || PORT=$(sed -n 's/^PORT=["'\'']\{0,1\}\([0-9]\{1,5\}\).*/\1/p' "$at/.env" 2>/dev/null | tail -n 1) || true
+      export PORT=${PORT:-8080}
+      for i in "${!run[@]}"; do [ "${run[i]}" != --network ] || run[i + 1]=bridge; done
+      run+=(-p "${HOST:-127.0.0.1}:$PORT:$PORT"); export HOST=0.0.0.0
+      echo "Note: Docker has a network of its own here. So for the app, localhost is not this computer, and it gets to no database there. demo brings a database of its own." >&2
+    elif [ "${like#Docker Desktop}" != "$like" ]; then
+      echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. demo works without it, and brings a database of its own." >&2
+    fi ;;
   test) folder "$@"; if opens_pages; then trap no_db EXIT; with_db "$@"; exit; fi ;;
   changes) shift; compare "$@"; exit ;;
 esac

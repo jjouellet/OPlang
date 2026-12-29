@@ -9,7 +9,7 @@ def put(path, text, mode=0o644):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f: f.write(text)
     os.chmod(path, mode)
-for name in ("Dockerfile", "GUIDE.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
+for name in ("Dockerfile", "GUIDE.md", "LICENSE", "LICENSE-UNICODE", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
 shutil.copy("oplang", PROJECT); shutil.copy("demo", PROJECT); shutil.copytree("deploy", f"{PROJECT}/deploy"); left_out = open(".dockerignore").read().split()
 NEEDED = os.path.abspath(".github/needed.sh"); steps = re.findall(r"run: \|\n((?: {10}.*\n)+)", open(".github/workflows/tests.yml").read())
 # The ones for `deploy` are in another part of it, and only go to a server.
@@ -91,6 +91,31 @@ r, asked, where = demo(SYSTEM="Docker Desktop", PORT="8123"); others = demo(SYST
 check("with Docker Desktop in that of its database, and only its port leads out", r.returncode == 0 and where == ("container:oplang-demo-db", "127.0.0.1:8123:8123", "0.0.0.0 postgres://postgres:demo@127.0.0.1/postgres") and others[1] == "192.0.2.7:8080:8080", (r, where, others))
 said = [oplang(*a, SYSTEM=s)[0] for *a, s in (("run", "plain", "Docker Desktop"), ("run", "plain", "Ubuntu 26.04"), ("check", "plain", "Docker Desktop"))] + [r.stderr]
 check("where ./oplang run says what to switch on", ["Enable host networking" in s for s in said] == [True, False, False, False], said)
+
+# ---- without root, and on a Mac ----
+put(f"{BIN}/uname", """#!/bin/bash
+echo "${KERNEL:-Linux}"
+""", 0o755)
+after = lambda asked, what: [b for a, b in zip(asked, asked[1:]) if a == what]
+ROOTLESS = "Alpine Linux v3.23 [name=seccomp,profile=builtin name=rootless name=cgroupns]"
+mine = f"{os.getuid()}:{os.getgid()}"
+check("without root, root in there is whoever started Docker", [after(oplang("check", SYSTEM=s)[2], "-u") for s in (ROOTLESS, "Ubuntu 26.04 [name=seccomp,profile=builtin]", "")] == [["0:0"], [mine], [mine]])
+said, _, asked = oplang("run", "plain", SYSTEM=ROOTLESS)
+check("and only the port of the app leads out", after(asked, "--network") == ["bridge"] and after(asked, "-p") == ["127.0.0.1:8080:8080"] and "localhost is not this computer" in said and open(f"{W}/given").read().startswith("0.0.0.0"), (said, asked))
+put(f"{WORK}/ported/.env", "APP_A=1\nPORT='8123'\n"); put(f"{WORK}/ported/a.opl", "")
+at = lambda *a, **env: after(oplang("run", *a, KERNEL="Darwin", HOME=W, **env)[2], "-p")
+check("the port can be in the settings", [at("ported", SYSTEM="Ubuntu 24.04 []"), at("ported", SYSTEM="Ubuntu 24.04 []", PORT="9000", HOST="0.0.0.0")] == [["127.0.0.1:8123:8123"], ["0.0.0.0:9000:9000"]])
+check("on a Mac too, unless its Docker can do without", [at("plain", SYSTEM=s) for s in ("Ubuntu 24.04 []", "OrbStack []", "Docker Desktop []")] == [["127.0.0.1:8080:8080"], [], []])
+check("./demo there", [demo(SYSTEM=s, KERNEL=k)[2][0] for s, k in ((ROOTLESS, "Linux"), ("Ubuntu 24.04 []", "Darwin"), ("Ubuntu 24.04 []", "Linux"))] == ["container:oplang-demo-db"] * 2 + ["host"])
+# The commands that a Mac does not have, and a sum with another name.
+few = f"{W}/few"; os.makedirs(few)
+for each in {n for d in os.environ["PATH"].split(":") if os.path.isdir(d) for n in os.listdir(d)} - {"timeout", "sha256sum", "docker", "git", "uname"}:
+    if (it := shutil.which(each)): os.symlink(it, f"{few}/{each}")
+if not shutil.which("shasum"): put(f"{few}/shasum", f"#!/bin/bash\n[ \"$1 $2\" = '-a 256' ] && shift 2 && exec {shutil.which('sha256sum')} \"$@\"\n", 0o755)
+usual = sources(); r = subprocess.run([f"{PROJECT}/oplang", "check"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{few}", "GIT": "128"})
+check("without `timeout` and `sha256sum`, the same", r.returncode == 0 and not r.stderr.replace("Building the toolchain (needed once per version)...\n", "") and sources() == usual, r)
+r = subprocess.run([f"{PROJECT}/demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{few}", "GIT": "128"})
+check("and ./demo", r.returncode == 0 and "command not found" not in r.stderr, r)
 
 # ---- when to build the toolchain again ----
 before = sources()

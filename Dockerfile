@@ -8,7 +8,7 @@ COPY runtime runtime
 COPY compiler compiler
 COPY examples/notes examples/notes
 COPY tests/cases.opl tests/cases.opl
-COPY GUIDE.md .
+COPY GUIDE.md LICENSE LICENSE-UNICODE .
 RUN cargo install --quiet --locked --path compiler \
  && oplang check examples/notes \
  && cd runtime && cargo fetch --quiet --locked \

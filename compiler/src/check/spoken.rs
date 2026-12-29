@@ -37,7 +37,7 @@ struct Named {
 }
 /// The id of a field, or what a label is for. `None` is a value that is not known
 /// yet.
-type Id<'p> = Vec<Option<&'p str>>;
+pub(super) type Id<'p> = Vec<Option<&'p str>>;
 struct Field<'p> {
     what: &'p str,
     s: Span,
@@ -107,7 +107,7 @@ fn fixed_attr<'a>(attrs: &'a [(String, Span, Attr)], name: &str) -> Option<&'a s
         _ => None,
     }
 }
-fn id_in<'a>(attrs: &'a [(String, Span, Attr)], name: &str) -> Option<Id<'a>> {
+pub(super) fn id_in<'a>(attrs: &'a [(String, Span, Attr)], name: &str) -> Option<Id<'a>> {
     let parts = |all: &'a [Part]| all.iter().map(|p| if let Part::Lit(l) = p { Some(l.as_str()) } else { None }).collect();
     match attr(attrs, name)? {
         Attr::Flag => None,
@@ -121,7 +121,7 @@ fn told(attrs: &[(String, Span, Attr)]) -> bool {
     ["aria-label", "aria-labelledby", "title"].iter().any(|n| given(attrs, n))
 }
 /// Whether two ids can be the same. What they start and end with has to fit.
-fn may_match(a: &Id, b: &Id) -> bool {
+pub(super) fn may_match(a: &Id, b: &Id) -> bool {
     let fits = |x: Option<&Option<&str>>, y: Option<&Option<&str>>, starts: fn(&str, &str) -> bool| {
         let (x, y) = (x.copied().flatten().unwrap_or(""), y.copied().flatten().unwrap_or(""));
         starts(x, y) || starts(y, x)
@@ -133,6 +133,17 @@ fn may_match(a: &Id, b: &Id) -> bool {
 }
 
 impl<'p> Gen<'p> {
+    /// Looks for inputs that suggest something from a list that is nowhere.
+    pub(super) fn suggested(&mut self) {
+        let (wanted, there) = std::mem::take(&mut self.lists);
+        let known: Vec<String> = there.iter().filter_map(|id| if let [Some(id)] = id[..] { Some(id.into()) } else { None }).collect();
+        for (list, s) in wanted {
+            if !there.iter().any(|id| may_match(id, &vec![Some(list)])) {
+                let help = closest(list, &known).map_or(format!("Put `<datalist id=\"{list}\"><option value=\"Ghent\"/></datalist>` on the page, with an `option` for each value."), |n| format!("Did you mean `{n}`?"));
+                self.err("OP502", format!("There is no `<datalist>` with the id `{list}`."), s).help = Some(help);
+            }
+        }
+    }
     /// Looks for fields, buttons and links without words, in the whole program.
     pub(super) fn spoken(&mut self) {
         let (p, functions) = (self.p, self.ordered.clone());

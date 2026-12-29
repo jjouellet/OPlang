@@ -882,6 +882,14 @@ impl<'p> Gen<'p> {
         // An account belongs to the person it is for, and creating one crosses
         // nothing.
         let account = t.name == "User";
+        if self.ret == Ret::Test {
+            // The rows are there for everyone's pages, and those are what a test looks at.
+            for (word, s) in q.whom.iter().map(|w| ("for", w.s)).chain(q.any_owner.map(|a| ("any_owner", a))) {
+                let d = self.err("OP301", format!("Nobody asks for this in a test, so `{word}` means nothing here."), s);
+                (d.help, d.edit) = (Some("Leave it out. A test can add any row, and then a page shows who gets to see it.".into()), Some((s, String::new())));
+            }
+            return None;
+        }
         let rights = self.rights.get(t.name.as_str()).cloned();
         let all = self.elsewhere(op, t, q);
         if let Some(far) = all.iter().find(|e| q.any_owner.is_none() && self.p.away(e.t) != self.p.away(t)) {

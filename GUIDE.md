@@ -609,6 +609,9 @@ Written in place, like JSX. `<>...</>` groups elements.
 - A form's inputs must match the fields of the route it submits to, and only a list takes more than one value. A `<button name="to" value={x}>` counts as one too. Inputs that a function makes are not checked, so look at those yourself. A `Secret` needs `type="password"`, and an `Image` or `Upload` `type="file"`. Browsers do not send an input that is `disabled`, so use `readonly`. In a form without `method="post"` they drop what comes after `?` in the `action`, so use a hidden input.
 - **People who cannot see the page** have it read to them, and that needs words. So every field has a label, `<label>Title <input name="title"/></label>`, or `<label for="t">Title</label>` and the `id="t"` on the field. A label is only for the first field in it. Where there is no room for one, use `aria-label="Search"`. A `placeholder` is not enough. Every button and link has text in it, or an `aria-label`. Every `<img>` has an `alt` that says what it shows, and `alt=""` if it is only there for its looks.
 - Pictures in sizes: `<img src="/small.jpg" srcset="/small.jpg 480w, /large.jpg 1200w" sizes="100vw" alt="A tree"/>`. Video and sound: `<video controls src="/intro.mp4" poster="/intro.jpg"></video>` and `<audio controls src="/song.mp3"></audio>`, with `<source src="..." type="..."/>` and `<track src="..." kind="captions" srclang="en"/>` inside if needed.
+- **Suggestions while someone types**: `<input name="city" list="cities"/>`, and on the same page `<datalist id="cities">{for c in cities { <option value={c}/> }}</datalist>`. They can type something else too, so check it in the route. For a long list, put `live` on the form and on the `datalist`, and load only what fits what they have typed so far.
+- **Small drawings**, like icons: `<svg viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/></svg>`. `currentColor` is the color of the text around it. An `<svg>` can have `g`, `path`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `rect`, `text`, `tspan`, `title` and `desc`, with `{for ...}` and `{if ...}`. Leave out `xmlns`. To use one more often, let a function return the whole `<svg>`. For gradients and pictures in it, put the file in `public` and show it with an `<img>`.
+- One without words is hidden from people who cannot see the page. So a button or link with only an icon needs an `aria-label`, and a drawing that says something needs one itself: `<svg aria-label="Sales went up" ...>`. `fill={label.color}` takes a color from a Text, and leaves out what is none.
 - Pages have no scripts of their own. The next two parts say what there is for that. Also not available: `on...` attributes, `style` attributes, and frames of any site that is not on the list below. Put CSS in a top-level block: `style """ .list { margin: 0 } """`. It is plain CSS, so braces there mean nothing special.
 - A shared layout is a function: `fn layout(title: Text, body: Html) -> Reply { return page(title, <main>{body}</main>) }`.
 
@@ -685,6 +688,8 @@ guest editor "/_op/editor.js" takes Html
 <form method="post" action="/posts"><guest is="editor" title="Text" takes={post.body.markup()} name="body" value={post.body}/><button>Save</button></form>
 <article>{post.body.markup()}</article>
 ```
+
+**On a dark page**, the chart and the editor are dark too, if its CSS says so with `color-scheme`, next to its own dark colors: `:root { color-scheme: light dark }` to go by the visitor's computer, or `.dark { color-scheme: dark }` for the part with that class, when the visitor chooses. A map is always light. Any other script is on white, so that its dark letters can be read. One that has colors for both says `document.documentElement.style.colorScheme = "light dark"`, and uses `light-dark(#333, #ddd)` in its CSS.
 
 `text.markup()` makes `Html` of a Text with `# heading` (also `##` and `###`), `**strong**`, `*other*`, `` `code` ``, `[a link](https://example.com)`, `- item`, `1. item`, `> quote` and lines of code between two lines of three backticks. Nothing else can come out of it, whoever wrote the text. It also works without the editor, with a `<textarea>`.
 
@@ -938,7 +943,7 @@ settings {
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
 - `oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
 - Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
-- A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter. In a test that opens pages, it has a value that was made up.
+- A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter. In a test that opens pages, it has a value that was made up. The address of a `service` is `https://test.invalid` then.
 
 A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
 
@@ -1172,6 +1177,25 @@ test "a note is only for who wrote it" {
 - Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. Files and JSON cannot be sent.
 - After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
 - Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, and mail is not sent. Programs with tables of another program cannot do this.
+
+**Rows that no form makes**, like those that a job gets from another service, are added by the test itself, before it opens a page:
+
+```
+test "the list only has what is open" {
+  let ann = db.insert(User { email: "ann@example.com", password: password.hash("a long password"), name: "Ann" })?
+  db.insert(Order { owner: ann.id, title: "Desk" })
+  for n in range(1, 30) { db.insert(Order { owner: ann.id, title: "Old {n}", state: State.Paid }) }
+  as ann post "/login" { email: "ann@example.com", password: "a long password" }
+  as ann get "/orders"
+  assert text contains "Desk" and not (text contains "Old 1")
+}
+```
+
+- Everything from a function works there, except `return`: `let`, `var`, `if`, `for`, and calls. Of the database itself only `db.insert`, because the pages say what is there. A function that it calls can use `db.read`, `db.write`, `auth`, `clock`, `random` and `log`.
+- Nobody asks there, so a row can be anyone's and have any status, without `for` or `any_owner`. A password and an email address are written as texts.
+- `?` lets the test fail when there is nothing. After an insert into a table with `unique`, it is needed.
+- A page has to be opened after them, and more rows can come after that. Nobody is signed in because of a row: they use the form, like `ann` here.
+- **Never make a route or a setting for tests.** What is in a test is not in the program that goes online, and all the rest is.
 - **Write one for every rule about who may see or change what**, with someone who may and someone who may not.
 
 ## Grammar
@@ -1208,7 +1232,8 @@ path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a k
 access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
-test      = "test" string "{" { "assert" expr | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ name ":" expr { "," name ":" expr } ] "}" ] } "}" ;
+test      = "test" string "{" { "assert" expr | statement
+            | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ name ":" expr { "," name ":" expr } ] "}" ] } "}" ;    (* the statement is no `return` *)
 
 block     = "{" { statement } "}" ;
 statement = ( "let" | "var" ) name [ ":" kind ] "=" expr

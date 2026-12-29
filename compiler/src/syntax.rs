@@ -76,14 +76,8 @@ pub enum Check {
     Assert(Expr),
     /// `as ann post "/notes" { title: "A" }`
     Step { who: String, method: &'static str, to: Expr, fields: Vec<(String, Span, Expr)>, s: Span },
-}
-impl Check {
-    pub fn exprs(&self) -> Vec<&Expr> {
-        match self {
-            Check::Assert(e) => vec![e],
-            Check::Step { to, fields, .. } => std::iter::once(to).chain(fields.iter().map(|f| &f.2)).collect(),
-        }
-    }
+    /// Something that comes before that, like `db.insert(Note { ... })`.
+    Do(Stmt, Span),
 }
 
 #[derive(Debug, Clone)]
@@ -1179,8 +1173,8 @@ impl<'s> Parser<'s> {
                         continue;
                     }
                     if !self.eat("as") {
-                        let f = self.found();
-                        return self.fail(format!("Expected `assert`, or someone who opens a page, like `as ann get \"/\"`, found {f}."));
+                        asserts.push(self.before_a_page()?);
+                        continue;
                     }
                     let (who, _) = self.cased(false, "a name for a visitor")?;
                     let s = self.at;
@@ -1203,6 +1197,26 @@ impl<'s> Parser<'s> {
             }
         }
         Ok(())
+    }
+
+    /// A line of a test that gets something ready: a value, or rows.
+    fn before_a_page(&mut self) -> P<Check> {
+        let from = self.at;
+        let next = self.src[from.1..].trim_start();
+        let begins = match &self.tok {
+            T::Id(n) if ["let", "var", "const", "if", "for"].contains(&n.as_str()) => true,
+            // `db.insert(...)`, `add(...)` and `n = 1`, and not a word that nobody knows.
+            T::Id(n) => n != "return" && next.starts_with(['.', '(', '=']),
+            _ => false,
+        };
+        if !begins {
+            let f = self.found();
+            return self.fail(format!("Expected `assert`, someone who opens a page, like `as ann get \"/\"`, or something that comes before that, like `let` or `db.insert(...)`, found {f}."));
+        }
+        let known = self.rows.len();
+        let done = self.stmt()?;
+        self.rows.truncate(known);
+        Ok(Check::Do(done, (from.0, self.prev)))
     }
 
     /// `(id: Id<Order>, day: Date)`

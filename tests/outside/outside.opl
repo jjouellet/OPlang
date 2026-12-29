@@ -6,7 +6,7 @@ table Message { key: Text max 100 unique kind: Text max 50 note: Text? max 50 }
 table Order { item: Text max 50 paid: Bool = false }
 table Team { mails: [Email] max 9 boss: Email? index .boss, .id }
 settings {
-  hub_url: Text = "https://hub.example/v1/"
+  hub_url: Text max 200
   hub_key: SecretKey
   hub_version: Int = 2
   hook_key: SecretKey
@@ -305,4 +305,12 @@ route POST "/later/buy" access public form { item: Text max 50 } uses db.write, 
   let order = db.insert(Order { item: form.item })
   jobs.start(charge(order.id))
   return json(order.id)
+}
+
+// The address of `hub` comes from a setting that has no default, and a test starts anyway.
+test "a page shows rows that a job would have brought" {
+  db.insert(Team { mails: ["ann@example.com", "bob@example.com"], boss: "Sample-Boss@example.com" })
+  db.insert(Team { mails: [] })
+  as ann get "/teams?boss=sample-boss@example.com"
+  assert text == "[\"ann@example.com,bob@example.com\"]"
 }

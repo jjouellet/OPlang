@@ -204,6 +204,43 @@ async function pick() {
   check("a frame of another site", film.headers.get("content-security-policy").includes("frame-src https://www.youtube-nocookie.com") && text.includes('src="https://www.youtube-nocookie.com/embed/a%22b" sandbox="'), text);
   return p;
 }
+// What a chart and an editor look like in a dark part of a page and in a light one, and a
+// frame of someone else, which stays as it was.
+const LOOK = `(() => { const at = (e, what) => e && getComputedStyle(e)[what], first = document.querySelector("polyline, rect"); return first || document.querySelector("[contenteditable]") || document.querySelector("button") ? JSON.stringify([at(document.body, "color"), at(first, "color"), matchMedia("(prefers-color-scheme: dark)").matches]) : ""; })()`;
+async function themes() {
+  const p = await open(A + "/themes"), looks = async (name, n) => JSON.parse(await soon(() => within(name, LOOK, n)) || "[]");
+  // Nobody says in which order the frames are listed, so each of them is one of the two.
+  const both = async (name, from = [0, 1]) => (await Promise.all(from.map(n => looks(name, n)))).map(l => l.join(" ")).sort();
+  if (process.env.PICTURES) await p.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 1300, deviceScaleFactor: 1, mobile: false });
+  for (const system of ["light", "dark"]) {
+    await p.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: system }] });
+    await p.send("Page.reload"); await p.until("document.readyState === 'complete'"); await sleep(600);
+    const lines = await both("lines"), bars = await both("chart"), texts = await both("editor"), pick = await both("pick");
+    check(`a chart is as dark as what it is in, on a ${system} computer`, lines.join() === "rgb(203, 213, 225) rgb(59, 130, 246) true,rgb(51, 65, 85) rgb(37, 99, 235) false" && bars.join() === lines.join(), lines, bars);
+    check(`and so is the editor, on a ${system} computer`, texts.join() === "rgb(0, 0, 0)  false,rgb(255, 255, 255)  true", texts);
+    check(`a script of someone else has dark letters, on a ${system} computer`, pick.every(l => l.startsWith("rgb(0, 0, 0)")), pick);
+    // Its frame is white then, so that they can be read.
+    await Promise.all([0, 1].map(n => within("pick", "document.documentElement.style.colorScheme = 'light dark'", n)));
+    const own = await both("pick");
+    check(`unless it says that it has colors for both, on a ${system} computer`, own[0].startsWith("rgb(0, 0, 0)") && own[1].startsWith("rgb(255, 255, 255)"), own);
+    check("the name of each line is in the picture", await within("lines", "[...document.querySelectorAll('svg text')].filter(t => t.textContent.startsWith('Shop')).map(t => t.getBoundingClientRect()).filter(b => b.right <= innerWidth && b.bottom < innerHeight / 3).length") === 6);
+    if (process.env.PICTURES) writeFileSync(`${process.env.PICTURES}/${system}.png`, Buffer.from((await p.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
+  }
+  return p;
+}
+async function drawn() {
+  await post(A, "/clear"); await post(A, "/say", "text=four");
+  const p = await open(A + "/drawn"); await p.until("document.readyState === 'complete'"); await sleep(600);
+  await p.run("window.kept = document.querySelector('#sizes')");
+  const first = "(() => { const r = document.querySelectorAll('#sizes rect'); return [r.length, r[0].getBBox().width, getComputedStyle(r[0]).fill, document.querySelector('#sizes text').getBBox().width > 0].join(' '); })()";
+  check("a drawing is there, in the color of the text", await p.run(first) === "1 4 rgb(1, 2, 3) true", await p.run(first));
+  await post(A, "/say", "text=longer+text");
+  check("and gets what is new by itself", await p.until("document.querySelectorAll('#sizes rect').length === 2") !== false && await p.run("window.kept.isConnected && document.querySelectorAll('#sizes rect')[1].getBBox().width") === 11, await p.run("document.querySelector('#sizes').outerHTML"));
+  check("so does what an input suggests", await p.run("[...document.querySelector('[name=q]').list.options].map(o => o.value).join()") === "four,longer text");
+  await p.run("document.querySelector('[name=q]').focus()"); await p.send("Input.insertText", { text: "lon" });
+  check("which follows what someone types", await p.until("[...document.querySelector('[name=q]').list.options].map(o => o.value).join() === 'longer text'") !== false && await p.run("document.querySelector('[name=q]').value") === "lon");
+  return p;
+}
 // Names that a form has itself, and a server that has no answer for a moment.
 async function odd() {
   const p = await open(A + "/odd"); await p.until("document.readyState === 'complete'"); await sleep(500);
@@ -236,8 +273,8 @@ async function edit_and_look() {
 try {
   for (let i = 0; i < 200; i++) try { await fetch("http://127.0.0.1:19447/json/version"); break; } catch { await sleep(50); }
   // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
-  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, people, odd, edit_and_look })[n]);
-  for (const part of only.length ? only : [talk, sort, caged, pick, ready, people, odd, edit_and_look, offline]) {
+  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, themes, drawn, people, odd, edit_and_look })[n]);
+  for (const part of only.length ? only : [talk, sort, caged, pick, ready, themes, drawn, people, odd, edit_and_look, offline]) {
     const { logs } = await part();
     // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
     // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.

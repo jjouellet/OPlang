@@ -80,7 +80,7 @@ It has to be written again, because nothing of the app runs in the browser here.
 ### Before it goes online
 
 - [ ] `check` and `test` have nothing to say, and you have read `explain`.
-- [ ] As long as the README calls OPlang an early version: nothing in there would hurt someone if it got lost or out.
+- [ ] As long as the README calls OPlang an early preview: only test data in there, and nothing that would hurt someone if it got lost or out.
 - [ ] The settings are in `.env.example.com`, and git ignores that file. Every key was made with `openssl rand -hex 32`, and is used for one thing only.
 - [ ] Backups go to another place, with `OP_BACKUP`, and you have the key for them somewhere else too.
 - [ ] You have put a backup back once, while nothing was at stake.
@@ -139,6 +139,7 @@ It has to be written again, because nothing of the app runs in the browser here.
 **So that it stays good**
 
 - Write a test that opens pages for every rule about who may see or change what: `as ann post ...`, and then `as bob get ...`, who may not.
+- What only a job or another service brings, a test adds itself with `db.insert(...)`. Never make a route for that: it would go online with the rest.
 - Put what can be worked out into functions without effects, and test them where it gets difficult: with nothing, with 0, with the last day of February, with the night when the clocks change.
 - One function for the layout of all pages, one `type` for fields that two routes share, and one name for the rows that a list, its count and its total have in common.
 - Write a comment where someone would ask why, and not where the code says what.

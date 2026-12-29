@@ -102,7 +102,23 @@ route GET "/near" access public query { lat: Float? min -90 max 90, lng: Float? 
     <button type="button" locate="We could not find out.">Near me</button><p id="is" live>{query.lat ?? 0.0} {query.lng ?? 0.0}</p></form>)
 }
 route GET "/offline" access public { return page("Offline", <h1>No connection</h1>) }
-style """ .box { width: 500px; height: 300px } """
+style """ .box { width: 500px; height: 300px } .night { color-scheme: dark; background: #111827; color: #e5e7eb } .day { color-scheme: light; background: #fff; color: #111 } .icon { color: rgb(1, 2, 3) } """
+// A chart in a dark part of a page and in a light one, whatever the visitor's system is set to.
+type Line { label: Text value: Int line: Text }
+guest lines "/_op/chart.js" takes [Line]
+route GET "/themes" access public {
+  let all = [Line { label: l, value: n * l.len(), line: "Shop {n}" } for l in ["May", "June"] for n in [1, 2, 3, 4, 5, 6]]
+  return page("Themes", <main>{for look in ["night", "day"] { <section class={look}><guest is="lines" class="box" title="Lines" takes={all}/><guest is="chart" title="Bars" takes={[Bar { label: "May", value: 3 }]}/><guest is="editor" title="Text" takes={"# Old".markup()}/><guest is="pick" title="Someone else's" takes={["yes"]}/></section> }}</main>)
+}
+// A drawing that changes by itself, and an input that suggests what there is.
+route GET "/drawn" access public query { q: Text? max 40 } uses db.read {
+  let q = query.q ?? ""
+  let all = db.all(Message where .text contains q order .id limit 9)
+  return page("Drawn", <main>
+    <svg id="sizes" live class="icon" role="img" aria-label="How long they are" viewBox="0 0 90 90" width="90" height="90">{for m in all { <rect y={m.text.len()} width={m.text.len()} height="5" fill="currentColor"/> }}<text x="1" y="80">{all.len()}</text></svg>
+    <form action="/drawn" live><input name="q" value={q} list="found" aria-label="Search"/><datalist id="found" live>{for m in all { <option value={m.text}/> }}</datalist></form>
+  </main>)
+}
 // The same attack in a browser that nobody looks into: what it found ends up in an address.
 route GET "/spy" access public query { report: Text? max 5_000 } {
   return page("Spy", <form action="/spy" live><guest is="steal" title="Attack" takes={Loot { secret: "only-this" }} name="report" value={query.report ?? ""}/></form>)

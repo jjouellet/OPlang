@@ -91,6 +91,7 @@ class Line:
 class Server:
     """A server of its own for one check, with a database of its own."""
     ports = itertools.count(19300)
+    all = []
     def __init__(self, program, user="postgres:test", db=None, run="exec", options="", stdin=None, **env):
         self.port = next(self.ports)
         self.db = db or f"limits{self.port}"
@@ -100,7 +101,12 @@ class Server:
         env["DATABASE_URL"] += options  # Such as a short limit, which is not meant for preparing the database.
         self.log = f"/tmp/limits{self.port}.log"
         self.p = subprocess.Popen(["bash", "-c", f"{run} {program} serve"], env=env, stdin=stdin, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+        self.stopped = False; self.all.append(self)
         while "Listening" not in self.said() and self.p.poll() is None: time.sleep(0.05)
+    @classmethod
+    def gone(cls):
+        """The servers that ended and nobody stopped, and the last that they said. For a check that did not reach its server."""
+        return [(s.port, s.p.returncode, s.said()[-400:]) for s in cls.all if not s.stopped and s.p.poll() is not None]
     def said(self): return open(self.log).read()
     def ask(self, *a, **k): return ask(self.port, *a, **k)
     def sql(self, q): return psql(self.db, q)
@@ -110,7 +116,7 @@ class Server:
         """The most memory it ever used, in MB."""
         return int(next(l for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmHWM")).split()[1]) // 1024
     def stop(self):
-        self.p.terminate(); return self.p.wait(20)
+        self.stopped = True; self.p.terminate(); return self.p.wait(20)
 
 def finish(what):
     print(f"{count - len(bad)} of {count} {what} passed")

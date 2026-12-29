@@ -1422,6 +1422,39 @@ route POST \"/x/{id: Id<User>}\" access signed_in(user) form { password: Secret 
         }
     }
 
+    /// What a test makes up for the address of a service is one, whatever its limits are.
+    #[test]
+    fn addresses_in_tests() {
+        for (limits, want) in [("", "https://test.invalid"), ("max 300", "https://test.invalid"), ("max 19", "https://a.invalid"), ("max 9", "https://a"), ("min 21", "https://test.invalid/"), ("min 25 max 25", "https://test.invalid/aaaa")] {
+            let text = format!("settings {{ at: Text {limits}  name: Text max 9 }}\nservice api settings.at\nfn f() uses http.read, log {{ let a = api.get(\"/{{settings.name}}\") log.info(\"x\") }}");
+            let (_, made, all) = analyze(&Source::new(text, vec![("a.opl".into(), 0)], ".".into()));
+            assert!(all.is_empty() && parse::service(want).is_ok(), "{limits}: {all:?}");
+            assert!(made.rust.contains(&format!("(\"APP_AT\", {want:?}), (\"APP_NAME\", \"testtestt\")")) || made.rust.contains(&format!("(\"APP_AT\", {want:?}), (\"APP_NAME\", \"test\")")), "{limits}: {}", made.rust);
+        }
+    }
+    /// A drawing says what to write instead, and `--fix` only changes what stands there once.
+    #[test]
+    fn advice_for_drawings() {
+        for (inside, want, edit) in [
+            ("<path strokeWidth=\"1\"/>", "Did you mean `stroke-width`?", Some("stroke-width")),
+            ("<path preserveaspectratio=\"none\"/>", "Did you mean `preserveAspectRatio`?", Some("preserveAspectRatio")),
+            ("<path xmlns=\"x\"/>", "Leave it out. In a page, an `<svg>` needs no such thing.", None),
+            ("<circl r=\"1\"></circl>", "Did you mean `circle`?", None),
+            ("<path fill=\"URL(#a)\"/>", "`currentColor` is the color of the text around it. For a pattern or a gradient, put the picture in `public/`, and show it with an `<img>`.", None),
+        ] {
+            let all = problems(format!("fn f() -> Html {{ return <svg>{inside}</svg> }}"));
+            assert!(matches!(&all[..], [d] if d.help.as_deref() == Some(want) && d.edit.as_ref().map(|e| e.1.as_str()) == edit), "{inside}: {all:?}");
+        }
+        // What is read to people who cannot see it.
+        let rust = |inside: &str| analyze(&Source::new(format!("fn f(n: Int) -> Html {{ return {inside} }}"), vec![("a.opl".into(), 0)], ".".into())).1.rust;
+        for (inside, want) in [
+            ("<svg><path d=\"M0 0\"/></svg>", "<svg aria-hidden=\\\"true\\\"><path"), ("<svg aria-label=\"Up\"><path/></svg>", "<svg role=\\\"img\\\" aria-label"), ("<svg><title>Up</title></svg>", "<svg role=\\\"img\\\"><title>Up"),
+            ("<svg><g><text>{n}</text></g></svg>", "<svg><g><text>"), ("<svg role=\"presentation\"><path/></svg>", "<svg role=\\\"presentation\\\"><path"),
+        ] {
+            assert!(rust(inside).contains(want), "{inside}: {}", rust(inside));
+        }
+    }
+
     /// Two visitors at once, who both see that there is a place left.
     #[test]
     fn advice_for_two_at_once() {
@@ -3548,7 +3581,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         // Neither can the name of a test. Everything else in a text stays as it is.
         let text = "test \"a  b\\n5 passed, 0 failed\" { assert \"a  b\" ==\n  \"a\" }";
         let rust = analyze(&Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into())).1.rust;
-        assert!(rust.contains("(\"a  b 5 passed, 0 failed\", |cx|") && rust.contains("a.opl:1: \\\"a  b\\\" == \\\"a\\\""), "{rust}");
+        assert!(rust.contains("(\"a  b 5 passed, 0 failed\", false)") && rust.contains("a.opl:1: \\\"a  b\\\" == \\\"a\\\""), "{rust}");
     }
 
     /// With one of these, a program could look different from what it does.

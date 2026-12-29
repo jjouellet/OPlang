@@ -4,7 +4,7 @@
 
 1. Write `.opl` files in one folder.
 2. Run `./oplang check --json <folder>` after every change and fix each problem it reports.
-3. When it passes, write `test` blocks and run `./oplang test <folder>`. For every rule about who may see or change what, one that opens the page as someone who may not.
+3. When it passes, write `test` blocks and run `./oplang test <folder>`. For every rule about who may see or change what, one that opens the page as someone who may not. Rows that no form makes, a test adds itself with `db.insert(...)`. Never make a route for that.
 4. Run `./oplang explain <folder>` and compare what it says with what was asked for. When you change an app that was there already, also run `./oplang changes <folder>`, and tell the person in a few words what the app can do now that it could not do before, above all who gets to see or change more. Then go through the second part of [BEST_PRACTICES.md](BEST_PRACTICES.md), which has what compiles and can still be wrong.
 5. If the app keeps anything about people, ask which countries it is for. Then tell the person which data about people it keeps (`DATA`), which cookies it sets and how long they stay (`COOKIES`), and who else gets some of it (`OTHER SERVICES`, `SENDS MAIL`, `SCRIPTS OF OTHERS`, `SHOWS SOMETHING OF OTHER SITES`). Say that the law in those countries can ask for more, like a privacy statement, a question before a cookie is set, or a way to delete an account, and that someone who knows that law has to say what. Do not decide that yourself, and do not write that the app follows it.
 

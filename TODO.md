@@ -114,7 +114,7 @@ First, what makes it one tool:
 Then, how it gets to people:
 - [x] Versions with three numbers, like 0.2.1, and `oplang version`. The last one goes up for repairs, and the middle one for something new or when a program may have to change, which the list of what is new then says first. 1.0 comes when that no longer happens without a big reason
 - [x] Not every merge is a release, because many only change a text. Every other one makes a preview by itself. What is merged has passed the tests exactly as it is then, because a branch has to be up to date. A release is made when someone starts it on GitHub and says whether it has repairs or something new. That decides the number. It makes the list of what is new from the titles of the merged pull requests.
-- [ ] The first release. What it needs is there: a new speed recording, a preview that was installed and tried from GitHub, both images public, and texts that say how to install it. What is left is for the owner to start it: Actions, Release, Run workflow
+- [x] The first release: 0.1.0, on 2026-12-29. Afterwards, everything in the README up to the first page was tried with it as a stranger would, with what GitHub gives to everyone: installing, `update`, `new`, `check`, `explain`, `test`, `build`, `notices`, `changes`, `run` and `demo`
 - [x] GitHub builds all of it, and a release only after a person has clicked. The jobs that put it out are the only ones that may write anything, and never run for a pull request. Every file gets a checksum and a proof of where it was built
 - [x] Install it with one line (`curl … | sh`), which checks the checksum, needs no root, and says how to take it off again (`install.sh`)
 - [ ] And with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
@@ -189,10 +189,12 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
-- [ ] Send files and JSON in such tests
-- [ ] Try all of the script for browsers in Firefox and Safari too. The tests have Chrome, and Firefox only for the cage
+- [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them
+- [ ] Send files and JSON in such tests, and add rows with a file in them
+- [ ] When an `assert` about a page fails, say what the page has instead. Now it only says which line it was
+- [ ] Try all of the script for browsers in Firefox and Safari too. The tests have Chrome, and Firefox only for the cage. In Safari, also whether a chart is dark on a dark page: its makers say so since April 2026, and nobody has looked
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
-- [ ] A way to put the first rows in a new database, like the first pages of a site
+- [ ] A way to put the first rows in a new database of a real site, like its first pages. For tests, there is one
 - [x] Live reload while writing (`./oplang run`)
 - [x] Say in plain words what a change did: what the program can do now that it could not do before, for people who do not read the code (`./oplang changes`, an idea from Brass)
 - [ ] `explain` says how someone gets a right: every place that sets a column of an account that an `access` or a line asks for, like `.admin`. Now it only does that when anyone can get it. An AI that built a site with nothing but the README missed that most

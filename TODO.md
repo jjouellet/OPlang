@@ -86,15 +86,16 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] `CONTRIBUTING.md`, for whoever wants to change something, and `SECURITY.md`, for whoever finds a hole and should not write about it in public first
 - [x] Look through everything that was ever committed for keys, addresses and other private things. Nothing was in there but keys made up for tests. Every commit has the name and the mail address of whoever made it, as always with git
 - [x] The licenses of all packages that end up in a program, and whether a program has to name them. All of the 120 allow this. Whoever gives a program to others has to add their notices, and the README says so
-- [ ] A command that writes down those notices for a program
+- [x] A command that writes down those notices for a program: `oplang notices`. Every text is in there once, with the names of all packages that bring it along, and Rust's own library is in there too
 - [x] Look for known holes in packages on every pull request and once a week (`tests/holes.py`). None in the 416 there are, on 2026-12-28
-- [ ] The same for the Docker images (Rust and Postgres), which have never been scanned. The Rust image is pinned to one exact build, so a new one has to be picked by hand
+- [x] The same for the Docker images (Rust and Postgres), once a week (`tests/images.py`). On 2026-12-28, no hole in the Rust image was closed in a newer package. In the one of Postgres 5 were, but there is no newer build of it yet, and it is only for tests and `demo`. The Rust image is pinned to one exact build, and the search says when there is a better one
 - [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
-- [ ] Try it on a Mac, where `demo` may miss the command `timeout`, and `oplang` the command `sha256sum`
+- [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
+- [ ] Try it on a real Mac. GitHub does that with Colima (`a Mac` in the tests), but nobody has with Docker Desktop, or with an Apple processor
 - [x] Try it on Windows with WSL and Docker Desktop. Someone did: `demo` could not reach its database, and with the repair it works there
 - [ ] Try `oplang run` with Docker Desktop and its setting for the network of the computer. Docker says that this is enough, but nobody has tried it
-- [ ] Docker without root: there, nothing can write into the folder of a program, so `run`, `build` and `test` do not work
+- [x] Docker without root. There, nothing could write into the folder of a program, so `run`, `build` and `test` did not work (`./test rootless`)
 - [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
 ## 5b. Install it like any other tool

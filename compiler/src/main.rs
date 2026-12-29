@@ -3,6 +3,7 @@
 mod check;
 mod explain;
 mod keys;
+mod notices;
 /// Shared with the runtime, so both read dates and numbers the same way.
 #[path = "../../runtime/src/parse.rs"]
 mod parse;
@@ -42,6 +43,8 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang explain [path]                  say in plain English what the program can do
   oplang changes [path] [commit]         say what it can do now that it could not do in
                                          the last commit, and the other way around
+  oplang notices [path] [-o file]        write down the licenses of all that is built into
+                                         the program, for when you give it to others
   oplang guide                           print the language guide
 
 path is a folder of .opl files or a single file. The default is this folder.
@@ -552,9 +555,8 @@ fn leads_into(link: &Path, named: Option<std::ffi::OsString>) -> bool {
     })
 }
 
-/// Writes the Rust project and builds it, for this computer or for one with that
-/// `processor`. Returns the program's path.
-fn build(s: &Source, made: &Made, release: bool, processor: Option<&str>) -> Result<PathBuf, String> {
+/// Writes the Rust project. Returns its folder, and the one that it is built in.
+fn write(s: &Source, made: &Made) -> Result<(PathBuf, PathBuf), String> {
     let dir = s.root.join(".oplang");
     // Through a link, all of this would be written somewhere else, and what is
     // there would be removed.
@@ -594,6 +596,12 @@ fn build(s: &Source, made: &Made, release: bool, processor: Option<&str>) -> Res
     for (n, t) in RUNTIME {
         put(dir.join("rt").join(n), t)?;
     }
+    Ok((dir, target))
+}
+/// Writes the Rust project and builds it, for this computer or for one with that
+/// `processor`. Returns the program's path.
+fn build(s: &Source, made: &Made, release: bool, processor: Option<&str>) -> Result<PathBuf, String> {
+    let (dir, target) = write(s, made)?;
     let mut c = Command::new("cargo");
     c.current_dir(AWAY).args(["build", "--quiet", "--locked", "--manifest-path"]).arg(dir.join("Cargo.toml"));
     if release {
@@ -715,7 +723,7 @@ fn our_fault(log: &str) -> bool {
 fn fits(command: &str, options: &[String]) -> Result<(), String> {
     let has: &[&str] = match command {
         "check" => &["--json", "--fix"],
-        "build" => &["-o"],
+        "build" | "notices" => &["-o"],
         "deploy" => &["-o", "--site", "--for"],
         _ => &[],
     };
@@ -826,7 +834,7 @@ fn run() -> Result<bool, String> {
         }
     }
     match command.as_str() {
-        "check" | "test" | "build" | "run" | "explain" => {}
+        "check" | "test" | "build" | "run" | "explain" | "notices" => {}
         // The script ./oplang gets the older version out of git.
         "changes" if paths.len() == 2 && paths.iter().all(|p| p.exists()) => {}
         "changes" => return Err("`changes` is a part of the script ./oplang, because it needs git. Run that, or give this the folders of both versions, the older one first".into()),
@@ -898,6 +906,16 @@ fn run() -> Result<bool, String> {
             let to = output.unwrap_or_else(|| s.root.join(".oplang/app"));
             fs::copy(&app, &to).map_err(|e| format!("{}: {e}", to.display()))?;
             println!("Built {}", to.display());
+        }
+        "notices" => {
+            let text = notices::all(&write(&s, &made)?.0)?;
+            match output {
+                Some(to) => {
+                    fs::write(&to, text).map_err(|e| format!("{}: {e}", to.display()))?;
+                    println!("Wrote {}", to.display());
+                }
+                None => print!("{text}"),
+            }
         }
         // Everything that the server gets, in one folder.
         "deploy" => {
@@ -973,6 +991,7 @@ mod tests {
         for command in ["test", "build", "run", "explain", "changes", "deploy"] {
             assert!(fits(command, &[]) && !fits(command, &["--json"]) && !fits(command, &["--fix"]), "{command}");
         }
+        assert!(fits("notices", &["-o"]) && !fits("notices", &["--json"]));
         assert!(!fits("check", &["--json", "-o"]) && !fits("build", &["-o", "--site"]));
     }
 

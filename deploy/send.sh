@@ -1,6 +1,6 @@
 # The half of `./oplang deploy` that runs on your computer, and of backup, restore,
 # move and remove. The script ./oplang reads this file, and has `run`, `image`,
-# `folder` and `kept_out_of_git` for it. The other half is server.sh. It needs ssh,
+# `folder`, `new_folder` and `kept_out_of_git` for it. The other half is server.sh. It needs ssh,
 # so it is not in Docker: your keys stay out of there.
 set -o pipefail
 stop() { echo "error: $*" >&2; exit 1; }
@@ -33,7 +33,9 @@ esac
 for name in ssh tar curl; do command -v $name >/dev/null || stop "this needs $name on your computer."; done
 case $does in deploy | move) kept_out_of_git "$at/.env.$domain" ;; esac
 
-tmp=$(mktemp -d)
+tmp=$(new_folder)
+# On a Mac, tar also packs what only a Mac knows about a file.
+plain=(); [ "$(uname)" != Darwin ] || plain=(--no-xattrs --no-mac-metadata)
 # Of each server: its processor, how to be root there, the password for that, where
 # our half is there, and all that was sent. That can have the settings in it. The
 # server's half takes those away, unless it never began. The last two only ever
@@ -134,7 +136,7 @@ send() {
   cp "$here"/deploy/{server.sh,backup.sh,caddy.sources,caddy.repo,cloudflare} "$2"
   # -m, because the clock of this computer can be another one than that of the server.
   # And others on the server cannot read it, whatever they can do with the files here.
-  at=$(tar -C "$2" -czf - . | on $1 "sh -c 'umask 077; d=\$(mktemp -d /var/tmp/oplang.XXXXXXXXXX) && { tar -xmzf - --no-same-owner --no-same-permissions -C \$d || { rm -rf \$d; exit 1; }; } && echo \$d'" | tail -n 1) || true
+  at=$(tar ${plain[@]+"${plain[@]}"} -C "$2" -czf - . | on $1 "sh -c 'umask 077; d=\$(mktemp -d /var/tmp/oplang.XXXXXXXXXX) && { tar -xmzf - --no-same-owner --no-same-permissions -C \$d || { rm -rf \$d; exit 1; }; } && echo \$d'" | tail -n 1) || true
   fits "$at" '^/var/tmp/oplang\.[A-Za-z0-9]+$' || stop "sending it did not work."
   half[$1]=$at sent[$1]+=" $at"
 }

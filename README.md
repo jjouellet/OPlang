@@ -104,6 +104,8 @@ While you try a site out, `oplang run` and `demo` start it again after every cha
 
 With Docker Desktop, a site in `demo` gets to a database on your own computer at `host.docker.internal`, not at `localhost`. And `oplang run` needs a setting there: Settings → Resources → Network → **Enable host networking**.
 
+Other kinds of Docker on a Mac, like Colima, and Docker without root also have a network of their own. There `demo` works as it is. `oplang run` works too, but gets to no database on your own computer.
+
 ## Put it online
 
 ```sh
@@ -179,4 +181,4 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 Copyright 2026 the OPlang authors. OPlang is free software under the [Apache License 2.0](LICENSE). How dates and amounts look in each language comes from the Unicode CLDR, which has [a license of its own](LICENSE-UNICODE).
 
-A program that you build contains OPlang's runtime and about 100 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it.
+A program that you build contains OPlang's runtime and about 100 other open-source libraries. Running it on your own server asks nothing of you. When you give the program itself to others, their license notices have to go with it. `./oplang notices <folder> -o NOTICES.txt` writes them down.

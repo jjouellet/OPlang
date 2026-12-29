@@ -55,6 +55,8 @@ guest pick "/pick.js" takes [Text]
 guest keep "/keep.js" own address
 route GET "/me" access public uses request { return plain_text(cookie.get("who") ?? "nobody") }
 route POST "/me" access public uses cookies { cookie.set("who", "ann", 9) return redirect("/cages") }
+// Only for whoever has the cookie.
+route GET "/picture" access public uses request { return if cookie.get("who") == "ann" { redirect("/dot.svg") } else { not_found() } }
 route GET "/cages" access public {
   return page("Cages", <form method="post" action="/report"><guest is="steal" title="Attack" takes={Loot { secret: "only-this <\"&>" }} name="report"/><button>Go</button></form>)
 }
@@ -107,3 +109,19 @@ route GET "/spy" access public query { report: Text? max 5_000 } {
 }
 route POST "/empty" access public uses db.write { db.delete(Task where .place >= 0) return redirect("/board") }
 route POST "/drop" access public form { title: Text max 40 } uses db.write { db.delete(Task where .title == form.title) return redirect("/board") }
+// Fields with the names of what a form can do itself.
+route GET "/odd" access public uses db.read {
+  return page("Odd", <main>
+    <form method="post" action="/odd" live id="odd"><input name="method" aria-label="a"/><input name="action" aria-label="b"/><input name="id" value="7" aria-label="c"/><input name="reset" aria-label="d"/><input name="children" aria-label="e"/><button>Send</button></form>
+    <ul id="messages" live>{for m in db.all(Message order .id desc limit 5) { <li id="m{m.id}">{m.text}</li> }}</ul>
+  </main>)
+}
+route POST "/odd" access public form { method: Text max 20, action: Text max 20, id: Int min 0 max 9, reset: Text max 20, children: Text max 20 } uses db.write {
+  let room = db.insert(Room { name: "one" })
+  db.insert(Message { room: room.id, text: "{form.method} {form.action} {form.id} {form.reset} {form.children}" })
+  return redirect("/odd")
+}
+route GET "/odd/search" access public query { action: Text? max 20, id: Text? max 20 } {
+  return page("Odd search", <form action="/odd/search" live><input name="action" aria-label="a"/><input name="id" aria-label="b"/><p id="is" live>{query.action ?? "nothing"}</p></form>)
+}
+route GET "/map/far" access public { return page("Far", <guest is="map" class="box" title="Far away" takes={[Place { name: "Far", lat: 52.0, lng: 100_000_000_000_000.0 }]}/>) }

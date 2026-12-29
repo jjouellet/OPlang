@@ -843,6 +843,9 @@ fn run() -> Result<bool, String> {
         c => return Err(format!("unknown command `{c}`. Run `oplang help`.")),
     }
     fits(&command, &options)?;
+    if command != "changes" && paths.len() > 1 {
+        return Err(format!("`{command}` takes one folder, and this has {}. Run it once for each.", paths.len()));
+    }
     let path = paths.pop().unwrap_or_else(|| ".".into());
     let mut s = match load(&path) {
         // Who reads the problems as JSON gets an answer in every case.
@@ -1960,6 +1963,20 @@ SENDS PEOPLE TO OTHER SITES
 CROSSES ACCOUNTS (worth a human look)
   nothing
 ");
+    }
+
+    /// Who else gets something has to be complete, or nobody asks about it.
+    #[test]
+    fn explains_guests() {
+        let text = "guest pay \"/pay.js\" own address takes Int
+guest note \"/note.js\"
+route GET \"/a\" access public query { q: Text? max 9 } { return page(\"A\", <form action=\"/a\"><guest is=\"note\" title=\"Note\" name=\"q\" value={query.q ?? \"\"}/><guest is=\"pay\" title=\"Pay\" takes={1}/></form>) }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, _) = analyze(&s);
+        let said = s.explain(&p).to_string();
+        let part = |name: &str| said.split(name).nth(1).unwrap().split(".js").next().unwrap().to_string();
+        assert!(part("/note.js").contains("also gets what is in the field that it fills in"), "{said}");
+        assert!(part("/pay.js").contains("open windows and send forms") && !part("/pay.js").contains("the field"), "{said}");
     }
 
     /// What happens later, or by itself, is also something that a program can do.

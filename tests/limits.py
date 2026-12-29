@@ -511,6 +511,14 @@ def own_address():
     starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
     check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)
 
+def many_visits():
+    s = Server(FEATURES, OP_THREADS=2)
+    for n in range(501):
+        for agent in ("Mozilla/5.0 (iPhone) Mobile/15E148", "Mozilla/5.0 (iPad; tablet)", "Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0"):
+            s.ask("GET", "/cages/1", headers={"User-Agent": agent, "Referer": f"https://s{n}.example/"})
+    s.stop(); seen = s.sql("select count(*), sum(count), count(*) filter (where site = 'others') from opened")
+    check("more numbers than go to the database at once are all saved", seen == "1503|1503|3", seen)
+
 def visits():
     s = Server(FEATURES, OP_THREADS=2)
     phone, desk = "Mozilla/5.0 (iPhone; CPU iPhone OS 20_0 like Mac OS X) Mobile/15E148", "Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0"
@@ -593,7 +601,7 @@ def open_pages():
     check("nobody who only looks holds up a stop", time.time() - start < 2 and all(l.ended() for l in lines), time.time() - start)
     other.stop()
 
-all_of_them = [open_pages, visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

@@ -9,7 +9,7 @@ style.textContent = `body { overflow: hidden; touch-action: none; background: #d
   small { position: absolute; right: 0; bottom: 0; background: #fffc; padding: 1px 4px }`;
 let places = [], chosen = "", zoom = 13, mid = { x: 0, y: 0 }, fitted = "";
 // Where something is on a map of the whole world that is 1 wide.
-const spot = p => { const s = Math.min(Math.max(Math.sin(p.lat * Math.PI / 180), -0.9999), 0.9999); return { x: p.lng / 360 + 0.5, y: 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI) }; };
+const spot = p => { const s = Math.min(Math.max(Math.sin(p.lat * Math.PI / 180), -0.9999), 0.9999); return { x: (Math.abs(p.lng) <= 360 ? p.lng : p.lng % 360) / 360 + 0.5, y: 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI) }; };
 function draw() {
   const n = 2 ** zoom, w = box.clientWidth, h = box.clientHeight, left = mid.x * n * SIZE - w / 2, top = mid.y * n * SIZE - h / 2, all = [];
   for (let y = Math.max(0, Math.floor(top / SIZE)); y <= Math.min(n - 1, Math.floor((top + h) / SIZE)); y++)

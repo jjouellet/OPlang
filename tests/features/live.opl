@@ -4,6 +4,7 @@ table Brick { wall: Id<Wall> cascade text: Text max 40 }
 fn bricks(all: [Brick]) -> Html { return <ul id="bricks" live>{for b in all { <li id="b{b.id}">{b.text}</li> }}</ul> }
 route GET "/wall" access public uses db.read { return page("Wall", bricks(db.all(Brick order .id desc limit 20))) }
 route GET "/wall/mine" access signed_in(user) uses db.read { return page("Mine", <>{user.id} {bricks(db.all(Brick order .id desc limit 20))}</>) }
+route GET "/wall/me" access signed_in(user) { return page("Me", <p id="me" live>{user.name}</p>) }
 route GET "/wall/count" access public uses db.read { return page("Count", <p>{db.count(Brick)}</p>) }
 route POST "/wall" access public form { text: Text max 40 } uses db.write {
   let wall = db.insert(Wall { name: "one" })

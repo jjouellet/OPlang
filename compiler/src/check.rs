@@ -2154,6 +2154,14 @@ impl<'p> Gen<'p> {
                 let o = self.tmp();
                 let (mut c, mut lit) = (String::new(), String::new());
                 let xml = matches!(e.k, E::Xml(_));
+                if !xml {
+                    let mut wrong = vec![];
+                    twins(nodes, false, &mut vec![], &mut wrong);
+                    for (id, s, turns) in wrong {
+                        let why = if turns { "and this is there once for each turn of the `for`" } else { "and this page has two of them" };
+                        self.err("OP507", format!("A `live` part is found by its `id`, {why}."), s).help = Some(if turns { format!("Give each its own, like `id=\"{id}-{{item.id}}\"`.") } else { "Give one of them another `id`.".into() });
+                    }
+                }
                 let old = std::mem::replace(&mut self.xml, xml);
                 self.nodes(nodes, &o, &mut c, &mut lit);
                 self.xml = old;
@@ -4052,11 +4060,16 @@ impl<'p> Gen<'p> {
         if action.and_then(|r| r.input.as_ref()).is_some_and(|i| i.cols.iter().any(is_file)) {
             lit.push_str(" enctype=\"multipart/form-data\"");
         }
+        // Anywhere else, the first letter that someone types would lead them away.
+        if let (true, false, Some(to), Some(loads::Place::Route(i))) = (name == "form" && seen.contains(&"live".to_string()), post, action, &self.here) {
+            let here = &self.p.routes[*i];
+            if here.method == "GET" && !std::ptr::eq(here, to) {
+                self.err("OP507", format!("With `live`, this form changes the page while someone types, and `{}` is another page.", to.path), s).help =
+                    Some("Let its `action` be the page itself, or leave out `live`.".into());
+            }
+        }
         if action.is_some_and(|r| r.work.is_some()) {
-            lit.push_str(" data-op-work=\"");
-            flush(o, c, lit);
-            _ = writeln!(c, "Put::html(&cx.work_from(), &mut {o});");
-            lit.push('"');
+            lit.push_str(" data-op-work");
         }
         lit.push('>');
         if VOID.contains(&name) {
@@ -5134,6 +5147,57 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     let jobs = p.funcs.iter().any(|f| f.job.is_some());
     (Made { rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
+/// Finds what has the same `id` as something else on the page, where one of the two is
+/// `live`. Only one of the ways through an `if` is there. Gives whether it is in a `for`.
+fn twins<'p>(nodes: &'p [Node], turns: bool, seen: &mut Vec<(&'p str, bool)>, wrong: &mut Vec<(&'p str, Span, bool)>) {
+    for n in nodes {
+        match n {
+            Node::Elem { attrs, kids, .. } => {
+                let live = attrs.iter().any(|a| a.0 == "live");
+                let id = attrs.iter().find_map(|a| match &a.2 {
+                    Attr::Str(parts) if a.0 == "id" => if let [Part::Lit(id)] = &parts[..] { Some((id.as_str(), a.1)) } else { None },
+                    _ => None,
+                });
+                if let Some((id, s)) = id {
+                    if turns && live || seen.iter().any(|x| x.0 == id && (x.1 || live)) {
+                        wrong.push((id, s, turns && live));
+                    }
+                    seen.push((id, live));
+                }
+                twins(kids, turns, seen, wrong);
+            }
+            Node::For(_, kids) => twins(kids, true, seen, wrong),
+            Node::If(all, no) => {
+                let before = seen.len();
+                let mut after = vec![];
+                for kids in all.iter().map(|a| &a.1).chain([no]) {
+                    twins(kids, turns, seen, wrong);
+                    after.extend(seen.drain(before..));
+                }
+                seen.append(&mut after);
+            }
+            Node::Text(_) | Node::Ex(_) => {}
+        }
+    }
+}
+/// Says that a page reads the account of who is signed in, if it does more with that
+/// than to look for what is theirs. Otherwise it would change with every new account.
+fn shows(body: &[Stmt], who: &str, q: usize) -> String {
+    let is = |e: &Expr| matches!(&e.k, E::Name(n) if n == who);
+    let (mut more, mut only) = (false, vec![]);
+    for s in body {
+        crate::walk::stmt_if(s, &mut |e| {
+            match &e.k {
+                E::Db(_, q) => only.extend(q.whom.iter().filter_map(|w| w.who.as_ref()).filter(|w| is(w)).map(|w| w.s)),
+                E::Field(on, n, _) if n == "id" && is(on) => return false,
+                _ => more |= is(e) && !only.contains(&e.s),
+            }
+            true
+        });
+    }
+    if more { format!("cx.shows(&Q{q});\n") } else { String::new() }
+}
+
 /// Whether the program calls `auth.token(...)`, for example.
 fn calls(p: &Program, ns: &str, name: &str) -> bool {
     let mut found = false;
@@ -5366,12 +5430,14 @@ impl<'p> Gen<'p> {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, opt(Ty::SignedIn), false);
                 let q = self.session();
+                body.push_str(&shows(&r.body, n, q));
                 _ = writeln!(body, "let {v}: Option<T_User<'a>> = cx.session(&Q{q}, R{q}).await?;");
             }
             Some(Access::SignedIn(n, s, when)) => {
                 self.needs_user(*s);
                 let v = self.declare(n, *s, Ty::SignedIn, false);
                 let q = self.session();
+                body.push_str(&shows(&r.body, n, q));
                 _ = writeln!(body, "let {v}: T_User<'a> = cx.session(&Q{q}, R{q}).await?.ok_or(Stop::SignIn)?;");
                 if let Some(e) = when {
                     let c = self.want(e, &Ty::Bool);
@@ -5569,7 +5635,7 @@ impl<'p> Gen<'p> {
         let live: Vec<String> = self.watched().iter().map(|t| t.called()).collect();
         let made_up: Vec<_> = p.settings.iter().enumerate().filter_map(|(n, c)| self.made_up(n, c)).collect();
         let gone: Vec<&String> = p.gone.iter().map(|g| &g.0).collect();
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst LIVE: &'static [&'static str] = &{live:?};\nconst MADE_UP: &'static [(&'static str, &'static str)] = &{made_up:?};\nconst POLICY: &'static str = {policy:?};\nconst LIVE_POLICY: &'static str = {live_policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.patterns.len(), self.mails, !p.services.is_empty());
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst SCRIPTED: bool = {};\nconst LIVE: &'static [&'static str] = &{live:?};\nconst MADE_UP: &'static [(&'static str, &'static str)] = &{made_up:?};\nconst POLICY: &'static str = {policy:?};\nconst LIVE_POLICY: &'static str = {live_policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.live, self.patterns.len(), self.mails, !p.services.is_empty());
         if !p.databases.is_empty() {
             let all: String = p.databases.iter().enumerate().map(|(n, d)| {
                 format!("Away {{ name: {:?}, setting: {:?}, tables: &[\n{}], asks: &[{}] }},\n", d.name, env_name(&d.setting.0), sql::schema(p, Some(n)), of(Some(n)))

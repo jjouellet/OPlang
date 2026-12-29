@@ -15,6 +15,8 @@ self.addEventListener("activate", e => e.waitUntil((async () => {
 self.addEventListener("fetch", e => {
   const own = new URL(e.request.url).origin === location.origin;
   if (e.request.method !== "GET" || !own) return;
+  // What is in a frame takes care of itself. Asked for from here, it would not say that it is one.
+  if (e.request.mode === "navigate" && e.request.destination !== "document") return;
   if (e.request.mode === "navigate") e.respondWith(fetch(e.request).catch(async () => await caches.match(PAGE) ?? Response.error()));
   else if (/\?v=[0-9a-f]+$/.test(e.request.url)) e.respondWith(fetch(e.request).catch(async () => await caches.match(e.request) ?? Response.error()));
 });

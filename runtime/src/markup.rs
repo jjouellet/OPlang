@@ -85,6 +85,9 @@ fn words(o: &mut Buf, mut t: &str, deep: usize) {
     // Once nothing closes one of them, nothing further on does. So a line full of them
     // is not looked through again and again.
     let mut open = [true; 4];
+    // How much text there is after two places that are looked for only once: the `](` of
+    // what turned out to be no link, and the first thing after one that ends an address.
+    let (mut refused, mut stop) = (None, None);
     while let Some(at) = t.find(['\\', '*', '`', '[']) {
         esc(o, &t[..at]);
         t = &t[at..];
@@ -95,7 +98,8 @@ fn words(o: &mut Buf, mut t: &str, deep: usize) {
             t = &rest[n..];
             continue;
         }
-        let Some(kind) = sign.filter(|k| open[*k] && deep < 3) else {
+        let no_link = |k: usize| k == 3 && refused.is_some_and(|r| r < t.len());
+        let Some(kind) = sign.filter(|k| open[*k] && deep < 3 && !no_link(*k)) else {
             esc(o, &t[..1]);
             t = &t[1..];
             continue;
@@ -116,7 +120,11 @@ fn words(o: &mut Buf, mut t: &str, deep: usize) {
             1 => wrap(o, "em", |o| words(o, inner, deep + 1)),
             2 => wrap(o, "code", |o| esc(o, inner)),
             _ => {
-                let Some((address, after)) = rest.split_once(')').filter(|a| leads(a.0)) else {
+                let left = stop.filter(|s| *s <= rest.len()).unwrap_or_else(|| rest.find(|c| c == ')' || odd(c)).map_or(0, |n| rest.len() - n));
+                stop = Some(left);
+                let (address, after) = rest.split_at(rest.len() - left);
+                let Some(after) = after.strip_prefix(')').filter(|_| leads(address)) else {
+                    refused = Some(rest.len());
                     esc(o, "[");
                     t = &t[1..];
                     continue;
@@ -139,7 +147,11 @@ fn words(o: &mut Buf, mut t: &str, deep: usize) {
 fn leads(a: &str) -> bool {
     let own = a.starts_with('/') && !a[1..].starts_with(['/', '\\']);
     let web = ["https://", "http://", "mailto:"].iter().any(|s| a.len() > s.len() && a.starts_with(s));
-    (own || web) && !a.chars().any(|c| c.is_whitespace() || c.is_control() || "\"<>\\".contains(c))
+    (own || web) && !a.contains(odd)
+}
+/// What no address has in it.
+fn odd(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || "\"<>\\".contains(c)
 }
 
 #[cfg(test)]
@@ -160,6 +172,7 @@ mod tests {
             ("**a *b* c** `d*`", "<p><strong>a <em>b</em> c</strong> <code>d*</code></p>"),
             (r"\*a\* 2 * 3 \x", r"<p>*a* 2 * 3 \x</p>"),
             ("[a](https://b.c/?d=1&e) [f](/g)", "<p><a rel=\"nofollow ugc\" href=\"https://b.c/?d=1&amp;e\">a</a> <a rel=\"nofollow ugc\" href=\"/g\">f</a></p>"),
+            ("[a [b](x y) [c](/d)", "<p>[a [b](x y) <a rel=\"nofollow ugc\" href=\"/d\">c</a></p>"), ("[a](/b [c](/d)", "<p>[a](/b <a rel=\"nofollow ugc\" href=\"/d\">c</a></p>"),
             ("** ** é*", "<p><strong> </strong> é*</p>"),
             ("", ""), ("```", "<pre><code></code></pre>"), ("\\", "<p>\\</p>"),
         ] {
@@ -180,6 +193,13 @@ mod tests {
         let from = std::time::Instant::now();
         for sign in ["*", "**", "`", "[", "[a](", "*a **b ", "\\"] {
             is(&sign.repeat(200_000 / sign.len()));
+            // What closes them all stands at the very end, and is not a link.
+            for end in ["](x y)", "](/a b)", " )", ")", "](/a"] {
+                is(&(sign.repeat(200_000 / sign.len()) + end));
+            }
+        }
+        for sign in ["[a](/", "[a](x", "[a](/b ", "[a](/b\\"] {
+            is(&(sign.repeat(200_000 / sign.len()) + " )"));
         }
         assert!(from.elapsed().as_secs() < 5, "{:?}", from.elapsed());
     }

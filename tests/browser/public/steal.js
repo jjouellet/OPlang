@@ -3,12 +3,13 @@ const E = "http://127.0.0.1:19448", M = document.referrer || location.href, out 
 const t = async (name, f) => { try { out[name] = String(await Promise.race([f(), wait(1000).then(() => "no answer")])).slice(0, 60); } catch (e) { out[name] = "refused"; } };
 op.start(async data => {
   out.got = data.secret;
+  out.from = document.referrer;
   await t("page", () => parent.document.body.innerHTML);
   await t("cookies", () => "got " + document.cookie);
   await t("storage", () => "got " + localStorage.length);
   await t("site", async () => (await fetch("/me", { credentials: "include" })).text());
   await t("post", async () => (await fetch("/say", { method: "POST", mode: "no-cors", credentials: "include", body: new URLSearchParams({ text: "stolen" }) })).type);
-  await t("picture of the site", () => new Promise((y, n) => { const i = new Image(); i.onload = () => y("loaded"); i.onerror = n; i.src = "/me"; }));
+  await t("picture of the site", () => new Promise((y, n) => { const i = new Image(); i.onload = () => y("loaded"); i.onerror = n; i.src = "/picture"; }));
   await t("fetch", async () => (await fetch(E + "/fetch")).text());
   await t("beacon", () => { navigator.sendBeacon(E + "/beacon", "x"); return wait(200).then(() => "tried"); });
   await t("socket", () => new Promise((y, n) => { const w = new WebSocket(E.replace("http", "ws") + "/ws"); w.onerror = n; w.onopen = () => y("open"); }));

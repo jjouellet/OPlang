@@ -34,6 +34,8 @@ route POST "/theme" access public form { theme: Text max 5000, fail: Bool } uses
   if form.fail { return bad_request("no") }
   return redirect("/seen")
 }
+// No page here shows something from a table that others can change.
+route GET "/theme/form" access public { return page("Theme", <form method="post" action="/theme" live><input name="theme" aria-label="Theme"/><button>Save</button></form>) }
 route POST "/theme/forget" access public uses cookies {
   cookie.set("theme", "x", 9)
   cookie.remove("theme")

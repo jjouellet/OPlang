@@ -68,7 +68,7 @@ def asked_for(*args, **env):
     _, given, asked = oplang(*args, **env)
     db, gone = (open(f"{W}/{n}").read().split("\0")[:-1] if os.path.exists(f"{W}/{n}") else None for n in ("started", "rm"))
     return given, asked and asked[asked.index("--network") + 1], db, gone, asked
-for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('settings { a: Text as "get" }', False)]:
+for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as ann get("/") }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('settings { a: Text as "get" }', False)]:
     put(f"{WORK}/pages/a.opl", text)
     given, network, db, gone, asked = asked_for("test", "pages", DATABASE_URL="postgres://real")
     name = db and db[db.index("--name") + 1]

@@ -955,6 +955,12 @@ feat("POST", "/wall/clear")
 check("and of rows that go along with others", line.news())
 check("what is gone is gone", "<li " not in feat("GET", "/wall")[1])
 line.close()
+line = Line(FEATURES, "/wall"); line.news(.5)
+feat("POST", "/wall/clear")
+check("a change that changes nothing is no news", not line.news(.6)); line.close()
+line = Line(FEATURES, "/wall/me", bea); line.news(.5)
+post("/people/me", bea, name="Bea")
+check("what a page shows of whoever looks counts too", line.open and line.news(), line.head); line.close()
 refused = Line(FEATURES, "/wall/mine")
 check("who may not see a page gets no line", not refused.open and " 200 " not in refused.head[:15], refused.head); refused.close()
 plain = Line(FEATURES, "/wall/count")
@@ -970,7 +976,8 @@ check("nothing reloads pages in a program that is online", feat("GET", "/_op/rel
 # ---- scripts of others ----
 s, t, r = feat("GET", "/cages"); csp = r.getheader("content-security-policy")
 check("a page can only show its cages, and what is on the list", "frame-src https://guests.example https://player.vimeo.com 'self'" in csp and "script-src 'sha256-" in csp and "unsafe" not in csp, csp)
-cages = dict(re.findall(r'<iframe title="([^"]*)" sandbox="([^"]*)"', t)); films = re.findall(r'<iframe title="A film" src="([^"]*)" sandbox="([^"]*)"', t)
+cages = dict(re.findall(r'<iframe title="([^"]*)" referrerpolicy="origin" sandbox="([^"]*)"', t)); films = re.findall(r'<iframe title="A film" src="([^"]*)" sandbox="([^"]*)"', t)
+check("and hears no more of the page than the name of the site", t.count("<iframe title=") == 4 and all('referrerpolicy="' in f for f in t.split("<iframe ")[1:]) and t.count('referrerpolicy="origin"') >= 3, t)
 check("one without an address of its own has no origin", cages == {"Shops": "allow-scripts allow-same-origin", "Plain": "allow-scripts", "Pay": "allow-scripts allow-same-origin allow-forms allow-popups"} and "https://guests.example/_op/guest/pay?v=" in t, cages)
 check("a frame of another site cannot move the page", len(films) == 1 and "top" not in films[0][1], films)
 check("what a cage gets cannot leave its attribute", 'data-op-takes="[{' in t and "<b>" not in t.split("data-op-takes=")[1].split("></iframe>")[0], t)
@@ -979,6 +986,7 @@ check("a cage can only reach its sites", s == 200 and csp.startswith("sandbox al
 s, t, r = feat("GET", "/_op/guest/shops"); csp = r.getheader("content-security-policy")
 check("our own map runs nothing but itself, and only fetches pictures", "unsafe-eval" not in csp and re.search(r"script-src 'self' 'sha256-[^' ]+';", csp) and "img-src https://tile.example.com;" in csp and "connect-src" not in csp and csp.startswith("sandbox allow-scripts allow-same-origin; default-src 'none';"), csp)
 check("its script comes from this site", re.search(r'<script src="(/_op/map\.js\?v=[0-9a-f]+)">', t) and fetch(re.search(r'src="(/_op/map\.js\?v=[0-9a-f]+)"', t)[1])[2].getheader("content-type") == "text/javascript; charset=utf-8", t[-200:])
+check("it is only there for a frame", [feat("GET", "/_op/guest/plain", headers={"Sec-Fetch-Dest": d})[0] for d in ("iframe", "document")] == [200, 404])
 check("one with an address of its own is not on the site itself", feat("GET", "/_op/guest/pay")[0] == 404 and feat("GET", "/_op/guest/nobody")[0] == 404)
 there = {"Host": "guests.example"}
 s, t, r = feat("GET", "/_op/guest/pay", headers=there); csp = r.getheader("content-security-policy")
@@ -988,10 +996,13 @@ check("a browser that still has a script for a page without a connection throws 
 # ---- forms that take some work ----
 def worked(path, at=None):
     at = int(time.time()) if at is None else at
-    return next(f"{at}.{n}" for n in itertools.count() if hashlib.sha256(f"{at}.{n} {path}".encode()).digest()[:2] == b"\0\0")
+    return next(f"{at}.{n}" for n in itertools.count(int.from_bytes(os.urandom(5))) if hashlib.sha256(f"{at}.{n} {path}".encode()).digest()[:2] == b"\0\0")
 def pay(work): return feat("POST", "/cages", {"paid": "yes"}, headers={"Op-Work": work, "Content-Type": "application/x-www-form-urlencoded"} if work else {})[0]
 one, other, old = worked("/cages"), worked("/items"), worked("/cages", int(time.time()) - 3600)
 check("a form that wants some work only takes it once, and only for itself", [pay(w) for w in (None, "x", other, old, one, one)] == [403, 403, 403, 403, 200, 403])
-check("and says since when", re.search(r'data-op-work="\d{10}"', feat("GET", "/cages/form")[1]))
+check("and the page says so", " data-op-work>" in feat("GET", "/cages/form")[1] or " data-op-work " in feat("GET", "/cages/form")[1])
+answer = lambda work: feat("POST", "/cages", {"paid": "yes"}, headers={**({"Op-Work": work} if work else {}), "Content-Type": "application/x-www-form-urlencoded"})[2]
+check("whoever has the wrong time hears the right one", all(abs(int(answer(w).getheader("op-now")) - time.time()) < 5 for w in (None, old)) and answer(worked("/cages")).getheader("op-now") is None)
+check("a clock may be a little off", [pay(worked("/cages", int(time.time()) + d)) for d in (-60, 20, 90, -200)] == [200, 200, 403, 403])
 
 finish("live checks")

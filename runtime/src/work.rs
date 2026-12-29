@@ -8,9 +8,11 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// So many zeros the hash has to begin with. That takes 65,000 tries, more or less.
 const ZEROS: u32 = 16;
-/// How old that work can be, in seconds.
-const FRESH: i64 = 1800;
-/// Each counts once. This many are kept for that.
+/// How old that work can be, in seconds. A browser does it when it sends the form, so
+/// that is soon. The longer it is, the less it takes to fill what is kept below.
+const FRESH: i64 = 120;
+/// Each counts once. This many are kept for that, so whoever wants to fill it has to do
+/// the work 1,700 times a second.
 const MOST: usize = 200_000;
 static USED: LazyLock<Mutex<HashMap<[u8; 16], i64>>> = LazyLock::new(Default::default);
 pub(crate) const NEEDED: &str = "This form needs a browser that runs scripts. If yours does, load the page again.";
@@ -24,7 +26,7 @@ fn enough(h: &[u8; 32]) -> bool {
 fn check(used: &mut HashMap<[u8; 16], i64>, work: &str, path: &str, now: i64) -> Result<(), Stop> {
     let at: Option<i64> = work.split_once('.').and_then(|w| w.0.parse().ok());
     let h = hash(work, path);
-    if work.len() > 60 || !at.is_some_and(|a| (now - FRESH..=now + 60).contains(&a)) || !enough(&h) {
+    if work.len() > 60 || !at.is_some_and(|a| (now - FRESH..=now + 30).contains(&a)) || !enough(&h) {
         return Err(Stop::Refused(403, NEEDED));
     }
     if used.len() >= MOST {
@@ -49,10 +51,10 @@ impl Ctx<'_> {
         let work = self.req.header("op-work").unwrap_or("");
         check(&mut USED.lock().unwrap_or_else(PoisonError::into_inner), work, self.req.parts.uri.path(), now())
     }
-    /// When this page was made, for the script that does it.
-    pub fn work_from(&self) -> i64 {
-        now()
-    }
+}
+/// What time it is here, for a browser with a clock that is wrong.
+pub(crate) fn clock() -> i64 {
+    now()
 }
 /// Does it, for a test that sends a form.
 pub(crate) fn solve(path: &str) -> String {

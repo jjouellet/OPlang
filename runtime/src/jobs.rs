@@ -182,7 +182,8 @@ fn fix(there: Option<(bool, Time)>, known: Option<Time>, every: &Every, now: Tim
         (None, _) => (Fix::Add, known.unwrap_or_else(|| every.next(now))),
         (Some((true, due)), _) if due > every.next(now.plus_seconds(WRONG_CLOCK)) => (Fix::Early, every.next(now)),
         (Some((true, due)), _) => (Fix::Nothing, due),
-        (Some(_), None) => (Fix::Take, every.next(now)),
+        // One that should have run already still does, once.
+        (Some((_, due)), None) => (Fix::Take, if due <= now { due } else { every.next(now) }),
         (Some((_, due)), Some(known)) if due.min(known).plus_seconds(LEFT_ALONE) < now => (Fix::Take, due.min(known)),
         (Some(_), Some(known)) => (Fix::Nothing, known),
     }
@@ -606,6 +607,8 @@ mod tests {
         // If that still runs a while after its own time, the new one is gone.
         assert_eq!(fix(Some((false, at("23:00"))), Some(at("04:00")), &old, at("04:06")), (Fix::Take, at("04:00")));
         assert_eq!(fix(Some((false, at("02:00"))), Some(at("04:00")), &old, at("02:06")), (Fix::Take, at("02:00")));
+        // The server was off when it was due.
+        assert_eq!(fix(Some((false, at("04:00"))), None, &new, at("05:00")), (Fix::Take, at("04:00")));
         // One that has no such job any more has removed it.
         assert_eq!(fix(None, Some(at("04:00")), &old, at("04:01")), (Fix::Add, at("04:00")));
         // It can be late, as when the server was off, but not planned for some other day.

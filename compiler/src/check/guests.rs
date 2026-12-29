@@ -130,7 +130,7 @@ impl<'p> Gen<'p> {
         }
         let of = |n: &str| t.cols.iter().find(|c| c.name == n).map_or(String::new(), |c| format!("\"{}\"", c.called()));
         let ([day, page, site, device, count], sql) = (["day", "page", "site", "device", "count"].map(of), t.sql());
-        let add = format!("INSERT INTO {sql} AS v ({day}, {page}, {site}, {device}, {count}) VALUES ('1970-01-01'::date + $1::int4, left($2::text, 200), $3, $4, $5) ON CONFLICT ({day}, {page}, {site}, {device}) DO UPDATE SET {count} = v.{count} + excluded.{count}");
+        let add = format!("INSERT INTO {sql} AS v ({day}, {page}, {site}, {device}, {count}) SELECT '1970-01-01'::date + d, left(p, 200), s, k, sum(n)::int8 FROM unnest($1::int4[], $2::text[], $3::text[], $4::text[], $5::int8[]) x(d, p, s, k, n) GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4 ON CONFLICT ({day}, {page}, {site}, {device}) DO UPDATE SET {count} = v.{count} + excluded.{count}");
         let tidy = format!("DELETE FROM {sql} WHERE {day} < (now() AT TIME ZONE 'UTC')::date - {days}");
         Some(format!("const VISITS: Option<rt::Visits> = Some(rt::Visits {{ add: {add:?}, tidy: {tidy:?} }});\n"))
     }
@@ -207,7 +207,8 @@ impl<'p> Gen<'p> {
             return;
         };
         let version = self.script(g).1;
-        _ = write!(lit, " sandbox=\"allow-scripts{}\" src=\"", if g.own { " allow-same-origin allow-forms allow-popups" } else if g.script.0 == "/_op/map.js" { " allow-same-origin" } else { "" });
+        // It does not hear at which address the page is: that can have a code in it.
+        _ = write!(lit, " referrerpolicy=\"origin\" sandbox=\"allow-scripts{}\" src=\"", if g.own { " allow-same-origin allow-forms allow-popups" } else if g.script.0 == "/_op/map.js" { " allow-same-origin" } else { "" });
         flush(o, c, lit);
         _ = writeln!(c, "cx.live(); rt::guest(cx, &mut {o}, {is:?}, {:?}, {});", format!("{version}{}", super::version(CAGE)), g.own);
         lit.push('"');

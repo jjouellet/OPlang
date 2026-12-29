@@ -135,7 +135,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 ### What comes in and what goes out
 
 - **SQL injection and cross-site scripting:** queries and HTML are their own types. Raw text cannot become either. Browsers are also told to run no script at all, or on a page with `live` only the one that OPlang brings, which they know by its fingerprint. The same goes for the one that keeps a page for when there is no connection.
-- **Scripts of others:** they get at nothing of the page, its cookies or its storage, cannot send anything as the visitor, move the page, open windows, or use the camera, and one that runs without end does not stop the page. In the tests, a script tries all of that in Chrome and in Firefox. One with an address of its own can keep things there, and is refused at the address of the site.
+- **Scripts of others:** they get at nothing of the page, its cookies or its storage, cannot send anything as the visitor, move the page, open windows, or use the camera, and one that runs without end does not stop the page. In the tests, a script tries all of that in Chrome and in Firefox. It hears which site it is on, and not at which address, because that can have something secret in it. One with an address of its own can keep things there, open windows and send forms, and is refused at the address of the site.
 - **Frames of other sites:** only five are possible, and none of them can move the page. `oplang explain` names them.
 - **Text that becomes a header**, in an answer or in mail: a subject is one line, an address is checked, and cookies are encoded.
 - **Forged requests from other sites:** refused by the server. GET routes cannot change anything.

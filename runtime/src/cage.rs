@@ -43,7 +43,7 @@ pub(crate) fn start(all: &[Guest], given: Option<String>, site: &str) -> Result<
         return Ok(format!("{site} {other}"));
     };
     let apart = crate::reply::site(&given).ok_or("OP_GUESTS must be an address and nothing more, like https://guests.example.com")?;
-    if host(&apart).eq_ignore_ascii_case(host(site)) {
+    if name(&apart).eq_ignore_ascii_case(name(site)) {
         return Err("OP_GUESTS must have another name than OP_URL. Otherwise the scripts of others could do everything that this site can".into());
     }
     if site.starts_with("https://") && !apart.starts_with("https://") {
@@ -54,6 +54,11 @@ pub(crate) fn start(all: &[Guest], given: Option<String>, site: &str) -> Result<
 }
 fn host(site: &str) -> &str {
     site.split_once("://").map_or(site, |s| s.1)
+}
+/// Without the port. Cookies do not look at that, so two of them at one name share theirs.
+fn name(site: &str) -> &str {
+    let host = host(site);
+    host.rsplit_once(':').filter(|h| h.1.bytes().all(|b| b.is_ascii_digit())).map_or(host, |h| h.0)
 }
 /// The other name of this computer.
 fn other(site: &str) -> Option<String> {
@@ -129,7 +134,7 @@ mod tests {
     #[test]
     fn addresses_of_their_own() {
         assert_eq!(start(&ALL[..1], None, "https://example.com"), Ok(String::new()));
-        for (given, site) in [(None, "https://example.com"), (Some(""), "https://example.com"), (Some("https://EXAMPLE.com"), "https://example.com"), (Some("http://a.example.com"), "https://example.com"), (Some("https://a.example.com/x"), "https://example.com")] {
+        for (given, site) in [(None, "https://example.com"), (Some(""), "https://example.com"), (Some("https://EXAMPLE.com"), "https://example.com"), (Some("https://example.com:8443"), "https://example.com"), (Some("http://[::1]:81"), "http://[::1]:80"), (Some("http://a.example.com"), "https://example.com"), (Some("https://a.example.com/x"), "https://example.com")] {
             assert!(start(&ALL, given.map(String::from), site).is_err(), "{given:?}");
         }
         assert_eq!(start(&ALL, None, "http://localhost:8080").unwrap(), "http://localhost:8080 http://127.0.0.1:8080");

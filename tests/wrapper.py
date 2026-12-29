@@ -460,4 +460,23 @@ for t in ("v0.1.0", "v0.9.0", "v0.10.2", "v0.10.3-preview.8", "vx", "v9"): git("
 got += [following("repairs"), following("new"), following("preview", "9"), following("x")]
 check("which version comes next", got == ["0.1.0", "0.1.0-preview.4", "0.10.3", "0.11.0", "0.10.3-preview.9", ""], got)
 
+# ---- putting the toolchain there ----
+# A storage that loses what it was given, as often as `bad` says, and a clock that only writes down.
+PUSH = f"{WORK}/push"; os.makedirs(PUSH)
+put(f"{PUSH}/docker", """#!/bin/bash
+[ "$1" != version ] || { echo amd64; exit; }
+echo "$*" >>"$PUSH/did"; [ "$1" = build ] && exit
+n=$(cat "$PUSH/bad"); [ "$n" = 0 ] || { echo $((n - 1)) >"$PUSH/bad"; echo half; echo "unknown blob" >&2; exit 1; }
+case $* in *inspect*) echo "sha256:$(printf 'a%.0s' {1..64})" ;; esac
+""", 0o755)
+put(f"{PUSH}/sleep", '#!/bin/bash\necho "sleep $1" >>"$PUSH/did"\n', 0o755)
+def putting(step, bad):
+    put(f"{PUSH}/bad", str(bad)); put(f"{PUSH}/did", "")
+    r = subprocess.run([f"{REPOSITORY}/.github/release.sh", step, "1.2.3"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{PUSH}:{os.environ['PATH']}", "PUSH": PUSH, "REGISTRY": "a.example/op"})
+    return r, [" ".join(l.split()[:2]) for l in open(f"{PUSH}/did").read().splitlines()]
+r, did = putting("image", 0); check("the toolchain is put there", r.returncode == 0 and did == ["build -q", "push -q"] * 2, (r, did))
+r, did = putting("image", 2); check("what GitHub's storage loses is sent again", r.returncode == 0 and did == ["build -q", "push -q", "sleep 10", "push -q", "sleep 20", "push -q", "build -q", "push -q"], (r, did))
+r, did = putting("image", 99); check("but not forever", r.returncode == 1 and did == ["build -q", *sum([["push -q", f"sleep {n}"] for n in (10, 20, 40, 80)], []), "push -q"], (r, did))
+r, did = putting("join", 1); check("one of both kinds", r.returncode == 0 and r.stdout == "".join(f"{n}=a.example/{to}@sha256:{'a' * 64}\n" for n, to in (("image", "op"), ("both", "op-both"))) and did.count("sleep 10") == 1, (r, did))
+
 finish("checks of ./oplang")

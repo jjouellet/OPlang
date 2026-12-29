@@ -10,6 +10,16 @@
 set -euo pipefail
 registry=${REGISTRY:-ghcr.io/labboy0276/oplang}
 last() { git tag --list | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true; }
+# GitHub's storage sometimes says that it does not have what it was given a moment ago
+# ("unknown blob"), and Docker gives up at that. Whoever asks again only sends the rest.
+again() {
+  local wait
+  for wait in 10 20 40 80; do
+    if "$@"; then return; fi
+    echo "Once more in $wait seconds: $*" >&2; sleep $wait
+  done
+  "$@"
+}
 case $1 in
   number)
     now=$(last); IFS=. read -r a b c <<<"${now#v}"
@@ -26,14 +36,14 @@ case $1 in
     for stage in oplang both; do
       to=$registry; [ $stage = oplang ] || to=$registry-both
       docker build -q --target $stage -t "$to:$2-$kind" . >&2
-      docker push -q "$to:$2-$kind" >&2
+      again docker push -q "$to:$2-$kind" >&2
     done
     ;;
   join)
     for each in image both; do
       to=$registry; [ $each = image ] || to=$registry-both
-      docker buildx imagetools create -t "$to:$2" "$to:$2-amd64" "$to:$2-arm64" >&2
-      digest=$(docker buildx imagetools inspect "$to:$2" --format '{{.Manifest.Digest}}')
+      again docker buildx imagetools create -t "$to:$2" "$to:$2-amd64" "$to:$2-arm64" >&2
+      digest=$(again docker buildx imagetools inspect "$to:$2" --format '{{.Manifest.Digest}}')
       [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "No digest for $to:$2" >&2; exit 1; }
       echo "$each=$to@$digest"
     done

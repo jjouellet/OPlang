@@ -19,6 +19,8 @@ Most of OPlang was written by AI, and yours can be too. But look at it before yo
 | `deploy/` | Puts a program on a server. `send.sh` runs here, `server.sh` there |
 | `oplang`, `test` | Scripts that run all of that in Docker |
 | `tool/` | What `oplang` does with Docker, git and ssh: `run.sh` for everyone, and `alone.sh` for an `oplang` that someone installed, which has these scripts inside |
+| `install.sh` | Installs `oplang`, and updates it |
+| `.github/` | The tests for pull requests, and the releases |
 | `tests/` | See below |
 | `examples/` | Three complete apps, which are tested too |
 | `bench/` | The speed test, the speed recording, and the test with AI |

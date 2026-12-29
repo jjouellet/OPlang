@@ -2,7 +2,7 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own.
 
 If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 
@@ -936,7 +936,7 @@ settings {
 - The types are `Text`, `Int`, `Float`, `Decimal<2>`, `Bool`, `Email`, `Date`, `TimeOfDay`, `Zone`, `Language`, an enum, and `SecretKey`. `min` and `max` work as in a form, but here Text can do without.
 - On the server the name is `APP_` and then the name in capitals. An empty value counts as not set. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git.
-- `./oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `./oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
+- `oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
 - Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
 - A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter. In a test that opens pages, it has a value that was made up.
 
@@ -1171,7 +1171,7 @@ test "a note is only for who wrote it" {
 - `as ann` is a visitor with a name that you make up. Each has a browser of their own, which keeps its cookies until the end of the test.
 - Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. Files and JSON cannot be sent.
 - After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
-- Every test begins with an empty database, so the first row of a table has the id 1. `./oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, and mail is not sent. Programs with tables of another program cannot do this.
+- Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, and mail is not sent. Programs with tables of another program cannot do this.
 - **Write one for every rule about who may see or change what**, with someone who may and someone who may not.
 
 ## Grammar

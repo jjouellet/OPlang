@@ -59,7 +59,7 @@ You do not have to read any of this yourself. `./oplang explain` says in plain E
 
 ## Try it
 
-You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. So far it has mostly been tried on Linux.
+You need [Docker](https://docs.docker.com/get-started/get-docker/) and git. It has mostly been tried on Linux. It also works on Windows in WSL, and on a Mac with Colima, which the tests on GitHub use.
 
 ```sh
 git clone https://github.com/labboy0276/OPlang
@@ -74,6 +74,10 @@ The first time takes a few minutes, because it builds the compiler and then the 
 ./oplang demo examples/blog       # a blog with drafts and search, also written by an AI from GUIDE.md
 ./oplang explain examples/notes   # what the app can do, in plain English
 ```
+
+`./oplang help` lists all commands. To get the newest version later: `git pull` in this folder.
+
+**Soon without this folder:** from the first release on, `oplang` is one file to install, like Composer or Lando, with `oplang new` to begin a site and `oplang update` for a newer version. It is built already, but there is no release yet. [TODO.md](TODO.md#5b-install-it-like-any-other-tool) says what is missing.
 
 ## Have AI build your site
 
@@ -166,13 +170,14 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 ## How it works
 
-`.opl` files → the OPlang compiler checks them → Rust → one native program. All of it happens in Docker. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
+`.opl` files → the OPlang compiler checks them → Rust → one native program. In this folder, all of it happens in Docker. The `oplang` that people will install checks and explains programs by itself, and only needs Docker for the rest. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
 
 | To read | |
 | --- | --- |
 | [GUIDE.md](GUIDE.md) | The whole language, in one file. Written for AI, but people can read it too |
 | [BEST_PRACTICES.md](BEST_PRACTICES.md) | How to get a good and safe site out of an AI, and what to look at yourself |
 | [SERVER.md](SERVER.md) | Putting a site online, looking after it, backups and settings |
+| [TODO.md](TODO.md) | What is done, and what comes next |
 | [SPEC.md](SPEC.md) | Why it is the way it is, what it protects against, the known gaps, and how well AI does with it |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to change OPlang itself, and how to run its tests |
 | [SECURITY.md](SECURITY.md) | Where to go with a security hole, without telling everyone |

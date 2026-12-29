@@ -99,9 +99,9 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
 ## 5b. Install it like any other tool
-Now everyone has to clone this repository, let it build a Docker image, and write `../OPlang/oplang` for every command. It should be like Composer or Lando: install it once, and then `oplang` works in every folder.
+Until the first release, everyone has to clone this repository, let it build a Docker image, and write `../OPlang/oplang` for every command. It should be like Composer or Lando: install it once, and then `oplang` works in every folder.
 
-Measured on 2026-12-29: the compiler alone is one file of 11 MB that needs neither Docker nor Rust, and `check` takes 0.006 s with it, instead of 0.44 s through Docker. Only what makes a program out of it (`run`, `test`, `build`, `deploy`) needs the image with Rust, which is about 390 MB to download, and Postgres with 120 MB.
+Measured on 2026-12-29: the compiler alone is one file of 7 MB that needs neither Docker nor Rust, and `check` takes 0.006 s with it, instead of 0.44 s through Docker. Only what makes a program out of it (`run`, `test`, `build`, `deploy`) needs the image with Rust, which is about 390 MB to download, and Postgres with 120 MB.
 
 First, what makes it one tool:
 - [x] One file `oplang` that has the compiler, the guide and the scripts for Docker, git and ssh (`compiler/src/alone.rs` and `tool/`). 7 MB for Intel and AMD, and 6 MB for ARM. The tests build it for this computer, and try it with a real Docker

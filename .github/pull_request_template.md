@@ -1,4 +1,4 @@
-**What changes for whoever uses OPlang?**
+**What changes for whoever uses OPlang?** (the title goes into the list of what is new)
 
 
 **How do you know that it works?** (which check fails without it)

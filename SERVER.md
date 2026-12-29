@@ -2,6 +2,8 @@
 
 What `./oplang deploy` and its relatives do, how to look after a site, and which settings a program takes. All of these change a real server or hold what people have saved. So when an AI works for you, it should only run them when you ask for it.
 
+Here it is always `./oplang`, as in the folder of OPlang. If you have installed it, write `oplang`, in any folder.
+
 ```sh
 ./oplang deploy root@203.0.113.7 example.com examples/blog
 ```

@@ -33,6 +33,7 @@ You need Linux and Docker. The tests in a browser also need Chrome and Node 22, 
 ./test programs           # only random programs, which have to be accepted, and random rights
 ./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
 ./test servers fedora:43  # or with another system. .github/needed.sh has all 13
+./test rootless           # only ./oplang and ./demo with a Docker that runs without root
 ./test random             # a minute of random programs, new ones each time
 ```
 
@@ -45,11 +46,13 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
 - **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. `tests/browser.sh sort people` only tries those parts. After a change to `live.js`, `reload.js` or `join.js`, their fingerprints (`.print`, next to them) have to change too: `./test code` says what to.
 - **What a script in a cage may do:** another way to try to get out, in `tests/browser/public/steal.js`. Chrome and Firefox both run it.
-- **`./oplang` itself, and `./demo`:** a check in `tests/wrapper.py`. `tests/demo.sh` starts a demo for real. What it does on a server: one in `tests/deploy.py`.
+- **`./oplang` itself, and `./demo`:** a check in `tests/wrapper.py`. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries both where Docker has a network of its own: without root, and on GitHub also on a Mac. They have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`.
 - **The scripts in `bench/` that sum up measurements:** a check in `tests/measuring.py`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
 
 Write for someone who does not know the code yet, in plain English. That goes for comments, messages of the compiler, and the texts here. A comment says why, and not what.
+
+Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`) and in the two Docker images (`tests/images.py`). The second one fails when a newer build of the pinned Rust image closes one, and says what to put into the `Dockerfile`.
 
 ## How it gets in
 

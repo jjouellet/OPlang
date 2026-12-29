@@ -190,7 +190,10 @@ mod tests {
     }
     #[test]
     fn a_long_line_does_not_take_long() {
-        let from = std::time::Instant::now();
+        // What this thread has computed, and not how long it had to wait for others: other tests and
+        // whole builds run at the same time.
+        let computed = || std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap() / 1_000_000;
+        let from = computed();
         for sign in ["*", "**", "`", "[", "[a](", "*a **b ", "\\"] {
             is(&sign.repeat(200_000 / sign.len()));
             // What closes them all stands at the very end, and is not a link.
@@ -201,6 +204,9 @@ mod tests {
         for sign in ["[a](/", "[a](x", "[a](/b ", "[a](/b\\"] {
             is(&(sign.repeat(200_000 / sign.len()) + " )"));
         }
-        assert!(from.elapsed().as_secs() < 5, "{:?}", from.elapsed());
+        let took = computed() - from;
+        // Usually 2 seconds, and up to 12 when the processor is slow because all of it is busy. When
+        // every sign looked through the rest of the line, a single line took more than this.
+        assert!((1..40_000).contains(&took), "{took} ms");
     }
 }

@@ -4,6 +4,8 @@
 !examples
 !tests
 !GUIDE.md
+!LICENSE
+!LICENSE-UNICODE
 !deploy
 **/target
 **/.oplang

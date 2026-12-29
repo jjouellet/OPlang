@@ -6,12 +6,14 @@
 #        ./test live                      only the test programs, attacked while they run, and opened in Chrome
 #        ./test programs                  only random programs and rights, always the same ones
 #        ./test servers [system]          only the throwaway servers: debian:13, ubuntu:26.04 and almalinux:9, or another one
+#        ./test rootless                  only ./oplang and ./demo with a Docker that runs without root
 #        ./test random [seconds] [seed]   random programs and rights, new ones each time
 set -eu
 cd "$(dirname "$0")"
 part=${1:-all}
 case $part in
   all | code | live | programs | random) ;;
+  rootless) exec tests/rootless.sh ;;
   servers) exec tests/deploy.sh "${@:2:1}" ;;
   *) sed -n 's/^# Usage: /Usage: /p; s/^#  /  /p' test >&2; exit 2 ;;
 esac
@@ -19,10 +21,10 @@ docker build -q --target dev -t oplang-dev . >/dev/null
 # At most so many processors, and never more than there are: Docker refuses that.
 there=$(docker info -f '{{.NCPU}}')
 most() { echo $((there < $1 ? there : $1)); }
-deploy=
+deploy= rootless=
 # With -v, what they saved goes too.
 gone() { docker rm -fv oplang-test-db oplang-test-mariadb oplang-test-mysql >/dev/null 2>&1 || true; }
-trap '{ kill $deploy; [ $part = code ] || gone; } 2>/dev/null || true' EXIT
+trap '{ kill $deploy $rootless; [ $part = code ] || gone; } 2>/dev/null || true' EXIT
 # These ports are below the ones that Linux gives to outgoing connections.
 if [ $part != code ]; then
   gone
@@ -67,6 +69,8 @@ inside bash -c '
 [ $part = all ] || exit 0
 # Unlike some of those before, these do not mind when the computer is busy.
 tests/deploy.sh & deploy=$!
+tests/rootless.sh & rootless=$!
 random
 wait $deploy
+wait $rootless
 bench/record.sh check

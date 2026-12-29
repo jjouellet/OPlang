@@ -22,10 +22,10 @@ most() { echo $((there < $1 ? there : $1)); }
 deploy=
 # With -v, what they saved goes too.
 gone() { docker rm -fv oplang-test-db oplang-test-mariadb oplang-test-mysql >/dev/null 2>&1 || true; }
-trap '{ kill $deploy; gone; } 2>/dev/null || true' EXIT
-gone
+trap '{ kill $deploy; [ $part = code ] || gone; } 2>/dev/null || true' EXIT
 # These ports are below the ones that Linux gives to outgoing connections.
 if [ $part != code ]; then
+  gone
   docker run -d --name oplang-test-db --network host --cpus $(most 2) -m 1g -e POSTGRES_PASSWORD=test \
     postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
   # Two more, with tables that another program takes care of.

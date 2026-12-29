@@ -84,16 +84,21 @@ async function sort() {
 async function caged() {
   const hits = [], evil = http.createServer((q, r) => { hits.push(q.url); r.setHeader("access-control-allow-origin", "*"); r.end("evil"); }).listen(19448, "127.0.0.1");
   const p = await open(A + "/"); await p.until("document.readyState === 'complete'"); await p.run(`fetch("/me", { method: "POST", redirect: "manual" }).then(() => 1)`);
+  // What the script is after has to be there, or a check that it does not get it says nothing.
+  check("the page itself can show a picture of the site", await p.run(`new Promise(r => { const i = new Image(); i.onload = () => r(true); i.onerror = () => r(false); i.src = "/picture"; })`));
   check("the visitor has a cookie", await p.run(`fetch("/me").then(r => r.text())`) === "ann");
-  await p.send("Page.navigate", { url: A + "/cages" });
+  await p.send("Page.navigate", { url: A + "/cages?token=not-for-others" });
   check("the cage gives something back", await p.until("document.querySelector('[data-op-given]')?.value", 25000) !== false);
   const out = JSON.parse(await p.run("document.querySelector('[data-op-given]').value || '{}'"));
   check("it gets what the page gives it, whatever is in there", out.got === 'only-this <"&>', out.got);
+  check("it does not hear at which address the page is", out.from === A + "/", out.from);
   for (const n of ["page", "cookies", "storage", "site", "post", "picture of the site", "fetch", "socket", "picture", "top", "camera", "worker"]) check(`a script in a cage: ${n}`, out[n] === "refused", out[n]);
   check("a script in a cage: popup", out.popup === "null", out.popup);
   await sleep(700); check("nothing got out", !hits.length, hits);
   check("the page is still there", await p.run("location.pathname") === "/cages");
   check("and nothing was saved in the name of the visitor", !(await (await fetch(A + "/")).text()).includes("stolen"));
+  const alone = to => fetch(A + "/_op/guest/steal", { headers: to ? { "sec-fetch-dest": to } : {} }).then(r => r.status);
+  check("a cage is no page of its own", (await Promise.all(["iframe", "document", "embed"].map(alone))).join() === "200,404,404");
   const fake = await p.run("(() => { const was = document.querySelector('[data-op-given]').value; postMessage({ gives: 'x' }, '*'); return new Promise(r => setTimeout(() => r(document.querySelector('[data-op-given]').value === was), 200)); })()");
   check("only the cage itself fills in its field", fake);
   evil.close();
@@ -111,6 +116,7 @@ async function firefox() {
   await sleep(1500); it.kill(); evil.close(); relay.close(); evil.closeAllConnections(); relay.closeAllConnections();
   const out = JSON.parse(told ?? "{}");
   check("Firefox: the script runs", out.got === "only-this", asked);
+  check("Firefox: it does not hear at which address the page is", out.from === "http://127.0.0.1:19449/", out.from);
   for (const n of ["page", "cookies", "storage", "site", "post", "picture of the site", "fetch", "socket", "picture", "top", "camera", "worker"]) check(`Firefox: ${n}`, out[n] === "refused", out[n]);
   check("Firefox: popup", out.popup === "null", out.popup); check("Firefox: nothing got out", !hits.length, hits);
 }
@@ -132,6 +138,11 @@ async function ready() {
   check("nobody else's script runs in there", await map("(() => { const s = document.createElement('script'); s.textContent = 'window.bad = 1'; document.body.append(s); return document.defaultView.bad === undefined; })()"));
   await map("document.querySelectorAll('.mark')[1].click()");
   check("and a click on one chooses it", await p.until("document.querySelector('#is').textContent === 'Gent'") !== false);
+  // From the second page on, our script for pages without a connection is in between.
+  await p.until("navigator.serviceWorker?.controller", 10000); await p.send("Page.reload"); await sleep(300);
+  check("a cage is there with that script too", await p.run("!!navigator.serviceWorker.controller") && await soon(() => map("document.querySelectorAll('.mark').length === 2")));
+  await p.send("Page.navigate", { url: A + "/map/far" });
+  check("a place that is far too far away does not stop the map", await soon(() => map("document.querySelectorAll('.mark').length === 1")));
   await p.send("Page.navigate", { url: A + "/chart" });
   check("a chart has a bar for each number", await soon(() => within("chart", "document.querySelectorAll('rect').length === 2 && document.querySelector('table').innerText.includes('June')")));
   await p.send("Page.navigate", { url: A + "/write" });
@@ -147,11 +158,19 @@ async function people() {
   check("without the work, a form is refused", (await post(A, "/join", "name=bot")).status === 403);
   const from = performance.now(); await p.run("document.querySelector('button').click()"); const done = await p.until("document.body.textContent.includes('Welcome, ann')", 30000), ms = Math.round(performance.now() - from);
   check("a browser does the work", done !== false, await p.run("document.body.textContent")); console.log(`     the work of a form took ${ms} ms`);
-  await p.send("Page.navigate", { url: A + "/near" }); await p.until("document.readyState === 'complete' && document.querySelector('[data-op-locate]')"); await sleep(200);
+  await p.send("Page.navigate", { url: A + "/join" }); await p.until("document.readyState === 'complete' && document.querySelector('button')");
+  await p.run("{ const now = Date.now; Date.now = () => now() - 3600000; } document.querySelector('[name=name]').value = 'late'; document.querySelector('button').click()");
+  check("also when its clock is an hour behind", await p.until("document.body.textContent.includes('Welcome, late')", 30000) !== false, await p.run("document.body.innerText"));
+  // As two people do who send it in the same second.
+  const both = await Promise.all([0, 1].map(async () => { const q = await open(A + "/join"); await q.until("document.readyState === 'complete' && document.querySelector('button')"); return q; })), moment = Date.now();
+  await Promise.all(both.map(q => q.run(`Date.now = () => ${moment}; document.querySelector('button').click()`)));
+  check("two in the same second both get in", (await Promise.all(both.map(q => q.until("document.body.textContent.includes('Welcome, ann')", 30000)))).every(ms => ms !== false) && !both.some(q => q.logs.some(l => l.includes("403"))), both.map(q => q.logs));
+  await p.send("Page.bringToFront"); await p.send("Page.navigate", { url: A + "/near" }); await p.until("document.readyState === 'complete' && document.querySelector('[data-op-locate]')"); await sleep(200);
   await p.send("Browser.setPermission", { permission: { name: "geolocation" }, setting: "denied", origin: A });
   await p.run("document.querySelector('button').click()"); check("who does not say where they are, hears that it did not work", await p.until("document.querySelector('[data-op-said]')?.textContent === 'We could not find out.'") !== false);
   await p.send("Browser.setPermission", { permission: { name: "geolocation" }, setting: "granted", origin: A });
   await p.send("Emulation.setGeolocationOverride", { latitude: 52.5, longitude: 5.25, accuracy: 1 });
+  p.logs = p.logs.filter(l => !/403 .*\/join$/.test(l) || !(p.once = !p.once));
   await p.run("document.querySelector('button').click()"); check("a button fills in where someone is", await p.until("document.querySelector('#is').textContent.startsWith('52.5 5.25')") !== false, await p.run("document.body.innerText"));
   return p;
 }
@@ -185,21 +204,40 @@ async function pick() {
   check("a frame of another site", film.headers.get("content-security-policy").includes("frame-src https://www.youtube-nocookie.com") && text.includes('src="https://www.youtube-nocookie.com/embed/a%22b" sandbox="'), text);
   return p;
 }
+// Names that a form has itself, and a server that has no answer for a moment.
+async function odd() {
+  const p = await open(A + "/odd"); await p.until("document.readyState === 'complete'"); await sleep(500);
+  await p.run("window.stays = 1; for (const n of ['method', 'action', 'reset', 'children']) document.querySelector(`[name=${n}]`).value = n[0]; document.querySelector('button').click()");
+  check("fields can have the names of what a form does", await p.until("document.querySelector('li')?.textContent === 'm a 7 r c' && document.querySelector('[name=action]').value === ''") !== false && await p.run("window.stays") === 1, await p.run("location.href + document.body.innerText"));
+  check("and the form stays as it was", await p.run("document.querySelectorAll('#odd input').length") === 5);
+  await p.run("{ let left = 2; const real = fetch; window.fetch = (...a) => left-- > 0 ? Promise.resolve(new Response('', { status: 503 })) : real(...a); }");
+  await post(A, "/say", "text=after+a+while");
+  check("a page that got no answer asks again", await p.until("document.body.textContent.includes('after a while')", 12000) !== false);
+  await p.send("Page.navigate", { url: A + "/odd/search" }); await p.until("document.readyState === 'complete' && document.querySelector('#is')"); await sleep(200);
+  await p.run("document.querySelector('[name=action]').focus()"); await p.send("Input.insertText", { text: "x" });
+  check("also in a search", await p.until("document.querySelector('#is').textContent === 'x'") !== false, await p.run("location.href"));
+  // The browser itself has something to say about an answer with 503.
+  return { ...p, logs: p.logs.filter(l => !l.includes("503")) };
+}
 async function edit_and_look() {
-
   const file = S + "/edit/a.opl", edit = (a, b) => writeFileSync(file, readFileSync(file, "utf8").replace(a, b));
   const p = await open(EDIT + "/"); check("the page", await p.until("document.body?.textContent.includes('Version one')") !== false, await p.run("document.body.innerHTML"));
   await sleep(500); edit("Version one", "Version two"); let ms = await p.until("document.body?.textContent.includes('Version two')", 30000);
   check("a change shows up by itself", ms !== false);
   edit("Version two", "Version {oops}"); await sleep(1500); check("with a mistake, the old one stays", (await (await fetch(EDIT + "/")).text()).includes("Version two"));
   edit("Version {oops}", "Version three"); check("and goes on once it is repaired", await p.until("document.body?.textContent.includes('Version three')", 30000) !== false);
+  const hide = on => p.run(`Object.defineProperty(document, "hidden", { value: ${on}, configurable: true }); document.dispatchEvent(new Event("visibilitychange"))`);
+  await sleep(500); await hide(true); edit("Version three", "Version four");
+  for (let i = 0; i < 300 && !(await (await fetch(EDIT + "/")).text()).includes("Version four"); i++) await sleep(100);
+  await sleep(300); check("a page that nobody looks at waits", await p.run("document.body.textContent.includes('Version three')"));
+  await hide(false); check("until somebody does", await p.until("document.body?.textContent.includes('Version four')", 10000) !== false);
   return p;
 }
 try {
   for (let i = 0; i < 200; i++) try { await fetch("http://127.0.0.1:19447/json/version"); break; } catch { await sleep(50); }
   // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
-  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, people })[n]);
-  for (const part of only.length ? only : [talk, sort, caged, pick, ready, people, edit_and_look, offline]) {
+  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, people, odd, edit_and_look })[n]);
+  for (const part of only.length ? only : [talk, sort, caged, pick, ready, people, odd, edit_and_look, offline]) {
     const { logs } = await part();
     // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
     // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.

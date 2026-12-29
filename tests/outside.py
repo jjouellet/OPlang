@@ -134,6 +134,8 @@ def headers_and_cookies(s):
     check("a cookie", code == 303 and line == "__Host-theme=dark%3B%20b%3D%C3%A9%0D%0AX%3A%201; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax" and r.getheader("x") is None, (code, line))
     check("comes back", seen(headers={"Cookie": "theme=no; " + line.split(";")[0]})["theme"] == "dark; b=é\r\nX: 1")
     code, _, r = s.ask("POST", "/theme", {"theme": "x", "fail": "on"})
+    _, _, x = s.ask("POST", "/theme", {"theme": "dark"}, headers={"Op-Live": "1"})
+    check("a form that our script sends hears where it leads, also in a program without pages that change", x.status == 204 and x.getheader("op-to") == "/seen", x.getheaders())
     check("no cookie when it fails", code == 400 and r.getheader("set-cookie") is None, r.getheaders())
     check("a cookie that is too long", s.ask("POST", "/theme", {"theme": "é" * 600})[0] == 400)
     r = s.ask("POST", "/theme/forget", {})[2]

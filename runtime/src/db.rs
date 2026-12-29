@@ -633,8 +633,13 @@ impl<'a> Ctx<'a> {
             self.wrote.borrow_mut().extend(q.writes);
         }
         if let Some(read) = self.read.borrow_mut().as_mut() {
-            read.extend(q.reads);
+            // Before the query, or nobody would hear of what changes in between.
+            read.extend(q.reads.iter().map(|n| (*n, crate::live::count(*n))));
         }
+    }
+    /// A page shows something of who is signed in, and not only what is theirs.
+    pub fn shows(&self, q: &Query) {
+        self.note(q);
     }
     pub async fn rows(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
         self.note(q);
@@ -668,10 +673,14 @@ impl<'a> Ctx<'a> {
         Ok(self.rows(q, p).await?.first().map_or(0, |r| r.get(0)))
     }
     pub async fn exec(&self, q: &Query, p: &[Param<'_>]) -> Result<i64, Stop> {
-        self.note(q);
         let c = self.conn().await?;
         let s = c.conn.statement(q).await?;
-        Ok(c.conn.client.execute(&s, p).await? as i64)
+        let n = c.conn.client.execute(&s, p).await? as i64;
+        // Nobody has to look again when it found nothing to change.
+        if n > 0 {
+            self.note(q);
+        }
+        Ok(n)
     }
 }
 

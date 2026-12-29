@@ -3231,7 +3231,7 @@ route POST "/u/{id: Id<Team>}" access signed_in(user) form { name: Text max 80 }
   return redirect("/login")
 }
 route POST "/v/{id: Id<Team>}" access signed_in(user) form { size: Size } uses db.read, db.write {
-  let one = match form.size { Size.Small => db.one(Team where .id == id lock), Size.Large => if user.admin { db.one(Team where .id == id lock) } else { db.one(Team where .id == id and .name != "" lock) } }
+  let one = match form.size { Size.Small => db.one(Team where .id == id lock), Size.Large => if user.admin { db.one(Team where .id == id lock) } else { db.one(Team where id == .id lock) } }
   if db.count(Member where .team == id) >= 9 { return bad_request("Full.") }
   db.insert(Member { team: id, who: user.id })
   return json(one == none)
@@ -3251,7 +3251,7 @@ route POST "/v3/{id: Id<Team>}" access signed_in(user) form { name: Text max 80 
 }
 // A function that locks it on each way through, or gives nothing.
 fn hold(id: Id<Team>, big: Bool) -> Int uses db.read, db.write {
-  if big { let _ = db.one(Team where .id == id and .name != "" lock) return 9 } else { let _ = db.one(Team where .id == id lock) return 3 }
+  if big { let _ = db.one(Team where id == .id lock) return 9 } else { let _ = db.one(Team where .id == id lock) return 3 }
 }
 fn held(id: Id<Team>, open: Bool) -> Team? uses db.read, db.write {
   if not open { return none }
@@ -6007,3 +6007,162 @@ visits Visit keep 90 days
 
 //# OP101 visits without a table
 visits Visit keep 90 days
+//# OP407 a lock on rows that others do not need
+table Course { places: Int = 5 }
+table Gift { code: Text max 40 unique used: Bool = false }
+table Order { code: Text max 40 index .code }
+route POST "/gift" access public form { code: Text max 40, ids: [Id<Course>] max 5 } uses db.read, db.write {
+  let mine = db.all(Course where .id in form.ids order .id limit 5 lock)
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  db.update(Gift where .id == gift.id set .used = true)
+  db.insert(Order { code: form.code })
+  return redirect("/login")
+}
+//# OP407 a lock on one of two rows
+table Course { places: Int = 5 }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public form { other: Id<Course> } uses db.read, db.write {
+  let c = db.one(Course where .id == id or .id == form.other lock)?
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return redirect("/login")
+}
+//# OP407 a lock on a row that may not be there
+table Course { places: Int = 5 }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public form { places: Int min 0 max 100 } uses db.read, db.write {
+  let course = db.one(Course where .id == id and .places == form.places lock)
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return redirect("/login")
+}
+//# OP407 the same with a look at it that changes nothing
+table Course { places: Int = 5 open: Bool = true }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public uses db.read, db.write, log {
+  if let c = db.one(Course where .id == id and not .open lock) { log.info("closed") }
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return redirect("/login")
+}
+//# OP407 a lock on rows that may not be there
+table Course { places: Int = 5 open: Bool = true }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public uses db.read, db.write {
+  let courses = db.all(Course where .id == id and .open order .id limit 1 lock)
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return json(courses.len())
+}
+//# ok it stops when there are none
+table Course { places: Int = 5 open: Bool = true }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public uses db.read, db.write {
+  let courses = db.all(Course where .id == id and .open order .id limit 1 lock)
+  if courses.is_empty() { return not_found() }
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return redirect("/login")
+}
+//# ok it stops when that row is not there
+table Course { places: Int = 5 }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public form { places: Int min 0 max 100 } uses db.read, db.write {
+  let course = db.one(Course where .id == id and .places == form.places lock)?
+  if db.count(Booking where .course == id) >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return redirect("/login")
+}
+//# ok it stops later when that row is not there
+table Course { places: Int = 5 }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public uses db.read, db.write {
+  let course = db.one(Course where .id == id lock)
+  let n = db.count(Booking where .course == id)
+  if course == none { return not_found() }
+  if n >= 5 { return bad_request("Full.") }
+  db.insert(Booking { course: id, name: "x" })
+  return redirect("/login")
+}
+//# ok only where that row is there
+table Course { places: Int = 5 }
+table Booking { course: Id<Course> cascade name: Text max 40 index .course }
+route POST "/book/{id: Id<Course>}" access public uses db.read, db.write {
+  if let course = db.one(Course where .id == id lock) {
+    if db.count(Booking where .course == id) >= course.places { return bad_request("Full.") }
+    db.insert(Booking { course: id, name: "x" })
+  }
+  return redirect("/login")
+}
+//# OP407 looks at what an update gives, and goes on all the same
+table Gift { code: Text max 40 unique used: Bool = false }
+table Order { code: Text max 40 index .code }
+route POST "/gift" access public form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  if db.update(Gift where .id == gift.id and not .used set .used = true) == 5 { return bad_request("x") }
+  db.insert(Order { code: form.code })
+  return redirect("/login")
+}
+//# OP407 the same with something else that has to be true
+table Gift { code: Text max 40 unique used: Bool = false }
+table Order { code: Text max 40 index .code }
+route POST "/gift" access public form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  let n = db.update(Gift where .id == gift.id and not .used set .used = true)
+  if n == 0 and form.code == "x" { return bad_request("x") }
+  db.insert(Order { code: form.code })
+  return redirect("/login")
+}
+//# ok all ways to stop when an update gives 0
+table Gift { code: Text max 40 unique used: Bool = false }
+table Order { code: Text max 40 index .code }
+fn first(id: Id<Gift>) -> Bool uses db.write { return db.update(Gift where .id == id and not .used set .used = true) == 1 }
+route POST "/a" access public form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  let n = db.update(Gift where .id == gift.id and not .used set .used = true)
+  if n < 1 or form.code == "x" { return bad_request("x") }
+  db.insert(Order { code: form.code })
+  return redirect("/login")
+}
+route POST "/b" access public form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  if db.update(Gift where .id == gift.id and not .used set .used = true) == 1 { db.insert(Order { code: form.code }) }
+  return redirect("/login")
+}
+route POST "/c" access public form { code: Text max 40 } uses db.read, db.write {
+  let gift = db.one(Gift where .code == form.code)?
+  if gift.used { return bad_request("Used.") }
+  if not first(gift.id) { return bad_request("x") }
+  db.insert(Order { code: form.code })
+  return redirect("/login")
+}
+//# OP301 whoever is banned can delete what their row belongs to, and come back
+table Device owned by owner { owner: Id<User> cascade name: Text max 9 }
+table Doc owned by owner { owner: Id<User> cascade title: Text max 99 read by Guest.person where not .banned }
+table Guest owned by doc {
+  doc: Id<Doc> cascade person: Id<User> cascade device: Id<Device> cascade banned: Bool = false
+  unique .doc, .person read by .person add by .person where not .banned
+}
+route POST "/x/{id: Id<Device>}" access signed_in(user) uses db.write { db.delete(Device for user where .id == id) return redirect("/login") }
+//# ok the same without `cascade`
+table Device owned by owner { owner: Id<User> cascade name: Text max 9 }
+table Doc owned by owner { owner: Id<User> cascade title: Text max 99 read by Guest.person where not .banned }
+table Guest owned by doc {
+  doc: Id<Doc> cascade person: Id<User> cascade device: Id<Device> banned: Bool = false
+  unique .doc, .person read by .person add by .person where not .banned
+}
+route POST "/x/{id: Id<Device>}" access signed_in(user) uses db.write { db.delete(Device for user where .id == id) return redirect("/login") }
+//# OP507 a form that changes the page while someone types, and leads to another one
+route GET "/find" access public query { q: Text? max 9 } { return page("Find", <p id="a" live>{query.q ?? ""}</p>) }
+route GET "/home" access public { return page("Home", <form action="/find" live><input name="q" aria-label="Find"/></form>) }
+//# OP507 the same id twice
+route GET "/a" access public { return page("A", <main><p id="x" live>1</p><div><p id="x">2</p></div></main>) }
+//# OP507 the same id in each turn
+route GET "/a" access public { return page("A", <main>{for n in range(0, 3) { <p id="x" live>{n}</p> }}</main>) }
+//# ok one id on each way
+route GET "/a" access public query { n: Int? min 0 max 9 } { return page("A", <main>{if query.n == 3 { <p id="x" live>1</p> } else { <p id="x" live>2</p> }}{for n in range(0, 3) { <p id="x{n}" live>{n}</p> }}</main>) }

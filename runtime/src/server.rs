@@ -77,6 +77,8 @@ pub trait App: 'static {
     const LOGIN: Option<&'static str>;
     /// The settings that have to be given, with a value for tests.
     const MADE_UP: &'static [(&'static str, &'static str)] = &[];
+    /// Whether pages change by themselves, or have forms that our script sends.
+    const SCRIPTED: bool = false;
     /// The tables that can change on pages that do so by themselves, if it has any.
     const LIVE: &'static [&'static str] = &[];
     /// The same for pages with our own script.
@@ -547,7 +549,11 @@ async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Opt
     let (parts, mut body) = req.into_parts();
     let asked = parts.headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let apart = !A::GUESTS.is_empty() && crate::cage::apart(asked);
-    if let Some((policy, page)) = Some(A::GUESTS).filter(|g| !g.is_empty() && parts.method == Method::GET).and_then(|g| crate::cage::page(g, parts.uri.path(), asked)) {
+    // Only in a frame. As a page of its own it would stand under the name of this site, and
+    // look like a part of it. `empty` is a script that asks, like the one of ours that has a
+    // page for when there is no connection. Browsers that still have an older one ask like that.
+    let framed = || parts.headers.get("sec-fetch-dest").is_none_or(|d| d == "iframe" || d == "empty");
+    if let Some((policy, page)) = Some(A::GUESTS).filter(|g| !g.is_empty() && parts.method == Method::GET && framed()).and_then(|g| crate::cage::page(g, parts.uri.path(), asked)) {
         let mut out = respond(200, HTML, "", page.into());
         if let Ok(p) = HeaderValue::from_str(&policy) {
             out.headers_mut().insert(header::CONTENT_SECURITY_POLICY, p);
@@ -606,7 +612,7 @@ async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Opt
     let out = {
         let cx = Ctx::new(&arena, &req, &w.pool);
         *cx.incoming.borrow_mut() = later;
-        if !A::LIVE.is_empty() && !writes && req.header("accept") == Some(EVENTS) {
+        if A::SCRIPTED && !writes && req.header("accept") == Some(EVENTS) {
             *cx.read.borrow_mut() = Some(vec![]);
         }
         finish::<A>(&cx).await
@@ -679,7 +685,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let read = cx.read.take();
     // Our own script follows a redirect itself. If the browser did, nobody would know
     // where it led, and one to another site would look as if nothing was done.
-    let by_script = !A::LIVE.is_empty() && cx.req.header("op-live").is_some();
+    let by_script = A::SCRIPTED && cx.req.header("op-live").is_some();
     let redirect = |status: u16, to: &str| {
         let mut out = redirect::<A>(status, to)?;
         if by_script {
@@ -724,6 +730,9 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             // Tries and mails are counted over 5 minutes.
             if status == 429 {
                 out.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("300"));
+            }
+            if m == crate::work::NEEDED {
+                out.headers_mut().insert(HeaderName::from_static("op-now"), HeaderValue::from(crate::work::clock()));
             }
             out
         }

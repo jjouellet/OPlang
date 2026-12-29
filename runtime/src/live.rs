@@ -13,7 +13,7 @@ use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tokio_postgres::AsyncMessage;
 
 /// The script for those pages, and its fingerprint. The policy of a page allows
@@ -74,6 +74,9 @@ static THERE: Notify = Notify::const_new();
 const PAUSE: Duration = Duration::from_millis(50);
 /// Proxies end a connection on which nothing happens.
 const BEAT: Duration = Duration::from_secs(20);
+/// So long after someone came, their browser comes again, and the page says whether they
+/// may still see it. Without that, whoever has signed out would hear of changes for ever.
+const LIFE: Duration = Duration::from_secs(600);
 const AGAIN: Duration = Duration::from_secs(3);
 /// A site that nobody looks at keeps no connection to its database.
 const UNUSED: Duration = Duration::from_secs(30);
@@ -114,7 +117,9 @@ pub(crate) fn stop() {
     STOPPED.store(true, SeqCst);
     NEWS.send_replace(None);
 }
-fn count(n: u16) -> u64 {
+/// How often a table has changed. Whoever reads it asks this first, so that they hear of
+/// what changes while they do.
+pub(crate) fn count(n: u16) -> u64 {
     TABLES.get().and_then(|t| t.1.get(usize::from(n))).map_or(0, |v| v.load(SeqCst))
 }
 fn note(all: impl Iterator<Item = u16>) {
@@ -141,18 +146,25 @@ pub(crate) struct Line {
 struct Seen {
     tables: Vec<(u16, u64)>,
     news: watch::Receiver<Option<u64>>,
+    /// When it says something at the latest, and when it ends.
+    beat: Instant,
+    end: Instant,
 }
 impl Line {
     /// Says which start of the program this is, and then nothing until that ends.
     pub(crate) fn version(who: IpAddr) -> Option<Line> {
         Line::new(who, &[], *WRITING.get()?)
     }
-    /// For what the page has read. `print` stands for what is in it now. `None` if
+    /// For what the page has read, with the `count` of each before that. `print` stands for what is in it now. `None` if
     /// there is no place left.
-    pub(crate) fn new(who: IpAddr, tables: &[u16], print: u64) -> Option<Line> {
+    pub(crate) fn new(who: IpAddr, tables: &[(u16, u64)], print: u64) -> Option<Line> {
         let _place = Place::take(&LINES, who, 1, MOST_LINES.load(SeqCst))?;
-        let all: BTreeSet<u16> = tables.iter().copied().collect();
-        let seen = Seen { tables: all.into_iter().map(|n| (n, count(n))).collect(), news: NEWS.subscribe() };
+        let mut all = tables.to_vec();
+        // The first time counts.
+        all.sort_unstable();
+        all.dedup_by_key(|t| t.0);
+        let now = Instant::now();
+        let seen = Seen { tables: all, news: NEWS.subscribe(), beat: now + BEAT, end: now + LIFE };
         let first = Bytes::from(format!("data: {print:x}\n\n"));
         Some(Line { next: Box::pin(async move { (Some(first), seen) }), _place, _open: Open::new() })
     }
@@ -165,7 +177,7 @@ impl Line {
 async fn wait(mut seen: Seen) -> (Option<Bytes>, Seen) {
     loop {
         // Looks before it waits, so nothing falls in between.
-        if STOPPED.load(SeqCst) {
+        if STOPPED.load(SeqCst) || Instant::now() >= seen.end {
             return (None, seen);
         }
         seen.news.borrow_and_update();
@@ -175,9 +187,12 @@ async fn wait(mut seen: Seen) -> (Option<Bytes>, Seen) {
             new |= std::mem::replace(had, now) != now;
         }
         if new {
+            seen.beat = Instant::now() + BEAT;
             return (Some(Bytes::from_static(b"data: \n\n")), seen);
         }
-        if timeout(BEAT, seen.news.changed()).await.is_err() {
+        // Changes elsewhere wake it too, and do not put this off.
+        if timeout_at(seen.beat, seen.news.changed()).await.is_err() {
+            seen.beat = Instant::now() + BEAT;
             return (Some(Bytes::from_static(b":\n\n")), seen);
         }
     }
@@ -283,7 +298,7 @@ mod tests {
         rt.block_on(async {
             start(&["note", "share"], 4);
             let who = IpAddr::from([127, 0, 0, 1]);
-            let mut line = Line::new(who, &[1, 1], 0xab).unwrap();
+            let mut line = Line::new(who, &[(1, count(1)), (1, count(1))], 0xab).unwrap();
             let mut next = async || poll_fn(|c| line.poll(c)).await;
             assert_eq!(next().await.unwrap(), "data: ab\n\n");
             changed(&[0]);
@@ -297,6 +312,30 @@ mod tests {
                 heard(said, "me");
                 assert_eq!(next().await.unwrap(), "data: \n\n");
             }
+            // What changed while the page was made counts too.
+            let before = count(1);
+            changed(&[1]);
+            let mut late = Line::new(who, &[(1, before), (1, count(1))], 0).unwrap();
+            let mut said = async || poll_fn(|c| late.poll(c)).await;
+            assert_eq!((said().await.unwrap(), said().await.unwrap()), ("data: 0\n\n".into(), "data: \n\n".into()));
+            // Changes elsewhere do not keep it from saying that it is still there, and
+            // after a while it ends.
+            let (from, mut beats) = (Instant::now(), 0);
+            let others = async {
+                loop {
+                    sleep(Duration::from_secs(7)).await;
+                    changed(&[0]);
+                    NEWS.send_modify(|n| *n = n.map(|n| n + 1));
+                }
+            };
+            let hears = async {
+                while let Some(b) = said().await {
+                    assert_eq!(b, ":\n\n");
+                    beats += 1;
+                }
+            };
+            tokio::select! { _ = others => {}, _ = hears => {} }
+            assert!((29..=30).contains(&beats) && from.elapsed() <= LIFE + BEAT, "{beats} {:?}", from.elapsed());
             assert_eq!(tell(&BTreeSet::from([0, 1]), "me"), "me\nnote\nshare");
             stop();
             assert_eq!(next().await, None);

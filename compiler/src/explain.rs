@@ -513,18 +513,14 @@ fn moves(nodes: &[Node]) -> bool {
         Node::Text(_) | Node::Ex(_) => false,
     })
 }
-/// How the address of every frame begins that a page shows.
-fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
-    fn look(nodes: &[Node], f: &mut dyn FnMut(&str)) {
+type Attrs = [(String, Span, Attr)];
+/// Every element that a page of the program has, by its name.
+fn elements(p: &Program, f: &mut dyn FnMut(&str, &Attrs)) {
+    fn look(nodes: &[Node], f: &mut dyn FnMut(&str, &Attrs)) {
         for n in nodes {
             match n {
                 Node::Elem { name, attrs, kids, .. } => {
-                    let src = attrs.iter().find(|a| name == "iframe" && a.0 == "src");
-                    if let Some((_, _, Attr::Str(parts))) = src {
-                        if let Some(Part::Lit(l)) = parts.first() {
-                            f(l);
-                        }
-                    }
+                    f(name, attrs);
                     look(kids, f);
                 }
                 Node::For(_, kids) => look(kids, f),
@@ -538,6 +534,19 @@ fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
             look(nodes, f);
         }
     }
+}
+/// How the value of an attribute begins, if that is written in place.
+fn begins<'a>(attrs: &'a Attrs, name: &str) -> Option<&'a str> {
+    match &attrs.iter().find(|a| a.0 == name)?.2 {
+        Attr::Str(parts) => if let Some(Part::Lit(l)) = parts.first() { Some(l) } else { None },
+        _ => None,
+    }
+}
+/// How the address of every frame begins that a page shows.
+fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
+    elements(p, &mut |name, attrs| if name == "iframe" {
+        begins(attrs, "src").into_iter().for_each(&mut *f);
+    });
 }
 /// What these statements do with rows and jobs, and the functions that they call.
 fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p str>) {
@@ -836,11 +845,16 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             Some((t, _)) => said.line(format!("gets {}, and so can whoever wrote it", show(t))),
             None => said.line("gets nothing"),
         }
+        let mut field = false;
+        elements(p, &mut |name, attrs| field |= name == "guest" && begins(attrs, "is") == Some(&g.name) && attrs.iter().any(|a| a.0 == "value"));
+        if field {
+            said.line("also gets what is in the field that it fills in");
+        }
         if !g.reaches.is_empty() {
             said.line(format!("may reach {}", g.reaches.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(", ")));
         }
         if g.own {
-            said.line("has an address of its own, where it can keep things in the browser of a visitor");
+            said.line("has an address of its own, where it can keep things in the browser of a visitor, open windows and send forms");
         }
     }
     if let Some((table, _, days)) = &p.visits {

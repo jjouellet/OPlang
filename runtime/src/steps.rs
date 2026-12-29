@@ -6,6 +6,7 @@ use crate::Ctx;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,20 +47,35 @@ fn within(url: &str, name: &str) -> Option<String> {
     Some(format!("{scheme}://{server}/{name}{options}"))
 }
 
+/// What a server says when someone else has its port.
+const TAKEN: &str = "in use";
+
 impl World {
     pub fn new<A: App>() -> Result<World, String> {
+        // Nobody holds the port that it finds until the server takes it.
+        for _ in 0..4 {
+            match World::with::<A>() {
+                Err(why) if why.contains(TAKEN) => {}
+                done => return done,
+            }
+        }
+        World::with::<A>()
+    }
+    fn with<A: App>() -> Result<World, String> {
         let port = TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
-        let name = format!("op_test_{}_{port}", std::process::id());
+        let name = format!("op_test_{}", crate::auth::hex(&crate::auth::random::<16>()));
+        // Others on this computer can write there too, so it has to be new, and only ours.
         let log = std::env::temp_dir().join(&name);
+        let to = std::fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log).map_err(|e| e.to_string())?;
         let mut database = None;
         if !A::NEEDS.tables.is_empty() {
             let place = std::env::var(PLACE).map_err(|_| format!("this test opens pages, so it needs an empty database. `./oplang test` starts one. Without that, put the address of a Postgres for tests in {PLACE}"))?;
-            asks(&place, &format!("CREATE DATABASE {name}"))?;
+            asks(&place, &format!("CREATE DATABASE {name}")).inspect_err(|_| _ = std::fs::remove_file(&log))?;
             database = Some((within(&place, &name).ok_or_else(|| format!("{PLACE} is not an address of a database"))?, place));
         }
         let own = std::env::current_exe().map_err(|e| e.to_string())?;
         let command = |what: &str| -> Result<Command, String> {
-            let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| e.to_string())?;
+            let out = to.try_clone().map_err(|e| e.to_string())?;
             let mut c = Command::new(&own);
             // Nothing of a real site, so that a test says the same everywhere.
             c.arg(what).env_clear().envs(A::MADE_UP.iter().copied());
@@ -77,7 +93,8 @@ impl World {
             }
             let mut server = command("serve")?.spawn().map_err(|e| e.to_string())?;
             let end = Instant::now() + WAIT;
-            while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            // Whatever answers there could also be something else.
+            while !said().lines().any(|l| l.starts_with("Listening on ")) {
                 if server.try_wait().map_err(|e| e.to_string())?.is_some() || Instant::now() > end {
                     let _ = server.kill();
                     let _ = server.wait();

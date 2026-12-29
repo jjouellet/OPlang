@@ -164,7 +164,7 @@ pub struct Ctx<'a> {
     pub(crate) print: Cell<u64>,
     /// The tables that it has read, if it is for someone who waits for changes, and
     /// those that it has changed.
-    pub(crate) read: RefCell<Option<Vec<u16>>>,
+    pub(crate) read: RefCell<Option<Vec<(u16, u64)>>>,
     pub(crate) wrote: RefCell<Vec<u16>>,
     #[cfg(feature = "jobs")]
     pub(crate) started: Cell<bool>,

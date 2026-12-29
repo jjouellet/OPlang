@@ -71,7 +71,15 @@ struct Source<'p> {
     near: Rc<[Key<'p>]>,
     /// The row and the column that led to it, as in `.author.name`.
     link: Option<(usize, &'p str)>,
+    /// Whether it was locked, and goes on as well when there is no such row. Then nobody
+    /// has to wait. Not when it was found by its id alone: what has that id does not go
+    /// into a table without it.
+    maybe: bool,
 }
+
+/// Where a query is, and whether a condition can be false and can be true when that has
+/// changed nothing.
+type AtZero = (Span, [bool; 2]);
 
 /// The last `Hold` in `Flow::holds` of all that there are at some place in the program.
 type Locks = Option<usize>;
@@ -159,6 +167,8 @@ struct Add<'p> {
     t: &'p Table,
     s: Span,
     from: Origins<'p>,
+    /// What decides that it gets this far.
+    gate: Origins<'p>,
     new: bool,
     later: bool,
 }
@@ -279,6 +289,8 @@ struct Flow<'a, 'p> {
     ways: Vec<(usize, usize, bool)>,
     /// What each part of an `if` asks for, and what that comes from.
     tests: HashMap<(usize, usize), (&'p Cond, Origins<'p>)>,
+    /// The same about the queries in it. Not there if that is hard to say.
+    zero: HashMap<(usize, usize), Vec<AtZero>>,
     /// The changes after which it ends with an error where someone else was faster, and
     /// then nothing of all this happens.
     undone: HashSet<Span>,
@@ -435,6 +447,7 @@ impl<'p> Gen<'p> {
             handed: false,
             ways: vec![],
             tests: HashMap::new(),
+            zero: HashMap::new(),
             undone: HashSet::new(),
             route: false,
             fresh: false,
@@ -534,7 +547,7 @@ impl<'p> Flow<'_, 'p> {
     }
     /// The person who makes the request, or whom a token was for.
     fn person(&mut self, s: Span) -> Val<'p> {
-        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Loaded, s, table: Some("User"), locked: Some(false), held: None, fresh: false, late: false, many: false, q: None, by: vec![], near: Rc::default(), link: None });
+        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Loaded, s, table: Some("User"), locked: Some(false), held: None, fresh: false, late: false, many: false, q: None, by: vec![], near: Rc::default(), link: None, maybe: false });
         self.row(of)
     }
     /// What decided so far that it gets here.
@@ -582,6 +595,7 @@ impl<'p> Flow<'_, 'p> {
                         by: vec![],
                         near: Rc::default(),
                         link: None,
+                        maybe: false,
                     });
                     let v = Val { key: Some(vec![Word::Path(name)]), ..f.row(of) };
                     f.bind(name, *s, v, false);
@@ -626,7 +640,7 @@ impl<'p> Flow<'_, 'p> {
                 };
                 // Whoever is signed in did not come from a query with `lock`.
                 let locked = (*ty == Ty::SignedIn).then_some(false);
-                let of = me.source((*s, 0, 0), |_| Source { kind: Kind::Given(i), s: *s, table, locked, held: None, fresh: false, late: false, many, q: None, by: vec![], near: Rc::default(), link: None });
+                let of = me.source((*s, 0, 0), |_| Source { kind: Kind::Given(i), s: *s, table, locked, held: None, fresh: false, late: false, many, q: None, by: vec![], near: Rc::default(), link: None, maybe: false });
                 let v = Val { key: Some(vec![Word::Given(i)]), ..me.row(of) };
                 me.bind(n, *s, v, false);
             }
@@ -647,6 +661,54 @@ impl<'p> Flow<'_, 'p> {
         let ways = self.ways.len();
         self.scoped(|f| body.iter().for_each(|s| f.stmt(s)));
         self.ways.truncate(ways);
+    }
+    /// Keeps what a part of an `if` asks for.
+    fn test(&mut self, at: (usize, usize), c: &'p Cond, from: &Origins<'p>) {
+        let wrote = from.iter().map(|o| &self.sources[o.of]).filter(|w| matches!(w.kind, Kind::Wrote)).map(|w| w.s);
+        let zero = if let Cond::If(e) = c { wrote.filter_map(|s| Some((s, self.at_zero(e, s)?))).collect() } else { vec![] };
+        self.zero.insert(at, zero);
+        self.tests.insert(at, (c, from.clone()));
+    }
+    /// Whether a condition can be false, and true, after the query at `s` has changed
+    /// nothing. `None` if it does more with that number than to compare it.
+    fn at_zero(&self, e: &'p Expr, s: Span) -> Option<[bool; 2]> {
+        let its = |o: &Origin| self.sources[o.of].s == s && matches!(self.sources[o.of].kind, Kind::Wrote);
+        let number = |e: &'p Expr| match &e.k {
+            E::Int(n) => Some(*n),
+            E::Db(..) if e.s == s => Some(0),
+            E::Name(n) => self.names.find(n).filter(|x| x.v.from.len() == 1 && x.v.from.iter().all(|o| its(o) && o.how == How::Same)).map(|_| 0),
+            _ => None,
+        };
+        match &e.k {
+            E::Not(x) => self.at_zero(x, s).map(|[no, yes]| [yes, no]),
+            E::Bin(Op::And, a, b) => self.at_zero(a, s).zip(self.at_zero(b, s)).map(|(a, b)| [a[0] || b[0], a[1] && b[1]]),
+            E::Bin(Op::Or, a, b) => self.at_zero(a, s).zip(self.at_zero(b, s)).map(|(a, b)| [a[0] && b[0], a[1] || b[1]]),
+            _ => {
+                if let E::Bin(op, a, b) = &e.k {
+                    if let Some((a, b)) = number(a).zip(number(b)) {
+                        let is = match op {
+                            Op::Eq => a == b,
+                            Op::Ne => a != b,
+                            Op::Lt => a < b,
+                            Op::Le => a <= b,
+                            Op::Gt => a > b,
+                            Op::Ge => a >= b,
+                            _ => return None,
+                        };
+                        return Some([!is, is]);
+                    }
+                }
+                let mut about = false;
+                crate::walk::expr(e, &mut |x| about |= match &x.k {
+                    E::Db(..) => x.s == s,
+                    E::Name(n) => self.names.find(n).is_some_and(|x| x.v.from.iter().any(its)),
+                    // A function can give whether that worked.
+                    E::Call(f, _) => matches!(f.k, E::Name(_)),
+                    _ => false,
+                });
+                (!about).then_some([true, true])
+            }
+        }
     }
     /// If one of these did not work, the request ends with an error.
     fn undone(&mut self, from: &Origins<'p>) {
@@ -708,10 +770,12 @@ impl<'p> Flow<'_, 'p> {
                     if Gen::returns(yes) {
                         ends.pop();
                     }
-                    self.tests.insert((of, i), (c, v.from.clone()));
+                    self.test((of, i), c, &v.from);
                     self.ways.push((of, i, false));
                     if yes.iter().any(|s| matches!(s, Stmt::Return(_, Some(e)) if undoes(e))) {
-                        self.undone(&v.from);
+                        // Not `== 5`, which goes on after a query that has changed nothing.
+                        let open: Vec<_> = self.zero[&(of, i)].iter().filter(|z| z.1[0]).map(|z| z.0).collect();
+                        self.undone(&v.from.iter().filter(|o| !open.contains(&self.sources[o.of].s)).copied().collect::<BTreeSet<_>>().into());
                     }
                     self.ask(&v.from);
                     // Only one of these happens.
@@ -911,6 +975,9 @@ impl<'p> Flow<'_, 'p> {
                 let v = self.value(x);
                 // Without a row like that it stops here, or when a function gives
                 // `none` because of something. Not because of what the value is.
+                for o in v.from.iter().filter(|o| o.col.is_none()) {
+                    self.sources[o.of].maybe = false;
+                }
                 let mut asks = self.tested(&v.from);
                 asks.extend(v.from.iter().filter(|o| !self.whole(o) && o.how != How::Same));
                 asks.extend(v.from.iter().filter(|o| self.whole(o)).map(|o| Origin { col: Some(THIS), how: How::Worked, ..*o }));
@@ -972,7 +1039,7 @@ impl<'p> Flow<'_, 'p> {
                 let (of, ways, locks, mut ends) = (self.number((e.s, usize::MAX)), self.ways.len(), self.does.locks, vec![]);
                 for (i, (c, yes)) in all.iter().enumerate() {
                     let (asks, v) = self.cond(c, |f| f.until(&mut ends, |f| f.way((of, i, true), |f| f.value(yes))));
-                    self.tests.insert((of, i), (c, asks.from.clone()));
+                    self.test((of, i), c, &asks.from);
                     self.ways.push((of, i, false));
                     self.ask(&asks.from);
                     out = Some(out.map_or(v.clone(), |o| self.either(&o, &v)));
@@ -1220,8 +1287,8 @@ impl<'p> Flow<'_, 'p> {
             ("take", _) => self.short(v),
             // How many rows there are says nothing about what is in one.
             ("len" | "is_empty", _) if v.from.iter().all(|o| o.col.is_none()) => {
-                let all = v.from.iter().filter(|o| self.whole(o) && self.sources[o.of].many);
-                Val::of(Rc::new(all.map(|o| Origin { col: Some(ANY), how: How::Worked, ..*o }).collect()))
+                let all = v.from.iter().filter(|o| self.whole(o)).map(|o| (o, &self.sources[o.of])).filter(|(_, x)| x.many || x.maybe);
+                Val::of(Rc::new(all.map(|(o, x)| Origin { col: Some(if x.many { ANY } else { THIS }), how: How::Worked, ..*o }).collect()))
             }
             _ => {
                 let mut key = v.key.clone().filter(|_| args.is_empty());
@@ -1263,7 +1330,9 @@ impl<'p> Flow<'_, 'p> {
         for add in &does.adds {
             let from = self.moved(&add.from, args, s);
             let from = if add.new { self.made([from, here.clone()], How::Worked) } else { from };
-            self.added(Add { from, ..*add });
+            let gate = self.moved(&add.gate, args, s);
+            let gate = self.made([gate, here.clone()], How::Worked);
+            self.added(Add { from, gate, ..*add });
         }
         for from in &does.secrets {
             let from = self.moved(from, args, s);
@@ -1297,6 +1366,9 @@ impl<'p> Flow<'_, 'p> {
             if let Some((c, from)) = self.tests.get(&(w.0, w.1)).cloned() {
                 let from = self.moved(&from, args, s);
                 self.tests.insert((of, w.1), (c, from));
+            }
+            if let Some(zero) = self.zero.get(&(w.0, w.1)).cloned() {
+                self.zero.insert((of, w.1), zero);
             }
             all.push((of, w.1, w.2));
         }
@@ -1476,12 +1548,12 @@ impl<'p> Flow<'_, 'p> {
                 // `.state = State.Accepted`, after a look at how many are.
                 let one_more = |o: &&Origin| o.col == Some(ANY) && self.sources[o.of].by.iter().any(|(c, k)| k.is_some() && set.iter().any(|(n, v)| n == c && v.key == *k));
                 let from = Rc::new(self.gate().iter().filter(one_more).copied().collect());
-                self.added(Add { t, s, from, new: false, later: false });
+                self.added(Add { t, s, from, gate: self.gate(), new: false, later: false });
                 let taken = set.iter().find(|(_, v)| self.mine(v)).map(|x| x.0);
                 let many = !at.iter().any(|(c, _)| self.g.only_one(&t.name, c));
                 let by = at.iter().map(|(c, v)| (*c, v.key.clone())).collect();
                 self.changed(t, q, s, Marks::Sets, (at, only, among.into()), taken);
-                let of = self.source((s, 1, 0), |_| Source { kind: Kind::Loaded, s, table: Some(&t.name), locked: Some(true), held: None, fresh: true, late: false, many, q: Some(q), by, near: Rc::default(), link: None });
+                let of = self.source((s, 1, 0), |_| Source { kind: Kind::Loaded, s, table: Some(&t.name), locked: Some(true), held: None, fresh: true, late: false, many, q: Some(q), by, near: near.into(), link: None, maybe: false });
                 self.hold([of].into());
             }
             return self.wrote(s);
@@ -1499,15 +1571,18 @@ impl<'p> Flow<'_, 'p> {
                 Rc::new(asks)
             });
             let from = self.made(asks.chain([Rc::new(on), self.gate()]), How::Worked);
-            self.added(Add { t, s, from, new: true, later: false });
+            self.added(Add { t, s, from, gate: self.gate(), new: true, later: false });
             let at = q.fields.iter().zip(&new).map(|(f, v)| (f.0.as_str(), v.clone())).collect();
             self.changed(t, q, s, Marks::Adds, (at, false, Rc::default()), None);
         }
         let one = at.iter().any(|(c, _)| self.g.only_one(&t.name, c));
+        let by_id = only && matches!(at[..], [("id", _)]);
         // What a total was made of.
         let mut cols = vec![];
         q.of.iter().chain(q.fields.iter().map(|f| &f.2).filter(|_| op == "group")).for_each(|e| sql::ways(e, &mut |p| cols.push(p)));
         let whole = ["one", "all", "insert"].contains(&op);
+        // Being empty has to say something about what is counted: no teams, so nobody in them.
+        let maybe = q.lock.is_some() && if op == "one" { !by_id } else { !only || at.len() > 1 };
         if op == "count" {
             cols = vec![vec![(ANY, s)]];
         } else if !whole && cols.is_empty() {
@@ -1527,6 +1602,7 @@ impl<'p> Flow<'_, 'p> {
             by: if op == "insert" { q.fields.iter().zip(&new).map(|(f, v)| (f.0.as_str(), v.key.clone())).collect() } else { at.into_iter().map(|(c, v)| (c, v.key)).collect() },
             near: near.into(),
             link: None,
+            maybe,
         });
         if q.lock.is_some() {
             self.hold([of].into());
@@ -1584,18 +1660,24 @@ impl<'p> Flow<'_, 'p> {
     /// a lock on a row that everyone needs who gets to this one: the course of the
     /// bookings that it counts, and not the gift that someone gives with it. For a row that
     /// is `new`, a lock on all that are there keeps nobody from adding the first one.
-    fn waited(&self, of: usize, new: bool) -> bool {
+    /// `gate` is what decides that it gets this far.
+    fn waited(&self, of: usize, new: bool, gate: &Origins<'p>) -> bool {
         let row = &self.sources[of];
         let behind = if row.held.is_none() { Default::default() } else { self.behind(of, true) };
         let all = |l: usize| new && self.sources[l].many && self.sources[l].table == row.table;
-        self.held(row.held).any(|h| h.lock.iter().all(|l| !all(*l) && self.shared(*l, &behind)))
+        self.held(row.held).any(|h| h.lock.iter().all(|l| !all(*l) && self.shared(*l, &behind) && self.there(*l, gate)))
+    }
+    /// Whether it only gets this far when there was such a row to lock.
+    fn there(&self, lock: usize, gate: &Origins<'p>) -> bool {
+        !self.sources[lock].maybe || gate.len() >= MOST_ORIGINS || gate.iter().any(|o| o.of == lock)
     }
     fn shared(&self, lock: usize, behind: &Behind<'_, 'p>) -> bool {
         let row = &self.sources[lock];
         // What was worked out is not followed.
-        let same = |k: &Option<Key<'p>>| matches!(k.as_deref(), None | Some([Word::Name(_), ..])) || self.settled(k.as_ref(), behind, 4);
+        let same = |k: Option<&Key<'p>>| k.is_none_or(|k| matches!(k[..], [Word::Name(_), ..])) || self.settled(k, behind, 4);
         let one = |c: &str| row.table.is_some_and(|t| self.g.only_one(t, c));
-        row.by.iter().all(|b| same(&b.1)) || row.by.iter().any(|b| one(b.0) && same(&b.1))
+        // `.id in form.ids` can find other rows than those that someone else locks.
+        row.by.iter().all(|b| same(b.1.as_ref())) && row.near.iter().all(|k| same(Some(k))) || row.by.iter().any(|b| one(b.0) && same(b.1.as_ref()))
     }
     /// What is the same for all who find the row `of`: what it was found by, the rows that
     /// only they have, what these were found by, and so on. With `near`, also what a condition
@@ -1623,7 +1705,7 @@ impl<'p> Flow<'_, 'p> {
     }
     /// How many rows a query has changed.
     fn wrote(&mut self, s: Span) -> Val<'p> {
-        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Wrote, s, table: None, locked: None, held: None, fresh: false, late: false, many: false, q: None, by: vec![], near: Rc::default(), link: None });
+        let of = self.source((s, 0, 0), |_| Source { kind: Kind::Wrote, s, table: None, locked: None, held: None, fresh: false, late: false, many: false, q: None, by: vec![], near: Rc::default(), link: None, maybe: false });
         self.row(of)
     }
 
@@ -1752,7 +1834,7 @@ impl<'p> Flow<'_, 'p> {
         // What a job has looked at itself was judged there. It can have looked at the same
         // as what started it, and at no less.
         let again = |o: &Origin| add.from.iter().filter(asks).any(|x| row(x).late && row(x).by.iter().all(|b| b.1.is_some() && row(o).by.contains(b)));
-        let seen = add.from.iter().filter(asks).find(|o| row(o).fresh && !self.only_there(o.of) && if add.later { !row(o).late && !again(o) } else { !self.waited(o.of, true) });
+        let seen = add.from.iter().filter(asks).find(|o| row(o).fresh && !self.only_there(o.of) && if add.later { !row(o).late && !again(o) } else { !self.waited(o.of, true, &add.gate) });
         if let Some(o) = seen {
             if add.later {
                 self.g.err("OP407", format!("A job adds to `{}` here, after what started it has looked at what is in there. Others can do the same in between.", add.t.name), add.s).help =
@@ -1816,8 +1898,12 @@ impl<'p> Flow<'_, 'p> {
     }
     /// What to say about a lock that does not help.
     fn in_vain(&self, of: usize) -> String {
-        let lock = self.sources[of].held.and_then(|h| self.sources[*self.holds[h].lock.last()?].table);
-        lock.map_or(String::new(), |t| format!(" What is locked in `{t}` does not help, because others get here without that same row."))
+        let lock = self.sources[of].held.and_then(|h| Some(&self.sources[*self.holds[h].lock.last()?]));
+        lock.and_then(|l| Some((l.table?, l.maybe, l.many))).map_or(String::new(), |(t, maybe, many)| match maybe {
+            true if many => format!(" What is locked in `{t}` does not help, because this goes on when there are no such rows, and then nobody waits. Stop when it `.is_empty()`."),
+            true => format!(" What is locked in `{t}` does not help, because this goes on when there is no such row, and then nobody waits. Write `?` after that query."),
+            false => format!(" What is locked in `{t}` does not help, because others get here without that same row."),
+        })
     }
     fn lost(&mut self, save: &Save<'p>, of: usize) {
         let (col, e) = (save.col, save.e);
@@ -1974,7 +2060,12 @@ impl<'p> Flow<'_, 'p> {
     fn both(&self, m: &Mark<'p>, x: &Twice<'p>, marks: &[Mark<'p>]) -> Option<usize> {
         let row = |o: &Origin| &self.sources[o.of];
         // It stops where someone else was faster.
-        let told = |s: Span| self.undone.contains(&s) || x.gate.iter().any(|o| row(o).s == s);
+        let told = |s: Span| {
+            let mut ifs = x.ways.iter().filter_map(|w| Some((w.2, self.zero.get(&(w.0, w.1))?.iter().find(|z| z.0 == s)?.1))).peekable();
+            // It gets here all the same where the condition can be like that then.
+            let open = ifs.peek().is_some() && ifs.all(|(is, can)| can[usize::from(is)]);
+            self.undone.contains(&s) || !open && x.gate.iter().any(|o| row(o).s == s)
+        };
         if m.steps || apart(&m.ways, &x.ways) || m.asks && (m.s == x.s || told(m.s)) {
             return None;
         }
@@ -1991,7 +2082,7 @@ impl<'p> Flow<'_, 'p> {
         let found: Vec<_> = x.gate.iter().filter(asked).filter(|o| about(m, o.of)).map(|o| o.of).collect();
         // Also when it looks again, after it has locked the row. What was locked before a job
         // began is free again by then.
-        let sure = |of: &usize| (!m.later || self.sources[*of].late) && (self.sources[*of].locked != Some(false) || self.waited(*of, false));
+        let sure = |of: &usize| (!m.later || self.sources[*of].late) && (self.sources[*of].locked != Some(false) || self.waited(*of, false, &x.gate));
         // So does the second one that wants to add a row for this one.
         let once = |n: &Mark<'p>, of: usize| n.does == Marks::Adds && told(n.s) && self.again(&n.unlike, &n.at, of);
         let ends = |of: &usize| marks.iter().any(|n| !apart(&n.ways, &x.ways) && (n.steps && about(n, *of) || once(n, *of)));

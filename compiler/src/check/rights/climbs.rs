@@ -310,6 +310,12 @@ impl<'p> Gen<'p> {
                 let says = format!("`.{c}` decides what people in {} may do, and with this line they can {can} and add themselves again, with another one.", table.name);
                 more.push((r.rule.s, says, format!("Let them do that only while it changes nothing, in a line of its own: `{what} by {} where {when}`.", whom(r.rule))));
             }
+            // What goes with a row of their own is gone when they delete that one.
+            let along = |x: &&Column| x.cascade && x.name != person && x.name != *link && matches!(bare(&x.ty), Ty::Id(to) if self.theirs_to_delete(to, &mut HashSet::new()));
+            if let Some(x) = table.cols.iter().find(along).filter(|_| !back.is_empty() && kept(None)) {
+                let says = format!("`.{c}` decides what people in {} may do. Who deletes what `.{}` leads to deletes this row too, and can then add themselves again, with another one.", table.name, x.name);
+                more.push((x.s, says, format!("Leave out `cascade` for `.{}`. Then nobody can delete that while a row like this belongs to it.", x.name)));
+            }
             found.extend(more);
         }
         for (s, says, help) in found {
@@ -318,6 +324,16 @@ impl<'p> Gen<'p> {
                 self.err("OP301", says, s).help = Some(help);
             }
         }
+    }
+    /// Whether people have rows of their own in a table and the program deletes some there,
+    /// or in one that these belong to.
+    fn theirs_to_delete(&self, t: &'p str, seen: &mut HashSet<&'p str>) -> bool {
+        let Some(t) = self.table(t).filter(|t| t.name != "User" && seen.insert(&t.name)) else { return false };
+        let own = self.rights.get(t.name.as_str()).is_some_and(|r| matches!(r.own, Some(Via::Person(_))));
+        let bodies = self.p.routes.iter().map(|r| &r.body).chain(self.p.funcs.iter().map(|f| &f.body));
+        let mut deletes = false;
+        bodies.flatten().filter(|_| own).for_each(|s| crate::walk::stmt(s, &mut |e| deletes |= matches!(&e.k, E::Db(op, q) if op == "delete" && q.table == t.name)));
+        deletes || t.cols.iter().filter(|c| c.cascade).any(|c| matches!(bare(&c.ty), Ty::Id(to) if self.theirs_to_delete(to, seen)))
     }
     /// Whether a line lets someone change one of these columns, or a query does that. The
     /// owner needs no line for it.

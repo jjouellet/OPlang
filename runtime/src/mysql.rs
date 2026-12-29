@@ -579,6 +579,8 @@ struct Conn {
     spent: bool,
     /// Whether it gives up by itself when the database says nothing.
     alone: bool,
+    /// Whether what comes next is for a request that has to go on.
+    sure: bool,
 }
 /// A query that the database remembers: its number for that, how many values it takes,
 /// and which one of this connection it was the last time.
@@ -613,7 +615,7 @@ const SHA2: &str = "caching_sha2_password";
 
 impl Conn {
     fn new(line: Box<dyn Stream>) -> Conn {
-        Conn { line, got: BytesMut::new(), out: vec![], turn: 0, asked: HashMap::new(), most: REMEMBERED.0, count: 0, since: Instant::now(), spent: false, alone: false }
+        Conn { line, got: BytesMut::new(), out: vec![], turn: 0, asked: HashMap::new(), most: REMEMBERED.0, count: 0, since: Instant::now(), spent: false, alone: false, sure: false }
     }
     async fn fill(&mut self, n: usize) -> Result<(), Fault> {
         while self.got.len() < n {
@@ -633,13 +635,20 @@ impl Conn {
         timeout(ANSWER_TIME, self.next()).await.unwrap_or_else(|_| Err(Fault::Lost(format!("it said nothing for {} seconds", ANSWER_TIME.as_secs()))))
     }
     async fn next(&mut self) -> Result<Bytes, Fault> {
-        let mut before = BytesMut::new();
+        let (mut before, mut held) = (BytesMut::new(), Held::default());
         loop {
             self.fill(4).await?;
             let head = self.got.split_to(4);
             let len = usize::from(head[0]) | usize::from(head[1]) << 8 | usize::from(head[2]) << 16;
-            if head[3] != self.turn || before.len() > MAX_ROWS_SIZE {
+            if head[3] != self.turn {
                 return Err(odd());
+            }
+            // It comes in several messages, and nobody else counts them until it is all there.
+            if before.len() + len > MAX_ROWS_SIZE {
+                return Err(Fault::Ours(Stop::Internal("a query returned more than 64 MB".into())));
+            }
+            if len == PART && !held.set(2 * (before.len() + len), self.sure) {
+                return Err(Fault::Ours(Stop::Busy));
             }
             self.turn = self.turn.wrapping_add(1);
             self.fill(len).await?;
@@ -788,6 +797,7 @@ impl Conn {
         if values.len() != known.takes {
             return Err(Fault::Said(0, format!("a query takes {} values and got {}", known.takes, values.len())));
         }
+        self.sure = sure;
         self.start(0x17);
         let out = &mut self.out;
         out.extend(known.id.to_le_bytes());

@@ -18,6 +18,9 @@ const EACH: Duration = Duration::from_secs(60);
 const SITES: usize = 500;
 /// This many numbers wait in memory at most, if the database cannot be reached.
 const MOST: usize = 20_000;
+/// This many go to the database at once, and this long it gets for that.
+const AT_ONCE: usize = 1_000;
+const LONGEST: Duration = Duration::from_secs(30);
 
 /// The day, the page, the site before it, and the device.
 type One = (i32, &'static str, String, &'static str);
@@ -75,31 +78,37 @@ pub(crate) fn seen(page: &'static str, req: &crate::Req) {
     SEEN.lock().unwrap_or_else(PoisonError::into_inner).count(today(), page, site, device);
 }
 
+/// Some at a time, so that one that takes too long does not undo those before it.
 async fn save(database: &Database, v: &Visits, tidy: bool) -> Result<(), String> {
-    let all = std::mem::take(&mut SEEN.lock().unwrap_or_else(PoisonError::into_inner).all);
+    let mut all = std::mem::take(&mut SEEN.lock().unwrap_or_else(PoisonError::into_inner).all);
     if all.is_empty() && !tidy {
         return Ok(());
     }
-    let done = async {
-        let mut db = crate::connect(database).await?;
-        let why = |e: tokio_postgres::Error| format!("the visits cannot be saved: {}", crate::why(&e));
-        let work = db.transaction().await.map_err(why)?;
-        let add = work.prepare(v.add).await.map_err(why)?;
-        // Always in the same order, so two servers never wait for each other.
-        for ((day, page, site, device), n) in &all {
-            work.execute(&add, &[day, page, site, device, n]).await.map_err(why)?;
+    let late = || "the visits cannot be saved in time".to_string();
+    let why = |e: tokio_postgres::Error| format!("the visits cannot be saved: {}", crate::why(&e));
+    let work = async {
+        let db = timeout(LONGEST, crate::connect(database)).await.map_err(|_| late())??;
+        while !all.is_empty() {
+            let some: Vec<_> = all.iter().take(AT_ONCE).collect();
+            let days: Vec<_> = some.iter().map(|o| o.0 .0).collect();
+            let words = |f: fn(&One) -> &str| some.iter().map(|o| f(o.0)).collect::<Vec<_>>();
+            let counts: Vec<_> = some.iter().map(|o| *o.1).collect();
+            // In the order of the table, so two servers never wait for each other.
+            let (pages, sites, devices) = (words(|o| o.1), words(|o| &o.2), words(|o| o.3));
+            let given: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [&days, &pages, &sites, &devices, &counts];
+            timeout(LONGEST, db.execute(v.add, &given)).await.map_err(|_| late())?.map_err(why)?;
+            (0..some.len()).for_each(|_| _ = all.pop_first());
         }
         if tidy {
-            work.execute(v.tidy, &[]).await.map_err(why)?;
+            timeout(LONGEST, db.execute(v.tidy, &[])).await.map_err(|_| late())?.map_err(why)?;
         }
-        work.commit().await.map_err(why)
+        Ok(())
     };
-    let done = timeout(Duration::from_secs(30), done).await.unwrap_or(Err("the visits cannot be saved in time".into()));
-    if done.is_err() {
-        let mut now = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        for (one, n) in all {
-            *now.all.entry(one).or_default() += n;
-        }
+    let done = work.await;
+    // What is left waits for the next time.
+    let mut now = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    for (one, n) in all {
+        *now.all.entry(one).or_default() += n;
     }
     done
 }

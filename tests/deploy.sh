@@ -40,9 +40,12 @@ if [ -n "$machine" ]; then
   from=/system.qcow2 made=$name-made
   for stage in new used; do
     start $made $from /k/$stage.qcow2
-    tar -c -C tests/server setup.sh -C ../../deploy caddy.sources caddy.repo | docker run --rm -i -v "$tmp":/k:ro oplang-dev ssh -i /k/key -o StrictHostKeyChecking=no -o LogLevel=ERROR root@$(address $made) \
-      "cloud-init status --wait >/dev/null; tar -xC /root && bash /root/setup.sh $stage && sync && systemctl poweroff" || { echo "FAIL the $stage server could not be made" >&2; exit 1; }
-    timeout 60 docker wait $made >/dev/null; docker rm -f $made >/dev/null
+    inside() { docker run --rm -i -v "$tmp":/k:ro oplang-dev ssh -i /k/key -o StrictHostKeyChecking=no -o LogLevel=ERROR root@$(address $made) "$@"; }
+    tar -c -C tests/server setup.sh -C ../../deploy caddy.sources caddy.repo | inside "cloud-init status --wait >/dev/null; tar -xC /root && bash /root/setup.sh $stage && sync" || { echo "FAIL the $stage server could not be made" >&2; exit 1; }
+    # Some are gone before ssh hears that it worked. Whether it did is what comes next.
+    inside systemctl poweroff || true
+    timeout 60 docker wait $made >/dev/null || { echo "FAIL the $stage server does not stop" >&2; exit 1; }
+    docker rm -f $made >/dev/null
     from=/k/$stage.qcow2
   done
 else for stage in new used; do docker build -q --build-arg SYSTEM="$system" --target $stage -f tests/server/Dockerfile -t $name:$stage . >/dev/null; done; fi

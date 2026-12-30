@@ -33,9 +33,19 @@ tar -xzf "$dir/docker.tgz" -C "$dir/bin" --strip-components 1 docker/docker
 chmod 755 "$dir/bin/colima" "$HOME/.docker/cli-plugins/docker-buildx"
 echo "$dir/bin" >>"$GITHUB_PATH"
 # Colima starts its machine a second time when who uses it does not get to Docker yet, which
-# takes minutes here. Nobody else is on this one, so everyone gets to it.
+# takes minutes here. Nobody else is on this one, so everyone gets to it. With a file like this,
+# most of what it does not name is empty. So the rest is what Colima takes without one.
 mkdir -p "$HOME/.colima/_templates"
 cat >"$HOME/.colima/_templates/default.yaml" <<'END'
+arch: host
+runtime: docker
+sshConfig: true
+network:
+  mode: shared
+  interface: en0
+  gatewayAddress: 192.168.5.2
+  dnsHosts:
+    host.docker.internal: host.lima.internal
 provision:
   - mode: after-boot
     script: sudo chmod 666 /var/run/docker.sock

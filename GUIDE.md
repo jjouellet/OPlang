@@ -658,7 +658,7 @@ You only write the word `live`. OPlang brings the one script that this takes, an
 
 The server keeps what is the same for everyone, and gives it to the next one who asks the same, until something changes in a table that it came from. There is no word for it, so do not look for one, and do not build your own with a table. That is so for a `GET` with `access public` that uses nothing but `db.read`. With `public(visitor)`, it is so for people who are not signed in. `oplang explain` says it for each page: `kept:  for everyone who asks the same, until something in Post changes`, or why not.
 
-- `clock`, `random`, `request`, `log`, `secrets` and `http.read` end that, because then two people can get something different. So for a page that many people open, write the date, and not "3 minutes ago".
+- `clock`, `random`, `request`, `log`, `secrets` and `http.read` end that, because then two people can get something different. So for a page that many people open, write the date, and not "3 minutes ago". A rule of a table that looks at the time, like `read by everyone where .until > time.now()`, ends it too.
 - `limit 5 per hour` and `visits` count every request, also one that gets what is kept.
 - A change by hand in the database, or by another program, shows up after 10 seconds at the latest. A page that reads a table of another program is never kept.
 

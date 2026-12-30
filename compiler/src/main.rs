@@ -2285,10 +2285,12 @@ database shop mysql settings.shop_db
 table User { email: Email unique password: Password name: Text max 9 = \"\" read .name by everyone }
 table Post owned by who { who: Id<User> title: Text max 99 photo: File? read by everyone }
 table Tag { name: Text max 9 }
+table Offer { name: Text max 9 until: Time index .until read by everyone where .until > time.now() }
 table Old existing \"old\" { name: Text max 9 }
 table Far existing \"far\" in shop { name: Text max 9 }
 fn posts() -> [Text] uses db.read { return [p.title for p in db.all(Post for everyone order .id limit 9)] }
 fn old() -> Int uses db.read { return db.count(Old) }
+fn offers() -> Int uses db.read { return db.count(Offer for everyone) }
 service bank \"https://bank.example\" {}
 route GET \"/login\" access public { return page(\"In\", <p>In</p>) }
 route GET \"/direct\" access public uses db.read { return json(db.count(Tag)) }
@@ -2298,6 +2300,8 @@ route GET \"/way\" access public uses db.read { return json([p.title for p in db
 route GET \"/mine\" access signed_in(user) uses db.read { return json(db.count(Post for user)) }
 route POST \"/add\" access public uses db.read { return json(db.count(Tag)) }
 route GET \"/time\" access public uses db.read, clock { return json([time.now().iso(), \"{db.count(Tag)}\"]) }
+route GET \"/offers\" access public uses db.read { return json([o.name for o in db.all(Offer for everyone order .id limit 9)]) }
+route GET \"/offers/number\" access public uses db.read { return json(offers()) }
 route GET \"/random\" access public uses db.read, random { return json([random.token(), \"{db.count(Tag)}\"]) }
 route GET \"/asked\" access public uses db.read, request { return json([request.header(\"x-a\") ?? \"\", \"{db.count(Tag)}\"]) }
 route GET \"/log\" access public uses db.read, log { log.info(\"x\") return json(db.count(Tag)) }
@@ -2318,7 +2322,7 @@ route GET \"/photo/{id: Id<Post>}\" access public uses db.read { return file(db.
         for (path, is) in [
             ("/login", String::new()), ("/mine", String::new()), ("/add", String::new()),
             ("/direct", until("Tag")), ("/inside", until("Post")), ("/visitor", until("Post")), ("/way", until("Post or User")),
-            ("/time", "no, because it reads the time".into()), ("/random", "no, because it makes random tokens".into()),
+            ("/time", "no, because it reads the time".into()), ("/offers", "no, because it reads the time".into()), ("/offers/number", "no, because it reads the time".into()), ("/random", "no, because it makes random tokens".into()),
             ("/asked", "no, because it reads what the browser says".into()), ("/log", "no, because it writes to the log".into()),
             ("/secret", "no, because it uses secret keys".into()), ("/bank", "no, because it asks other services".into()),
             ("/old", "no, because another program takes care of what it reads".into()), ("/far", "no, because another program takes care of what it reads".into()),

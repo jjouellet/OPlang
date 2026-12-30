@@ -632,6 +632,9 @@ def kept_answers():
         word = f"by hand {next(n)}"; server.ask("GET", path); by_hand(word); return not has(server, word)
     check("both servers keep an answer", until(lambda: kept(s)) and until(lambda: kept(other)))
     check("a change through another server ends that", save(other, "from there") == 200 and has(other, "from there") and until(lambda: has(s, "from there"), 2))
+    # An open page asks again as soon as it hears of a change. That can reach a server which has not heard of it yet.
+    until(lambda: kept(s)); s.ask("GET", path); by_hand("news")
+    check("our script gets what is there now", not has(s, "news") and "news" in s.ask("GET", path, headers={"Op-Live": "1"})[1] and not has(s, "news"))
     # Nobody tells it of a change while it has no connection for that. So then it does not go by what it has.
     until(lambda: kept(s)); listens = "select {} from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and (query ilike '%listen%op_live%' or query like '%pg_notify%')"
     s.sql(listens.format("pg_terminate_backend(pid)")); save(other, "meanwhile")
@@ -650,6 +653,12 @@ def kept_answers():
         until(lambda: held.waiting() > 0); time.sleep(.5); n = held.waiting(); held.done()
         codes = [a.result()[0] for a in all]
     check("many who ask for the same at once are one for the database", n == 1 and codes == [200] * 40, (n, codes))
+    # Of what is not there, nobody waits for the answer of another one.
+    s.ask("GET", "/stories/999999"); held = Holding(s.db, "lock table story in access exclusive mode")
+    with concurrent.futures.ThreadPoolExecutor(6) as ex:
+        all = [ex.submit(s.ask, "GET", "/stories/999999") for _ in range(6)]
+        n = until(lambda: held.waiting() > 1, 1.5); held.done(); codes = [a.result()[0] for a in all]
+    check("many who ask for what is not there do not wait for each other", n and codes == [404] * 6, (n, codes))
     # About 100 kB each, and no two are the same.
     until(lambda: kept(s))
     with concurrent.futures.ThreadPoolExecutor(4) as ex: codes = list(ex.map(lambda n: (has(s, "x"), s.ask("GET", f"/stories/long?n=3000&from={n}")[0])[1], range(2000)))

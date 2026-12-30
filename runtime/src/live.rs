@@ -123,6 +123,21 @@ pub(crate) fn hears() -> bool {
     }
     hears
 }
+/// What another server is being told. If that breaks off, it still has to be.
+struct Telling(BTreeSet<u16>);
+impl Telling {
+    fn all() -> Telling {
+        Telling(std::mem::take(&mut *UNTOLD.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+    fn told(mut self) {
+        self.0.clear();
+    }
+}
+impl Drop for Telling {
+    fn drop(&mut self) {
+        UNTOLD.lock().unwrap_or_else(PoisonError::into_inner).append(&mut self.0);
+    }
+}
 struct Hearing;
 impl Drop for Hearing {
     fn drop(&mut self) {
@@ -275,9 +290,10 @@ async fn share(database: &Database, said: &mut bool) -> Option<String> {
         HEARS.store(true, SeqCst);
         let _hearing = Hearing;
         loop {
-            let all = std::mem::take(&mut *UNTOLD.lock().unwrap_or_else(PoisonError::into_inner));
-            if !all.is_empty() {
-                client.execute("SELECT pg_notify($1, $2)", &[&CHANNEL, &tell(&all, &me).as_str()]).await?;
+            let all = Telling::all();
+            if !all.0.is_empty() {
+                client.execute("SELECT pg_notify($1, $2)", &[&CHANNEL, &tell(&all.0, &me).as_str()]).await?;
+                all.told();
                 sleep(PAUSE).await;
             }
             if timeout(UNUSED, THERE.notified()).await.is_err() && unused() {
@@ -367,6 +383,16 @@ mod tests {
             tokio::select! { _ = others => {}, _ = hears => {} }
             assert!((29..=30).contains(&beats) && from.elapsed() <= LIFE + BEAT, "{beats} {:?}", from.elapsed());
             assert_eq!(tell(&BTreeSet::from([0, 1]), "me"), "me\nnote\nshare");
+            // What could not be said is said later, with what came meanwhile, and then no more.
+            changed(&[1]);
+            let broken = Telling::all();
+            assert!(broken.0.contains(&1) && Telling::all().0.is_empty());
+            changed(&[0]);
+            drop(broken);
+            let all = Telling::all();
+            assert_eq!(all.0, BTreeSet::from([0, 1]));
+            all.told();
+            assert!(Telling::all().0.is_empty());
             stop();
             assert_eq!(next().await, None);
         });

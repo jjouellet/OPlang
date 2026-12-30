@@ -32,6 +32,10 @@ route GET "/stories/few" access public limit 3 per hour uses db.read { return js
 // These depend on more than the address.
 route GET "/stories/language" access public uses db.read, request { return json("{db.count(Story for everyone)} {request.header("x-word") ?? "none"}") }
 route GET "/stories/when" access public uses db.read, clock { return json("{db.count(Story for everyone)} {time.now().iso()}") }
+// Its rule looks at the time, although nothing here says so.
+table Offer { until: Time index .until read by everyone where .until > time.now() }
+route POST "/stories/offers" access signed_in(user) uses db.write, clock { return json(db.insert(Offer { until: time.now().plus_seconds(2) }).id) }
+route GET "/stories/offers" access public uses db.read { return json(db.count(Offer for everyone)) }
 // A long one, to fill the memory with.
 route GET "/stories/long" access public query { n: Int min 0 max 9_000, from: Int min 0 max 9_999_999 } uses db.read {
   let titles = [s.title for s in db.all(Story for everyone order .id limit 5)]

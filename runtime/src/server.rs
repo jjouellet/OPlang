@@ -1,4 +1,5 @@
-//! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
+//! HTTP/1.1 server: one single-threaded event loop per core. They share next to nothing: what
+//! is counted for all of them, and the answers that are kept.
 use crate::live::Line;
 use crate::limits::{address, divide, local, memory, outgoing, outgoing_kept, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
@@ -638,6 +639,12 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut result = guarded(cx, &mut held, REQUEST_TIME, A::handle(cx)).await;
     let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
     let (mut text, mut file) = (Bytes::new(), None);
+    // Many can ask for what is not there, and need not wait for each other.
+    if matches!(result, Err(Stop::NotFound)) {
+        if let Some(making) = cx.making.take() {
+            making.refuse();
+        }
+    }
     // Before the commit, so that refusing to answer also undoes the work.
     let refused = match &result {
         Ok(reply @ Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => {

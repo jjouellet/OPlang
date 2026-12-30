@@ -23,6 +23,10 @@ pub(crate) const SECONDS: usize = 10;
 /// How long to wait for someone else who is making the same answer. After that, this
 /// request makes its own.
 const WAIT: Duration = Duration::from_secs(2);
+/// No longer key than this, or a few slow requests with long addresses would fill the room.
+const LONGEST: usize = 2_000;
+/// So many get another turn at once, while others wait for the store.
+const TURNS: usize = 64;
 /// About what one of them takes besides its text and its key.
 const EACH: usize = 400;
 
@@ -85,15 +89,19 @@ impl Store {
             None => self.line.push_back(key.clone()),
         }
         // Whoever asks for thousands of addresses only pushes out what nobody asked for
-        // twice. Each one that someone did gets another turn.
-        for _ in 0..2 * self.line.len() {
+        // twice. Those that someone did get another turn.
+        let mut turns = TURNS;
+        for _ in 0..self.line.len() {
             if self.bytes <= room {
                 break;
             }
             let Some(first) = self.line.pop_front() else { break };
             let stays = match self.all.get(&first) {
                 Some(Slot::Making(_)) => true,
-                Some(Slot::Kept(k)) => k.used.swap(false, Relaxed),
+                Some(Slot::Kept(k)) if turns > 0 && k.used.swap(false, Relaxed) => {
+                    turns -= 1;
+                    true
+                }
                 _ => false,
             };
             if stays {
@@ -115,6 +123,8 @@ pub(crate) struct Making {
     since: Instant,
     room: usize,
     age: Duration,
+    /// Whether the store knows what came of it.
+    told: bool,
     /// Those who wait hear when this is gone.
     _done: watch::Sender<()>,
 }
@@ -130,27 +140,31 @@ impl Making {
         }
     }
     /// Keeps this answer, and gives its text to send. `None` if it is not one to keep.
-    pub fn keep(self, reply: &Reply, live: bool) -> Option<Bytes> {
+    pub fn keep(mut self, reply: &Reply, live: bool) -> Option<Bytes> {
         let fits = matches!(reply, Reply { status: 200, kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, .. });
-        if !fits {
-            return None;
-        }
-        if reply.text.len() > largest(self.room) {
+        if !fits || reply.text.len() > largest(self.room) {
             self.refuse();
             return None;
         }
         let text = Bytes::copy_from_slice(reply.text.as_bytes());
         let kept = Kept { kind: reply.kind, text: text.clone(), live, read: self.read.take(), since: self.since, used: AtomicBool::new(false) };
+        self.told = true;
         store().put(&self.key, Slot::Kept(Arc::new(kept)), self.room);
         Some(text)
     }
-    /// It turned out to be only for this visitor, or to be too large.
-    pub fn refuse(self) {
+    /// It turned out to be only for this visitor, or too large, or there is no such page.
+    /// So for a while, those who ask for it do not wait for each other.
+    pub fn refuse(mut self) {
+        self.told = true;
         store().put(&self.key, Slot::Not(Instant::now() + self.age), self.room);
     }
 }
 impl Drop for Making {
     fn drop(&mut self) {
+        // By now, someone else can be making it anew.
+        if self.told {
+            return;
+        }
         let mut store = store();
         if matches!(store.all.get(&self.key), Some(Slot::Making(_))) {
             store.put(&self.key, Slot::Empty, self.room);
@@ -179,7 +193,7 @@ fn look(key: &Arc<[u8]>, (room, age): (usize, Duration), waited: bool) -> Next {
     }
     let (done, waits) = watch::channel(());
     store.put(key, Slot::Making(waits), room);
-    Next::Make(Making { key: key.clone(), read: RefCell::default(), since: Instant::now(), room, age, _done: done })
+    Next::Make(Making { key: key.clone(), read: RefCell::default(), since: Instant::now(), room, age, told: false, _done: done })
 }
 
 /// Everything that the answer can depend on: the route, its path, and the fields that it
@@ -209,12 +223,20 @@ impl<'a> Ctx<'a> {
         if self.mine.get() || self.read.borrow().is_some() {
             return None;
         }
+        // Our script asks right after it heard of a change. Behind several servers, this can
+        // be one that has not heard of it yet, and nothing would make the page ask again.
+        if self.req.header("op-live").is_some() {
+            return None;
+        }
         let room = *ROOM.get()?;
         // Without word from the other servers, it could be older than what they show.
         if !live::hears() {
             return None;
         }
         let key = key(route, self.path().ok()?, fields, self.query().ok()?);
+        if key.len() > LONGEST {
+            return None;
+        }
         let mut next = look(&key, room, false);
         if let Next::Wait(mut done) = next {
             // It only ever ends, and then this gives an error.
@@ -285,6 +307,25 @@ mod tests {
         assert_eq!(all[4], key(1, &["a", "b"], &fields, &[("utm", "1"), ("q", "x"), ("Q", "y")]));
     }
 
+    /// However many there are that people came for, a new one does not look at all of them
+    /// while everyone waits.
+    #[test]
+    fn a_full_store_makes_room_quickly() {
+        let mut s = Store::default();
+        let kept = |used| {
+            let (kind, text) = (Kind::Page, Bytes::from_static(b"page"));
+            Slot::Kept(Arc::new(Kept { kind, text, live: false, read: vec![], since: Instant::now(), used: AtomicBool::new(used) }))
+        };
+        for n in 0..5000 {
+            s.put(&key(n, &[], &[], &[]), kept(true), usize::MAX);
+        }
+        let room = s.bytes;
+        s.put(&key(5000, &[], &[], &[]), kept(false), room);
+        let used = s.all.values().filter(|k| matches!(k, Slot::Kept(k) if k.used.load(Relaxed))).count();
+        assert!(s.bytes <= room && s.all.len() == 5000 && s.line.len() == 5000, "{} {}", s.all.len(), s.line.len());
+        assert_eq!(used, 5000 - TURNS - 1);
+    }
+
     /// One after the other, because they all have the same store.
     #[test]
     fn what_is_kept_and_for_how_long() {
@@ -296,15 +337,17 @@ mod tests {
         assert_eq!(have(&one).unwrap(), "first");
         // It gets too old.
         assert!(matches!(look(&one, (ROOM.0, Duration::ZERO), false), Next::Make(_)));
-        // Whoever gives up lets the next one do it. So does an answer that is none to keep.
+        // Whoever gives up lets the next one do it.
         drop(make(&one));
-        for status in [404, 201] {
-            assert!(make(&one).keep(&Reply { status, ..page("gone") }, false).is_none());
+        drop(make(&one));
+        // For one that is too large, or is none to keep, or only for one visitor, nobody waits.
+        let large = "x".repeat(ROOM.0 / 8 + 1);
+        let none = [Reply { status: 404, ..page("gone") }, Reply { status: 201, ..page("new") }, crate::redirect("/"), page(&large)];
+        for (n, reply) in none.iter().enumerate() {
+            let k = name(10 + n);
+            assert!(make(&k).keep(reply, false).is_none());
+            assert!(matches!(look(&k, ROOM, false), Next::Alone), "{n}");
         }
-        assert!(make(&one).keep(&crate::redirect("/"), false).is_none());
-        // For one that is too large, or only for one visitor, nobody waits.
-        assert!(make(&one).keep(&page(&"x".repeat(ROOM.0 / 8 + 1)), false).is_none());
-        assert!(matches!(look(&one, ROOM, false), Next::Alone));
         make(&name(2)).refuse();
         assert!(matches!(look(&name(2), ROOM, false), Next::Alone));
 

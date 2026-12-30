@@ -31,6 +31,9 @@ pub(super) struct Body {
     asks: BTreeSet<usize>,
     /// Whether it answers with a file.
     files: bool,
+    /// Whether it asks for the time. A rule of a table can do that too, without a word of it
+    /// in the route.
+    clock: bool,
     /// Columns that queries put in other types, or calculate with.
     pub given: BTreeSet<(String, String, Sight)>,
 }
@@ -54,6 +57,7 @@ impl Body {
                 }
             }
             body.files |= name == "file" && before == "cx";
+            body.clock |= name == "now" && before == "rt";
             before = name;
             rest = &rest[end..];
         }
@@ -65,6 +69,7 @@ impl Body {
         self.loads.extend(&other.loads);
         self.asks.extend(&other.asks);
         self.files |= other.files;
+        self.clock |= other.clock;
         self.given.extend(other.given.iter().cloned());
     }
 }
@@ -153,6 +158,10 @@ impl<'p> Gen<'p> {
             first?;
             if body.files {
                 return Err("it answers with a file".into());
+            }
+            // Time goes by without a change in any table.
+            if body.clock {
+                return Err(format!("it {}", crate::explain::effect("clock")));
             }
             let mut all = BTreeSet::new();
             for n in &body.asks {

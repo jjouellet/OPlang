@@ -979,11 +979,9 @@ for app, who in (notes, "cleo"), (track, "olga"), (blog, "wendy"):
 def by_hand(story, title): psql(f"t{FEATURES}", f"update story set title = '{title}' where id = {story}")
 def given_again(path, story, cookie=None):
     """Whether this address gives what it gave before, after a change that nobody told the server of. At first, the server has to begin to listen to others."""
-    def again():
-        word = f"by hand {random.getrandbits(40)}"
-        before = feat("GET", path, cookie=cookie)[1]; by_hand(story, word); after = feat("GET", path, cookie=cookie)[1]
-        return word not in after and after == before
-    return again()
+    word = f"by hand {random.getrandbits(40)}"
+    before = feat("GET", path, cookie=cookie)[1]; by_hand(story, word); after = feat("GET", path, cookie=cookie)[1]
+    return word not in after and after == before
 kim, lou = (token(feat("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in ("kim", "lou"))
 story = int(feat("POST", "/stories", {"title": "first"}, kim)[1]); page_of = f"/stories/{story}"
 check("an answer is kept", all(until(lambda: given_again(p, story)) for p in (page_of, "/stories")))
@@ -1013,6 +1011,10 @@ def same_for(first, second):
     word = f"seen {random.getrandbits(40)}"; feat("GET", first); by_hand(story, word); return word not in feat("GET", second)[1]
 check("a field that the route does not know changes nothing", until(lambda: same_for("/stories?q=&utm_source=a", "/stories?q=&utm_source=b&fbclid=c")) and not same_for("/stories?page=3", "/stories?page=4"))
 check("what looks at the request is made for each", [json.loads(feat("GET", "/stories/language", headers=h)[1]).split()[1] for h in ({"X-Word": "one"}, {}, {"X-Word": "two"})] == ["one", "none", "two"])
+def ends_soon():
+    feat("POST", "/stories/offers", {}, kim); before = feat("GET", "/stories/offers")[1]
+    return before, until(lambda: feat("GET", "/stories/offers")[1] == "0", 6)
+seen = ends_soon(); check("what a rule only shows for a while is gone in time", seen == ("1", True), seen)
 before = feat("GET", "/stories/when")[1]
 check("the time goes on", until(lambda: feat("GET", "/stories/when")[1] != before, 2))
 check("a limit also counts what is kept", [feat("GET", "/stories/few")[0] for _ in range(4)] == [200, 200, 200, 429])

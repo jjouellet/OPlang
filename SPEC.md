@@ -255,6 +255,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 
 - A change that no OPlang program made, like one by hand, shows up after 10 seconds at the latest (`OP_KEEP_SECONDS`). One that another server made takes a moment, normally less than a tenth of a second.
 - Everything that is kept from a table goes when anything in that table changes. A page that comes from a table in which something is saved all the time gains nothing.
+- Behind several servers, whoever saves something and then gets a page from another one can see what was there before, for that same moment. A page that changes by itself does not: when our script asks, the answer is always made anew. So thousands who have the same page open are as many questions for the database.
 - An answer that is kept comes sooner than one that is not. So whoever measures that can tell whether someone else has just asked for the same address.
 
 **Pages that change by themselves**

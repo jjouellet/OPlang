@@ -374,6 +374,7 @@ pub fn done<'a>(mut o: Buf<'a>) -> &'a str {
 }
 
 /// Runs something that needs a request, without a server.
+#[cfg(any(test, feature = "outside"))]
 pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
     let (parts, _) = hyper::Request::new(()).into_parts();
     let req = Req::new(parts, [127, 0, 0, 1].into(), None);

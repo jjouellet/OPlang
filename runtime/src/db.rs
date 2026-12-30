@@ -94,8 +94,9 @@ impl Drop for Conn {
     }
 }
 
-/// A connection in use for one query.
+/// The connections that all who read share.
 type Readers = Rc<RefCell<Vec<Rc<Conn>>>>;
+/// A connection in use for one query.
 struct Lease {
     conn: Rc<Conn>,
     /// The ones that others read with too, when this is one of them.
@@ -460,7 +461,8 @@ impl Drop for Tx {
                 if conn.client.batch_execute("ROLLBACK").await.is_ok() {
                     pool.put_back(conn, permit.is_some());
                 }
-                // By now, whatever came before this is saved, or never will be.
+                // By now, whatever came before this is saved, or never will be. Unless the
+                // connection is gone: then nobody knows, and this is as good a guess as any.
                 crate::live::changed(&wrote);
                 drop((permit, aside));
             });

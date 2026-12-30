@@ -61,7 +61,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
 - **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. `tests/browser.sh sort people` only tries those parts. After a change to `live.js`, `reload.js` or `join.js`, their fingerprints (`.print`, next to them) have to change too: `./test code` says what to.
 - **What a script in a cage may do:** another way to try to get out, in `tests/browser/public/steal.js`. Chrome and Firefox both run it.
-- **`./oplang` itself, and the one that people install:** a check in `tests/wrapper.py`. The second one is the compiler with the feature `alone` (`compiler/src/alone.rs`), and `tests/apart.sh <path of it>` tries it with a real Docker. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries `./oplang` where Docker has a network of its own: without root, and on GitHub also on a Mac. The scripts have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`.
+- **`./oplang` itself, and the one that people install:** a check in `tests/wrapper.py`. The second one is the compiler with the feature `alone` (`compiler/src/alone.rs`), and `tests/apart.sh <path of it>` tries it with a real Docker. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries `./oplang` where Docker has a network of its own: without root, and on GitHub also on a Mac. `tests/apple.sh` tries what needs no Docker on a Mac with an Apple processor. The scripts have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`.
 - **The scripts in `bench/` that sum up measurements:** a check in `tests/measuring.py`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
 
@@ -71,7 +71,7 @@ Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`
 
 ## How it gets in
 
-Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. It also tries a Mac when the change can matter there (`.github/needed.sh` decides, and `.github/mac.sh` puts Docker on it). That one takes the longest, and `tests passed` does not wait for it. When the check `tests passed` is green, a maintainer looks at it and merges it.
+Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. It also tries a Mac when the change can matter there (`.github/needed.sh` decides, and `.github/mac.sh` puts Docker on it), and another one with an Apple processor, which cannot run Docker there. The first takes the longest, and `tests passed` waits for neither. When the check `tests passed` is green, a maintainer looks at it and merges it.
 
 ## How it gets to people
 

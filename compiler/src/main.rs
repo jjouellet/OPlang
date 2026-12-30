@@ -318,6 +318,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
     if !all.iter().chain(&s.problems).any(|d| d.code == "OP001") {
         let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
         made = rust;
+        p.seen = std::mem::take(&mut made.seen);
         all.extend(more);
     }
     all.extend(s.problems.iter().cloned());
@@ -1761,6 +1762,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
     /// with 8 times as many takes about as long as 8 of them. When each is
     /// compared with all others, it takes 8 times as long as those.
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "only Linux says how long a thread has been at work")]
     fn large_programs() {
         // What it is, how many of them, how many mistakes there are in that many, and the program.
         type Kind = (&'static str, usize, fn(usize) -> usize, fn(usize) -> String);
@@ -1937,7 +1939,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         let put = |n: &str, t: &str| fs::write(dir.join(n), t).unwrap();
-        for (n, t) in [("logo.png", "a"), ("img/a-1.jpg", "b"), ("img/a-1.JPG", "c"), ("favicon.ico", "d"), (".DS_Store", "e"), (".git/config", "f"), (".well-known/x", "g")] {
+        for (n, t) in [("logo.png", "a"), ("img/a-1.jpg", "b"), ("img/B-1.JPG", "c"), ("favicon.ico", "d"), (".DS_Store", "e"), (".git/config", "f"), (".well-known/x", "g")] {
             put(&format!("public/{n}"), t);
         }
         // Another folder with that name can hold a part of the program.
@@ -1955,7 +1957,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             route GET \"/{any: Text}\" access public { return page(\"x\", <p>{f(1, any)}</p>, PageInfo { image: url.to(\"/logo.png\") }) }");
         assert_eq!(codes, Vec::<String>::new());
         let (logo, small) = (check::version(b"a"), check::version(b"b"));
-        for part in [format!("src=\\\"/logo.png?v={logo}\\\""), format!("/logo.png?v={logo}, /img/a-1.jpg?v={small} 2x"), format!("url('/logo.png?v={logo}#x')"), "\"/logo.png?x=1#y".into(), "rel=\\\"icon\\\" href=\\\"/favicon.ico?v=".into(), "\"/.well-known/x\", kind: \"application/octet-stream\"".into(), "\"/img/a-1.JPG\", kind: \"image/jpeg\"".into()] {
+        for part in [format!("src=\\\"/logo.png?v={logo}\\\""), format!("/logo.png?v={logo}, /img/a-1.jpg?v={small} 2x"), format!("url('/logo.png?v={logo}#x')"), "\"/logo.png?x=1#y".into(), "rel=\\\"icon\\\" href=\\\"/favicon.ico?v=".into(), "\"/.well-known/x\", kind: \"application/octet-stream\"".into(), "\"/img/B-1.JPG\", kind: \"image/jpeg\"".into()] {
             assert!(rust.contains(&part.replace("\"/logo.png?x", "/logo.png?x")), "{part} is not in {rust}");
         }
         assert!(!rust.contains("DS_Store") && !rust.contains(".git"));
@@ -2042,6 +2044,69 @@ SENDS PEOPLE TO OTHER SITES
 
 CROSSES ACCOUNTS (worth a human look)
   nothing
+");
+    }
+
+    /// What people see without an account, and what everyone with one does.
+    #[test]
+    fn explains_who_sees() {
+        let text = "table User { email: Email unique password: Password name: Text max 9 read .name by everyone }
+table Patient { name: Text max 9 ills: Text max 9 }
+table Post owned by author { author: Id<User> title: Text max 9 text: Text max 9 = \"\" draft: Text max 9 = \"\" code: Text max 40 unique read .title, .text by everyone read .draft by .code }
+table Diary owned by who { who: Id<User> text: Text max 9 }
+table Shop { name: Text max 9 till: Int = 0 index .name }
+type Line { title: Text by: Text? }
+fn names() -> [Text] uses db.read { return [p.name for p in db.all(Patient order .id limit 9)] }
+fn shown(t: Text) -> Html { return <b>{t}</b> }
+route GET \"/in\" access public uses db.read { return json(names()) }
+route GET \"/posts\" access public(visitor) uses db.read {
+  let mine = db.all(Diary for visitor order .id limit 9)
+  let all = db.all(Post for visitor into Line { title: .title, by: .author.name } order .id limit 9)
+  return json([mine.len(), all.len()])
+}
+route GET \"/draft\" access public query { code: Text max 40 } uses db.read {
+  let p = db.one(Post with query.code into Line { title: .draft, by: none } where .code == query.code)?
+  return page(p.title, <p>x</p>)
+}
+route POST \"/lost\" access public form { email: Email } uses db.read, mail {
+  if let u = db.one(User any_owner where .email == form.email) { mail.send(u.email, \"a\", <p>{u.name}</p>) }
+  return page(\"Sent\", <p>To {form.email} {shown(\"a\")}</p>)
+}
+route GET \"/shops\" access signed_in(user) uses db.read {
+  let s = db.all(Shop order .id limit 9)
+  let p = db.all(Patient order .id limit 9)
+  return json([s.len(), db.sum(Shop.till), p.len()])
+}
+route GET \"/body\" access public uses db.read { let body = db.one(Shop where .name == \"a\")? return json(body.name) }
+route GET \"/form\" access public uses db.read { if let form = db.one(Shop where .name == \"a\") { return plain_text(form.name) } return not_found() }
+route POST \"/new\" access signed_in(user) uses db.write, random { db.insert(Post { author: user.id, title: \"a\", code: random.token() })? return redirect(\"/posts\") }
+route GET \"/mine\" access signed_in(user) uses db.read { return json(db.all(Diary for user order .id limit 9)) }
+route GET \"/staff\" access signed_in(user) when user.name == \"x\" uses db.read { return json(db.all(Shop order .id limit 9)) }
+";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, wrong) = analyze(&s);
+        assert!(wrong.is_empty(), "{:?}", wrong.iter().map(|d| s.show(d)).collect::<Vec<_>>());
+        let said = s.explain(&p).to_string();
+        let from = said.find("ANYONE CAN SEE").unwrap();
+        assert_eq!(&said[from..said.find("SENDS MAIL").unwrap()], "ANYONE CAN SEE (without an account, worth a human look)
+  User
+    GET /posts: name
+  Patient
+    GET /in: name
+  Post
+    GET /posts: title
+    GET /draft: draft, for whoever has the code of a row
+  Shop
+    GET /body: name
+    GET /form: name
+
+EVERY ACCOUNT CAN SEE (of tables that do not say whose their rows are, worth a human look)
+  Shop
+    GET /shops: till
+
+COOKIES (kept in the browser of a visitor)
+  none
+
 ");
     }
 
@@ -2237,6 +2302,10 @@ PAGES AND ACTIONS
     does:  changes Bill
       was: changes Bill, sends mail (at most 100 for each person in 5 minutes, and 10 to each address)
   gone: GET /old
+
+ANYONE CAN SEE (without an account, worth a human look)
+  new: Bill
+    GET /bills: owner, title, status, note
 
 SETTINGS OF THE SERVER
   changed: APP_LIMIT: Int, 50 if not set

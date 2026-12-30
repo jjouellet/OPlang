@@ -114,6 +114,28 @@ jobs:
           OPLANG_IMAGE_BOTH: oplang-both
       - run: ./oplang version
       - run: tests/apart.sh "$PWD/compiler/target/release/oplang"
+  # A Mac with an Apple processor cannot have a virtual machine on GitHub, so there is no
+  # Docker. This tries all that works without it, and the installer. `passed` does not wait for it.
+  apple:
+    name: a Mac with an Apple processor
+    needs: needed
+    if: needs.needed.outputs.mac == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 test --locked --manifest-path compiler/Cargo.toml --features alone
+        env:
+          OPLANG_IMAGE: oplang
+          OPLANG_IMAGE_BOTH: oplang-both
+      - run: cargo +1.100.1 build --release --locked --manifest-path compiler/Cargo.toml --features alone
+        env:
+          OPLANG_IMAGE: oplang
+          OPLANG_IMAGE_BOTH: oplang-both
+      - run: tests/apple.sh "$PWD/compiler/target/release/oplang"
   # The only one that the rules for `main` have to know. It knows what it wants to see, so that
   # tests that never ran, for whatever reason, do not count as passed.
   passed:

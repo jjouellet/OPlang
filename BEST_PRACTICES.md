@@ -29,6 +29,8 @@ Most of what goes wrong is about that, and an AI fills in what you leave out.
 | --- | --- |
 | `DATA` | Does the site need all of this about people? What it does not keep cannot get out |
 | `PAGES AND ACTIONS` | Does it say `who: anyone` where only some should get in? |
+| `ANYONE CAN SEE` | Each column that pages show to people without an account. Is there one that is not for the whole internet? |
+| `EVERY ACCOUNT CAN SEE` | The same for everyone who signs up |
 | `WHO ELSE MAY DO WHAT` | Did you ask for each of these lines? `everyone` is the whole internet |
 | `CROSSES ACCOUNTS` | Each of these looks at the data of all people. Who gets to that page, and what does it show? |
 | `WHAT CAN BECOME WHAT` | Can something that is paid become unpaid again? |

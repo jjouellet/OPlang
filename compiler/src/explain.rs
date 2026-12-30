@@ -633,6 +633,57 @@ fn effects(u: &Uses, mut mail: Option<String>) -> Vec<String> {
     all
 }
 
+/// Whether something from the database can be in what a route answers. It cannot when
+/// all of its answers are made of fixed texts and of what the visitor sent.
+fn gives(p: &Program, r: &Route) -> bool {
+    fn answers<'p>(body: &'p [Stmt], out: &mut Vec<&'p Expr>, named: &mut HashSet<&'p str>) {
+        for s in body {
+            match s {
+                Stmt::Return(_, Some(e)) => out.push(e),
+                Stmt::Let { name, .. } => _ = named.insert(name),
+                Stmt::If(all, no) => {
+                    for (c, yes) in all {
+                        if let Cond::Let(n, ..) = c {
+                            named.insert(n);
+                        }
+                        answers(yes, out, named);
+                    }
+                    answers(no, out, named);
+                }
+                Stmt::For(l, body) => {
+                    named.extend(l.names.iter().map(|n| n.0.as_str()));
+                    answers(body, out, named);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn holds(p: &Program, r: &Route, named: &HashSet<&str>, e: &Expr) -> bool {
+        let mut found = false;
+        crate::walk::expr_if(e, &mut |e| {
+            match &e.k {
+                E::Db(..) => found = true,
+                E::Name(n) => {
+                    let sent = matches!(n.as_str(), "form" | "query" | "body" | "settings") || r.segs.iter().any(|s| matches!(s, Seg::Param(x) if x.name == *n));
+                    found |= named.contains(n.as_str()) || !sent && p.find_enum(n).is_none();
+                }
+                E::Call(f, args) => if let E::Name(n) = &f.k {
+                    // The name of a function is no value, but it can ask the database.
+                    found |= p.funcs.iter().any(|f| f.name == *n && f.uses.names.iter().any(|u| u.0.starts_with("db.")));
+                    found |= args.iter().any(|a| holds(p, r, named, a));
+                    return false;
+                },
+                _ => {}
+            }
+            !found
+        });
+        found
+    }
+    // A row can have a name like `body` too.
+    let (mut all, mut named) = (vec![], HashSet::new());
+    answers(&r.body, &mut all, &mut named);
+    all.into_iter().any(|e| holds(p, r, &named, e))
+}
 /// Where a choice of an enum changes, and what may follow what.
 fn becomes<'p>(p: &'p Program, said: &mut Said, code: &dyn Fn(&Expr) -> String, at: &dyn Fn(usize) -> String) {
     let all = each(p, &|e| matches!(&e.k, E::Db(op, _) if op == "update" || op == "insert"));
@@ -771,6 +822,33 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             said.line(format!("takes: {}", f.join(", ")));
         }
     }
+    let gives: Vec<bool> = p.routes.iter().map(|r| gives(p, r)).collect();
+    for (title, open) in [("ANYONE CAN SEE (without an account, worth a human look)", true), ("EVERY ACCOUNT CAN SEE (of tables that do not say whose their rows are, worth a human look)", false)] {
+        said.part(title, None);
+        let here = |s: &Seen| gives[s.route] && match &p.routes[s.route].access {
+            Some(Access::Public(_)) | None => s.by.anyone,
+            // What anyone can see has been said.
+            Some(Access::SignedIn(_, _, None)) => !open && s.by.loose,
+            _ => false,
+        };
+        let known = |t: &str, c: &str| !open && p.seen.iter().any(|s| s.table == t && s.col == c && matches!(&p.routes[s.route].access, Some(Access::Public(_)) | None) && here(s));
+        for t in p.tables.iter().filter(|t| t.stored) {
+            let all: Vec<&Seen> = p.seen.iter().filter(|s| s.table == t.name && here(s) && !known(&t.name, &s.col)).collect();
+            if all.is_empty() {
+                continue;
+            }
+            said.entry(&t.name, "");
+            for (i, r) in p.routes.iter().enumerate() {
+                for code in [false, true] {
+                    let has = |c: &&Column| all.iter().any(|s| s.route == i && s.col == c.name && s.by.code == code);
+                    let cols: Vec<&str> = t.cols.iter().filter(has).map(|c| c.name.as_str()).collect();
+                    if !cols.is_empty() {
+                        said.line(format!("{} {}: {}{}", r.method, r.path, cols.join(", "), if code { ", for whoever has the code of a row" } else { "" }));
+                    }
+                }
+            }
+        }
+    }
     said.part("JOBS (work that nobody waits for)", None);
     let starts = each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if m == "start" && matches!(&on.k, E::Name(n) if n == "jobs"))));
     for f in p.funcs.iter().filter(|f| f.job.is_some()) {
@@ -907,7 +985,15 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     said.part("CROSSES ACCOUNTS (worth a human look)", Some("nothing"));
     for t in p.tables.iter().filter(|t| t.nobody.is_some()) {
         said.entry(&t.name, at(t.s.0));
-        said.line(format!("points to a person with {}, but belongs to nobody, so each route decides who may see and change it", people(t)));
+        let with = match people(t) {
+            who if !who.is_empty() => format!("a person with {who}"),
+            _ => {
+                let owned = |to: &str| p.tables.iter().any(|t| t.name == to && (t.owner.is_some() || !t.rules.is_empty()));
+                let all: Vec<_> = t.cols.iter().filter(|c| matches!(bare(&c.ty), Ty::Id(to) if owned(to))).map(|c| format!("`{}`", c.name)).collect();
+                format!("something that belongs to someone with {}", all.join(" and "))
+            }
+        };
+        said.line(format!("points to {with}, but belongs to nobody, so each route decides who may see and change it"));
     }
     show(&mut said, each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some())));
     said

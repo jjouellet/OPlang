@@ -1,0 +1,65 @@
+# Threat model
+
+What OPlang protects a site against, what you have to trust for that, and what it does not do. It is written for whoever has to decide whether to rely on it. How each protection works is in [SPEC.md](SPEC.md#what-it-protects-against), and where to go with a hole is in [SECURITY.md](SECURITY.md).
+
+An AI wrote nearly all of OPlang, and nobody outside the project has reviewed it. Nothing in it is proven. Every search for mistakes so far has found some, so expect more.
+
+## In short
+
+**The compiler checks what a program says about its data. It cannot know whether the program says the right thing.** So one thing stays for a person: read what `oplang explain` says, above all who can see what.
+
+## Who could attack
+
+| Who | What OPlang does against it |
+| --- | --- |
+| **A visitor**, with or without an account, who sends anything at all | This is what most of it is for. They only see and change what the tables let them, cannot run code, and cannot take the whole server for themselves |
+| **Another site** that a visitor has open | It cannot send forms in their name, or show the site in a frame |
+| **A script of someone else**, such as a map | It runs in a cage. It gets what the program gives it and nothing else, and what it gets counts as given away |
+| **A service or a database** that sends nonsense | What comes in is checked like what a visitor sends |
+| **Someone on the network** | Services and databases are called over encrypted connections. HTTPS for visitors comes from Caddy, which `deploy` sets up |
+| **Another site on the same server** that was broken into | Each has users and a database of its own. It can still slow the others down |
+| **A server that was broken into**, against the computer from which you look after it | It gets no keys, and what it says is only shown |
+| **A folder with a program from a stranger** | Checking and building it runs nothing that came along. Running it does run it |
+| **The AI that writes the program**, when it is careless | The compiler refuses what it knows to be wrong, and `explain` and `changes` say what the program can do |
+
+An AI, or a person, who **wants** to do harm is not in this list. The rules find mistakes. Someone who wants to get around them can, and a program can always do what it openly says.
+
+## What you have to trust
+
+A mistake in any of these can open a site, whatever the program says:
+
+- **The compiler.** It decides what is refused, and it writes the queries that ask whether someone may see a row. No second program checks what it writes for your site.
+- **The part that is in every program** (`runtime/`): the web server, signing in, forms and files, and the connection to the database. It has no `unsafe` code of its own, but the packages that it uses do.
+- **About 120 packages of others**, the Rust compiler, and Postgres, or MySQL and MariaDB where you use them.
+- **On the server:** Linux, systemd, Caddy, and whoever can sign in there as `root`.
+- **On your computer:** Docker, and `oplang` itself. A checksum shows that it got to you whole. That it was built on GitHub from this code is only checked where GitHub's own tool `gh` is there and signed in.
+- **GitHub**, which builds the releases, and whoever may press the button for one.
+- **The browser** of the visitor, which keeps scripts in their cage and cookies to their site.
+
+You do not have to trust the AI that wrote your program about anything that `explain` says. That comes from the code.
+
+## What it does not do
+
+- **Wrong rules.** When a program says that everyone may read the invoices, everyone can. The compiler only asks whose something is when a table points to a person, or to something that belongs to someone. **A table that does neither can be shown to everyone without an error.** That includes a copy of something private. `explain` lists what anyone can see, column by column.
+- **Rights that people give themselves.** When a route lets people set their own `role`, and a rule goes by it, nothing refuses that. `explain` says so.
+- **Wrong calculations.** Whether a price is right is up to the tests of the program.
+- **Everything at the same moment.** Many cases where two requests at once do something twice are refused, but not all.
+- **Stolen passwords,** and a visitor's computer that someone else controls.
+- **A flood of traffic** that fills the line to the server. That takes a service in front of it.
+- **What the law asks for.**
+- **Secrets that show in how long something takes,** or in how large an answer is, apart from the cases that SPEC.md names.
+
+The full list, with the smaller ones, is in [SPEC.md](SPEC.md#known-gaps).
+
+## How it was tested, and what that leaves open
+
+- **The rules of the compiler:** more than 1,100 small programs, good and bad, each with what has to come out.
+- **Who may see and change what:** random tables with random rules. A second version, written in another way and in another language, works out who may do what, and both have to agree. This is the part that is tested best.
+- **A program that runs:** it is attacked over the network, with several databases, and with too little memory, slow visitors and lost connections.
+- **Scripts of others:** one tries to get out of its cage, in Chrome and in Firefox. Not in Safari.
+- **Putting a site online:** on 13 systems, in containers. Not yet on a rented server.
+- **Random programs:** they have to be accepted by the compiler, by Rust and by Postgres. They are not run, so **a program that calculates something else than it says could go unnoticed.**
+- **The tests themselves:** once, small mistakes were put into the code on purpose, to see which ones no test notices. That is not done for each change.
+- **Known holes in packages:** looked up for every change, and once a week.
+
+What would tell more is in [TODO.md](TODO.md): a review by someone from outside, running the random programs, putting in mistakes every time, a second check of the queries of a finished program, and a proof that what visitors send cannot crash it.

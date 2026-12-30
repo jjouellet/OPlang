@@ -51,6 +51,8 @@ pub struct Public {
 /// The Rust for a program, and what that needs.
 #[derive(Default)]
 pub struct Made {
+    /// What pages get that is not only for some people.
+    pub seen: Vec<Seen>,
     pub rust: String,
     pub patterns: bool,
     /// Whether it talks to other servers.
@@ -374,7 +376,7 @@ pub(crate) fn people(t: &Table) -> String {
     all.join(" and ")
 }
 /// What nobody may see.
-fn hidden(t: &Ty) -> bool {
+pub(crate) fn hidden(t: &Ty) -> bool {
     matches!(t, Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Token)
 }
 /// Whether a setting or a header with a name that ends like this is a secret.
@@ -1160,9 +1162,9 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// A table that points to a person has to say whose its rows are. If it is
-    /// forgotten, a route for signed-in users shows everyone's to everyone.
-    fn belongs(&mut self, t: &Table) {
+    /// A table that points to a person, or to something that belongs to one, has to say
+    /// whose its rows are. If it is forgotten, a route shows everyone's to everyone.
+    fn belongs(&mut self, t: &'p Table) {
         let (who, account) = (people(t), t.name == "User");
         if let (true, Some((o, s))) = (account, &t.owner) {
             self.err("OP301", "An account always belongs to the person it is for.", *s).help =
@@ -1171,9 +1173,9 @@ impl<'p> Gen<'p> {
         if let Some(s) = t.nobody {
             let why = match account {
                 true => "An account always belongs to the person it is for.".to_string(),
-                false => format!("`owned by nobody` means nothing here, because {} does not point to a person.", t.name),
+                false => format!("`owned by nobody` means nothing here, because {} does not point to a person, or to something that belongs to one.", t.name),
             };
-            if account || who.is_empty() {
+            if account || who.is_empty() && self.hangs_on(t).is_none() {
                 let d = self.err("OP301", why, s);
                 d.help = Some("Leave it out.".into());
                 d.edit = Some((s, String::new()));
@@ -1187,7 +1189,27 @@ impl<'p> Gen<'p> {
             let d = self.err("OP301", format!("{} points to a person with {who}, but does not say whose its rows are. So no query on it has to limit itself to the signed-in user.", t.name), t.s);
             let c = column.or_else(|| t.cols.iter().find(|c| *bare(&c.ty) == Ty::Id("User".into()))).map_or("author", |c| &c.name);
             d.help = Some(format!("If each row belongs to one person, {first}. If it is a part of something, like the members of a team, write `owned by` with the column for that. Or say who may do what in lines, like `read by .{c}`. `owned by nobody` leaves that to each route."));
+        } else if let (true, None, true, false, Some((c, to))) = (t.stored, &t.owner, t.rules.is_empty(), account, self.hangs_on(t)) {
+            let far = self.p.away(t) != self.p.away(to);
+            let optional = matches!(c.ty, Ty::Opt(_));
+            let first = match (far, optional) {
+                (true, _) => format!("{} is in another database, so no query here can ask that. Give this table a column with a person, and write `owned by` with its name.", to.name),
+                (_, true) => format!("If whoever may read that {} may read this too, write a line for it: `read by .{}`.", to.name, c.name),
+                _ => format!("If each row is a part of that {}, write `table {} owned by {} {{ ... }}`. Or say who may do what in lines, like `read by .{}`.", to.name, t.name, c.name, c.name),
+            };
+            let d = self.err("OP301", format!("{} points to {} with `{}`. That says whose its rows are, and {} does not. So someone who may not see the {} can still get what hangs on it.", t.name, to.name, c.name, t.name, to.name), t.s);
+            d.help = Some(format!("{first} `owned by nobody` leaves that to each route."));
         }
+    }
+    /// The column with which a table points to a row of another one that says whose its
+    /// rows are, and that one. First one that is always there.
+    fn hangs_on(&self, t: &'p Table) -> Option<(&'p Column, &'p Table)> {
+        let to = |c: &'p Column| match bare(&c.ty) {
+            Ty::Id(to) if to != "User" && *to != t.name => self.table(to).filter(|to| self.guarded(to)).map(|to| (c, to)),
+            _ => None,
+        };
+        let all = || t.cols.iter().filter_map(to);
+        all().find(|x| !matches!(x.0.ty, Ty::Opt(_))).or_else(|| all().next())
     }
     /// Whether `t` contains the type `root`, at any depth.
     fn holds(&self, t: &Ty, root: &str, seen: &mut HashSet<String>) -> bool {
@@ -5240,7 +5262,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
             _ = writeln!(out, "impl ToJson for T_{name}<'_> {{ fn json(&self, o: &mut Buf, exact: bool) {{ {open}{body}o.push('}}'); }} }}");
         }
     }
-    g.loads(&mut out);
+    let seen = g.loads(&mut out);
     // A form can have files in it, and they never come from JSON.
     let json: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).chain(g.taken.iter().filter(|t| t.1 == "body").map(|t| &t.0)).collect();
     for t in &p.tables {
@@ -5257,7 +5279,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
     let jobs = p.funcs.iter().any(|f| f.job.is_some());
-    (Made { rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
+    (Made { seen, rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Finds what has the same `id` as something else on the page, where one of the two is
 /// `live`. Only one of the ways through an `if` is there. Gives whether it is in a `for`.

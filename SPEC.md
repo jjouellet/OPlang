@@ -117,16 +117,18 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 
 ## What it protects against
 
+[THREAT_MODEL.md](THREAT_MODEL.md) has the short version: who could attack, what has to be trusted, and what is not covered.
+
 ### Who sees and changes what
 
 - **Forgetting to ask who someone is:** every route has to declare its access.
-- **Reading or changing other people's data:** a table that points to a person says whose its rows are, or that they are nobody's. It also says who else may read, change, add or delete them, or only some of their columns. That can be everyone, accounts of some kind, the person in a column, whoever is in a list, whoever may do that with what the row belongs to, or whoever knows a code that nobody can guess.
+- **Reading or changing other people's data:** a table that points to a person, or to something that belongs to one, says whose its rows are, or that they are nobody's. It also says who else may read, change, add or delete them, or only some of their columns. That can be everyone, accounts of some kind, the person in a column, whoever is in a list, whoever may do that with what the row belongs to, or whoever knows a code that nobody can guess.
   - A query `for user` can only do what that allows. The database gets it as a part of the same query, so nothing can happen in between. Without `for` it must limit itself to what is theirs, or say `any_owner`.
   - Adding a row to something, or moving it there, takes a right to that as well. So does letting a row point to anything that not everyone may see, when its id comes from a visitor.
   - What a query finds by following a link is `none` where they may not see it. It does not compile when it would give them more of an account than a line lets them see.
   - A calculation can go wrong, and that would say something about a row that they may not see. So the database only calculates with a row after it has found that they may.
 - **People who give others, or themselves, more than they have:** who is in a list is up to whoever has the thing that it is for. When a line lets others decide that too, or change what an account is like, the compiler looks for people who could give more than they have. It tries every value that makes a difference for the conditions of that line, and refuses it if there can be any. People cannot choose there what they may do themselves, unless a line says how far that goes, and nobody can both add themselves and say yes to it. A line that lets people read a code gives them what the code opens, so that counts as well.
-- **Someone who looks at what an AI made:** `oplang explain` lists all of this, and marks each line with which people let themselves in, or change who may do what.
+- **Someone who looks at what an AI made:** `oplang explain` lists all of this, and marks each line with which people let themselves in, or change who may do what. It also lists each column that pages show to people without an account, and what everyone with an account gets out of tables that do not say whose their rows are. That comes from what the compiler loads for each page, so it can name one too many, such as a column that a page only compares with something, but leaves out none that is in an answer. What a route saves in a cookie or sends by mail is in other parts.
 
 ### Accounts
 
@@ -223,7 +225,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - It follows an address that nobody has confirmed through names, functions, lists and records, and a value that is loaded, changed and saved through names and functions. A program can take detours that it does not see. So those rules find mistakes, and do not stop someone who wants to get around them.
 - A row that is locked before counting has to be one that everyone needs who counts the same. Sometimes the compiler takes a lock as enough that is not: where a value that was worked out picks the row, where a loop or only the second half of an `and`, `or` or `??` locks it, or where a function gives `none` before it gets to that.
 - That two requests do twice what may only happen once is refused where a flag, a status or the row itself decides about it, and not where a total does that.
-- Who may read a row is only known for tables that say so. Comments on a private note have to be `owned by note`, or every route decides who sees them.
+- Who may read a row is only known for tables that say so. One that points to no person, and to nothing that belongs to one, does not have to: a list of patients without accounts, or a copy of a private note. A page can show all of it to everyone, and only `explain` says so.
 - Whoever can set a column of their own account that a line goes by, such as `role`, gives themselves what the line gives. The same goes for whoever may change a column of a row that decides who reads it. The compiler does not refuse that, because sometimes it is meant. `explain` says it, like `which anyone can get with POST /me`, and nothing else does.
 
 **Accounts, keys and mail**

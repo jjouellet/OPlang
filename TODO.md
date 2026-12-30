@@ -72,6 +72,11 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] A hint for a long row of `else if`. Up to 500 of them work
 - [x] The hint for a `Bool?` in a page says at once to choose what to show with `if`, after `?? false`
 - [x] Which choice may follow which, like `Approved` before `Paid` (`enum Status { Approved then Paid ... }`, an idea from the language Brass). Before that, a program could pay a report that was rejected, or pay one twice, and the compiler said nothing
+- [x] A table that points to something that belongs to someone, like remarks on a private note, says whose its rows are too. Before, a page could show them to everyone
+- [x] `explain` lists each column that pages show without an account, and what every account gets out of tables that do not say whose their rows are. Before, a list of patients that everyone could read was one ordinary line among many
+- [ ] Run the random programs too, and compare what comes out with a second calculation, as `tests/rights.py` does for who may see what. Now they only have to compile, so a program that calculates something wrong could go unnoticed. It takes signing people in and out as well. This is the next thing to do here: it probably finds the most
+- [ ] Put small mistakes into the compiler and the runtime with a script, and see which ones no test notices. That was done once, by hand. The number that goes unnoticed belongs in `THREAT_MODEL.md`
+- [ ] A second, small check of the queries in a finished program, which does not trust the compiler: does each one on a table with an owner ask who it is for? First design it, because it is only worth something if it is much smaller than what it checks
 - [x] A `lock` only counts when everyone who gets to the same thing has to take the same one, on every way through. Before, one on another gift let two requests use one code, and one on the item let someone spend the same money on two items
 - [x] A token cannot go into a call to a `service`, because the compiler does not see who gets it
 
@@ -92,7 +97,9 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
 - [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
-- [ ] Try it on a real Mac. GitHub does that with Colima (`a Mac` in the tests), once a week and when a change can matter there, but nobody has with Docker Desktop, or with an Apple processor
+- [x] A page that says who could attack a site, what has to be trusted, and what is not covered (`THREAT_MODEL.md`)
+- [x] Try what needs no Docker on a Mac with an Apple processor: the compiler with its own tests, `check`, `explain`, `changes`, `guide`, `new`, and the installer (`tests/apple.sh`). GitHub does that when a change can matter there, and once a week
+- [ ] Try the rest on a real Mac: `run`, `test`, `demo`, `build` and `deploy`, with Docker Desktop and with an Apple processor. GitHub's Macs with that processor cannot run Docker, so this takes someone who has one. With an Intel processor and Colima, GitHub does it (`a Mac` in the tests)
 - [x] Try it on Windows with WSL and Docker Desktop. Someone did: `demo` could not reach its database, and with the repair it works there
 - [ ] Try `oplang run` with Docker Desktop and its setting for the network of the computer. Docker says that this is enough, but nobody has tried it
 - [x] Docker without root. There, nothing could write into the folder of a program, so `run`, `build` and `test` did not work (`./test rootless`)
@@ -228,7 +235,6 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 - [ ] Replace the fixed pauses that are left in `tests/outside.py` by waiting for the thing itself, as `tests/live.py` and `tests/limits.py` do
 - [ ] Three checks compare seconds and fail when the computer is busy with something else: "a crowd at the sign-in is told at once" (`tests/limits.py`), "up to the limit and not more" and "whoever sends almost nothing is in nobody's way" (`tests/outside.py`). Make them count something instead, as "everyone can go on while a new rule is compared with all rows" does now: it asks the database how long someone waited. Two servers in `tests/outside.py` also start with half a second or a second for every statement, and on a busy computer the first questions of a server can take longer
 - [ ] Measure when there is time: the memory of the mail worker, a pattern search in a long text, and packages that are built in two versions (`cargo tree -d`)
-- [ ] Random programs (`./test random`) that sign people in and out, and running them instead of only compiling them
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0
 - [x] The test in SPEC.md: the same app by AI in OPlang and in TypeScript, twelve times

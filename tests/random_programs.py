@@ -34,6 +34,7 @@ table Mine owned by who { who: Id<User> cascade name: Text max 900 n: Int item: 
 table Given owned by mine { mine: Id<Mine> cascade person: Id<User> cascade all: Bool = false until: Time = now unique .mine, .person read, delete by .person }
 table Word owned by mine { mine: Id<Mine> cascade by: Id<User>? text: Text max 900 n: Int = 0 read, change .text, .n, add, delete by .mine read by .by read by signed_in where .n in [1, 2] }
 table Team owned by nobody { who: Id<User> cascade boss: Id<User>? n: Int unique .who, .n index .boss }
+table Clue owned by nobody { mine: Id<Mine>? n: Int = 0 index .n }
 table Letter { sender: Id<User> cascade to: Id<User> cascade text: Text max 900 read, add, delete by .sender read by .to }
 enum Stage { Fresh as "fresh" then Old or Gone, Old as "long ago; it's" then Gone or Fresh, Gone }
 table Owner existing "crm.owners" { id: Int as "owner_no" name: Text max 90 as "full_name" mail: Email? as "e-mail" stage: Stage as "stage" later: Stage? as "later stage" since: Time? as "created at" score: Decimal<2> on: Bool as "is_on" tags: [Text] index .name, .stage }
@@ -739,7 +740,7 @@ class Writer:
             return w
         team = lambda: r.choice([f".who == {me}.id or .boss == {me}.id", f".who == {me}.id and .n > {number()}", f".boss == {me}.id", f".who in [{me}.id]"])
         reads = [lambda: f"db.count(Mine where {mine()})", lambda: f"db.all(Mine where {mine()} order .n desc, .name limit {number()}).len()", lambda: f"db.one(Mine where {mine()})?.name", lambda: f"db.sum(Mine .n where {mine()})",
-                lambda: f"look{n}({me}, {number()})", lambda: f"db.count(Mine any_owner where {more()})", lambda: f"db.count(Team where {team()})", lambda: f"db.one(User where .id == {me}.id)?.email",
+                lambda: f"look{n}({me}, {number()})", lambda: f"db.count(Mine any_owner where {more()})", lambda: f"db.count(Team where {team()})", lambda: f"db.count(Clue where .n == {number()})", lambda: f"db.one(User where .id == {me}.id)?.email",
                 lambda: f"db.count(User any_owner where .email == {me}.email)"]
         # Looking first and then changing it is what two people at once is about, see `locked`.
         writes = [lambda: f"db.update(Mine where {mine()} set .n = .n + {number()}{r.choice(['', f', .who = {me}.id', f', .name = {text()}'])})", lambda: f"db.delete(Mine where {mine()})",

@@ -75,7 +75,7 @@ You can check who has access without reading every line of code.
 
 ## Try it
 
-You need [Docker](https://docs.docker.com/get-started/get-docker/). It works on Linux, on a Mac, and on Windows in WSL. It was tried the most on Linux. On a Mac, so far only with an Intel processor and [Colima](https://github.com/abiosoft/colima).
+You need [Docker](https://docs.docker.com/get-started/get-docker/). It works on Linux, on a Mac, and on Windows in WSL. It was tried the most on Linux. On a Mac with an Intel processor, it was tried with [Colima](https://github.com/abiosoft/colima). With an Apple processor, so far only what needs no Docker: `new`, `check`, `explain`, `changes` and `guide`.
 
 ```sh
 curl -fsSL https://github.com/labboy0276/OPlang/releases/latest/download/install.sh | sh
@@ -189,6 +189,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 | [TODO.md](TODO.md) | What is done, and what comes next |
 | [SPEC.md](SPEC.md) | Why it is the way it is, what it protects against, the known gaps, and how well AI does with it |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to change OPlang itself, and how to run its tests |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | Who could attack a site, what you have to trust, and what OPlang does not protect against |
 | [SECURITY.md](SECURITY.md) | Where to go with a security hole, without telling everyone |
 
 ## License

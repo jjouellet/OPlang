@@ -1762,6 +1762,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
     /// with 8 times as many takes about as long as 8 of them. When each is
     /// compared with all others, it takes 8 times as long as those.
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "only Linux says how long a thread has been at work")]
     fn large_programs() {
         // What it is, how many of them, how many mistakes there are in that many, and the program.
         type Kind = (&'static str, usize, fn(usize) -> usize, fn(usize) -> String);
@@ -1938,7 +1939,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         let put = |n: &str, t: &str| fs::write(dir.join(n), t).unwrap();
-        for (n, t) in [("logo.png", "a"), ("img/a-1.jpg", "b"), ("img/a-1.JPG", "c"), ("favicon.ico", "d"), (".DS_Store", "e"), (".git/config", "f"), (".well-known/x", "g")] {
+        for (n, t) in [("logo.png", "a"), ("img/a-1.jpg", "b"), ("img/B-1.JPG", "c"), ("favicon.ico", "d"), (".DS_Store", "e"), (".git/config", "f"), (".well-known/x", "g")] {
             put(&format!("public/{n}"), t);
         }
         // Another folder with that name can hold a part of the program.
@@ -1956,7 +1957,7 @@ route POST \"/ask\" access signed_in(user) uses auth, mail { mail.send(user.emai
             route GET \"/{any: Text}\" access public { return page(\"x\", <p>{f(1, any)}</p>, PageInfo { image: url.to(\"/logo.png\") }) }");
         assert_eq!(codes, Vec::<String>::new());
         let (logo, small) = (check::version(b"a"), check::version(b"b"));
-        for part in [format!("src=\\\"/logo.png?v={logo}\\\""), format!("/logo.png?v={logo}, /img/a-1.jpg?v={small} 2x"), format!("url('/logo.png?v={logo}#x')"), "\"/logo.png?x=1#y".into(), "rel=\\\"icon\\\" href=\\\"/favicon.ico?v=".into(), "\"/.well-known/x\", kind: \"application/octet-stream\"".into(), "\"/img/a-1.JPG\", kind: \"image/jpeg\"".into()] {
+        for part in [format!("src=\\\"/logo.png?v={logo}\\\""), format!("/logo.png?v={logo}, /img/a-1.jpg?v={small} 2x"), format!("url('/logo.png?v={logo}#x')"), "\"/logo.png?x=1#y".into(), "rel=\\\"icon\\\" href=\\\"/favicon.ico?v=".into(), "\"/.well-known/x\", kind: \"application/octet-stream\"".into(), "\"/img/B-1.JPG\", kind: \"image/jpeg\"".into()] {
             assert!(rust.contains(&part.replace("\"/logo.png?x", "/logo.png?x")), "{part} is not in {rust}");
         }
         assert!(!rust.contains("DS_Store") && !rust.contains(".git"));

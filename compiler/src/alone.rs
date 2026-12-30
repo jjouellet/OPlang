@@ -6,6 +6,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 pub const HELP: &str = "
 To begin:
@@ -99,11 +100,28 @@ fn put(dir: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+/// Takes away the scripts of versions that nobody has used for a month. If one of them is
+/// used again after all, it writes them again.
+fn tidy(dir: &Path) {
+    const MONTH: Duration = Duration::from_secs(30 * 24 * 3600);
+    // Whoever looks for old ones sees by this that these are not.
+    _ = fs::File::open(dir).and_then(|d| d.set_modified(SystemTime::now()));
+    let Some(all) = dir.parent().and_then(|to| fs::read_dir(to).ok()) else { return };
+    for e in all.flatten().filter(|e| e.path() != dir && e.file_type().is_ok_and(|t| t.is_dir())) {
+        let name = e.file_name();
+        let ours = name.to_str().and_then(|n| n.rsplit('-').next()).is_some_and(|n| (12..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()));
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t > MONTH));
+        if ours && old && e.path().join("tool/alone.sh").is_file() {
+            _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
 /// Goes on as the script. It only comes back with what went wrong.
 fn start(command: &str) -> String {
     let go = || {
         let dir = folder()?;
         put(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        tidy(&dir);
         let me = std::env::current_exe().map_err(|e| format!("cannot find out where oplang is: {e}"))?;
         let mut c = Command::new("bash");
         c.arg(dir.join("tool/alone.sh")).args(std::env::args_os().skip(1)).env("OPLANG_ALONE", me).env("OPLANG_VERSION", crate::VERSION.unwrap_or(""));
@@ -154,6 +172,20 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("install.sh")).unwrap(), fs::read_to_string("../install.sh").unwrap());
         assert_eq!(fs::read_to_string(dir.join("tool/run.sh")).unwrap(), include_str!("../../tool/run.sh"));
         assert_eq!(fs::read_dir(dir.join("tool")).unwrap().count(), 2);
+        // Of the versions next to it, only what is ours goes, and only when it is old.
+        let all = dir.join("all");
+        let (now, old) = (SystemTime::now(), SystemTime::now() - Duration::from_secs(40 * 24 * 3600));
+        for (name, at) in [("0.3.0-0123456789abcdef", old), ("0.1.0-0123456789abcdef", old), ("fedcba9876543210", old), ("0.2.0-0123456789abcdef", now), ("something else", old)] {
+            put(&all.join(name)).unwrap();
+            fs::File::open(all.join(name)).unwrap().set_modified(at).unwrap();
+        }
+        fs::create_dir(all.join("0000000000000000")).unwrap();
+        fs::File::open(all.join("0000000000000000")).unwrap().set_modified(old).unwrap();
+        tidy(&all.join("0.3.0-0123456789abcdef"));
+        let mut left: Vec<_> = fs::read_dir(&all).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["0.2.0-0123456789abcdef", "0.3.0-0123456789abcdef", "0000000000000000", "something else"]);
+        assert!(fs::metadata(all.join("0.3.0-0123456789abcdef")).unwrap().modified().unwrap() >= now - Duration::from_secs(5));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

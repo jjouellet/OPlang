@@ -76,7 +76,13 @@ case $1 in
     case $2 in *-preview.*) more+=(--prerelease) ;; esac
     # Since the last release, and not since the last preview.
     [ -z "$now" ] || more+=(--notes-start-tag "$now")
-    gh release create "v$2" "$3"/* --target "$GITHUB_SHA" --title "OPlang $2" --generate-notes ${more[@]+"${more[@]}"}
+    # When this step runs again, a part of it can be there already.
+    if gh release view "v$2" >/dev/null 2>&1; then
+      gh release upload "v$2" "$3"/* --clobber
+      gh release edit "v$2" --draft=false
+    else
+      gh release create "v$2" "$3"/* --target "$GITHUB_SHA" --title "OPlang $2" --generate-notes ${more[@]+"${more[@]}"}
+    fi
     # Only the newest previews stay.
     gh release list --limit 100 --json tagName,isPrerelease,createdAt --jq 'map(select(.isPrerelease)) | sort_by(.createdAt) | reverse | .[5:][].tagName' |
       while read -r old; do gh release delete "$old" --cleanup-tag --yes </dev/null; done

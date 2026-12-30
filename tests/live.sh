@@ -103,7 +103,7 @@ expect "settings from .env" "$(python3 -c 'import json; a = json.load(open("/tmp
 expect "and nothing that no program reads" "$(grep -c 'line 5: this is left out' /tmp/run.log)/$(grep -c nowhere /tmp/run.log)" 1/0
 kill $s
 # Our own old rules are replaced, a missing one is noticed, other people's stay.
-psql -qc "create database rules"
+psql -qc "drop database if exists rules with (force)" -c "create database rules" 2>/dev/null
 export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/rules
 /tmp/t19202 migrate >/dev/null
 old=op_ck_0123456789abcdef_item_size
@@ -230,9 +230,11 @@ suite() {
   esac
 }
 failed=0 others=()
+# One that breaks off in the middle says nothing at its end, and between the others nobody sees that.
+whole() { suite $1 || { echo "FAIL the checks in tests/$1.py, or it broke off"; return 1; }; }
 for each in limits outside databases live; do
   # Some checks measure how long something takes. So these only run side by side where there is room for it.
-  if [ $(nproc) -ge 8 ]; then suite $each & others+=($!); else suite $each || failed=1; fi
+  if [ $(nproc) -ge 8 ]; then whole $each & others+=($!); else whole $each || failed=1; fi
 done
 for each in "${others[@]}"; do wait $each || failed=1; done
 exit $failed

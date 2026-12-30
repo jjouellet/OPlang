@@ -168,6 +168,10 @@ impl Req {
         let secure = crate::reply::SITE.get().is_some_and(|s| s.starts_with("https://"));
         Some(host) != self.header("host") || secure && !scheme.eq_ignore_ascii_case("https")
     }
+    /// Whether a page of another site loads this, and nobody went there by a link.
+    pub(crate) fn loaded_elsewhere(&self) -> bool {
+        self.cross_site() && self.header("sec-fetch-dest") != Some("document")
+    }
     /// Whom to count this request for, where each visitor has a limit.
     pub(crate) fn visitor(&self) -> IpAddr {
         // Each proxy notes at the end who called it. What is further to the
@@ -1086,9 +1090,10 @@ fn there<A: App>() -> Result<Vec<String>, String> {
 /// Starts a thread that runs routes or jobs. In what `oplang run` and `oplang test` build,
 /// which is not optimized, each route takes some room on the stack, also while another one
 /// runs. With the usual 2 MB, a program with hundreds of them ended at its first request.
-/// This only takes memory when it is used.
+/// This only takes memory when it is used. But some computers count all of it from the
+/// start, so a program that is online asks for less, which is plenty there.
 fn thread(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
-    const STACK: usize = 128 << 20;
+    const STACK: usize = if cfg!(debug_assertions) { 128 << 20 } else { 8 << 20 };
     std::thread::Builder::new().stack_size(STACK).spawn(f).map(drop).map_err(|e| format!("cannot start a thread: {e}"))
 }
 fn one_thread() -> Result<tokio::runtime::Runtime, String> {

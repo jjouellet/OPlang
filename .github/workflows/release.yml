@@ -40,7 +40,8 @@ jobs:
           version=$(.github/release.sh number "$WHAT" "$RUN")
           go=true
           if [ "$WHAT" = preview ]; then
-            needed=$(GITHUB_EVENT_NAME=pull_request .github/needed.sh)
+            # Of several that wait, GitHub only lets the last one run. So this looks at all since the last one.
+            needed=$(SINCE=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true) GITHUB_EVENT_NAME=pull_request .github/needed.sh)
             go=$(sed -n 's/^code=//p' <<<"$needed")
           fi
           echo "$version: $go"

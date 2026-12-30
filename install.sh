@@ -10,6 +10,8 @@ stop() { echo "error: $*" >&2; exit 1; }
 get() { curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$@"; }
 number() { printf '%s\n' "$1" | grep -E '^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(-preview\.[0-9]{1,9})?$'; }
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-64; }
+# Whether version $1 comes before $2. Neither is a preview.
+older() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)" = "$1" ]; }
 # All of it is in here, so that half of this file does nothing.
 main() {
   [ $# -le 1 ] || stop "Usage: install.sh [version or --preview]"
@@ -29,6 +31,13 @@ main() {
     *) found=${1#v} ;;
   esac
   version=$(number "$found") || { [ -z "${1:-}" ] || [ "$1" = --preview ] || stop "$1 is not a version, like 0.2.1."; stop "there is no release yet."; }
+  # A preview has the number of the release that comes after it. So the newest release can be older.
+  case ${1:-},${OPLANG_UPDATES:-} in
+    ,*-*) if older "$version" "${OPLANG_UPDATES%%-*}"; then
+      echo "You have oplang $OPLANG_UPDATES, a preview that is newer than the newest release. \`oplang update --preview\` gets the newest preview, and \`oplang update $version\` goes back to that release."
+      return 0
+    fi ;;
+  esac
   # From `oplang update`: which one is there now.
   if [ "${OPLANG_UPDATES:-}" = "$version" ]; then
     [ -n "${1:-}" ] && echo "You have oplang $version already." || echo "You have oplang $version already, and it is the newest."
@@ -46,7 +55,10 @@ main() {
   # A checksum from the same place says nothing about who put both there. GitHub signs what
   # it built and from what, and its own tool can look at that.
   if command -v gh >/dev/null && gh attestation verify --help >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    gh attestation verify "$tmp/oplang" -R labboy0276/OPlang --signer-workflow labboy0276/OPlang/.github/workflows/release.yml >/dev/null 2>"$tmp/said" ||
+    # Only what is on `main` becomes a release. An older gh cannot ask for that.
+    only=; ! gh attestation verify --help 2>/dev/null | grep -q -e --source-ref || only='--source-ref refs/heads/main'
+    # shellcheck disable=SC2086
+    gh attestation verify "$tmp/oplang" -R labboy0276/OPlang $only --signer-workflow labboy0276/OPlang/.github/workflows/release.yml >/dev/null 2>"$tmp/said" ||
       { cat "$tmp/said" >&2; stop "GitHub does not say that it built this from the code of OPlang, so nothing has changed."; }
     echo "GitHub says that it built this from the code of OPlang."
   fi

@@ -792,7 +792,10 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     for r in &p.routes {
         let who = match &r.access {
             Some(Access::SignedIn(_, _, None)) => "signed-in users".into(),
-            Some(Access::SignedIn(_, _, Some(e))) => format!("signed-in users when {}", code(e)),
+            Some(Access::SignedIn(who, s, Some(e))) => {
+                let by = picks.get_or_insert_with(|| Picks::new(p)).anyone_enters(who, *s, e);
+                format!("signed-in users when {}{}", code(e), by.map_or(String::new(), |by| format!(", which anyone can get with {by}")))
+            }
             Some(Access::SignedBy { how, header, key, .. }) => {
                 let way = match how.as_str() {
                     _ if *header => format!("in the header {how}"),
@@ -825,14 +828,21 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.called()), show(&c.ty))).collect();
             said.line(format!("takes: {}", f.join(", ")));
         }
+        let own = picks.get_or_insert_with(|| Picks::new(p)).chosen_in(&format!("{} {}", r.method, r.path));
+        own.into_iter().for_each(|l| said.line(format!("note:  {l}")));
     }
     let gives: Vec<bool> = p.routes.iter().map(|r| gives(p, r)).collect();
+    // `when user.name != ""` keeps nobody out.
+    let all: Vec<bool> = p.routes.iter().map(|r| match &r.access {
+        Some(Access::SignedIn(who, s, Some(e))) => !picks.get_or_insert_with(|| Picks::new(p)).picked(who, *s, e),
+        by => matches!(by, Some(Access::SignedIn(..))),
+    }).collect();
     for (title, open) in [("ANYONE CAN SEE (without an account, worth a human look)", true), ("EVERY ACCOUNT CAN SEE (of tables that do not say whose their rows are, worth a human look)", false)] {
         said.part(title, None);
         let here = |s: &Seen| gives[s.route] && match &p.routes[s.route].access {
             Some(Access::Public(_)) | None => s.by.anyone,
             // What anyone can see has been said.
-            Some(Access::SignedIn(_, _, None)) => !open && s.by.loose,
+            Some(Access::SignedIn(..)) => !open && all[s.route] && s.by.loose,
             _ => false,
         };
         let known = |t: &str, c: &str| !open && p.seen.iter().any(|s| s.table == t && s.col == c && matches!(&p.routes[s.route].access, Some(Access::Public(_)) | None) && here(s));

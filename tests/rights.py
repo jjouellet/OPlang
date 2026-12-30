@@ -297,7 +297,7 @@ def gains(r, every):
                 if not w.adds(u, some, x) or w.adds(x[person], anyone, x): continue
                 y = x
             else:
-                cols = [c for c in {c for l in some.rules for c in l.cols} if r.random() < .6]
+                cols = [c for c in sorted({c for l in some.rules for c in l.cols}) if r.random() < .6]
                 y = {**x, **{c: w.value(r, there, c) for c in cols}}
                 change = {c: y[c] for c in cols}
                 if not cols or not w.changes(u, some, x, change) or w.changes(y[person], anyone, x, change): continue
@@ -319,7 +319,7 @@ def gains(r, every):
         # What others took from someone does not come back when that person leaves the list and adds themselves again, or once more.
         for _ in range(0 if there.name == "User" else 12):
             x, link = r.choice([*w.rows[there.name].values()] or [None]), line.by[2]
-            cols = [c for c in {c for l in there.rules for c in l.cols} if c not in (person, link) and r.random() < .6]
+            cols = [c for c in sorted({c for l in there.rules for c in l.cols}) if c not in (person, link) and r.random() < .6]
             if x is None or not cols: continue
             p, now, but = x[person], {**x, **{c: w.value(r, there, c) for c in cols}}, (there.name, x["id"])
             # Whoever owns the list may change it back anyway.
@@ -504,7 +504,6 @@ def questions(r, every):
             return f"{a[0]} and {b[0]}", lambda x, u, f: a[1](x, u, f) and b[1](x, u, f), a[2] + b[2], a[3] + b[3]
         all = [side() for _ in range(r.choice([2, 2, 3]))]
         return f"({' or '.join(a[0] for a in all)})", [a[1:] for a in all]
-    guarded = lambda t, way: any(every[t.cols[c][0]].guarded() if i == 0 else True for i, c in enumerate(way[:1]))
     for t in every.values():
         # For these, the other half of the programs is enough.
         if t.name == "User" and any(t.which for t in every.values()): continue
@@ -718,7 +717,7 @@ def compare(dir, r, which=None):
                 if any(v is None and "?" not in a.fields[f] for f, v in form.items()): continue
                 yield u, form
     # What the compiler refuses may not work for anyone, or only for whom it says.
-    refused, whole, useless, found = {}, asks, False, True
+    refused, whole, useless, found = {}, asks, False, True; LEFT_OUT[1] += len(asks)
     # It does not show more than some problems at once.
     while found and not useless:
         asks, found = [a for a in asks if a.n not in refused], False
@@ -740,7 +739,8 @@ def compare(dir, r, which=None):
         for u, form in tries(a):
             tried += 1
             if works(w, a, u, form, why): wrong.append(f"Refused, but it works for {u} with {form}: {why}\n{a.text}\n{tables}")
-    if useless: return tried, wrong
+    if useless: LEFT_OUT[0] += len(whole); return tried, wrong
+    LEFT_OUT[0] += sum(why == "" for why in refused.values())
     # It may ask for indexes, and knows itself which ones.
     if any(p["code"] == "OP406" for p in check(asks)): run(["oplang", "check", "--fix", dir], timeout=60)
     left = json.loads(run(["oplang", "check", "--json", dir], timeout=60).stdout)["problems"]
@@ -868,12 +868,15 @@ def branch(choice, account):
 def where(n):
     """Which database the program with this number is about."""
     return [None, "mariadb", None, "mysql"][n % 4]
+# Queries that were refused without looking at whether they work, and all queries.
+LEFT_OUT = [0, 0]
 def work(job):
-    first, seed, end = job
+    first, seed, end = job; LEFT_OUT[:] = [0, 0]
     count, tried, found = 0, 0, []
     for n in range(first, sys.maxsize, WORKERS):
-        if time.time() > end or len(found) > 2: return count, tried, found
-        more, wrong = compare(f"{HOME}/rights{os.getpid()}", random.Random(f"{seed}-{n}"), where(n))
+        if time.time() > end or len(found) > 2: return count, tried, found, LEFT_OUT
+        try: more, wrong = compare(f"{HOME}/rights{os.getpid()}", random.Random(f"{seed}-{n}"), where(n))
+        except Exception as e: raise RuntimeError(f"This happened with seed {seed}-{n}") from e
         count, tried, found = count + 1, tried + more, found + [f"{seed}-{n}: {x}" for x in wrong[:1]]
 
 if __name__ == "__main__":
@@ -883,6 +886,9 @@ if __name__ == "__main__":
     if "-" in seed: sys.exit("\n\n".join(compare(HOME + "/one", random.Random(seed), where(int(seed.split("-")[1])))[1]) or 0)
     with Pool(WORKERS) as pool: every = pool.map(work, [(n, seed, time.time() + seconds) for n in range(WORKERS)])
     count, tried, found = sum(a[0] for a in every), sum(a[1] for a in every), [f for a in every for f in a[2]]
+    out, all_of_them = (sum(a[3][i] for a in every) for i in (0, 1))
     for f in found[:3]: print("FAIL", f, "\n")
-    print(f"{tried} answers about who may do what, in {count} random programs (seed {seed}): " + (f"{len(found)} programs with a wrong one" if found else "all fine"))
+    print(f"{tried} answers about who may do what, in {count} random programs (seed {seed}): " + (f"{len(found)} programs with a wrong one" if found else "all fine") + f". Of {all_of_them} queries, {out} were left out")
+    # Otherwise a compiler that refuses everything would look like one without mistakes.
+    if out > all_of_them / 4: print("FAIL that is too many of them"); sys.exit(1)
     sys.exit(bool(found))

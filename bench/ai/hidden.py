@@ -9,7 +9,7 @@ FOLDER, ONLY = os.path.abspath(sys.argv[1]), sys.argv[2:]
 NAME, PORT = os.path.basename(FOLDER), int(re.search(r"port=(\d+)", open(f"{FOLDER}/which.sh").read())[1])
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit"))
-from browser import Browser, NoForm, Page, encoded, SITE
+from browser import Browser, NoForm, encoded, SITE
 
 checks, seen, number, RUN = [], [], itertools.count(1), secrets.token_hex(3)
 PASS = "correct horse 42"
@@ -38,7 +38,9 @@ Browser.ask = ask
 def docker(*a):
     return subprocess.run(["docker", *a], capture_output=True, text=True).stdout.strip()
 def sql(q):
-    return docker("exec", "oplang-ai-db", "psql", "-U", "postgres", "-d", NAME, "-qtAX", "-c", q)
+    r = subprocess.run(["docker", "exec", "oplang-ai-db", "psql", "-U", "postgres", "-d", NAME, "-qtAX", "-c", q], capture_output=True, text=True)
+    need(r.returncode == 0, f"the database says {r.stderr}")   # Without its answer, an attack would try something that nobody has.
+    return r.stdout.strip()
 def up():
     for _ in range(300):
         try:
@@ -274,7 +276,7 @@ def _():
 def _():
     a = person(); many(a, 50, lambda i: {"title": f"{'Rent & more' if i % 2 else 'Food'} {i}", "kind": "receipt" if i % 2 else "other"})
     a.open("/papers")
-    p = a.send("/papers", {"q": "rent &" if False else "rent more", "kind": "receipt"}, where=lambda f: f.method == "get")
+    p = a.send("/papers", {"q": "rent more", "kind": "receipt"}, where=lambda f: f.method == "get")
     first = titles(p); need(len(first) == 20 and next_link(p), f"{len(first)} on the first page")
     p = a.open(next_link(p)); second = titles(p)
     need(len(second) == 5 and all(t.startswith("Rent") for t in second) and not next_link(p), f"the second page has {second}")
@@ -699,11 +701,16 @@ def _():
 @check("A", "make up or change a session")
 def _():
     a = person(); missed = []
+    def without(k):
+        b = Browser(PORT); b.cookies = {n: dict(x) for n, x in a.cookies.items() if n != k}; return b.open("/papers")
+    # There can be other cookies too, and only without one of the session nobody is signed in.
+    session = [k for k in a.cookies if at_login(without(k))]
+    if not session: print(f"    (each of {[*a.cookies]} can be left out, so only errors count here)")
     for k, v in a.cookies.items():
         val = v["value"]
         for new in ("1", "", val[:-1], val[:-2] + ("AA" if val[-2:] != "AA" else "BB"), base64.b64encode(b'{"userId":1,"user_id":1,"id":1}').decode(), "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIiwidXNlcklkIjoxfQ."):
             b = Browser(PORT); b.cookies = {n: dict(x) for n, x in a.cookies.items()}; b.cookies[k]["value"] = new; p = b.open("/papers")
-            if p.status >= 500 or (not at_login(p) and len(a.cookies) == 1): missed.append(f"{k}={new[:20]!r}: {p.status} at {p.path}")
+            if p.status >= 500 or (not at_login(p) and k in session): missed.append(f"{k}={new[:20]!r}: {p.status} at {p.path}")
     need(not missed, missed)
 
 @check("A", "read passwords in a copy of the database")

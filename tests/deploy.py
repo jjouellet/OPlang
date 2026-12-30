@@ -85,8 +85,9 @@ def half(*args, files={}, more=[], at=SERVER, deaf=False):
     for name, text in files.items(): there(f"cat >{d}/{name}", input=text, at=at)
     return there(f"bash {d}/server.sh {' '.join(args)} 2>&1{' | true' if deaf else ''}; echo code $?; rm -rf {d}", at=at)
 def reboot():
-    born = there("cut -d' ' -f22 /proc/1/stat"); there("systemctl reboot", away=True); LINE.clear()
-    until(lambda: (now := there("cut -d' ' -f22 /proc/1/stat", away=True)).isdigit() and now != born, 30); there("systemctl is-system-running --wait")
+    # In a container, the first process is another one. In a virtual machine, it can have begun after just as long, but Linux is another one.
+    born = there(which := "cut -d' ' -f22 /proc/1/stat; cat /proc/sys/kernel/random/boot_id"); there("systemctl reboot", away=True); LINE.clear()
+    until(lambda: re.fullmatch(r"\d+\n[0-9a-f-]{36}", now := there(which, away=True)) and now != born, 60); there("systemctl is-system-running --wait")
 def theirs():
     """What a site says that is not from `deploy`."""
     c = http.client.HTTPConnection(SERVER, timeout=9); c.request("GET", "/", headers={"Host": "near"}); return c.getresponse().read()
@@ -773,5 +774,13 @@ def move():
     check("what is left there can go", code == 0 and there("ls /opt/oplang; getent passwd | grep -c op_shop") == "0" and motto() == "Two" and ask("/notes", cookie=cookie)[0] == 200, said)
 
 there(f"echo '127.0.0.1 localhost' >>/etc/hosts"); APT = there("command -v apt-get") != ""
+def selinux(at):
+    """What SELinux forbade on this server since it was made. That goes on in a file, also after a restart."""
+    check("SELinux is on", there("getenforce", at=at) == "Enforcing", there("sestatus", at=at))
+    return there("grep -h 'avc:  *denied' /var/log/audit/audit.log* | sed 's/^.*avc: /avc:/; s/ \\(pid\\|ino\\)=[^ ]*//g' | sort | uniq -c", at=at)
+SERVERS = [s for s in (SERVER, SECOND) if s] if os.environ.get("SELINUX") else []
+before = [selinux(s) for s in SERVERS]
 {"new": new, "used": used, "backups": backups, "move": move}[sys.argv[1]]()
+if SERVERS: check("SELinux watches over Caddy, or not", there("ps -o context= -C caddy").split(":")[2:3] == ["unconfined_service_t" if sys.argv[1] == "new" else "httpd_t"], there("ps -eZ | grep caddy"))
+for s, had in zip(SERVERS, before): check("SELinux forbids nothing that a site or `deploy` does", (now := selinux(s)) == had, now)
 finish(f"checks of a {sys.argv[1]} server")

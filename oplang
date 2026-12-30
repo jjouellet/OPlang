@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # On a Mac it has another name.
 sum=(sha256sum); command -v sha256sum >/dev/null || sum=(shasum -a 256)
 # Rebuild whenever the compiler's sources differ from the ones in the image.
-want=$(cd "$here" && find Dockerfile GUIDE.md LICENSE LICENSE-UNICODE BEST_PRACTICES.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | sort -z | xargs -0 "${sum[@]}" | "${sum[@]}" | cut -c1-32)
+want=$(cd "$here" && find Dockerfile GUIDE.md LICENSE LICENSE-UNICODE BEST_PRACTICES.md runtime compiler examples/notes tests/cases.opl -name target -prune -o -name .oplang -prune -o -name '.env*' -prune -o -name '*.sql.gz' -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 "${sum[@]}" | "${sum[@]}" | cut -c1-32)
 # Gets the image $2: here, by building stage $1 of the Dockerfile, unless that is there.
 image() {
   [ "$(docker image inspect -f '{{index .Config.Labels "oplang.sources"}}' "$2" 2>/dev/null)" != "$want" ] || return 0

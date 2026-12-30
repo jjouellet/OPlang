@@ -2,7 +2,22 @@
 # Puts Docker on the Mac of GitHub, for .github/workflows/tests.yml. Homebrew has nothing
 # ready-made for that kind of Mac any more, and takes a quarter of an hour to build these.
 # To take a newer one: its version, and its checksum with `shasum -a 256`.
+# Usage: mac.sh             gets Docker, and what it runs in
+#        mac.sh toolchain   gets the toolchain that another job of this run has built
 set -eu
+if [ "${1:-}" = toolchain ]; then
+  end=$((SECONDS + 900))
+  until gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n toolchain 2>said; do
+    [ $SECONDS -lt $end ] || { echo "error: the job for the toolchain has not made one:" >&2; cat said >&2; exit 1; }
+    sleep 5
+  done
+  zstd -dc toolchain.tar.zst | docker load
+  rm toolchain.tar.zst
+  # It has to be the one for exactly these files, or ./oplang would quietly build it here again.
+  said=$(./oplang version 2>&1); echo "$said"
+  [[ $said != *Building* ]] || { echo "error: the toolchain from the other job is not for what is here." >&2; exit 1; }
+  exit
+fi
 lima=2.3.2 colima=0.10.3 docker=29.10.2 buildx=0.39.1
 dir=$HOME/.oplang-mac; mkdir -p "$dir/bin" "$HOME/.docker/cli-plugins"
 get() { # checksum, address, file
@@ -17,3 +32,11 @@ tar -xzf "$dir/lima.tar.gz" -C "$dir"
 tar -xzf "$dir/docker.tgz" -C "$dir/bin" --strip-components 1 docker/docker
 chmod 755 "$dir/bin/colima" "$HOME/.docker/cli-plugins/docker-buildx"
 echo "$dir/bin" >>"$GITHUB_PATH"
+# Colima starts its machine a second time when who uses it does not get to Docker yet, which
+# takes minutes here. Nobody else is on this one, so everyone gets to it.
+mkdir -p "$HOME/.colima/_templates"
+cat >"$HOME/.colima/_templates/default.yaml" <<'END'
+provision:
+  - mode: after-boot
+    script: sudo chmod 666 /var/run/docker.sock
+END

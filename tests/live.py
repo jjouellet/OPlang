@@ -1023,6 +1023,8 @@ check("a cage can only reach its sites", s == 200 and csp.startswith("sandbox al
 s, t, r = feat("GET", "/_op/guest/shops"); csp = r.getheader("content-security-policy")
 check("our own map runs nothing but itself, and only fetches pictures", "unsafe-eval" not in csp and re.search(r"script-src 'self' 'sha256-[^' ]+';", csp) and "img-src https://tile.example.com;" in csp and "connect-src" not in csp and csp.startswith("sandbox allow-scripts allow-same-origin; default-src 'none';"), csp)
 check("its script comes from this site", re.search(r'<script src="(/_op/map\.js\?v=[0-9a-f]+)">', t) and fetch(re.search(r'src="(/_op/map\.js\?v=[0-9a-f]+)"', t)[1])[2].getheader("content-type") == "text/javascript; charset=utf-8", t[-200:])
+dark = [b'name="color-scheme" content="light dark"' in (page if isinstance(page, bytes) else page.encode()) for page in (feat("GET", "/_op/guest/plain")[1], feat("GET", "/_op/guest/pay", headers={"Host": "guests.example"})[1])]
+check("only one with colors for both can be dark", dark == [False, True], dark)
 check("it is only there for a frame", [feat("GET", "/_op/guest/plain", headers={"Sec-Fetch-Dest": d})[0] for d in ("iframe", "document")] == [200, 404])
 check("one with an address of its own is not on the site itself", feat("GET", "/_op/guest/pay")[0] == 404 and feat("GET", "/_op/guest/nobody")[0] == 404)
 there = {"Host": "guests.example"}

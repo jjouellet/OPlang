@@ -71,6 +71,10 @@ impl<'p> Gen<'p> {
                 return;
             }
         };
+        if let Some(at) = g.both {
+            let how = if file == "/_op/map.js" { "is always light" } else { "is as dark as the page by itself" };
+            self.err("OP508", format!("`{file}` {how}."), at).help = Some("Leave out `light and dark`. It is for a script of your own that has colors for both.".into());
+        }
         let p = self.p;
         let fits = match g.takes.as_ref().map(|t| &t.0) {
             Some(Ty::Html) => needs.is_empty(),
@@ -97,7 +101,9 @@ impl<'p> Gen<'p> {
     pub(super) fn guests_made(&self) -> (String, Vec<(String, String)>) {
         let all = self.p.guests.iter().map(|g| {
             let reach: Vec<_> = g.reaches.iter().map(|r| r.0.as_str()).collect();
-            format!("Guest {{ name: {:?}, script: {:?}, reach: {:?}, own: {} }}, ", g.name, self.script(g).0, reach.join(" "), g.own)
+            // A chart and an editor of OPlang have colors for both, and a map does not.
+            let both = g.both.is_some() || ["/_op/chart.js", "/_op/editor.js"].contains(&g.script.0.as_str());
+            format!("Guest {{ name: {:?}, script: {:?}, reach: {:?}, own: {}, both: {both} }}, ", g.name, self.script(g).0, reach.join(" "), g.own)
         }).collect();
         let used = READY.iter().filter(|r| self.p.guests.iter().any(|g| g.script.0 == r.0));
         let files = used.map(|(path, name, data)| (path.to_string(), format!("File {{ path: {path:?}, kind: \"text/javascript; charset=utf-8\", version: {:?}, data: rt::{name} }},\n", version(data)))).collect();

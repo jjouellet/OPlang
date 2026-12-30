@@ -52,6 +52,7 @@ route POST "/order" access public form { todo: [Id<Task>] max 200, done: [Id<Tas
 type Loot { secret: Text }
 guest steal "/steal.js" takes Loot
 guest pick "/pick.js" takes [Text]
+guest both "/pick.js" light and dark takes [Text]
 guest keep "/keep.js" own address
 route GET "/me" access public uses request { return plain_text(cookie.get("who") ?? "nobody") }
 route POST "/me" access public uses cookies { cookie.set("who", "ann", 9) return redirect("/cages") }
@@ -108,7 +109,7 @@ type Line { label: Text value: Int line: Text }
 guest lines "/_op/chart.js" takes [Line]
 route GET "/themes" access public {
   let all = [Line { label: l, value: n * l.len(), line: "Shop {n}" } for l in ["May", "June"] for n in [1, 2, 3, 4, 5, 6]]
-  return page("Themes", <main>{for look in ["night", "day"] { <section class={look}><guest is="lines" class="box" title="Lines" takes={all}/><guest is="chart" title="Bars" takes={[Bar { label: "May", value: 3 }]}/><guest is="editor" title="Text" takes={"# Old".markup()}/><guest is="pick" title="Someone else's" takes={["yes"]}/></section> }}</main>)
+  return page("Themes", <main>{for look in ["night", "day"] { <section class={look}><guest is="lines" class="box" title="Lines" takes={all}/><guest is="chart" title="Bars" takes={[Bar { label: "May", value: 3 }]}/><guest is="editor" title="Text" takes={"# Old".markup()}/><guest is="pick" title="Someone else's" takes={["yes"]}/><guest is="both" title="With colors for both" takes={["yes"]}/></section> }}</main>)
 }
 // A drawing that changes by itself, and an input that suggests what there is.
 route GET "/drawn" access public query { q: Text? max 40 } uses db.read {

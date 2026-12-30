@@ -691,7 +691,7 @@ guest editor "/_op/editor.js" takes Html
 <article>{post.body.markup()}</article>
 ```
 
-**On a dark page**, the chart and the editor are dark too, if its CSS says so with `color-scheme`, next to its own dark colors: `:root { color-scheme: light dark }` to go by the visitor's computer, or `.dark { color-scheme: dark }` for the part with that class, when the visitor chooses. A map is always light. Any other script is on white, so that its dark letters can be read. One that has colors for both says `document.documentElement.style.colorScheme = "light dark"`, and uses `light-dark(#333, #ddd)` in its CSS.
+**On a dark page**, the chart and the editor are dark too, if its CSS says so with `color-scheme`, next to its own dark colors: `:root { color-scheme: light dark }` to go by the visitor's computer, or `.dark { color-scheme: dark }` for the part with that class, when the visitor chooses. A map is always light. Any other script is on white, so that its dark letters can be read. One that has colors for both says so where it is declared, like `guest board "/board.js" light and dark takes [Move]`, and uses `light-dark(#333, #ddd)` in its CSS. Do not set `colorScheme` in the script for that: the frame would be white until it runs.
 
 `text.markup()` makes `Html` of a Text with `# heading` (also `##` and `###`), `**strong**`, `*other*`, `` `code` ``, `[a link](https://example.com)`, `- item`, `1. item`, `> quote` and lines of code between two lines of three backticks. Nothing else can come out of it, whoever wrote the text. It also works without the editor, with a `<textarea>`.
 
@@ -1218,7 +1218,7 @@ enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "the
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
-guest     = "guest" name string [ "own" "address" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
+guest     = "guest" name string [ "own" "address" ] [ "light" "and" "dark" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
 visits    = "visits" Name "keep" int "days" ;
 field     = name ":" kind { limit | "unique" | "cascade" | "in" "any" "order" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
 limit     = ( "min" | "max" ) [ "-" ] ( int | float ) ;

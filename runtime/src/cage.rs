@@ -15,6 +15,8 @@ pub struct Guest {
     pub reach: &'static str,
     /// Whether it has an address of its own, because it does not run without one.
     pub own: bool,
+    /// Whether it has colors for a light page and for a dark one.
+    pub both: bool,
 }
 
 const SCRIPT: &str = include_str!("cage.js");
@@ -108,10 +110,10 @@ pub(crate) fn page(all: &[Guest], path: &str, asked: Option<&str>) -> Option<(St
     // Only letters, digits and `:/.*-` are in there.
     let sites: Vec<_> = r.split(' ').filter(|s| !s.is_empty()).map(|s| format!("{s:?}")).collect();
     let script = SCRIPT.replace("REACHES", &format!("Object.freeze([{}])", sites.join(", ")));
-    // A chart and an editor are as dark as the part of the page that they are in. What
-    // others have made may have dark letters whatever that is, so it stays on white, and a
-    // map is always light.
-    let theme = if g.script.starts_with("/_op/") && !g.script.starts_with(MAP) { "<meta name=\"color-scheme\" content=\"light dark\">" } else { "" };
+    // Then it is as dark as the part of the page that it is in, and from the start: a script
+    // that says so itself is on white until it runs. Any other may have dark letters
+    // whatever the page is like, so it stays on white.
+    let theme = if g.both { "<meta name=\"color-scheme\" content=\"light dark\">" } else { "" };
     let html = format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">{theme}<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>html, body {{ margin: 0; height: 100% }}</style><body><script>{script}</script><script src=\"{}\"></script></body></html>",
         g.name, g.script
@@ -132,8 +134,8 @@ mod tests {
     use super::*;
 
     const ALL: [Guest; 2] = [
-        Guest { name: "map", script: "/m.js?v=1", reach: "https://tiles.example.com", own: false },
-        Guest { name: "pay", script: "/p.js?v=1", reach: "", own: true },
+        Guest { name: "map", script: "/m.js?v=1", reach: "https://tiles.example.com", own: false, both: false },
+        Guest { name: "pay", script: "/p.js?v=1", reach: "", own: true, both: true },
     ];
     #[test]
     fn addresses_of_their_own() {
@@ -151,6 +153,9 @@ mod tests {
         assert!(page(&ALL, "/_op/guest/other", None).is_none() && page(&ALL, "/_op/guest/", None).is_none());
         // One that has an origin is never at the name that asks for the page.
         assert!(page(&ALL, "/_op/guest/pay", Some("example.com")).is_none());
-        assert!(page(&ALL, "/_op/guest/pay", Some("localhost:80")).unwrap().0.ends_with("frame-ancestors http://127.0.0.1:80"));
+        let (policy, dark) = page(&ALL, "/_op/guest/pay", Some("localhost:80")).unwrap();
+        assert!(policy.ends_with("frame-ancestors http://127.0.0.1:80"));
+        // Before any script, or it would be white until that one runs.
+        assert!(dark.find("content=\"light dark\"").unwrap() < dark.find("<script").unwrap() && !html.contains("color-scheme"));
     }
 }

@@ -59,4 +59,7 @@ network:
 provision:
   - mode: after-boot
     script: sudo chmod 666 /var/run/docker.sock
+  # Nothing here has to survive a power failure. So it does not wait for the disk each time.
+  - mode: after-boot
+    script: sudo mount -o remount,nobarrier /mnt/lima-colima || findmnt /mnt/lima-colima
 END

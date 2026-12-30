@@ -2,7 +2,7 @@
 type Shop { name: Text lat: Float lng: Float }
 guest shops "/_op/map.js" takes [Shop] reaches "https://tile.example.com"
 guest plain "/pay.js" reaches "https://api.example.com"
-guest pay "/pay.js" own address reaches "https://pay.example.com", "https://*.pay.example.net"
+guest pay "/pay.js" own address light and dark reaches "https://pay.example.com", "https://*.pay.example.net"
 route GET "/cages" access public {
   return page("Guests", <main>
     <guest is="shops" title="Shops" takes={[Shop { name: "<b>\"'&", lat: 52.0, lng: 5.0 }]}/>

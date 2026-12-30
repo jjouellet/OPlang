@@ -221,10 +221,9 @@ async function themes() {
     check(`a chart is as dark as what it is in, on a ${system} computer`, lines.join() === "rgb(203, 213, 225) rgb(59, 130, 246) true,rgb(51, 65, 85) rgb(37, 99, 235) false" && bars.join() === lines.join(), lines, bars);
     check(`and so is the editor, on a ${system} computer`, texts.join() === "rgb(0, 0, 0)  false,rgb(255, 255, 255)  true", texts);
     check(`a script of someone else has dark letters, on a ${system} computer`, pick.every(l => l.startsWith("rgb(0, 0, 0)")), pick);
-    // Its frame is white then, so that they can be read.
-    await Promise.all([0, 1].map(n => within("pick", "document.documentElement.style.colorScheme = 'light dark'", n)));
-    const own = await both("pick");
-    check(`unless it says that it has colors for both, on a ${system} computer`, own[0].startsWith("rgb(0, 0, 0)") && own[1].startsWith("rgb(255, 255, 255)"), own);
+    // Its frame is white then, so that they can be read. This is the same script.
+    const own = await both("both");
+    check(`unless the program says that it has colors for both, on a ${system} computer`, own[0].startsWith("rgb(0, 0, 0)") && own[1].startsWith("rgb(255, 255, 255)"), own);
     check("the name of each line is in the picture", await within("lines", "[...document.querySelectorAll('svg text')].filter(t => t.textContent.startsWith('Shop')).map(t => t.getBoundingClientRect()).filter(b => b.right <= innerWidth && b.bottom < innerHeight / 3).length") === 6);
     if (process.env.PICTURES) writeFileSync(`${process.env.PICTURES}/${system}.png`, Buffer.from((await p.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
   }

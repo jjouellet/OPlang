@@ -5995,6 +5995,13 @@ guest a "/_op/maps.js"
 //# OP508 a map gets places
 guest map "/_op/map.js" takes [Text] reaches "https://tile.openstreetmap.org"
 
+//# OP508 a map is always light
+type Place { name: Text lat: Float lng: Float }
+guest map "/_op/map.js" light and dark takes [Place] reaches "https://tile.openstreetmap.org"
+
+//# OP508 an editor is as dark as the page anyway
+guest e "/_op/editor.js" light and dark takes Html
+
 //# OP508 a map needs pictures
 type Place { name: Text lat: Float lng: Float }
 guest map "/_op/map.js" takes [Place]

@@ -67,17 +67,17 @@ Ask that too when one of these is new: `any_owner`, `owned by nobody`, `in any o
 - A film of YouTube, a map of Google or the pictures of OpenStreetMap tell those companies who looks at your page. In many countries you have to say so, or ask first.
 - What such a script gives back can be anything. Look whether the route checks it.
 
-### If you have the app already, in React, Vue or plain JavaScript
+### If you have the app already, in another language or framework
 
-It has to be written again, because nothing of the app runs in the browser here. The old one is a good description of what you want.
+It has to be written again, whatever it was made with: OPlang runs no code of other languages on the server, and nothing of the app in the browser. The old one is a good description of what you want.
 
 - **First look whether it fits.** Maps, charts and an editor for text come with OPlang, and a script that draws something can run in a cage. Components that make the pages, working on without a connection, messages that arrive when the page is closed, Google Analytics and ads are not possible. If the app is about one of those, leave it where it is.
-- **Begin with who may do what.** In many of these apps, some of the rules are only in the browser, where anyone can go around them: a button that is hidden, a page that the router keeps back. Have the AI make a list of all rules in the old app and where each is checked, and read that list yourself. Then each of them becomes a line in a table or an `access`, with a test that opens the page as someone who may not.
-- **Go page by page.** For each one: what does it show, and what can people do there? Ask for that, and not for a translation of the components.
+- **Begin with who may do what.** In many apps, the rules are spread over the whole code, and some are only in the browser, where anyone can go around them: a button that is hidden, a page that the router keeps back. Have the AI make a list of all rules in the old app and where each is checked, and read that list yourself. Then each of them becomes a line in a table or an `access`, with a test that opens the page as someone who may not.
+- **Go page by page.** For each one: what does it show, and what can people do there? Ask for that, and not for a translation of the old code.
 - **Keep the old one running** until you have tried the same things in both. Try the new one with made-up data first.
 - **What people have saved** can stay in its database, if that is Postgres, MySQL or MariaDB: OPlang can work with tables of other programs. Make a backup before the new app writes to it.
 
-`GUIDE.md` has a table for the AI, with what takes the place of what.
+[MIGRATING.md](MIGRATING.md) has the order of work, how to compare the old app with the new one, and what takes the place of what in the languages and frameworks that someone has moved from so far. `GUIDE.md` has a table for the AI, for what runs in the browser.
 
 ### Before it goes online
 

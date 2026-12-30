@@ -1,6 +1,7 @@
 //! Pages with parts that change by themselves. A browser keeps a connection open at the
 //! address of the page, so its access rule has let it in. All that ever comes over it is
 //! that something changed. Then the browser asks for the page again, like anyone else.
+//! The answers that `kept.rs` keeps go by the same counts.
 use crate::limits::{Place, Places};
 use crate::tls::Database;
 use bytes::Bytes;
@@ -8,7 +9,7 @@ use std::collections::BTreeSet;
 use std::future::{poll_fn, Future};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -103,9 +104,36 @@ impl Drop for Open {
         OPEN.fetch_sub(1, SeqCst);
     }
 }
+/// Whether we hear now what other servers change.
+static HEARS: AtomicBool = AtomicBool::new(false);
+/// When an answer was last asked for that could be kept, in milliseconds since `FROM`, and
+/// 0 for never.
+static KEEPING: AtomicU64 = AtomicU64::new(0);
+static FROM: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// Whether an answer that is kept can be given now. If not, asking starts that.
+pub(crate) fn hears() -> bool {
+    // Not each time, because all threads would then write to the same place.
+    let now = FROM.elapsed().as_millis() as u64 + 1;
+    if now > KEEPING.load(Relaxed) + 1000 || KEEPING.load(Relaxed) == 0 {
+        KEEPING.store(now, Relaxed);
+    }
+    let hears = HEARS.load(SeqCst);
+    if !hears {
+        THERE.notify_one();
+    }
+    hears
+}
+struct Hearing;
+impl Drop for Hearing {
+    fn drop(&mut self) {
+        HEARS.store(false, SeqCst);
+    }
+}
 /// Whether there is nobody who has to hear of others, and nothing to tell them.
 fn unused() -> bool {
-    OPEN.load(SeqCst) == 0 && UNTOLD.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    let keeping = KEEPING.load(Relaxed);
+    let kept = keeping > 0 && FROM.elapsed().as_millis() as u64 <= keeping + UNUSED.as_millis() as u64;
+    !kept && OPEN.load(SeqCst) == 0 && UNTOLD.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
 }
 
 pub(crate) fn start(tables: &'static [&'static str], lines: usize) {
@@ -216,7 +244,7 @@ pub(crate) async fn work(database: &Database) {
             }
             let Some(why) = share(database, &mut said).await else { continue };
             if !std::mem::replace(&mut said, true) {
-                log!("[later] changes by other servers do not show up in open pages for now: {}", why.escape_debug());
+                log!("[later] changes by other servers do not show up in open pages for now, and no answer is kept: {}", why.escape_debug());
             }
             sleep(AGAIN).await;
         }
@@ -244,6 +272,8 @@ async fn share(database: &Database, said: &mut bool) -> Option<String> {
         *said = false;
         // Nobody knows what happened before that.
         note(0..TABLES.get().map_or(0, |t| t.0.len() as u16));
+        HEARS.store(true, SeqCst);
+        let _hearing = Hearing;
         loop {
             let all = std::mem::take(&mut *UNTOLD.lock().unwrap_or_else(PoisonError::into_inner));
             if !all.is_empty() {

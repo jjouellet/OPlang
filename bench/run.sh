@@ -39,7 +39,8 @@ for n in "$@"; do
     docker run -d --name opbench-node --network host --cpuset-cpus 0,1 -m 1g -e DATABASE_URL -e PORT=$port -e WORKERS=2 \
       -v "$PWD/bench/node":/w:ro -w /w node:22-slim node server.js >/dev/null
   else
-    in_dev -d -e PORT=$port opbench-dev taskset -c 0,1 "${bin[$n]}"
+    # Each answer is made anew, as the others do it, and none is kept.
+    in_dev -d -e PORT=$port -e OP_KEEP_SECONDS=0 opbench-dev taskset -c 0,1 "${bin[$n]}"
   fi
 done
 sleep 2

@@ -32,6 +32,7 @@ mod input;
 #[cfg(feature = "jobs")]
 mod jobs;
 mod json;
+mod kept;
 mod key;
 mod language;
 mod limits;
@@ -126,6 +127,7 @@ mod tls {
 use hyper::body::Incoming;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Everything one request can reach. Generated code only gets at it through
@@ -167,6 +169,11 @@ pub struct Ctx<'a> {
     /// those that it has changed.
     pub(crate) read: RefCell<Option<Vec<(u16, u64)>>>,
     pub(crate) wrote: RefCell<Vec<u16>>,
+    /// Whether the answer depends on who asks, or on more than the address.
+    pub(crate) mine: Cell<bool>,
+    /// If this request makes an answer for others too, and if it has got one of those.
+    pub(crate) making: RefCell<Option<kept::Making>>,
+    pub(crate) kept: RefCell<Option<Arc<kept::Kept>>>,
     #[cfg(feature = "jobs")]
     pub(crate) started: Cell<bool>,
     /// The job that this is, if nobody has asked for anything.
@@ -222,6 +229,9 @@ impl<'a> Ctx<'a> {
             print: Cell::new(0),
             read: RefCell::default(),
             wrote: RefCell::default(),
+            mine: Cell::new(false),
+            making: RefCell::default(),
+            kept: RefCell::default(),
             #[cfg(feature = "jobs")]
             started: Cell::new(false),
             #[cfg(feature = "jobs")]

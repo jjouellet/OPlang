@@ -95,40 +95,44 @@ impl Drop for Conn {
 }
 
 /// A connection in use for one query.
+type Readers = Rc<RefCell<Vec<Rc<Conn>>>>;
 struct Lease {
     conn: Rc<Conn>,
-    shared: bool,
+    /// The ones that others read with too, when this is one of them.
+    shared: Option<Readers>,
     done: bool,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.shared {
-            return;
-        }
+        let Some(all) = self.shared.take() else { return };
         let conn = self.conn.clone();
         if self.done {
-            return conn.release();
+            return conn.release(&all);
         }
         // The request went away but Postgres is still working. An empty query
         // is answered after it, which is when the connection is free again.
         tokio::task::spawn_local(async move {
             let _ = conn.client.simple_query("").await;
-            conn.release();
+            conn.release(&all);
         });
     }
 }
 
 impl Conn {
-    fn lease(self: Rc<Self>) -> Lease {
+    fn lease(self: Rc<Self>, all: &Readers) -> Lease {
         if self.busy.get() == 0 {
             self.since.set(Instant::now());
         }
         self.busy.set(self.busy.get() + 1);
-        Lease { conn: self, shared: true, done: false }
+        Lease { conn: self, shared: Some(all.clone()), done: false }
     }
-    fn release(&self) {
+    fn release(self: &Rc<Self>, all: &Readers) {
         self.busy.set(self.busy.get() - 1);
         self.since.set(Instant::now());
+        // Now, and not when someone reads again. That can take long where answers are kept.
+        if self.large.get() {
+            all.borrow_mut().retain(|c| !Rc::ptr_eq(c, self));
+        }
     }
     fn stuck(&self, now: Instant) -> bool {
         self.busy.get() > 0 && now.saturating_duration_since(self.since.get()) > STUCK
@@ -152,7 +156,7 @@ impl Conn {
 /// that writes gets a connection to itself, because it runs in a transaction.
 pub struct Pool {
     to: Database,
-    readers: RefCell<Vec<Rc<Conn>>>,
+    readers: Readers,
     base: usize,
     /// Limit on `EXTRA`.
     extra: usize,
@@ -176,6 +180,9 @@ pub struct Tx {
     /// What lets it wait for something else, from the first time until the end.
     aside: Option<(Place, OwnedSemaphorePermit)>,
     open: bool,
+    /// The tables that it has changed, once it is being saved. If nobody hears how that
+    /// went, they may be different all the same.
+    wrote: Vec<u16>,
     /// The number that the database gave it, and when it had not begun yet. To
     /// ask what became of it, in case the answer gets lost.
     number: Option<i64>,
@@ -186,7 +193,7 @@ impl Pool {
     pub fn new(to: Database, readers: usize, extra: usize, writers: usize, patient: usize) -> Rc<Pool> {
         Rc::new(Pool {
             to,
-            readers: RefCell::new(Vec::new()),
+            readers: Readers::default(),
             base: readers,
             extra,
             connecting: Mutex::new(()),
@@ -230,7 +237,7 @@ impl Pool {
 
     async fn reader(&self) -> Result<Lease, Stop> {
         if let Some(c) = self.pick(false) {
-            return Ok(c.lease());
+            return Ok(c.lease(&self.readers));
         }
         let slow = self.readers.borrow().len() >= self.base;
         let _one_at_a_time = self.connecting.lock().await;
@@ -238,12 +245,12 @@ impl Pool {
         // and nobody knows that yet. So where all others were slow already, only take one
         // that has nothing to do, or what there is when there cannot be more.
         if let Some(c) = self.pick(false).filter(|c| !slow || c.busy.get() == 0 || self.full()) {
-            return Ok(c.lease());
+            return Ok(c.lease(&self.readers));
         }
         let extra = self.readers.borrow().len() >= self.base;
         if extra && EXTRA.fetch_add(1, Relaxed) >= self.extra {
             EXTRA.fetch_sub(1, Relaxed);
-            return self.pick(true).map(Conn::lease).ok_or(Stop::Busy);
+            return self.pick(true).map(|c| c.lease(&self.readers)).ok_or(Stop::Busy);
         }
         // Gives the spare's place back if connecting fails or is cancelled.
         let mut place = Spare(extra);
@@ -251,11 +258,11 @@ impl Pool {
             Ok(c) => {
                 place.0 = false;
                 self.readers.borrow_mut().push(c.clone());
-                Ok(c.lease())
+                Ok(c.lease(&self.readers))
             }
             Err(e) => {
                 self.retry.set(Instant::now() + Duration::from_secs(1));
-                self.pick(true).map(Conn::lease).ok_or(e)
+                self.pick(true).map(|c| c.lease(&self.readers)).ok_or(e)
             }
         }
     }
@@ -268,7 +275,7 @@ impl Pool {
             Some(c) => c,
             None => self.connect(false).await?,
         };
-        let mut tx = Tx { conn, pool: self.clone(), permit: Some(permit), aside: None, open: true, number: None, before: Instant::now() };
+        let mut tx = Tx { conn, pool: self.clone(), permit: Some(permit), aside: None, open: true, wrote: vec![], number: None, before: Instant::now() };
         // The database can have another level for everyone. With that, whoever got a
         // `lock` would go on with what was there before they had to wait for it.
         let said = tx.conn.client.simple_query("BEGIN ISOLATION LEVEL READ COMMITTED; SELECT txid_current()").await?;
@@ -405,7 +412,8 @@ impl Tx {
     /// Postgres only waits for the disk when there is something to keep. How long
     /// that takes would tell that something was saved, so for a `steady` answer
     /// there always is. After `limit`, it is asked again in another way.
-    pub(crate) async fn commit(mut self, steady: bool, limit: Duration) -> Result<(), Stop> {
+    pub(crate) async fn commit(mut self, steady: bool, limit: Duration, wrote: Vec<u16>) -> Result<(), Stop> {
+        self.wrote = wrote;
         let sql = if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" };
         let why = match timeout(limit, self.conn.client.batch_execute(sql)).await {
             Ok(Ok(())) => {
@@ -447,10 +455,13 @@ impl Drop for Tx {
     fn drop(&mut self) {
         if self.open {
             let (conn, pool, permit, aside) = (self.conn.clone(), self.pool.clone(), self.permit.take(), self.aside.take());
+            let wrote = std::mem::take(&mut self.wrote);
             tokio::task::spawn_local(async move {
                 if conn.client.batch_execute("ROLLBACK").await.is_ok() {
                     pool.put_back(conn, permit.is_some());
                 }
+                // By now, whatever came before this is saved, or never will be.
+                crate::live::changed(&wrote);
                 drop((permit, aside));
             });
         }
@@ -553,7 +564,7 @@ impl<'a> Ctx<'a> {
                 conn
             }
         };
-        Ok(Lease { conn, shared: false, done: false })
+        Ok(Lease { conn, shared: None, done: false })
     }
 
     /// Before this request waits for something else. If it has begun to save, it
@@ -600,8 +611,9 @@ impl<'a> Ctx<'a> {
         let tx = self.tx.borrow_mut().take();
         #[cfg(feature = "mysql")]
         let there = if well { self.save_there(tx.as_ref(), limit).await? } else { vec![] };
+        let wrote = self.wrote.borrow().clone();
         let done = match tx {
-            Some(tx) if well => tx.commit(self.steady.get().is_some(), limit).await,
+            Some(tx) if well => tx.commit(self.steady.get().is_some(), limit, wrote).await,
             _ => Ok(()),
         };
         // Whoever only looked there kept others from changing that until now.
@@ -639,6 +651,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn note(&self, q: &Query) {
+        if let Some(making) = self.making.borrow().as_ref() {
+            making.reads(q.reads);
+        }
         if !q.writes.is_empty() {
             self.wrote.borrow_mut().extend(q.writes);
         }

@@ -75,7 +75,11 @@ An app that has `live` in its pages needs nothing else on a server that `deploy`
 - **The proxy has to pass on what comes right away**, and not collect it first. Caddy does that by itself. nginx needs `proxy_buffering off`.
 - **Several servers with one database** tell each other what changed, with `LISTEN` and `NOTIFY` of Postgres. That does not work through a connection pooler that gives each transaction another connection, such as PgBouncer with `pool_mode = transaction`. Then an open page only shows what was saved on its own server, until someone loads it again.
 
-When the log says `[later] changes by other servers do not show up in open pages for now`, that connection broke. The program tries again every few seconds.
+When the log says `[later] changes by other servers do not show up in open pages for now, and no answer is kept`, that connection broke. The program tries again every few seconds.
+
+## Answers that are kept
+
+What anyone may open and what is the same for everyone, like a blog post, is made once, and then given to all who ask, until something in its tables changes. The app needs nothing for that, and `oplang explain` says for each page whether it is so. All of them together take at most a sixteenth of the memory. Several servers with one database tell each other, in the same way as above. Behind a connection pooler where that does not work, a change through another server can take up to 10 seconds to show up, or as long as `OP_KEEP_SECONDS` says.
 
 ## Settings of a server
 
@@ -91,9 +95,10 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 | `OP_CA` | Certificates to trust as well, for databases, and for services and mail servers inside a company: the name of a file, or the text itself |
 | `OP_GUESTS` | Only for an app with a `guest` that has an `own address`, and then required: where those scripts run, such as `https://guests.example.com`. That name leads to the same server, and must be another one than that of the site |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
-| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed. An app with `live` pages takes one more, while someone has such a page open or something was just saved |
+| `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed. An app with `live` pages, or with answers that it keeps, takes one more while people use it |
 | `OP_EXTRA_READERS`, `OP_EXTRA_WRITERS` | Connections that all threads share: for reading while a query is slow, and for requests that wait in the middle of saving, for a service or for their turn to hash a password. The second one is about how many people can pay at the same moment |
 | `OP_JOBS`, `OP_JOBS_LATER` | Only for an app with jobs: how many of them run at the same time, normally up to 4. Each needs a database connection. With `0`, this server leaves them all to others that have the same database. With `OP_JOBS_LATER=1`, it begins with them when it gets the signal `USR1`, as the new server does at the end of a `move` |
+| `OP_KEEP_SECONDS` | How old an answer may get that the server keeps for everyone who asks the same, normally 10 and at most 60. What the app itself changes shows up at once. This is for what it does not hear of, like a change by hand in the database, or by another program. With `0`, nothing is kept |
 | `OP_MEMORY_MB` | How much memory to count on, at least 128. Normally all there is, or the limit of the container |
 
 Told to stop, it answers the requests that have arrived and finishes what it is doing, within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. A job that needs more than that is undone, and runs again when a server is there. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.

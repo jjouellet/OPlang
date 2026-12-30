@@ -122,13 +122,13 @@ impl Room {
 /// Large answers that visitors still have to take.
 static LEAVING: Places = LazyLock::new(Default::default);
 /// A large answer on its way out.
-struct Outgoing {
-    data: Box<[u8]>,
+struct Outgoing<T> {
+    data: T,
     _room: Room,
 }
-impl AsRef<[u8]> for Outgoing {
+impl<T: AsRef<[u8]>> AsRef<[u8]> for Outgoing<T> {
     fn as_ref(&self) -> &[u8] {
-        &self.data
+        self.data.as_ref()
     }
 }
 /// Copies an answer out of the request's arena. `None` if there is no room.
@@ -136,10 +136,23 @@ pub fn outgoing(text: &str, sure: bool, who: impl FnOnce() -> IpAddr) -> Option<
     if text.len() <= SMALL {
         return Some(Bytes::copy_from_slice(text.as_bytes()));
     }
+    let _room = leaving(text.len(), sure, who)?;
+    Some(Bytes::from_owner(Outgoing { data: Box::<[u8]>::from(text.as_bytes()), _room }))
+}
+/// The same for an answer that others get too. It counts for each of them, because it
+/// can stay in memory for the slowest one after nobody else needs it.
+pub fn outgoing_kept(text: &Bytes, who: impl FnOnce() -> IpAddr) -> Option<Bytes> {
+    if text.len() <= SMALL {
+        return Some(text.clone());
+    }
+    let _room = leaving(text.len(), false, who)?;
+    Some(Bytes::from_owner(Outgoing { data: text.clone(), _room }))
+}
+fn leaving(size: usize, sure: bool, who: impl FnOnce() -> IpAddr) -> Option<Room> {
     let mut room = Room::new(&LEAVING, who(), share(4));
-    let n = counted(text.len());
+    let n = counted(size);
     let fits = room.held.set(n, sure) && room.place.grow(n.min(room.all), room.all);
-    fits.then(|| Bytes::from_owner(Outgoing { data: text.as_bytes().into(), _room: room }))
+    fits.then_some(room)
 }
 
 // ---- visitors ---------------------------------------------------------------

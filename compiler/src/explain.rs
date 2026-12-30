@@ -206,7 +206,7 @@ fn code_of(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> St
     all
 }
 
-fn effect(e: &str) -> &str {
+pub fn effect(e: &str) -> &str {
     match e {
         "auth" => "handles passwords or sessions",
         "secrets" => "uses secret keys",
@@ -789,7 +789,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     becomes(p, &mut said, &code, &at);
     said.part("PAGES AND ACTIONS", Some(""));
     let funcs: HashMap<_, _> = p.funcs.iter().map(|f| (f.name.as_str(), touched(p, &f.body))).collect();
-    for r in &p.routes {
+    for (i, r) in p.routes.iter().enumerate() {
         let who = match &r.access {
             Some(Access::SignedIn(_, _, None)) => "signed-in users".into(),
             Some(Access::SignedIn(who, s, Some(e))) => {
@@ -827,6 +827,12 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         if let Some(takes) = &r.input {
             let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.called()), show(&c.ty))).collect();
             said.line(format!("takes: {}", f.join(", ")));
+        }
+        match p.answers.get(i) {
+            Some(Some(Ok(of))) if of.is_empty() => said.line("kept:  for everyone who asks the same, for some seconds"),
+            Some(Some(Ok(of))) => said.line(format!("kept:  for everyone who asks the same, until something in {} changes", listed(of).replacen(" and ", " or ", 1))),
+            Some(Some(Err(why))) => said.line(format!("kept:  no, because {why}")),
+            _ => {}
         }
         let own = picks.get_or_insert_with(|| Picks::new(p)).chosen_in(&format!("{} {}", r.method, r.path));
         own.into_iter().for_each(|l| said.line(format!("note:  {l}")));

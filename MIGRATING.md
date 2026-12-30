@@ -32,6 +32,7 @@ That dashboard has no accounts, uploads, mail or payments. So what this page say
 | A queued job, `$tries`, Horizon, Redis | A `job`, `jobs.start(...)` and `try_later(...)`. They wait in Postgres, so there is nothing else to run |
 | `Schedule`, cron | `job clean_up every day at time_of_day("03:00") in zone("Europe/Paris")` |
 | An artisan command | There are none. A button and a `POST` route, or a job with `every` |
+| `Cache::remember` for a page or a list | Nothing to write. The server keeps what is the same for everyone, until something in its tables changes |
 | `Cache::put` for how far a job is | A small table, and `live` on the part of the page that shows it |
 | `DB::transaction` | Nothing to write. A route that is not a `GET` is one transaction, and so is a job |
 | `config()`, `.env` | `settings`. `RATES_URL` becomes `APP_RATES_URL` |

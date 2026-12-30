@@ -1,6 +1,6 @@
 //! HTTP/1.1 server: one single-threaded event loop per core, nothing shared.
 use crate::live::Line;
-use crate::limits::{address, divide, local, memory, outgoing, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
+use crate::limits::{address, divide, local, memory, outgoing, outgoing_kept, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
 use crate::tls::Database;
 use crate::upload::{Rest, Sending};
@@ -640,8 +640,16 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let (mut text, mut file) = (Bytes::new(), None);
     // Before the commit, so that refusing to answer also undoes the work.
     let refused = match &result {
-        Ok(Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => {
-            outgoing(t, cx.sure(), || cx.req.visitor()).map(|b| text = b).ok_or(Stop::Busy)
+        Ok(reply @ Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => {
+            let visitor = || cx.req.visitor();
+            let others = match cx.kept.take() {
+                Some(kept) => Some(kept.text.clone()),
+                None => cx.making.take().filter(|_| cx.cookies.borrow().is_empty()).and_then(|m| m.keep(reply, cx.live.get())),
+            };
+            match others {
+                Some(all) => outgoing_kept(&all, visitor),
+                None => outgoing(t, cx.sure(), visitor),
+            }.map(|b| text = b).ok_or(Stop::Busy)
         }
         Ok(Reply { kind: Kind::File(n), .. }) => guarded(cx, &mut held, REQUEST_TIME, cx.start_file(*n)).await.map(|f| file = Some(f)),
         _ => Ok(()),
@@ -1062,7 +1070,7 @@ const MOST: usize = 1024;
 /// has to leave room for everything else.
 const LEAST_MB: usize = MAX_ARENA >> 19;
 /// Every number that the server can be told, with the least and the most.
-const NUMBERS: [(&str, usize, usize); 11] = [
+const NUMBERS: [(&str, usize, usize); 12] = [
     ("PORT", 1, 65535),
     ("OP_MEMORY_MB", LEAST_MB, 1 << 24),
     ("OP_THREADS", 1, MOST),
@@ -1073,6 +1081,7 @@ const NUMBERS: [(&str, usize, usize); 11] = [
     ("OP_JOBS", 0, 64),
     ("OP_JOBS_LATER", 0, 1),
     ("OP_STALL_SECONDS", 1, 3600),
+    ("OP_KEEP_SECONDS", 0, 60),
     ("OP_PROXIES", 0, 16),
 ];
 
@@ -1272,6 +1281,11 @@ fn run<A: App>() -> Result<(), String> {
     }
     if places < wanted {
         log!("[note] Only {} visitors can be connected at a time, because {files} files may be open. Raise that limit (ulimit -n) for more.", places * threads);
+    }
+    // Whoever writes the program also changes rows by hand, and wants to see that at once.
+    let age = number("OP_KEEP_SECONDS", crate::kept::SECONDS)?;
+    if std::env::var_os("OP_WRITING").is_none() {
+        crate::kept::start(share(16), Duration::from_secs(age as u64));
     }
     // The other half is for people who ask for something.
     crate::live::start(A::LIVE, (places * threads / 2).max(1));

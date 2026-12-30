@@ -620,7 +620,48 @@ def open_pages():
     check("nobody who only looks holds up a stop", time.time() - start < 2 and all(l.ended() for l in lines), time.time() - start)
     other.stop()
 
-all_of_them = [limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+def kept_answers():
+    """Answers that the server gives again to others: with a second server, without room, and when it cannot know what is saved."""
+    s = Server(FEATURES, OP_KEEP_SECONDS=60, OP_MEMORY_MB=300); other = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=60)
+    kim = token(s.ask("POST", "/register", {"email": "kim@example.com", "password": "correct horse"})[2])
+    story = int(s.ask("POST", "/stories", {"title": "first"}, kim)[1]); path = f"/stories/{story}"
+    save = lambda server, title: server.ask("POST", path, {"title": title, "open": "on"}, kim)[0]
+    by_hand = lambda title: s.sql(f"update story set title = '{title}'")
+    has = lambda server, title: title in server.ask("GET", path)[1]
+    def kept(server, n=itertools.count()):
+        word = f"by hand {next(n)}"; server.ask("GET", path); by_hand(word); return not has(server, word)
+    check("both servers keep an answer", until(lambda: kept(s)) and until(lambda: kept(other)))
+    check("a change through another server ends that", save(other, "from there") == 200 and has(other, "from there") and until(lambda: has(s, "from there"), 2))
+    # Nobody tells it of a change while it has no connection for that. So then it does not go by what it has.
+    until(lambda: kept(s)); listens = "select {} from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and (query ilike '%listen%op_live%' or query like '%pg_notify%')"
+    s.sql(listens.format("pg_terminate_backend(pid)")); save(other, "meanwhile")
+    check("nor does it miss one while it cannot hear of any", until(lambda: has(s, "meanwhile"), 2) and until(lambda: kept(s)))
+    # Someone leaves while the database is still saving. It is saved all the same.
+    s.sql("create function slowly() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return null; end $$; create constraint trigger slowly after update on story deferrable initially deferred for each row when (new.title = 'left early') execute function slowly()")
+    save(s, "before"); has(s, "before")
+    c = s.connect(post(path, title="left early", open="on").replace(b"Host: x", f"Host: x\r\nCookie: __Host-session={kim}".encode()))
+    saving = until(lambda: int(s.sql("select count(*) from pg_stat_activity where datname = current_database() and wait_event = 'PgSleep'")) > 0); c.close()
+    old = has(s, "before")
+    check("a change shows up when whoever made it has left", saving and old and until(lambda: has(s, "left early"), 5), (saving, old))
+    # One asks the database, and the others wait for that.
+    held = Holding(s.db, "lock table story in access exclusive mode")
+    with concurrent.futures.ThreadPoolExecutor(40) as ex:
+        all = [ex.submit(s.ask, "GET", "/stories?q=left") for _ in range(40)]
+        until(lambda: held.waiting() > 0); time.sleep(.5); n = held.waiting(); held.done()
+        codes = [a.result()[0] for a in all]
+    check("many who ask for the same at once are one for the database", n == 1 and codes == [200] * 40, (n, codes))
+    # About 100 kB each, and no two are the same.
+    until(lambda: kept(s))
+    with concurrent.futures.ThreadPoolExecutor(4) as ex: codes = list(ex.map(lambda n: (has(s, "x"), s.ask("GET", f"/stories/long?n=3000&from={n}")[0])[1], range(2000)))
+    check("thousands of other addresses do not fill the memory", codes == [200] * 2000 and s.peak() < 200, f"{s.peak()} MB, {codes.count(200)}")
+    by_hand("after all that"); check("nor do they push out what everyone wants", not has(s, "after all that"))
+    s.stop(); other.stop()
+    off = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=0); soon = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=1)
+    check("it can be switched off", not any(kept(off) or time.sleep(.05) for _ in range(10)))
+    until(lambda: kept(soon)); by_hand("for a second"); check("and no answer gets older than it is told", until(lambda: has(soon, "for a second"), 3))
+    off.stop(); soon.stop()
+
+all_of_them = [kept_answers, limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

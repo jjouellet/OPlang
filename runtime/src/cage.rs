@@ -84,7 +84,11 @@ pub fn guest(cx: &Ctx, o: &mut Buf, name: &str, version: &str, own: bool) {
     if own {
         match APART.get() {
             Some(Some(a)) => o.push_str(a),
-            _ => o.push_str(&other(&format!("http://{}", cx.req.header("host").unwrap_or(""))).unwrap_or_default()),
+            _ => {
+                // Whoever asks says what this is, so nobody else may get it.
+                cx.only_mine();
+                o.push_str(&other(&format!("http://{}", cx.req.header("host").unwrap_or(""))).unwrap_or_default());
+            }
         }
     }
     for part in ["/_op/guest/", name, "?v=", version] {

@@ -27,6 +27,10 @@ pub(super) struct Body {
     calls: BTreeSet<String>,
     /// Queries that give rows.
     loads: BTreeSet<usize>,
+    /// All of its queries, but for the one that finds out who is signed in.
+    asks: BTreeSet<usize>,
+    /// Whether it answers with a file.
+    files: bool,
     /// Columns that queries put in other types, or calculate with.
     pub given: BTreeSet<(String, String, Sight)>,
 }
@@ -34,7 +38,7 @@ impl Body {
     fn read(rust: &str) -> Body {
         let mut body = Body::default();
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let mut rest = rust;
+        let (mut rest, mut before) = (rust, "");
         while let Some(at) = rest.find(word) {
             let end = rest[at..].find(|c| !word(c)).map_or(rest.len(), |n| at + n);
             let name = &rest[at..end];
@@ -44,7 +48,13 @@ impl Body {
                 body.calls.insert(called.into());
             } else if let Some(n) = name.strip_prefix('R').and_then(|n| n.parse().ok()) {
                 body.loads.insert(n);
+            } else if let Some(n) = name.strip_prefix('Q').and_then(|n| n.parse().ok()) {
+                if !["session", "shows"].contains(&before) {
+                    body.asks.insert(n);
+                }
             }
+            body.files |= name == "file" && before == "cx";
+            before = name;
             rest = &rest[end..];
         }
         body
@@ -53,6 +63,8 @@ impl Body {
         self.fields.extend(other.fields.iter().cloned());
         self.whole.extend(other.whole.iter().cloned());
         self.loads.extend(&other.loads);
+        self.asks.extend(&other.asks);
+        self.files |= other.files;
         self.given.extend(other.given.iter().cloned());
     }
 }
@@ -122,10 +134,45 @@ impl<'p> Gen<'p> {
         *body = Body { whole, given, ..Body::read(rust) };
     }
 
-    /// The tables that pages which change by themselves can show, by their names. None
-    /// if there is no such page.
+    /// Whether the server could keep what a route answers, and give it to others too, as
+    /// far as the program says that. None if this is no question: only for a page that
+    /// anyone may open, and that comes out of the database, there is something to win.
+    pub(super) fn keeps(r: &Route) -> Option<Result<(), String>> {
+        let has = |n: &str| r.uses.names.iter().any(|u| u.0 == n);
+        if r.method != "GET" || !matches!(r.access, Some(Access::Public(_))) || !has("db.read") {
+            return None;
+        }
+        let other = r.uses.names.iter().find(|u| u.0 != "db.read");
+        Some(other.map_or(Ok(()), |u| Err(format!("it {}", crate::explain::effect(&u.0)))))
+    }
+    /// The same with what its queries say. Gives the tables whose changes end that.
+    fn kept(&self, r: &Route, body: &Body) -> Option<Result<Vec<String>, String>> {
+        let ours = self.watched();
+        let first = Self::keeps(r)?;
+        let look = || {
+            first?;
+            if body.files {
+                return Err("it answers with a file".into());
+            }
+            let mut all = BTreeSet::new();
+            for n in &body.asks {
+                let Asked { sql, away, .. } = &self.queries[*n];
+                let read: Vec<&&Table> = ours.iter().filter(|t| away.is_none() && sql.contains(&t.sql())).collect();
+                // Nobody says when another program changes something.
+                if read.is_empty() || read.iter().any(|t| t.theirs) {
+                    return Err("another program takes care of what it reads".into());
+                }
+                all.extend(read.iter().map(|t| t.name.clone()));
+            }
+            Ok(all.into_iter().collect())
+        };
+        Some(look())
+    }
+
+    /// The tables that pages which change by themselves can show, or whose answers the
+    /// server keeps. None if there is no such page.
     pub(super) fn watched(&self) -> Vec<&'p Table> {
-        self.p.tables.iter().filter(|t| self.live && t.stored && t.place.is_none()).collect()
+        self.p.tables.iter().filter(|t| (self.live || self.keeps) && t.stored && t.place.is_none()).collect()
     }
     /// Which of those a query reads and changes, as Rust. Better one too many than one
     /// too few, or a page would go on showing what is gone.
@@ -167,6 +214,7 @@ impl<'p> Gen<'p> {
         let routes = bodies.into_iter().map(|(at, b)| (if let Place::Route(i) = at { Some(i) } else { None }, with(b, &funcs)));
         for (route, body) in routes.chain(jobs.into_iter().map(|b| (None, b))) {
             if let Some(i) = route {
+                self.kept[i] = self.kept(&self.p.routes[i], &body);
                 seen.extend(body.given.iter().map(|(t, c, by)| (i, t.clone(), c.clone(), *by)));
             }
             for n in &body.loads {
@@ -179,6 +227,9 @@ impl<'p> Gen<'p> {
                     seen.extend(used.map(|(c, by)| (i, t.name.clone(), c.to_string(), *by)));
                 }
             }
+        }
+        for (i, kept) in self.kept.iter().enumerate() {
+            _ = writeln!(out, "const KEEP_{i}: bool = {};", matches!(kept, Some(Ok(_))));
         }
         // Where something has the same text, it is the same query for the database.
         let (mut first, mut readers) = (HashMap::new(), BTreeMap::new());

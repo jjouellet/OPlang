@@ -138,6 +138,11 @@ It has to be written again, whatever it was made with: OPlang runs no code of ot
 - Whoever has such a page open can notice that something was saved in one of its tables, also when they may not see that row. Where that already says too much, leave `live` out.
 - A list that people sort sends all its ids. Look whose each of them is, as with any other form.
 
+**Pages that many people open**
+
+- `oplang explain` says after `kept:` whether the server makes a public page once for everyone, or each time anew, and why. The usual reason is `clock` for something small.
+- What changes all the time, like a counter, goes into a table of its own. Otherwise each change also ends what is kept of the rest.
+
 **So that it stays good**
 
 - Write a test that opens pages for every rule about who may see or change what: `as ann post ...`, and then `as bob get ...`, who may not.

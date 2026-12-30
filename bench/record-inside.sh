@@ -19,7 +19,8 @@ start() { # app, port
   psql -qc "create database \"$1\""
   export DATABASE_URL=postgres://postgres:record@127.0.0.1:19440/$1 APP_OWN_URL=$base
   /tmp/$1-app migrate
-  PORT=$2 OP_THREADS=1 /tmp/$1-app serve & server=$!
+  # What is kept would leave nothing to record of how it is made.
+  PORT=$2 OP_THREADS=1 OP_KEEP_SECONDS=0 /tmp/$1-app serve & server=$!
   sleep 1
   # Only one sign-up: hashing passwords is so much work that it would drown out the rest.
   curl -sf -o /dev/null -c $jar -d 'name=Ann&email=ann@example.com&password=correct horse' $base/register

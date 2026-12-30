@@ -7,7 +7,7 @@
 
 use crate::check::rights::{worked, Asks, At, Beyond, Right, Role, MOST_ASKED, MOST_ROLES};
 use crate::check::steps::Step;
-use crate::check::{also, bare, common, fixed, from_json, limit, list, maybe, opt, plain, result, rust, show, written, Gen, COLUMNS, NO_PASSWORD};
+use crate::check::{also, bare, common, fixed, from_json, hidden, limit, list, maybe, opt, plain, result, rust, show, written, Gen, COLUMNS, NO_PASSWORD};
 use crate::parse;
 use crate::syntax::*;
 use std::collections::HashSet;
@@ -2322,6 +2322,10 @@ impl<'p> Gen<'p> {
         let password = changes(Ty::Password);
         let tokens = self.tokens && (password || changes(Ty::Email));
         let new: Vec<(&String, String)> = sets.iter().map(|(n, v)| (*n, self.col(t, n).map_or(v.clone(), |c| ps.typed(&c.ty, v)))).collect();
+        let sight: Vec<_> = t.cols.iter().filter(|c| (one || all) && !hidden(bare(&c.ty))).filter_map(|c| Some((c.name.as_str(), self.sight(t, q, Some(&c.name))?))).collect();
+        if one || all || group || total {
+            self.gives(t, q);
+        }
         // The query for whoever asks, and the Rust that runs it.
         let mut call = |g: &mut Self, ps: &mut Params<'p>| {
             // What has to be true for them.
@@ -2386,6 +2390,7 @@ impl<'p> Gen<'p> {
             }
             let before = if far { format!("{}.", t.short()) } else { String::new() };
             let id = if sql.contains(COLUMNS) { g.rows_of(sql, t, &before) } else { g.query_in(away, sql) };
+            g.saw(id, &sight);
             // Which database it is for, and how that wants the values.
             let (cx, by) = away.map_or(("cx".into(), "&"), |n| (format!("cx.on({n})"), ""));
             let given = |used: &[usize]| used.iter().map(|n| format!("{by}p{n}")).collect::<Vec<_>>().join(", ");

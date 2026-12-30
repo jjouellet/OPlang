@@ -67,10 +67,25 @@ table B owned by nobody { nobody: Id<User> text: Text max 9 }
 table C owned by nobody { who: Id<User> }
 route GET "/x/{id: Id<B>}" access signed_in(user) uses db.read { return json(db.one(B where .id == id)?.text) }
 route GET "/y" access signed_in(user) uses db.read { return json(db.count(C any_owner)) }
+//# OP301 OP301 OP301 OP301 tables that point to something that belongs to someone, and do not say whose they are
+table Doc { title: Text max 9 read by Of.person }
+table Of owned by doc { doc: Id<Doc> cascade person: Id<User> cascade read by .person }
+table A { note: Id<Note> cascade text: Text max 9 }
+table B { n: Int note: Id<Note>? }
+table C { doc: Id<Doc> cascade }
+table D { a: Id<A>? note: Id<Note> }
+route GET "/x/{id: Id<Note>}" access public uses db.read { return json(db.all(A where .note == id limit 9)) }
+//# ok what points to something that belongs to nobody, or only to more of the same
+table Shop { name: Text max 9 }
+table A { shop: Id<Shop> }
+table B { up: Id<B>? }
+table C owned by nobody { who: Id<User> }
+table D { c: Id<C> }
+route GET "/x" access public uses db.read { return json([db.count(A), db.count(B), db.count(C), db.count(D)]) }
 //# ok tables that say whose they are, or that do not point to a person
 table A owned by who { who: Id<User> text: Text max 9 }
 table B owned by nobody { who: Id<User>? from: Id<User> }
-table C { note: Id<Note> text: Text max 9 }
+table C owned by nobody { note: Id<Note> text: Text max 9 }
 type D { who: Id<User> }
 route GET "/x" access signed_in(user) uses db.read { return json([db.count(A where .who == user.id), db.count(B), db.count(C)]) }
 //# OP301 any_owner where it is not needed
@@ -2566,7 +2581,7 @@ table Wallet owned by who { who: Id<User> cascade unique points: Int = 0 }
 table Item owned by who { who: Id<User> cascade price: Int = 1 }
 table Order owned by who { who: Id<User> cascade price: Int }
 table Like owned by who { who: Id<User> cascade paper: Id<Paper> cascade unique .who, .paper }
-table Count { paper: Id<Paper> cascade unique likes: Int = 0 }
+table Count owned by nobody { paper: Id<Paper> cascade unique likes: Int = 0 }
 fn find(code: Text) -> Gift? uses db.read { return db.one(Gift where .code == code) }
 fn use_up(id: Id<Gift>) uses db.write { db.update(Gift where .id == id set .used = true) }
 fn pay(who: SignedIn, points: Int) uses db.write { db.update(Wallet for who where .who == who.id set .points = .points + points) }
@@ -3415,7 +3430,7 @@ table Wallet owned by who { who: Id<User> cascade unique points: Int = 0 }
 table Item owned by who { who: Id<User> cascade price: Int = 1 }
 table Order owned by who { who: Id<User> cascade price: Int }
 table Like owned by who { who: Id<User> cascade paper: Id<Paper> cascade unique .who, .paper }
-table Count { paper: Id<Paper> cascade unique likes: Int = 0 }
+table Count owned by nobody { paper: Id<Paper> cascade unique likes: Int = 0 }
 enum Stage { New then Paid, Paid }
 table Bill { stage: Stage = Stage.New price: Int = 1 }
 table Paid { gift: Id<Gift> cascade unique }
@@ -5097,7 +5112,7 @@ route POST "/x" access signed_in(user) form { shop: Id<Shop> } uses db.write { d
 table Mark owned by nobody { who: Id<User> note: Id<Note> }
 route POST "/x" access signed_in(user) form { note: Id<Note> } uses db.write { db.insert(Mark { who: user.id, note: form.note }) return redirect("/login") }
 //# OP301 what nobody but the owner may see, for everyone
-table Mark { note: Id<Note> }
+table Mark owned by nobody { note: Id<Note> }
 route POST "/x" access public form { note: Id<Note> } uses db.write { db.insert(Mark for everyone { note: form.note }) return redirect("/login") }
 //# ok columns of the rows that others lead to, in all kinds of queries
 table Shop { name: Text max 40 unique city: Text? max 40 index .city }
@@ -5133,14 +5148,14 @@ type Place { city: Text max 40 }
 table Item { name: Text max 9 place: Place }
 route GET "/x" access public uses db.read { return json(db.count(Item where .place.city == "x")) }
 //# OP301 a table with an owner on the way, and nobody asks
-table Tip { note: Id<Note> cascade text: Text max 99 }
+table Tip owned by nobody { note: Id<Note> cascade text: Text max 99 }
 route GET "/y" access signed_in(user) uses db.read { return json(db.count(Tip where .note.title == "x")) }
 //# ok the same, when it says for whom
-table Tip { note: Id<Note> cascade text: Text max 99 }
+table Tip owned by nobody { note: Id<Note> cascade text: Text max 99 }
 route GET "/y" access signed_in(user) uses db.read { return json([db.count(Tip for user where .note.title == "x"), db.count(Tip any_owner where .note.title == "x")]) }
 //# OP105 what whoever asks may not see is `none`, so the field has to be ready for that
 type Line { text: Text title: Text }
-table Tip { note: Id<Note> cascade text: Text max 99 }
+table Tip owned by nobody { note: Id<Note> cascade text: Text max 99 }
 route GET "/y" access signed_in(user) uses db.read { return json(db.all(Tip for user into Line { text: .text, title: .note.title } order .id limit 9)) }
 //# ok where a right to one row is one to the other
 type Line { name: Text title: Text }
@@ -5241,7 +5256,7 @@ table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max
 route GET "/x" access public uses db.read { return json(db.count(Card2 for everyone where .secret == "x")) }
 //# OP301 a column that they may not read, at the end of a link
 table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by everyone index .secret }
-table Tip { card: Id<Card2> cascade text: Text max 40 }
+table Tip owned by nobody { card: Id<Card2> cascade text: Text max 40 }
 route GET "/x" access public uses db.read { return json(db.count(Tip for everyone where .card.secret == "x")) }
 //# OP301 sorting by a column that they may not read
 table Card2 owned by owner { owner: Id<User> title: Text max 40 secret: Text max 40 = "" read .title by everyone }
@@ -5349,7 +5364,7 @@ type Seen { number: Text }
 route GET "/track" access public query { code: Text max 100 } uses db.read { return json(db.one(Order with query.code into Seen { number: .number } where .token == query.code)?.number) }
 //# OP301 an id that a visitor sends inside of something else
 type Move { paper: Id<Paper> text: Text max 99 }
-table Mark { paper: Id<Paper> cascade text: Text max 99 }
+table Mark owned by nobody { paper: Id<Paper> cascade text: Text max 99 }
 route POST "/x" access signed_in(user) body { marks: [Move] max 9 } uses db.write {
   for m in body.marks { db.insert(Mark { paper: m.paper, text: m.text }) }
   return json(1)
@@ -5811,7 +5826,7 @@ route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.read, jobs {
 job a { return }
 route GET "/x" access public { let f = a return json(1) }
 //# OP407 a job adds what was not there before it
-table Seat { note: Id<Note> number: Int index .note }
+table Seat owned by nobody { note: Id<Note> number: Int index .note }
 job take(note: Id<Note>, n: Int) uses db.write { db.insert(Seat any_owner { note: note, number: n }) }
 route POST "/x/{id: Id<Note>}" access signed_in(user) uses db.read, jobs {
   if db.count(Seat where .note == id) < 5 { jobs.start(take(id, 1)) }

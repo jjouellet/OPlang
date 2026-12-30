@@ -35,7 +35,7 @@ class Table:
         lines = "\n  ".join(r.text for r in t.rules) + (f"\n  unique .{t.unique[0]}, .{t.unique[1]}" if t.unique else "")
         if t.name == "User": return f"table User {{ email: Email unique password: Password flag: Bool = false num: Int = 0 extra: Int?\n  {lines} }}"
         fields = " ".join(f"{c}: {f'Id<{k}>' if k in every else 'Text max 60 unique' if k == 'Code' else k}{'?' * empty}" for c, (k, empty) in t.cols.items())
-        return f"table {t.name}{f' existing {chr(34)}{t.name.lower()}{chr(34)} in there' if t.which else ''}{f' owned by {t.owner}' if t.owner else ''}{'' if t.guarded() else ' owned by nobody' * any(k == 'User' for _, k in t.links())} {{ {'id: Int ' * bool(t.which)}{fields}\n  {lines} }}"
+        return f"table {t.name}{f' existing {chr(34)}{t.name.lower()}{chr(34)} in there' if t.which else ''}{f' owned by {t.owner}' if t.owner else ''}{'' if t.guarded() else ' owned by nobody' * any(k == 'User' or k != t.name and k in every and every[k].guarded() for _, k in t.links())} {{ {'id: Int ' * bool(t.which)}{fields}\n  {lines} }}"
 
 class Rule:
     """`by` is `everyone`, `signed_in`, `User` for accounts of some kind, a column, or a list: its table,

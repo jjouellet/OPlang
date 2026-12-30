@@ -370,7 +370,8 @@ route POST "/teams" access signed_in(user) form { name: Text min 1 max 80 } uses
 ```
 
 - `any_owner` in the place of `for user` asks nothing. It is for what the app does itself, like `db.update(Paper any_owner where .id == id set .views = .views + 1)`. Then the route has to look who may do it. It also asks nothing about the rows that such a query gets to with a dot. People review every `any_owner`, so do not write it where a line in the table can say the same.
-- A table with an `Id<User>` that has no owner and no lines says `owned by nobody`. Then every route decides who may see its rows, and people review that too.
+- A table says whose its rows are when it has an `Id<User>`, or points to a table that says it: remarks on a paper are `owned by paper`, or have a line like `read by .paper`. `owned by nobody` leaves it to each route who may see its rows, and people review that too.
+- A table without any of that is open to every route. That is right for the products of a shop, and wrong for people who fill in a form without an account, or for a copy of something private. `explain` lists under `ANYONE CAN SEE` which columns pages show without an account, and under `EVERY ACCOUNT CAN SEE` what everyone who signs up gets out of such tables.
 
 Lines can also be about some columns, some accounts, or whoever has a secret link:
 

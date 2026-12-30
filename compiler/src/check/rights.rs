@@ -491,6 +491,28 @@ impl<'p> Gen<'p> {
         t.owner.is_some() || !t.rules.is_empty()
     }
 
+    /// Who gets this column out of rows of `t` that a query finds, or without a column
+    /// something of them, unless those are only people who have a right to it by their
+    /// account. Better one too many than one too few.
+    pub(crate) fn sight(&mut self, t: &Table, q: &'p Query, col: Option<&str>) -> Option<Sight> {
+        let account = t.name == "User";
+        let loose = !self.guarded(t) && !account;
+        let all = Sight { anyone: true, code: false, loose };
+        if loose || q.any_owner.is_some() {
+            return Some(all);
+        }
+        // Without `for`, it only finds what belongs to whoever is signed in.
+        let whom = q.whom.as_ref()?;
+        if whom.who.as_ref().is_some_and(|e| self.quiet(|g| g.expr(e, None)).0 == Ty::SignedIn) {
+            return None;
+        }
+        let rights = self.rights.get(t.name.as_str()).cloned()?;
+        match self.reach_of(&rights, Want::See(col.as_slice()), false) {
+            Crowd::Everyone => Some(all),
+            _ => whom.code.as_ref().map(|_| Sight { code: true, ..all }),
+        }
+    }
+
     // ---- the lines in a table -----------------------------------------------
 
     /// Refuses what no line in `User` can say. Everybody has an account, and in

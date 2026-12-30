@@ -14,6 +14,8 @@ pub(super) struct Asked<'p> {
     rows: Option<(&'p Table, String)>,
     /// Which of the other databases it is for, if it is not for ours.
     pub away: Option<usize>,
+    /// Who gets which column of the rows, if not only people with a right to it.
+    pub sight: Vec<(&'p str, Sight)>,
 }
 /// What the Rust for a route or a function has in it.
 #[derive(Default)]
@@ -25,6 +27,8 @@ pub(super) struct Body {
     calls: BTreeSet<String>,
     /// Queries that give rows.
     loads: BTreeSet<usize>,
+    /// Columns that queries put in other types, or calculate with.
+    pub given: BTreeSet<(String, String, Sight)>,
 }
 impl Body {
     fn read(rust: &str) -> Body {
@@ -49,6 +53,7 @@ impl Body {
         self.fields.extend(other.fields.iter().cloned());
         self.whole.extend(other.whole.iter().cloned());
         self.loads.extend(&other.loads);
+        self.given.extend(other.given.iter().cloned());
     }
 }
 /// Where the Rust that comes next belongs.
@@ -78,9 +83,13 @@ impl<'p> Gen<'p> {
         // Two routes can need other columns of the same row.
         let by = rows.as_ref().and(self.here.clone());
         *self.numbers.entry((sql.clone(), by, away)).or_insert_with(|| {
-            self.queries.push(Asked { sql, rows, away });
+            self.queries.push(Asked { sql, rows, away, sight: vec![] });
             self.queries.len() - 1
         })
+    }
+
+    pub fn saw(&mut self, id: usize, sight: &[(&'p str, Sight)]) {
+        self.queries[id].sight.extend(sight);
     }
 
     /// Everything that a record of this type has in it, also deep inside.
@@ -109,8 +118,8 @@ impl<'p> Gen<'p> {
     pub(super) fn done(&mut self, rust: &str) {
         let Some(here) = self.here.take() else { return };
         let body = self.bodies.entry(here).or_default();
-        let whole = std::mem::take(&mut body.whole);
-        *body = Body { whole, ..Body::read(rust) };
+        let (whole, given) = (std::mem::take(&mut body.whole), std::mem::take(&mut body.given));
+        *body = Body { whole, given, ..Body::read(rust) };
     }
 
     /// The tables that pages which change by themselves can show, by their names. None
@@ -134,8 +143,9 @@ impl<'p> Gen<'p> {
         format!("reads: &{reads:?}, writes: &{writes:?}").replace('{', "[").replace('}', "]")
     }
 
-    /// Writes the queries, and what reads their rows.
-    pub(super) fn loads(&mut self, out: &mut String) {
+    /// Writes the queries, and what reads their rows. Gives what each route gets that
+    /// is not only for some people.
+    pub(super) fn loads(&mut self, out: &mut String) -> Vec<Seen> {
         let mut bodies = std::mem::take(&mut self.bodies);
         // What a function uses, with what the ones use that it calls. Those come first.
         let mut funcs: HashMap<&str, Body> = HashMap::new();
@@ -153,18 +163,27 @@ impl<'p> Gen<'p> {
             }
         }
         let mut needs: HashMap<usize, (BTreeSet<String>, bool)> = HashMap::new();
-        for body in bodies.into_values().map(|b| with(b, &funcs)).chain(jobs) {
+        let mut seen: BTreeSet<(usize, String, String, Sight)> = BTreeSet::new();
+        let routes = bodies.into_iter().map(|(at, b)| (if let Place::Route(i) = at { Some(i) } else { None }, with(b, &funcs)));
+        for (route, body) in routes.chain(jobs.into_iter().map(|b| (None, b))) {
+            if let Some(i) = route {
+                seen.extend(body.given.iter().map(|(t, c, by)| (i, t.clone(), c.clone(), *by)));
+            }
             for n in &body.loads {
                 let Some((t, _)) = &self.queries[*n].rows else { continue };
                 let need = needs.entry(*n).or_default();
                 need.0.extend(t.cols.iter().filter(|c| body.fields.contains(&c.name)).map(|c| c.name.clone()));
                 need.1 |= body.whole.contains(&t.name);
+                if let Some(i) = route {
+                    let used = self.queries[*n].sight.iter().filter(|(c, _)| body.whole.contains(&t.name) || body.fields.contains(*c));
+                    seen.extend(used.map(|(c, by)| (i, t.name.clone(), c.to_string(), *by)));
+                }
             }
         }
         // Where something has the same text, it is the same query for the database.
         let (mut first, mut readers) = (HashMap::new(), BTreeMap::new());
         let (none, watched) = ((BTreeSet::new(), false), self.watched());
-        for (i, Asked { sql, rows, away }) in self.queries.iter().enumerate() {
+        for (i, Asked { sql, rows, away, .. }) in self.queries.iter().enumerate() {
             let mut sql = sql.clone();
             if let Some((t, before)) = rows {
                 let (some, all) = needs.get(&i).unwrap_or(&none);
@@ -195,6 +214,33 @@ impl<'p> Gen<'p> {
                 }
             }
         }
+        seen.into_iter().map(|(route, table, col, by)| Seen { route, table, col, by }).collect()
+    }
+    /// Keeps which columns a query puts in another type, or calculates with.
+    pub(crate) fn gives(&mut self, t: &'p Table, q: &'p Query) {
+        let (Some(base), Some(here)) = (self.sight(t, q, None), self.here.clone()) else { return };
+        let mut all = vec![];
+        for e in q.of.iter().chain(q.fields.iter().map(|f| &f.2)) {
+            crate::walk::expr(e, &mut |e| if let Some((on, c)) = self.leads_to(t, e) {
+                if let Some(by) = self.sight(on, q, Some(&c.name)).filter(|_| !hidden(bare(&c.ty)) && !matches!(&c.ty, Ty::Id(_))) {
+                    let by = Sight { anyone: by.anyone && base.anyone, code: by.code || base.code, loose: by.loose && base.loose };
+                    all.push((on.name.clone(), c.name.clone(), by));
+                }
+            });
+        }
+        self.bodies.entry(here).or_default().given.extend(all);
+    }
+    /// The column that `.author.name` ends at, and its table.
+    fn leads_to(&self, t: &'p Table, e: &Expr) -> Option<(&'p Table, &'p Column)> {
+        let (on, n) = match &e.k {
+            E::Col(n) => (t, n),
+            E::Field(on, n, _) => match bare(&self.leads_to(t, on)?.1.ty) {
+                Ty::Id(to) => (self.table(to)?, n),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        on.cols.iter().find(|c| c.name == *n).map(|c| (on, c))
     }
 }
 /// The function that makes a record of what the database gives.

@@ -624,8 +624,30 @@ pub struct Program {
     /// the first one is looked up: a program can have thousands of them, and
     /// each use would look at all.
     known: OnceCell<HashMap<String, (usize, HashSet<String>)>>,
+    /// What pages get from the database, which the compiler finds out.
+    pub seen: Vec<Seen>,
     /// The same for the ids of each table.
     keys: OnceCell<HashMap<String, Kind>>,
+}
+/// A column that a route gets out of the database, of rows that are not only for
+/// some people.
+#[derive(Debug)]
+pub struct Seen {
+    /// Which route.
+    pub route: usize,
+    pub table: String,
+    pub col: String,
+    pub by: Sight,
+}
+/// For whom a query finds rows, apart from people who have a right to them by their account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Sight {
+    /// Also without an account.
+    pub anyone: bool,
+    /// But only for whoever brings the code that is in the row.
+    pub code: bool,
+    /// The table does not say whose its rows are.
+    pub loose: bool,
 }
 impl Program {
     fn known(&self, name: &str) -> Option<&(usize, HashSet<String>)> {

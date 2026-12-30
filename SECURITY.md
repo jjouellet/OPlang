@@ -13,7 +13,7 @@ If you have found one, please do not write about it in an issue, a pull request 
 - A way to get someone another `oplang` or another Docker image than the one that we put out, when they install or update it.
 - A secret that ends up in a log, an error or a page.
 
-Not everything is covered, and we know that. [SPEC.md](SPEC.md#known-gaps) lists the known gaps. A way to make one of those worse than it says there is worth a report too.
+Not everything is covered, and we know that. [THREAT_MODEL.md](THREAT_MODEL.md) says what is and what is not, and [SPEC.md](SPEC.md#known-gaps) lists the known gaps. A way to make one of those worse than it says there is worth a report too.
 
 ## What helps
 

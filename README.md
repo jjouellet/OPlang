@@ -169,7 +169,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 ## What it cannot do yet
 
 - **Run scripts of your own in the page itself.** Parts of a page can change by themselves, and maps, charts, editors and scripts of others run in a cage, which gives back one value. Google Analytics, ads, and messages that arrive when the page is closed do not work. [TODO.md](TODO.md#6a-scripts-of-others-kept-in-a-cage) says why.
-- **Take over a React or Vue app as it is.** It has to be written again, page by page. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to go about that, and [MIGRATING.md](MIGRATING.md) how it went with one made with Laravel and Vue.
+- **Take over an app from another language or framework as it is.** It has to be written again, page by page. [BEST_PRACTICES.md](BEST_PRACTICES.md) says how to decide, and [MIGRATING.md](MIGRATING.md) how to go about it.
 - **Use packages.** An app has what OPlang has, and can call other services over HTTPS.
 - **Make mobile or desktop apps.** It can be the server for one, with a JSON API.
 - **Keep its own tables anywhere but in Postgres.** It works with tables of other programs in MySQL and MariaDB too, but not in SQL Server, Oracle or SQLite.
@@ -185,7 +185,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 | --- | --- |
 | [GUIDE.md](GUIDE.md) | The whole language, in one file. Written for AI, but people can read it too |
 | [BEST_PRACTICES.md](BEST_PRACTICES.md) | How to get a good and safe site out of an AI, and what to look at yourself |
-| [MIGRATING.md](MIGRATING.md) | Moving an app from Laravel and Vue: what takes the place of what, the data, the order of work, and what went wrong |
+| [MIGRATING.md](MIGRATING.md) | Moving an app from another language or framework: what takes the place of what, the data, the order of work, and what went wrong |
 | [SERVER.md](SERVER.md) | Putting a site online, looking after it, backups and settings |
 | [TODO.md](TODO.md) | What is done, and what comes next |
 | [SPEC.md](SPEC.md) | Why it is the way it is, what it protects against, the known gaps, and how well AI does with it |

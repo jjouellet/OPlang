@@ -1,14 +1,16 @@
-# Moving a Laravel and Vue app to OPlang
+# Moving an app to OPlang
 
-How to rewrite an app that is there already, and what to watch out for. It comes from one real move: a dashboard made with Laravel 12, Inertia, Vue 3 and Tailwind, written again in OPlang by AI. It has 11 pages, most of them with filters and figures, and jobs that fetch rows from two other services. So far it runs on one computer, and not on a server.
+How to rewrite an app that was made with another language or framework, and what to watch out for. The plan, the order of work and the comparing are the same for all of them. What takes the place of what is there for [Laravel](#laravel) and [Vue](#vue) so far, and others can get a part of their own next to those.
+
+All of it comes from one real move: a dashboard made with Laravel 12, Inertia, Vue 3 and Tailwind, written again in OPlang by AI. It has 11 pages, most of them with filters and figures, and jobs that fetch rows from two other services. So far it runs on one computer, and not on a server.
 
 That dashboard has no accounts, uploads, mail or payments. So what this page says about those comes from [GUIDE.md](GUIDE.md) or from a small trial, and says so. If you move an app that has them, please tell us what was different.
 
-[BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-react-vue-or-plain-javascript) says how to decide whether an app fits, and [GUIDE.md](GUIDE.md) has the language.
+[BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-another-language-or-framework) says how to decide whether an app fits, and [GUIDE.md](GUIDE.md) has the language.
 
 ## The short version
 
-1. **It is a rewrite, page by page.** Nothing translates PHP or Vue. The old app is the description of what you want.
+1. **It is a rewrite, page by page.** Nothing translates the old code. The old app is the description of what you want.
 2. **Write the plan down first,** in a file next to the program: what each page shows, what each figure means, what is left out, and what is different on purpose. An AI that starts again tomorrow reads that file, and so do you.
 3. **Keep the old app and its database** until the new one has shown the same figures for the same days.
 4. **Compare numbers, and not only pages.** That is what finds the mistakes, also those of the old app.

@@ -49,6 +49,7 @@ route POST "/away" access public form { id: Text max 50 } { return redirect_outs
 fn part(text: Text) -> Html { return <p title={text}>{text}<br/></p> }
 fn entry(n: Int, text: Text) -> Xml { return <item n={n}><title>{text}</title></item> }
 route GET "/feed.xml" access public query { text: Text max 99, more: Text? max 9 } {
+  let _ = query.more
   let last: Xml = <last/>
   return xml(<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
     <channel title="{query.text}!">

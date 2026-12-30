@@ -361,6 +361,21 @@ impl Seg {
         matches!(self, Seg::Param(Param { ty: Ty::List(_), .. }))
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Per {
+    Minute,
+    Hour,
+    Day,
+}
+impl Per {
+    pub fn word(self) -> &'static str {
+        match self {
+            Per::Minute => "minute",
+            Per::Hour => "hour",
+            Per::Day => "day",
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub enum Access {
     /// The name, if any, is an optional: `none` for people not signed in.
@@ -420,6 +435,8 @@ pub struct Route {
     pub access: Option<Access>,
     /// Whether the browser has to do some work first, so that programs do not send it.
     pub work: Option<Span>,
+    /// `limit 5 per hour`: how often each visitor or account may, and in which time.
+    pub limit: Option<(u32, Per, Span)>,
     pub input: Option<Takes>,
     pub uses: Uses,
     pub body: Vec<Stmt>,
@@ -1856,11 +1873,26 @@ impl<'s> Parser<'s> {
         self.next();
         let (mut access, mut input) = (None, None);
         let mut uses = Uses { names: vec![], s: (0, 0) };
-        let mut work = None;
+        let (mut work, mut limit) = (None, None);
         loop {
             let at = self.at;
             if self.eat("work") {
                 work = Some(at);
+                continue;
+            }
+            if self.eat("limit") {
+                const HOW: &str = "Say how often each visitor may, like `limit 5 per hour`. It is a whole number, and `minute`, `hour` or `day`.";
+                if limit.is_some() {
+                    self.diag("OP001", "This route already has a `limit`.", at, Some("Write one."), None);
+                }
+                let T::Int(n @ 1..=1_000_000) = self.tok else { return self.fail(HOW) };
+                self.next();
+                if !self.eat("per") {
+                    return self.fail(HOW);
+                }
+                let Some(per) = [Per::Minute, Per::Hour, Per::Day].into_iter().find(|p| self.is(p.word())) else { return self.fail(HOW) };
+                limit = Some((n as u32, per, (at.0, self.at.1)));
+                self.next();
                 continue;
             }
             if (access.is_some() && self.is("access")) || (!uses.names.is_empty() && self.is("uses")) {
@@ -1910,7 +1942,7 @@ impl<'s> Parser<'s> {
             uses.s = (self.at.0, self.at.0);
         }
         let (body, end) = self.body()?;
-        Ok(Route { method, path, segs, s, access, work, input, uses, body, end })
+        Ok(Route { method, path, segs, s, access, work, limit, input, uses, body, end })
     }
 
     // ---- statements ---------------------------------------------------------

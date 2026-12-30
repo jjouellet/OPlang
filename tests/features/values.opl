@@ -189,6 +189,7 @@ route GET "/guests/clock" access public uses db.read { return json({g.clock: g.a
 
 type Prefs { colors: [Color] tags: [Text] sizes: [Int] ids: [Id<Order>] days: [Date] at: Time time: TimeOfDay zone: Zone amount: Decimal<2> all: Bool kind: Kind? }
 route GET "/prefs" access public query { colors: [Color] max 3, page: Int? min 1 max 9 } {
+  let _ = query.page
   return page("Prefs", <form method="post" action="/prefs">
     {for c in Color.all() { <label><input type="checkbox" name="colors" value={c} checked={c in query.colors}/>{c}</label> }}
     <select name="tags" multiple aria-label="Tags"><option>a</option><option>b</option></select>

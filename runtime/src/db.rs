@@ -222,12 +222,22 @@ impl Pool {
         (any || enough || now < self.retry.get()).then(|| best.clone())
     }
 
+    /// Whether there are as many as there may be, or the last try to open one failed.
+    fn full(&self) -> bool {
+        let extra = self.readers.borrow().len() >= self.base;
+        extra && EXTRA.load(Relaxed) >= self.extra || Instant::now() < self.retry.get()
+    }
+
     async fn reader(&self) -> Result<Lease, Stop> {
         if let Some(c) = self.pick(false) {
             return Ok(c.lease());
         }
+        let slow = self.readers.borrow().len() >= self.base;
         let _one_at_a_time = self.connecting.lock().await;
-        if let Some(c) = self.pick(false) {
+        // Someone else may have opened one meanwhile. What they ask there can take long,
+        // and nobody knows that yet. So where all others were slow already, only take one
+        // that has nothing to do, or what there is when there cannot be more.
+        if let Some(c) = self.pick(false).filter(|c| !slow || c.busy.get() == 0 || self.full()) {
             return Ok(c.lease());
         }
         let extra = self.readers.borrow().len() >= self.base;

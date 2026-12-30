@@ -20,6 +20,12 @@ ann, r = join("Ann " + xss, "Ann@Example.com")
 flags = r.getheader("set-cookie")
 check("cookie flags", all(f in flags for f in ["__Host-", "Secure", "HttpOnly", "SameSite=Lax", "Path=/"]), flags)
 bob, _ = join("Bob", "bob@example.com")
+# In one browser, someone else signs in: nobody could sign the first one out any more.
+first = notes("POST", "/login", {"email": "ann@example.com", "password": "correct horse"})[2]; first = token(first)
+both = [notes("GET", "/", cookie=first)[0], notes("POST", "/login", {"email": "bob@example.com", "password": "wrong horse"}, first)[0], notes("GET", "/", cookie=first)[0]]
+second = token(notes("POST", "/login", {"email": "bob@example.com", "password": "correct horse"}, first)[2])
+both += [notes("GET", "/", cookie=first)[0], notes("GET", "/", cookie=second)[0], notes("GET", "/", cookie=ann)[0]]
+check("signing in ends the session that this browser had, and no other one", both == [200, 400, 200, 303, 200, 200], both)
 s, t, _ = notes("POST", "/register", {"name": "x", "email": "ann@example.com", "password": "correct horse"})
 check("duplicate email refused, ignoring case", s == 400, (s, t))
 s, t, _ = notes("POST", "/register", {"name": "x", "email": "c@example.com", "password": "short"})
@@ -218,16 +224,18 @@ for _ in range(20):
 lazy_since = time.time()
 check("lazy clients connected", until(lambda: connections() >= idle + 20), connections())
 def quick():
-    """Whether others get their answers at once. One that comes just when a slow read gets a new connection can end up behind it, so they may try again."""
-    try: return all(feat("GET", "/who", cookie="b" * 64, timeout=0.5)[0] == 200 for _ in range(10))
+    """Whether others get their answers at once, each of them."""
+    try: return all(feat("GET", "/who", cookie="b" * 64, timeout=1.5)[0] == 200 for _ in range(10))
     except TimeoutError: return False
 lock = someone(f"t{FEATURES}", "lock table item", 3)
 with concurrent.futures.ThreadPoolExecutor(12) as ex:
     slow = [ex.submit(feat, "GET", "/items/all") for _ in range(8)]
     for _ in range(4):  # these ask and hang up
         with socket.create_connection(("127.0.0.1", FEATURES)) as c: c.sendall(b"GET /items/all HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(0.02)
-    until(lambda: waiting(f"t{FEATURES}", "Lock"), 2); a = time.time()  # a slow read has reached the locked table
-    check("slow reads do not hold up others", until(quick, 2) and lock.poll() is None, (time.time() - a, lock.poll()))
+    until(lambda: waiting(f"t{FEATURES}", "Lock"), 2)  # a slow read has reached the locked table
+    # For the first 20 ms, nobody can know that these are slow, and others may join them.
+    time.sleep(0.1); a = time.time()
+    check("slow reads do not hold up others", quick() and lock.poll() is None, (time.time() - a, lock.poll()))
     check("slow reads still finish", all(f.result()[0] == 200 for f in slow))
 lock.wait()
 while connections() > idle and time.time() - lazy_since < 12: time.sleep(0.2)
@@ -286,7 +294,7 @@ check("single totals", total("pen") == {"sum": 155, "rates": 0.5, "avg": 77.5, "
 rich = seller("rich@example.com")
 for item in ("a", "b"): sell(rich, item, "2026-01-31", 9_000_000_000_000_000_000)
 s, t, _ = feat("GET", "/sales/all", cookie=rich)
-check("a total that is too large is not the visitor's mistake", s == 500 and "GET /sales/all: database: 22003" in open("/tmp/t19202.log").read(), (s, t))
+check("a total that is too large is not the visitor's mistake", s == 500 and "GET /sales/all: database: 22003" in open(f"/tmp/t{FEATURES}.log").read(), (s, t))
 check("single totals of nothing", total("secret") == {"sum": 0, "rates": 0, "avg": None, "min": None, "max": None, "last": None, "in_days": 4}, total("secret"))
 # ---- who may do what ----
 own, edi, rea, out = (seller(f"{n}@papers.example") for n in ("own", "edi", "rea", "out"))

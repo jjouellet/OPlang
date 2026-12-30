@@ -138,13 +138,43 @@ impl<'p> Parts<'p> {
         self.p.tables.iter().any(|t| !t.stored && t.name == record && t.cols.iter().any(|c| *bare(&c.ty) == Ty::Email))
     }
 }
+/// Names in the order in which they came, each with where the same one was before. A long
+/// function can have thousands.
+#[derive(Clone, Default)]
+struct Named<'p> {
+    all: Vec<(&'p str, Is<'p>, Option<usize>)>,
+    last: HashMap<&'p str, usize>,
+}
+impl<'p> Named<'p> {
+    fn push(&mut self, name: &'p str, is: Is<'p>) {
+        let before = self.last.insert(name, self.all.len());
+        self.all.push((name, is, before));
+    }
+    fn truncate(&mut self, n: usize) {
+        for (name, _, before) in self.all.drain(n.min(self.all.len())..).rev() {
+            match before {
+                Some(i) => _ = self.last.insert(name, i),
+                None => _ = self.last.remove(name),
+            }
+        }
+    }
+    fn get(&self, name: &str) -> Option<&Is<'p>> {
+        self.last.get(name).map(|i| &self.all[*i].1)
+    }
+    fn get_mut(&mut self, name: &str) -> Option<&mut Is<'p>> {
+        self.last.get(name).map(|i| &mut self.all[*i].1)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&'p str, &Is<'p>)> {
+        self.all.iter().map(|x| (x.0, &x.1))
+    }
+}
 /// What is known where a value is worked out.
 #[derive(Clone)]
 struct Place<'p> {
     all: Rc<Parts<'p>>,
     /// Conditions that hold there, each with whether it is met or not.
     known: Vec<(&'p Expr, bool)>,
-    names: Vec<(&'p str, Is<'p>)>,
+    names: Named<'p>,
     /// How many functions this is in.
     inside: u8,
     /// Where this function was called, with the names that are in what it is given.
@@ -224,7 +254,7 @@ fn asks_for(e: &Expr) -> Option<(&Expr, &str, bool)> {
 
 impl<'p> Place<'p> {
     fn new(all: &Rc<Parts<'p>>) -> Self {
-        Place { all: all.clone(), known: vec![], names: vec![], inside: 0, outer: None, from: None, account: false }
+        Place { all: all.clone(), known: vec![], names: Named::default(), inside: 0, outer: None, from: None, account: false }
     }
     /// This place, and all from where the function was called that it is in.
     fn places(&self) -> impl Iterator<Item = &Self> {
@@ -258,7 +288,7 @@ impl<'p> Place<'p> {
             match ty {
                 Ty::SignedIn => at.person(n, *s, What::Row, "User", true, Some(i)),
                 Ty::Row(t) if all.tables.contains_key(t.as_str()) => at.person(n, *s, What::Row, t, me.contains(&(&f.name, i)), Some(i)),
-                _ if same.get(&(&f.name, i)) == Some(&true) => at.names.push((n, Is { fixed: true, ..Is::default() })),
+                _ if same.get(&(&f.name, i)) == Some(&true) => at.names.push(n, Is { fixed: true, ..Is::default() }),
                 Ty::Row(t) if all.has_address(t) => at.person(n, *s, What::Record, t, false, Some(i)),
                 Ty::Email | Ty::Text => at.person(n, *s, What::Address, "User", false, Some(i)),
                 _ => {}
@@ -268,7 +298,7 @@ impl<'p> Place<'p> {
     }
     fn person(&mut self, name: &'p str, s: Span, what: What, table: &'p str, me: bool, given: Option<usize>) {
         let whom = Whom { what, name, me, given, ..Whom::row(s.0, table) };
-        self.names.push((name, Is { whom: Some(whom), ..Is::default() }));
+        self.names.push(name, Is { whom: Some(whom), ..Is::default() });
     }
     /// What a function knows that is called from here.
     fn enter(&self, f: &'p Func, args: &'p [Expr]) -> Self {
@@ -281,7 +311,7 @@ impl<'p> Place<'p> {
             }
             is.outside = is.e.is_some();
             told.extend(is.e);
-            at.names.push((n, is));
+            at.names.push(n, is);
         }
         at.outer = Some(Rc::new(self.only(&told)));
         at
@@ -296,7 +326,7 @@ impl<'p> Place<'p> {
                 crate::walk::expr(e, &mut |e| if let E::Name(n) = &e.k {
                     if let (Some(is), None) = (self.name(n), to.name(n)) {
                         left.extend(is.e.filter(|_| !is.outside));
-                        to.names.push((n, is.clone()));
+                        to.names.push(n, is.clone());
                     }
                 });
             }
@@ -314,7 +344,7 @@ impl<'p> Place<'p> {
     /// All that makes a difference to a function that is called like that.
     fn signature(&self) -> String {
         let mut out = String::new();
-        for (_, is) in &self.names {
+        for (_, is) in self.names.iter() {
             _ = write!(out, "{}{:?}{:?};", is.fixed, is.path, is.e.filter(|e| !matches!(e.k, E::Name(_) | E::Field(..))).map(|e| e.s.0));
             if let Some(w) = &is.whom {
                 let same = self.names.iter().position(|x| x.1.whom.as_ref().is_some_and(|x| x.at == w.at));
@@ -327,7 +357,7 @@ impl<'p> Place<'p> {
     }
 
     fn name(&self, n: &str) -> Option<&Is<'p>> {
-        self.names.iter().rev().find(|x| x.0 == n).map(|x| &x.1)
+        self.names.get(n)
     }
     /// All that `e` was given so far, if that is a name for something that can change.
     fn was(&self, e: &Expr) -> &[Told<'p>] {
@@ -346,7 +376,7 @@ impl<'p> Place<'p> {
         if self.name(name).is_some() {
             is.e = None;
         }
-        self.names.push((name, is));
+        self.names.push(name, is);
     }
     /// How `e` is spelled, without the names that only stand for something else.
     fn spell(&self, e: &'p Expr) -> Option<String> {
@@ -653,7 +683,7 @@ impl<'p> Place<'p> {
         }
     }
     fn mark(&self) -> [usize; 2] {
-        [self.known.len(), self.names.len()]
+        [self.known.len(), self.names.all.len()]
     }
     fn back(&mut self, to: [usize; 2]) {
         self.known.truncate(to[0]);
@@ -667,10 +697,11 @@ impl<'p> Place<'p> {
             if let Some((n, s)) = l.names.last() {
                 self.bind(n, &l.over);
                 // One of them is not all of them.
-                let is = &mut self.names.last_mut().unwrap().1;
-                is.path = None;
-                if let Some(w) = is.whom.as_mut().filter(|w| w.what == What::Row) {
-                    w.at = s.0;
+                if let Some(is) = self.names.get_mut(n) {
+                    is.path = None;
+                    if let Some(w) = is.whom.as_mut().filter(|w| w.what == What::Row) {
+                        w.at = s.0;
+                    }
                 }
             }
         }
@@ -701,16 +732,15 @@ impl<'p> Place<'p> {
                 // What can change later says nothing by itself.
                 Stmt::Let { name, e, .. } => {
                     self.value(e, look);
-                    self.names.push((name, Is { was: vec![(e, Rc::new(self.only(&[e])))], since: self.known.len(), ..Is::default() }));
+                    self.names.push(name, Is { was: vec![(e, Rc::new(self.only(&[e])))], since: self.known.len(), ..Is::default() });
                 }
                 Stmt::Set(name, _, e) => {
                     self.value(e, look);
-                    let Some(i) = self.names.iter().rposition(|x| x.0 == name) else { continue };
-                    let is = &self.names[i].1;
+                    let Some(is) = self.names.get(name) else { continue };
                     if is.was.len() < MOST {
                         let more: Vec<_> = [e].into_iter().chain(self.known.iter().skip(is.since).map(|k| k.0)).take(MOST).collect();
                         let here = Rc::new(self.only(&more));
-                        let is = &mut self.names[i].1;
+                        let Some(is) = self.names.get_mut(name) else { continue };
                         is.was.push((e, here.clone()));
                         is.why.extend(more.into_iter().skip(1).take(MOST.saturating_sub(is.why.len())).map(|e| (e, here.clone())));
                     }
@@ -1311,7 +1341,7 @@ impl<'p> Picks<'p> {
     /// that went to another address.
     fn theirs(&self, new: Option<String>, q: &'p Query, at: &Place<'p>) -> Option<Result<(), &str>> {
         let new = Some(new?);
-        let names = || at.places().flat_map(|p| &p.names);
+        let names = || at.places().flat_map(|p| p.names.iter());
         let mut invited = names().filter(|x| x.1.whom.as_ref().is_some_and(|w| w.by_code && !w.maybe)).map(|(n, is)| is.path.as_deref().unwrap_or(n));
         if invited.any(|name| new.as_deref().and_then(|new| new.strip_prefix(name)).is_some_and(|col| col.starts_with('.'))) {
             return Some(Ok(()));
@@ -1490,6 +1520,7 @@ impl<'p> Gen<'p> {
         self.signs_up(&picks, &looks, &good);
         self.comes_back(&picks, &good);
         self.gets_in(&picks);
+        self.chosen(&picks);
         if let Some((name, _)) = picks.unproven(None).filter(|_| !found.is_empty()) {
             let name = name.to_string();
             let time = |c: &str| cols.iter().any(|x| x.name == c && x.ty != Ty::Bool);
@@ -1558,6 +1589,57 @@ impl<'p> Gen<'p> {
             }
         }
         self.picks = Some(picks);
+    }
+
+    /// Where people fill in themselves what decides what they may do: `.role = form.role`,
+    /// where another route is for `user.role == Role.Admin`.
+    fn chosen(&mut self, picks: &Picks<'p>) {
+        // The columns that decide something, and what goes by each.
+        let mut decides: HashMap<&'p str, String> = HashMap::new();
+        for r in &self.p.routes {
+            if let Some(Access::SignedIn(who, _, Some(e))) = &r.access {
+                crate::walk::expr(e, &mut |e| match &e.k {
+                    E::Field(on, c, _) if matches!(&on.k, E::Name(n) if n == who) => _ = decides.entry(c).or_insert_with(|| format!("`{} {}` asks for it", r.method, r.path)),
+                    _ => {}
+                });
+            }
+        }
+        for (t, r) in self.p.tables.iter().flat_map(|t| t.rules.iter().map(move |r| (t, r))) {
+            if let (By::Account(_), Some(e)) = (&r.by, &r.when) {
+                crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k {
+                    decides.entry(c).or_insert_with(|| format!("a line in {} goes by it", t.name));
+                });
+            }
+        }
+        let (mut once, mut wrong) = (HashSet::new(), vec![]);
+        for (name, does, at) in &picks.open {
+            // With `for user`, the lines in User decide, and there is a rule about those.
+            let Some(q) = (if let Does::Saves { q, .. } = *does { Some(q) } else { None }).filter(|q| q.whom.is_none()) else { continue };
+            for (c, _, e) in &q.fields {
+                let Some(col) = picks.column(c).filter(|c| matches!(bare(&c.ty), Ty::Bool | Ty::Enum(_))) else { continue };
+                // What else they get was written by whoever made the program, or is in the database.
+                let Some(said) = at.spell(e).filter(|s| ["form.", "body.", "query."].iter().any(|k| s.starts_with(k))) else { continue };
+                // A route that asks which one it is has decided about that.
+                let mut asked = false;
+                for (at, e, _) in at.facts() {
+                    crate::walk::expr(e, &mut |e| asked |= matches!(e.k, E::Field(..)) && at.spell(e).is_some_and(|s| s == said));
+                }
+                let anything = !asked && picks.gives(q, at).iter().any(|(x, v)| x == c && v.is_none());
+                let Some(why) = decides.get(c.as_str()).filter(|_| anything && once.insert(e.s)) else { continue };
+                let free = match bare(&col.ty) {
+                    Ty::Enum(t) => {
+                        let first = col.default.as_ref().and_then(|d| if let E::Field(_, d, _) = &d.k { Some(d.as_str()) } else { None });
+                        let first = first.or_else(|| Some(&self.p.choices(t)?.first()?.name[..])).unwrap_or_default();
+                        format!("say which ones: `if not ({said} in [{t}.{first}]) {{ return forbidden() }}`")
+                    }
+                    _ => format!("say so: `{c}: if {said} {{ true }} else {{ false }}`"),
+                };
+                wrong.push((format!("With `{name}`, people choose their own `.{c}`, and {why}."), e.s, format!("Take it out of there, and let only people set it who were picked, like `access signed_in(me) when me.admin`. If people may choose it themselves, {free}.")));
+            }
+        }
+        for (text, s, help) in wrong {
+            self.err("OP300", text, s).help = Some(help);
+        }
     }
 
     /// Where an account gets something because of the address that it signs up

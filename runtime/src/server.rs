@@ -730,9 +730,8 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         Err(Stop::Invalid(m)) => failed(400, &m),
         Err(Stop::Refused(status, m)) => {
             let mut out = failed(status, m);
-            // Tries and mails are counted over 5 minutes.
             if status == 429 {
-                out.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("300"));
+                out.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(crate::auth::again(m)));
             }
             if m == crate::work::NEEDED {
                 out.headers_mut().insert(HeaderName::from_static("op-now"), HeaderValue::from(crate::work::clock()));
@@ -1084,6 +1083,14 @@ fn there<A: App>() -> Result<Vec<String>, String> {
     }
     one_thread()?.block_on(crate::mysql::visit(A::AWAY, A::addresses()))
 }
+/// Starts a thread that runs routes or jobs. In what `oplang run` and `oplang test` build,
+/// which is not optimized, each route takes some room on the stack, also while another one
+/// runs. With the usual 2 MB, a program with hundreds of them ended at its first request.
+/// This only takes memory when it is used.
+fn thread(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    const STACK: usize = 128 << 20;
+    std::thread::Builder::new().stack_size(STACK).spawn(f).map(drop).map_err(|e| format!("cannot start a thread: {e}"))
+}
 fn one_thread() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
 }
@@ -1289,7 +1296,7 @@ fn run<A: App>() -> Result<(), String> {
         };
         let door = door.map_err(wrong)?;
         drop(inside);
-        std::thread::spawn(move || {
+        thread(move || {
             let _needed = Needed(stop.clone());
             let pool = Pool::new(database, readers, extra, writers, patient);
             #[cfg(feature = "mysql")]
@@ -1304,7 +1311,7 @@ fn run<A: App>() -> Result<(), String> {
                 sure: Rc::default(),
             });
             tokio::task::LocalSet::new().block_on(&rt, work::<A>(door, w, places, limit, stop))
-        });
+        })?;
     }
     use tokio::signal::unix::{signal, SignalKind};
     // Also without jobs, or that signal would end the program.
@@ -1318,13 +1325,13 @@ fn run<A: App>() -> Result<(), String> {
         log!("[note] OP_JOBS is 0, so this server runs no jobs. They wait for another one.");
     } else {
         let (rt, database, stop) = (one_thread()?, database.clone(), stopping.clone());
-        std::thread::spawn(move || {
+        thread(move || {
             let _needed = Needed(stop.clone());
             let pool = Pool::new(longer, 1, 0, jobs, 0);
             #[cfg(feature = "mysql")]
             let _ = pool.away.set(crate::mysql::Pool::all(&away, Some(jobs)));
             tokio::task::LocalSet::new().block_on(&rt, crate::jobs::work::<A>(database, pool, jobs, begins, stop))
-        });
+        })?;
     }
     say!("Listening on {at} with {threads} threads");
     started();

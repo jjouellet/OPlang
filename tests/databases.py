@@ -308,7 +308,7 @@ type Shown { id: Id<Project> title: Text }
 type Todo { id: Id<Task> text: Text of: Text? }
 route POST "/join" access public form { email: Email, password: Secret, staff: Bool } uses db.write, auth {
   let hash = password.hash(form.password)
-  let u = db.insert(User { email: form.email, password: hash, is_staff: form.staff })?
+  let u = db.insert(User { email: form.email, password: hash, is_staff: if form.staff { true } else { false } })?
   return json(auth.login(form.email, form.password))
 }
 route GET "/projects" access public(visitor) query { code: Text? max 100 } uses db.read {

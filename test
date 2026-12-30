@@ -4,10 +4,10 @@
 # Usage: ./test                           everything
 #        ./test code                      only the own tests of the compiler, the runtime and ./oplang
 #        ./test live                      only the test programs, attacked while they run, and opened in Chrome
-#        ./test programs                  only random programs and rights, always the same ones
+#        ./test programs                  only random programs, rights and calculations, always the same ones
 #        ./test servers [system]          only the throwaway servers: debian:13, ubuntu:26.04 and almalinux:9, or another one
 #        ./test rootless                  only ./oplang with a Docker that runs without root
-#        ./test random [seconds] [seed]   random programs and rights, new ones each time
+#        ./test random [seconds] [seed]   random programs, rights and calculations, new ones each time
 set -eu
 cd "$(dirname "$0")"
 part=${1:-all}
@@ -37,8 +37,11 @@ if [ $part != code ]; then
     mysql:8 --port=19442 --bind-address=127.0.0.1 --mysqlx=OFF >/dev/null
 fi
 inside() { docker run --rm --init --network host --cpus $(most 8) -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
-# Programs that have to be accepted, and what queries `for` someone find.
-random() { inside bash -c 'python3 tests/random_programs.py "$@" & a=$!; python3 tests/rights.py "$@" & b=$!; wait $a; a=$?; wait $b && exit $a' _ "$@"; }
+# Programs that have to be accepted, what queries `for` someone find, and what programs calculate.
+random() {
+  inside bash -c 'python3 tests/random_programs.py "$@" & a=$!; python3 tests/rights.py "$@" & b=$!; python3 tests/results.py "$@" & c=$!
+    failed=0; for each in $a $b $c; do wait $each || failed=1; done; exit $failed' _ "$@"
+}
 case $part in
   random) random "${2:-60}" "${3:-$RANDOM}"; exit ;;
   programs) random; exit ;;

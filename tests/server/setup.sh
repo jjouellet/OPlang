@@ -45,6 +45,9 @@ else
     chmod 400 /etc/shadow
   else
     source
+    # Only with this there first, SELinux watches over Caddy. Servers of hosting companies do not
+    # have it, so the new one is without.
+    [ ! -e /sys/fs/selinux/enforce ] || dnf install policycoreutils-python-utils
     modern enable :16
     dnf install postgresql-server ${ours% restic} firewalld
     rm -f /etc/yum.repos.d/oplang-caddy.repo

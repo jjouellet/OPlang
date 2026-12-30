@@ -85,8 +85,9 @@ def half(*args, files={}, more=[], at=SERVER, deaf=False):
     for name, text in files.items(): there(f"cat >{d}/{name}", input=text, at=at)
     return there(f"bash {d}/server.sh {' '.join(args)} 2>&1{' | true' if deaf else ''}; echo code $?; rm -rf {d}", at=at)
 def reboot():
-    born = there("cut -d' ' -f22 /proc/1/stat"); there("systemctl reboot", away=True); LINE.clear()
-    until(lambda: (now := there("cut -d' ' -f22 /proc/1/stat", away=True)).isdigit() and now != born, 30); there("systemctl is-system-running --wait")
+    # In a container, the first process is another one. In a virtual machine, it can have begun after just as long, but Linux is another one.
+    born = there(which := "cut -d' ' -f22 /proc/1/stat; cat /proc/sys/kernel/random/boot_id"); there("systemctl reboot", away=True); LINE.clear()
+    until(lambda: re.fullmatch(r"\d+\n[0-9a-f-]{36}", now := there(which, away=True)) and now != born, 60); there("systemctl is-system-running --wait")
 def theirs():
     """What a site says that is not from `deploy`."""
     c = http.client.HTTPConnection(SERVER, timeout=9); c.request("GET", "/", headers={"Host": "near"}); return c.getresponse().read()
@@ -293,7 +294,11 @@ def used():
     said, code = deploy(settings=f"APP_MOTTO=One\nAPP_LINK_KEY={KEY}\n")
     check("not while every program can change what Caddy does", code == 1 and "every program on this server" in said and "Checking" not in said, said)
     there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", copied(said), re.M) or [""])[0] + mine)
+    # Where SELinux watches over Caddy, it has to know that socket by then.
+    check("and Caddy starts with what it says to put there", until(lambda: there("systemctl is-active caddy; ls /var/lib/caddy/admin.sock") == "active\n/var/lib/caddy/admin.sock", 10), there("systemctl status caddy | tail -n 5"))
     # Whom the server asks for addresses, and who does not hear the first question. Fedora only asks for names with a dot.
+    # Where systemd answers for names, it would not ask the one here.
+    there("systemctl stop 'systemd-resolved*'")
     there("cat >/root/names; cat /etc/resolv.conf >/root/resolv; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
 use IO::Socket::INET; my $s = IO::Socket::INET->new(Proto => "udp", LocalAddr => "127.0.0.1", LocalPort => 53) or die; my $heard = 0;
 while (my $from = $s->recv(my $q, 999)) {
@@ -439,7 +444,7 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     answer, took = near.result()
     check("a call finds its way, also when a question gets lost", answer == (200, b'"near"') and took > 4, (answer, took))
     # That one sends everybody to this server, also whoever looks for packages, as `deploy` does below.
-    there("cat /root/resolv >/etc/resolv.conf; systemctl stop names")
+    there("cat /root/resolv >/etc/resolv.conf; systemctl stop names; ! systemctl -q is-enabled systemd-resolved || systemctl start systemd-resolved")
 
     # ---- crashes and lost connections ----
     there(f"systemctl kill -s KILL oplang-{SHOP}@{now}")
@@ -773,5 +778,15 @@ def move():
     check("what is left there can go", code == 0 and there("ls /opt/oplang; getent passwd | grep -c op_shop") == "0" and motto() == "Two" and ask("/notes", cookie=cookie)[0] == 200, said)
 
 there(f"echo '127.0.0.1 localhost' >>/etc/hosts"); APT = there("command -v apt-get") != ""
+def selinux(at):
+    """What SELinux forbade on this server since it was made. That goes on in a file, also after a restart."""
+    check("SELinux is on", there("getenforce", at=at) == "Enforcing", there("sestatus", at=at))
+    # Two that are not about us. Caddy makes certificates for names like shop.internal itself, and wants
+    # sudo to tell the whole server to trust them. And the ssh of Fedora may not look up names of users.
+    return there("grep -h 'avc:  *denied' /var/log/audit/audit.log* | grep -v 'comm=\"\\(sudo\\|unix_chkpwd\\)\".*:httpd_t:.*\\|comm=\"sshd-session\".*:sftpd_t:' | sed 's/^.*avc: /avc:/; s/ \\(pid\\|ino\\)=[^ ]*//g' | sort | uniq -c", at=at)
+SERVERS = [s for s in (SERVER, SECOND) if s] if os.environ.get("SELINUX") else []
+before = [selinux(s) for s in SERVERS]
 {"new": new, "used": used, "backups": backups, "move": move}[sys.argv[1]]()
+if SERVERS: check("SELinux watches over Caddy, or not", there("ps -o context= -C caddy").split(":")[2:3] == ["unconfined_service_t" if sys.argv[1] == "new" and there("rpm -E '%{?fedora}'") == "" else "httpd_t"], there("ps -eZ | grep caddy"))
+for s, had in zip(SERVERS, before): check("SELinux forbids nothing that a site or `deploy` does", (now := selinux(s)) == had, now)
 finish(f"checks of a {sys.argv[1]} server")

@@ -411,6 +411,8 @@ pub struct Guest {
     pub script: (String, Span),
     /// Whether it needs an address of its own.
     pub own: bool,
+    /// Whether it has colors for a light page and for a dark one, and where it says so.
+    pub both: Option<Span>,
     /// What a page gives it.
     pub takes: Option<(Ty, Span)>,
     /// The only sites that it may reach.
@@ -1131,6 +1133,14 @@ impl<'s> Parser<'s> {
                     self.expect("address")?;
                 }
                 let at = self.at;
+                let both = if self.eat("light") {
+                    self.expect("and")?;
+                    self.expect("dark")?;
+                    Some(at)
+                } else {
+                    None
+                };
+                let at = self.at;
                 let takes = if self.eat("takes") { Some((self.ty()?, at)) } else { None };
                 let mut reaches = vec![];
                 if self.eat("reaches") {
@@ -1142,7 +1152,7 @@ impl<'s> Parser<'s> {
                         }
                     }
                 }
-                p.guests.push(Guest { name, s, script, own, takes, reaches });
+                p.guests.push(Guest { name, s, script, own, both, takes, reaches });
             }
             "database" => {
                 let (name, s) = self.cased(false, "a name for the database")?;

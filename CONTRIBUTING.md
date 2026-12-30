@@ -47,7 +47,8 @@ You need Linux and Docker. The tests in a browser also need Chrome and Node 22, 
 ./test live               # only the test programs, attacked while they run, and opened in Chrome
 ./test programs           # only random programs, and what they calculate, and random rights
 ./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
-./test servers fedora:43  # or with another system. .github/needed.sh has all 13
+./test servers fedora:43  # or with another system. .github/needed.sh has all of them
+./test servers 'almalinux:10 and SELinux'  # in virtual machines, which needs /dev/kvm
 ./test rootless           # only ./oplang with a Docker that runs without root
 ./test random             # a minute of random programs, new ones each time
 ```
@@ -61,7 +62,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 - **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
 - **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. `tests/browser.sh sort people` only tries those parts. After a change to `live.js`, `reload.js` or `join.js`, their fingerprints (`.print`, next to them) have to change too: `./test code` says what to.
 - **What a script in a cage may do:** another way to try to get out, in `tests/browser/public/steal.js`. Chrome and Firefox both run it.
-- **`./oplang` itself, and the one that people install:** a check in `tests/wrapper.py`. The second one is the compiler with the feature `alone` (`compiler/src/alone.rs`), and `tests/apart.sh <path of it>` tries it with a real Docker. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries `./oplang` where Docker has a network of its own: without root, and on GitHub also on a Mac. `tests/apple.sh` tries what needs no Docker on a Mac with an Apple processor. The scripts have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`.
+- **`./oplang` itself, and the one that people install:** a check in `tests/wrapper.py`. The second one is the compiler with the feature `alone` (`compiler/src/alone.rs`), and `tests/apart.sh <path of it>` tries it with a real Docker. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries `./oplang` where Docker has a network of its own: without root, and on GitHub also on a Mac. `tests/apple.sh` tries what needs no Docker on a Mac with an Apple processor. The scripts have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`. Containers have no SELinux, so for that there are virtual machines (`tests/server/machine.sh`).
 - **The scripts in `bench/` that sum up measurements:** a check in `tests/measuring.py`.
 - **Whether the tests would notice:** `tests/mistakes.sh compiler`, `runtime` or `server` puts a hundred small mistakes into the code, one at a time, and lists those that no test sees. The first two take a few minutes, and `server` about 15 the first time. It is not part of `./test`.
 - **A mistake that you repair:** first a check that fails because of it, and then the repair.
@@ -72,7 +73,7 @@ Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`
 
 ## How it gets in
 
-Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers. It also tries a Mac when the change can matter there (`.github/needed.sh` decides, and `.github/mac.sh` puts Docker on it), and another one with an Apple processor, which cannot run Docker there. The first takes the longest, and `tests passed` waits for neither. When the check `tests passed` is green, a maintainer looks at it and merges it.
+Nothing goes into `main` directly. Make a branch or a fork, and open a pull request. It then runs the tests on GitHub, on Debian 13, and on all 13 systems when it changes something for servers, three of them also in virtual machines with SELinux. It also tries a Mac when the change can matter there (`.github/needed.sh` decides, and `.github/mac.sh` puts Docker on it, and the toolchain that another job has built), and another one with an Apple processor, which cannot run Docker there. The first takes the longest, and `tests passed` waits for neither. When the check `tests passed` is green, a maintainer looks at it and merges it.
 
 ## How it gets to people
 

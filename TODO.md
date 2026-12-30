@@ -83,7 +83,7 @@ Found with small programs that the compiler accepted and that still went wrong. 
 ## 5a. Ready for other people to see
 The repository is public since 2026-12-28. Everyone can read it, also everything that was ever in it.
 
-- [x] Every pull request runs `./test` on GitHub, and all 13 systems of `tests/deploy.sh` when it changes something that runs on a server. Those also run once a week, because the systems change by themselves. On a computer of one's own, `./test` takes three of them
+- [x] Every pull request runs `./test` on GitHub, and all systems of `tests/deploy.sh` when it changes something that runs on a server. Those also run once a week, because the systems change by themselves. On a computer of one's own, `./test` takes three of them
 - [x] A ruleset for `main`: changes only come in through a pull request whose tests have passed, and nobody can delete the branch or change what is already in it
 - [x] The README for someone who has never heard of OPlang: what it is, how to try it, how to have an AI build a site, and what it cannot do yet. What a server needs is in `SERVER.md` now
 - [x] `BEST_PRACTICES.md`: how to get a good and safe site out of an AI with OPlang, what a person has to look at, and what to do before and after it goes online
@@ -126,18 +126,8 @@ Then, how it gets to people:
 - [x] After an update, sites that are online still run what they were built with. So `oplang update` says that they need a `deploy` to get it
 - [x] The notices of what is in the file, next to it in each release (`NOTICES.txt`)
 
-Later:
-- [ ] Check that a release was built on GitHub from this code also without `gh`, so that everyone has that check
-- [ ] Say it louder when a newer release closes a security hole
-- [ ] The notices of what is in the image with Rust, because we are the ones who give it to others. Each package in there has its license along. It also has programs under the GPL, such as gcc: find out what that asks for
-- [ ] Follow the README again as a stranger, on a computer that never had OPlang
-- [ ] A site says which version of OPlang it was made with, and `oplang` uses that one, so that it still builds the same in two years. Decide what happens when that version has a known hole
-- [ ] Without Docker at all: `oplang` gets Rust and Postgres by itself. That takes a version of both for every system, so first see whether anyone misses it
-- [ ] Windows without WSL. For that, the scripts have to become a part of the compiler
-
 ## 6. Bigger apps
 - [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found three mistakes, which are repaired: every update on relatives of Red Hat shut visitors out for a moment, someone who saved something just when a move ended could get an error, and a program that was stopped while people used it could stand still, and once kept them waiting for 30 seconds
-- [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [x] Browser interactivity, without scripts of one's own: `live` forms and searches, `sortable` lists, menus and dialogs
 - [x] Live updates (server-sent events): `live` on a part of a page
 - [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
@@ -148,10 +138,8 @@ Later:
 - [x] Database rules for the limits inside lists and stored types, and for the form of an `Email`
 - [x] Encrypted connections to databases
 - [x] Tables of other programs in MySQL and MariaDB
-- [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
 - [ ] A command that looks into the database of another program and writes down its tables as OPlang. Now `migrate` says for each column what does not fit, and what to write
-- [ ] Sign-in with Google and others, two-factor codes, API keys
-- [ ] Together with those: a token in a text message. A `service` then says which field has the receiver, and that has to be a column of the account that the token is for. A number that is confirmed does not confirm the mail address of that account, nor the other way around
+- [ ] Together with two-factor codes, in [part 9](#9-later-on-items): a token in a text message. A `service` then says which field has the receiver, and that has to be a column of the account that the token is for. A number that is confirmed does not confirm the mail address of that account, nor the other way around
 - [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
 - [x] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else
 - [x] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link (`read by .code`)
@@ -169,8 +157,7 @@ Later:
 - [ ] A page that uses `user.name` also loads the `name` of every note, because the compiler only goes by the name of a column. First measure what that costs, best with a long text. Then keep the table with each name, and compare with what it finds now: a column that is left out by mistake would be empty without an error
 - [x] A read that comes while a connection is being opened no longer ends up behind a slow one. It opens one of its own. What is left is the first 20 ms, in which nobody knows yet that the other one is slow (see `SPEC.md`)
 - [ ] Caching
-- [ ] Someone who starts a program again by hand (`systemctl restart`) can give an error to whoever is saving something at that very moment: 82 of 320 times, with 12 people who save all the time. Updates and moves no longer do this, because they never start a program again that has visitors
-- [ ] SELinux is not on in the servers of the tests, neither here nor on GitHub, because those are containers. So nothing notices when it forbids something that `deploy` does. So far, that was only tried by hand, in a virtual machine
+- [x] SELinux in the tests of the servers. Containers have none, so nothing noticed when it forbade something that `deploy` does. Now GitHub also puts sites on virtual machines with AlmaLinux 9 and 10 and Fedora 45, where it is on, with all that the other servers are tried with. In the end, SELinux may not have forbidden anything that a site or `deploy` does. This found a mistake, which is repaired: where Caddy was there already, `deploy` says what to put into its settings, and Caddy did not start with that (`./test servers 'almalinux:10 and SELinux'`, on a computer with `/dev/kvm`)
 - [x] The compiler no longer needs four times as long when twice as many lines of one function change the same variable: 0.18 s for 3,600 lines, and 0.67 s for 14,400
 
 ## 6a. Scripts of others, kept in a cage
@@ -230,6 +217,22 @@ What was tried on a Mac, what still has to be, and what only a Mac needs. GitHub
 - [ ] Messages that arrive when the page is closed (web push). They go through the servers of Google, Mozilla and Apple, so it takes real browsers and a real site to see whether they arrive. On an iPhone, only for sites on the home screen
 - [ ] Google Analytics, for whoever needs it. In a cage its script loads, but nobody has seen it measure there: that takes a real account. Google does not support this in the similar frames of Shopify, and says that sending from the server is meant to add to its script, and not to replace it
 - [ ] Try the card field of Stripe and Cloudflare's Turnstile in a cage with `own address`. In the trial before this was built, both loaded that way
+
+## 9. Later On Items
+Installing it:
+- [ ] Check that a release was built on GitHub from this code also without `gh`, so that everyone has that check
+- [ ] Say it louder when a newer release closes a security hole
+- [ ] The notices of what is in the image with Rust, because we are the ones who give it to others. Each package in there has its license along. It also has programs under the GPL, such as gcc: find out what that asks for
+- [ ] Follow the README again as a stranger, on a computer that never had OPlang
+- [ ] A site says which version of OPlang it was made with, and `oplang` uses that one, so that it still builds the same in two years. Decide what happens when that version has a known hole
+- [ ] Without Docker at all: `oplang` gets Rust and Postgres by itself. That takes a version of both for every system, so first see whether anyone misses it
+- [ ] Windows without WSL. For that, the scripts have to become a part of the compiler
+
+Bigger apps:
+- [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
+- [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
+- [ ] Sign-in with Google and others, two-factor codes, API keys
+- [ ] Someone who starts a program again by hand (`systemctl restart`) can give an error to whoever is saving something at that very moment: 82 of 320 times, with 12 people who save all the time. Updates and moves no longer do this, because they never start a program again that has visitors
 
 ## Project
 - [ ] Test whether AI can change an app that is there already, as most work is that. Until now it only built new ones. The same change, such as folders for papers that can be shared as a whole, in the OPlang app and in the TypeScript one of `bench/ai/base`, by two models, three times each: 12 runs. Count what works, what broke, who sees what they should not, and minutes and tokens. It needs a new task and new hidden checks

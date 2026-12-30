@@ -92,6 +92,25 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tests/images.py
+  # The toolchain for the Mac below, which takes three times as long to build it. Once a week, and
+  # when someone asks for it, that one builds it all the same.
+  toolchain:
+    name: the toolchain for a Mac
+    needs: needed
+    if: needs.needed.outputs.mac == 'true' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./oplang version && docker save oplang -o toolchain.tar && zstd -q -T0 --rm toolchain.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: toolchain
+          path: toolchain.tar.zst
+          compression-level: 0
+          retention-days: 1
   # Docker Desktop cannot run here, so this takes Colima. Only a Mac with an Intel processor can
   # have a virtual machine on GitHub. `passed` does not wait for this one.
   mac:
@@ -100,16 +119,27 @@ jobs:
     if: needs.needed.outputs.mac == 'true'
     runs-on: macos-15-intel
     timeout-minutes: 60
+    # To get the toolchain from the job above while that is still in the same run.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: .github/mac.sh
-      - run: colima start --cpu 3 --memory 8 --disk 40
-      # The one that people install. It takes the toolchain that ./oplang makes here.
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - run: cargo +1.100.1 build --release --locked --manifest-path compiler/Cargo.toml --features alone
+      # The machine for Docker mostly waits while it starts, so there is time for something else:
+      # the one that people install. It takes the toolchain that ./oplang has here.
+      - run: |
+          GH_TOKEN=$TOKEN .github/mac.sh start >start.log 2>&1 & docker=$!
+          unset TOKEN
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --release --locked --manifest-path compiler/Cargo.toml --features alone
+          date +%T
+          wait $docker || { cat start.log; exit 1; }
+          cat start.log
         env:
+          TOKEN: ${{ github.token }}
           OPLANG_IMAGE: oplang
           OPLANG_IMAGE_BOTH: oplang-both
       - run: ./oplang version

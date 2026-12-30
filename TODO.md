@@ -96,10 +96,7 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] The same for the Docker images (Rust and Postgres), once a week (`tests/images.py`). On 2026-12-28, no hole in the Rust image was closed in a newer package. In the one of Postgres 5 were, but there is no newer build of it yet, and it is only for tests and `demo`. The Rust image is pinned to one exact build, and the search says when there is a better one
 - [x] The settings on GitHub that a private repository can have already: a description, only actions of GitHub itself and only by their exact version, and branches that go once they are merged
 - [x] Follow the README word by word as a stranger, on a computer that only has Docker and git. From nothing to the first page took 2 minutes with 4 processors. An AI that got the text from there built the site for the tennis club in 2 minutes and 21 seconds, and found a right program that the compiler refused
-- [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
 - [x] A page that says who could attack a site, what has to be trusted, and what is not covered (`THREAT_MODEL.md`)
-- [x] Try what needs no Docker on a Mac with an Apple processor: the compiler with its own tests, `check`, `explain`, `changes`, `guide`, `new`, and the installer (`tests/apple.sh`). GitHub does that when a change can matter there, and once a week
-- [ ] Try the rest on a real Mac: `run`, `test`, `demo`, `build` and `deploy`, with Docker Desktop and with an Apple processor. GitHub's Macs with that processor cannot run Docker, so this takes someone who has one. With an Intel processor and Colima, GitHub does it (`a Mac` in the tests)
 - [x] Try it on Windows with WSL and Docker Desktop. Someone did: `demo` could not reach its database, and with the repair it works there
 - [x] Try `oplang run` with Docker Desktop and its setting for the network of the computer. With WSL, that is enough: the app gets to a database on `127.0.0.1`, and Windows gets to the app. The note about the setting also comes when it is already on. Tried with 0.2.0 ([#16](https://github.com/labboy0276/OPlang/pull/16))
 - [x] Docker without root. There, nothing could write into the folder of a program, so `run`, `build` and `test` did not work (`./test rootless`)
@@ -112,7 +109,7 @@ Measured on 2026-12-29: the compiler alone is one file of 7 MB that needs neithe
 
 First, what makes it one tool:
 - [x] One file `oplang` that has the compiler, the guide and the scripts for Docker, git and ssh (`compiler/src/alone.rs` and `tool/`). 7 MB for Intel and AMD, and 6 MB for ARM. The tests build it for this computer, and try it with a real Docker
-- [x] Build it for Linux and Mac, each for Intel/AMD and ARM, together with the release (`.github/release.sh`). On GitHub, the ones for Linux were tried on both processors, and the one for a Mac on an Intel. On Windows it runs in WSL
+- [x] Build it for Linux and Mac, each for Intel/AMD and ARM, together with the release (`.github/release.sh`). On GitHub, all four were tried on the processor that they are for. On Windows it runs in WSL
 - [x] `check`, `explain`, `changes` and `guide` run right in there, without Docker. So an AI can also use them where there is no Docker, as in many places where AI works
 - [x] The image with Rust ready to download, for both kinds of processor, from GitHub's own registry (ghcr.io). `oplang` gets it when a command first needs it, says how big it is, and only takes the exact one that it was made with. The one of the first preview was tried from there
 - [x] `oplang new my-shop`: a folder with a first page, a `.gitignore` that leaves out `.env`, and an `AGENTS.md` that sends an AI to `oplang guide`. `oplang practices` has the part of `BEST_PRACTICES.md` for the AI. And `oplang demo` instead of a script of its own
@@ -194,12 +191,25 @@ Three things need real accounts or a real site to try them, so they come later, 
 
 Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 
+## 6b. On a Mac
+What was tried on a Mac, and what still has to be. GitHub has Macs with an Intel processor, where Docker runs with Colima, and with an Apple processor, where no Docker runs. It tries both when a change can matter there, and once a week.
+
+- [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
+- [x] With an Intel processor and Colima: `run`, `test`, `demo`, `build`, `notices` and `changes` (`tests/apart.sh`, `a Mac` in the tests)
+- [x] Try what needs no Docker on a Mac with an Apple processor: the compiler with its own tests, `check`, `explain`, `changes`, `guide`, `new`, and the installer (`tests/apple.sh`, `a Mac with an Apple processor` in the tests)
+- [ ] The rest with an Apple processor: `run`, `test`, `demo`, `build` and `notices`. This takes someone who has such a Mac
+- [ ] The same with Docker Desktop. For `run`, with its setting for the network of the computer switched on: that works with WSL, and nobody has tried it on a Mac
+- [ ] `deploy` and its relatives from a Mac to a real server. GitHub's Macs do not try that at all
+- [ ] The pages in Safari: all of the script for browsers, the cage, and whether a chart is dark on a dark page. Its makers say so since April 2026, and nobody has looked
+
+Installing with Homebrew is in [part 5b](#5b-install-it-like-any-other-tool).
+
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them ([#13](https://github.com/labboy0276/OPlang/pull/13))
 - [ ] Send files and JSON in such tests, and add rows with a file in them
 - [ ] When an `assert` about a page fails, say what the page has instead. Now it only says which line it was
-- [ ] Try all of the script for browsers in Firefox and Safari too. The tests have Chrome, and Firefox only for the cage. In Safari, also whether a chart is dark on a dark page: its makers say so since April 2026, and nobody has looked
+- [ ] Try all of the script for browsers in Firefox too. The tests have Chrome, and Firefox only for the cage. Safari is in [part 6b](#6b-on-a-mac)
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database of a real site, like its first pages. For tests, there is one
 - [x] Live reload while writing (`./oplang run`)

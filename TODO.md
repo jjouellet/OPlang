@@ -101,7 +101,7 @@ The repository is public since 2026-12-28. Everyone can read it, also everything
 - [x] Try what needs no Docker on a Mac with an Apple processor: the compiler with its own tests, `check`, `explain`, `changes`, `guide`, `new`, and the installer (`tests/apple.sh`). GitHub does that when a change can matter there, and once a week
 - [ ] Try the rest on a real Mac: `run`, `test`, `demo`, `build` and `deploy`, with Docker Desktop and with an Apple processor. GitHub's Macs with that processor cannot run Docker, so this takes someone who has one. With an Intel processor and Colima, GitHub does it (`a Mac` in the tests)
 - [x] Try it on Windows with WSL and Docker Desktop. Someone did: `demo` could not reach its database, and with the repair it works there
-- [ ] Try `oplang run` with Docker Desktop and its setting for the network of the computer. Docker says that this is enough, but nobody has tried it
+- [x] Try `oplang run` with Docker Desktop and its setting for the network of the computer. With WSL, that is enough: the app gets to a database on `127.0.0.1`, and Windows gets to the app. The note about the setting also comes when it is already on. Tried with 0.2.0 ([#16](https://github.com/labboy0276/OPlang/pull/16))
 - [x] Docker without root. There, nothing could write into the folder of a program, so `run`, `build` and `test` did not work (`./test rootless`)
 - [x] Make it public, and switch on what GitHub only offers for public ones: tests of people from outside wait for a click, nobody can push a key by accident, and holes can be reported in private, which `SECURITY.md` leads to
 
@@ -196,7 +196,7 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
-- [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them
+- [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them ([#13](https://github.com/labboy0276/OPlang/pull/13))
 - [ ] Send files and JSON in such tests, and add rows with a file in them
 - [ ] When an `assert` about a page fails, say what the page has instead. Now it only says which line it was
 - [ ] Try all of the script for browsers in Firefox and Safari too. The tests have Chrome, and Firefox only for the cage. In Safari, also whether a chart is dark on a dark page: its makers say so since April 2026, and nobody has looked
@@ -238,5 +238,6 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 - [ ] Prove with a tool like Kani that the code that reads what visitors send cannot crash, such as `input.rs`, `parse.rs`, `json.rs` and `upload.rs` in `runtime/src`. Tests only try some values
 - [x] Choose a license: Apache 2.0
 - [x] The test in SPEC.md: the same app by AI in OPlang and in TypeScript, twelve times
+- [x] Rewrite an app that is there already: a dashboard made with Laravel and Vue, by AI. What was missing for it ([#9](https://github.com/labboy0276/OPlang/issues/9)) came with [#13](https://github.com/labboy0276/OPlang/pull/13): rows in tests, the address of a service from a setting without a default, charts on a dark page, and `<svg>` and `<datalist>`. The dashboard uses all of that
 - [ ] The same test with Rust, and with an app of another kind that OPlang was not made for
 - [ ] A security review by someone outside the project

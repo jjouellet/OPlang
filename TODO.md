@@ -121,7 +121,6 @@ Then, how it gets to people:
 - [x] The first release: 0.1.0, on 2026-12-29. Afterwards, everything in the README up to the first page was tried with it as a stranger would, with what GitHub gives to everyone: installing, `update`, `new`, `check`, `explain`, `test`, `build`, `notices`, `changes`, `run` and `demo`
 - [x] GitHub builds all of it, and a release only after a person has clicked. The jobs that put it out are the only ones that may write anything, and never run for a pull request. Every file gets a checksum and a proof of where it was built
 - [x] Install it with one line (`curl … | sh`), which checks the checksum, needs no root, and says how to take it off again (`install.sh`)
-- [ ] And with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
 - [x] `oplang update`, as with Lando: it gets the newest release, checks its checksum, and only then puts it in place of the old one, all at once, so that a lost connection breaks nothing. Where GitHub's own tool `gh` is there and signed in, that also checks that GitHub built it from this code. It says where to read what is new. `oplang update 0.2.1` goes back to an older one, and `oplang update --preview` takes the newest preview. The image with Rust comes along, and the old one goes. When Homebrew installed it, it says to use `brew upgrade`
 - [ ] The same check without `gh`, so that everyone has it
 - [ ] Say it louder when a newer release closes a security hole
@@ -192,7 +191,7 @@ Three things need real accounts or a real site to try them, so they come later, 
 Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 
 ## 6b. On a Mac
-What was tried on a Mac, and what still has to be. GitHub has Macs with an Intel processor, where Docker runs with Colima, and with an Apple processor, where no Docker runs. It tries both when a change can matter there, and once a week.
+What was tried on a Mac, what still has to be, and what only a Mac needs. GitHub has Macs with an Intel processor, where Docker runs with Colima, and with an Apple processor, where no Docker runs. It tries both when a change can matter there, and once a week.
 
 - [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
 - [x] With an Intel processor and Colima: `run`, `test`, `demo`, `build`, `notices` and `changes` (`tests/apart.sh`, `a Mac` in the tests)
@@ -201,8 +200,7 @@ What was tried on a Mac, and what still has to be. GitHub has Macs with an Intel
 - [ ] The same with Docker Desktop. For `run`, with its setting for the network of the computer switched on: that works with WSL, and nobody has tried it on a Mac
 - [ ] `deploy` and its relatives from a Mac to a real server. GitHub's Macs do not try that at all
 - [ ] The pages in Safari: all of the script for browsers, the cage, and whether a chart is dark on a dark page. Its makers say so since April 2026, and nobody has looked
-
-Installing with Homebrew is in [part 5b](#5b-install-it-like-any-other-tool).
+- [ ] Install it with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
 
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)

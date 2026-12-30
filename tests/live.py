@@ -166,11 +166,12 @@ check("garbage refused", b" 200 " not in wire(b"\x16\x03\x01 nonsense\r\n\r\n"))
 
 # ---- guessing passwords ----
 def login(email, pw): return notes("POST", "/login", {"email": email, "password": pw})[:2]
-# What the server computed, in hundredths of a second. Other work on this machine changes the time on a clock.
-def spent(): return sum(map(int, open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/stat").read().split()[13:15]))
+# What all threads of the server computed, in seconds. Other work on this machine changes the time on a clock.
+# This is the number that Linux gives to that clock of a process. The times in /proc only go in steps of 10 ms, and a password takes one or two of those.
+def spent(): return time.clock_gettime(~int(open(f"/tmp/t{NOTES}.pid").read()) << 3 | 2)
 def work(email): a = spent(); login(email, "wrong"); return spent() - a
 known, missing = map(sum, zip(*[(work("bob@example.com"), work("nobody@example.com")) for _ in range(5)]))
-check("login time does not reveal accounts", missing and 0.5 < known / missing < 2, (known, missing))
+check("login time does not reveal accounts", missing > .01 and 0.7 < known / missing < 1.4, (known, missing))
 for _ in range(5): login("bob@example.com", "wrong")
 s, t = login("bob@example.com", "correct horse")
 check("guessing is limited", s == 429 and "Too many" in t, (s, t))

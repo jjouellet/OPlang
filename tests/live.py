@@ -12,7 +12,8 @@ def takes(q, port):
     """Whether the database takes a change of a row that is there. When it does not, that has to be because of a rule that the program made."""
     try: changed = sql(q + " returning id", port)
     except RuntimeError as e:
-        if "violates check constraint \"op_ck_" in str(e): return False
+        # A rule that looks for something in a list cannot do that in a list of lists, and Postgres stops there.
+        if "violates check constraint \"op_ck_" in str(e) or "searching for elements in multidimensional arrays" in str(e): return False
         raise
     if not changed: raise RuntimeError(f"There is no such row: {q}")
     return True
@@ -871,12 +872,12 @@ fits = large(("times", "1e308", 1.5), ("sum", 1.5, 2), ("round", 2.5), ("round",
 check("a Float that fits", fits == [(200, "15" + "0" * 307), (200, "3.5"), (200, "3"), (200, "-9200000000000000000"), (200, "0.25"), (200, "null"), (200, "null"), (200, "0")], fits)
 check("a Float that got too large ends the request", [s for s, _ in large(("times", "1e308", 10), ("plus", "1e308", "1e308"), ("minus", "-1e308", "1e308"), ("over", "1e308", "1e-10"), ("sum", "1e308", "1e308"), ("round", "9.3e18"), ("round", "-9.3e18"))] == [500] * 7)
 check("and none comes in", [feat("GET", f"/cents?a={x}")[0] for x in ("nan", "NaN", "inf", "-Infinity", "1e999", "1.1e15")] == [400] * 6)
-for n, what in enumerate(("NaN", "Infinity", "-Infinity")): sql(f"insert into item (name, price) values ('no number {n}', '{what}')", FEATURES)
-check("the database keeps out what is no number", sql("insert into item (name, price) values ('no number 3', 1e308) returning price", FEATURES) == "1e+308" and sql("select count(*) from item where name like 'no number %'", FEATURES) == "1")
-sql("delete from item where name like 'no number %'", FEATURES)
+got = [takes(f"insert into item (name, price) values ('no number', '{what}')", FEATURES) for what in ("NaN", "Infinity", "-Infinity")]
+check("the database keeps out what is no number", got == [False] * 3 and sql("insert into item (name, price) values ('no number 3', 1e308) returning price", FEATURES) == "1e+308" and sql("select count(*) from item where name like 'no number%'", FEATURES) == "1", got)
+sql("delete from item where name like 'no number%'", FEATURES)
 check("a time of day in a list of records", json.loads(feat("POST", "/weeks")[1]) == [{"from": "14:30:15", "zone": None}], feat("POST", "/weeks")[1])
-for n in (64, 65): sql(f"""insert into week (slots) values ('[{{"from": "10:00", "later": {"[" * n + "]" * n}}}]')""", FEATURES)
-check("a field that the program does not know is saved as deep as it can be read", (sql("select count(*) from week where slots::text like '%later%'", FEATURES), feat("GET", "/weeks")[0]) == ("1", 200), feat("GET", "/weeks")[:2])
+got = [takes(f"""insert into week (slots) values ('[{{"from": "10:00", "later": {"[" * n + "]" * n}}}]')""", FEATURES) for n in (64, 65)]
+check("a field that the program does not know is saved as deep as it can be read", got == [True, False] and (sql("select count(*) from week where slots::text like '%later%'", FEATURES), feat("GET", "/weeks")[0]) == ("1", 200), (got, feat("GET", "/weeks")[:2]))
 sql("delete from week where slots::text like '%later%'", FEATURES)
 
 # ---- patterns ----

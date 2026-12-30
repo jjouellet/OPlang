@@ -49,6 +49,21 @@ untouched() {
     rpm -q caddy >/dev/null 2>&1 && [[ $(rpm -V caddy 2>/dev/null || true) != *"$caddyfile"* ]]
   fi
 }
+# Where SELinux watches over Caddy, it has to know the socket for its settings, and
+# those of the programs. This takes a few seconds, so only once.
+allowed() {
+  local at
+  has semodule && selinuxenabled 2>/dev/null && [ -z "$(semodule -l | grep -x oplang)" ] || return 0
+  at=$(mktemp -d)
+  cat >"$at/oplang.cil" <<END
+(optional oplang
+  (allow httpd_t httpd_var_lib_t (sock_file (create getattr setattr unlink write)))
+  (allow httpd_t var_run_t (sock_file (getattr write)))
+  (allow httpd_t unconfined_service_t (unix_stream_socket (connectto))))
+END
+  semodule -i "$at/oplang.cil" >&2 </dev/null || fail "SELinux does not take what Caddy needs."
+  rm -r "${at:?}"
+}
 
 look() {
   local os port libc caddy off
@@ -62,7 +77,11 @@ look() {
     off="apt remove caddy. Then this installs a newer one, which keeps its settings."
     has apt-get || off="dnf remove caddy. Then this installs a newer one. If its settings were changed, they are in $caddyfile.rpmsave after that."
     newer 2.9 "$caddy" || fail "this server has Caddy $caddy, and this needs 2.9 or newer. Take it off with: $off"
-    if [ -r $caddyfile ] && ! untouched && ! grep -q '^[[:space:]]*admin unix/' $caddyfile; then
+    if [ -r $caddyfile ] && ! untouched && ! grep -q '^[[:space:]]*admin unix/' $caddyfile &&
+      # Caddy would not start with that line before SELinux knows of it, and only root can
+      # change that. Someone else hears this a little later, when our half looks again as root.
+      { [ $EUID = 0 ] || ! selinuxenabled 2>/dev/null; }; then
+      allowed
       fail "Caddy has to take its settings from root and nobody else. The way it comes, every program on this server can change them, so one that gets hacked could take over all sites. Put this at the top of $caddyfile, or only the line in the middle if it has such a block already:
 {
 	admin unix//var/lib/caddy/admin.sock
@@ -873,17 +892,7 @@ if [ ${#need[@]} -gt 0 ]; then
     fail "this server has no apt or dnf, so this cannot install anything. Install ${need[*]} yourself, and run this again."
   fi
 fi
-# Where SELinux watches over Caddy, it has to know the socket for its settings, and
-# those of the programs. This takes a few seconds, so only once.
-if has semodule && selinuxenabled 2>/dev/null && [ -z "$(semodule -l | grep -x oplang)" ]; then
-  cat >oplang.cil <<END
-(optional oplang
-  (allow httpd_t httpd_var_lib_t (sock_file (create getattr setattr unlink write)))
-  (allow httpd_t var_run_t (sock_file (getattr write)))
-  (allow httpd_t unconfined_service_t (unix_stream_socket (connectto))))
-END
-  quietly semodule -i oplang.cil
-fi
+allowed
 if ! grep -qsx "import $sites/\*" $caddyfile; then
   # What someone wrote stays.
   if untouched; then

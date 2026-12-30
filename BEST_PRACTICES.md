@@ -77,7 +77,7 @@ It has to be written again, because nothing of the app runs in the browser here.
 - **Keep the old one running** until you have tried the same things in both. Try the new one with made-up data first.
 - **What people have saved** can stay in its database, if that is Postgres, MySQL or MariaDB: OPlang can work with tables of other programs. Make a backup before the new app writes to it.
 
-`GUIDE.md` has a table for the AI, with what takes the place of what.
+`GUIDE.md` has a table for the AI, with what takes the place of what. For an app made with Laravel, [MIGRATING.md](MIGRATING.md) has another one, and what went wrong when one was moved.
 
 ### Before it goes online
 

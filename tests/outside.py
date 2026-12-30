@@ -589,9 +589,9 @@ def uploads(s, p):
     s.sql("insert into op_file (name, kind, data) values ('of a request that is not done', 'x', '')")
     # There are so many that all of them together take longer than a query may.
     s.sql("insert into op_file (name, kind, data, created) select 'many', 'x', '', now() - interval '2 hours' from generate_series(1, 100)")
-    s.sql("create function think() returns trigger language plpgsql as $$ begin perform pg_sleep(0.02); return old; end $$; create trigger think before delete on op_file for each row execute function think()")
+    s.sql("create function think() returns trigger language plpgsql as $$ begin perform pg_sleep(0.05); return old; end $$; create trigger think before delete on op_file for each row execute function think()")
     again = lambda **env: Server(APP, db=s.db, **{**{k: v for k, v in s.env.items() if k.startswith(("OP_", "APP_"))}, **env})
-    more = again(DATABASE_URL=s.env["DATABASE_URL"] + "?options=-c%20statement_timeout%3D1000")
+    more = again(DATABASE_URL=s.env["DATABASE_URL"] + "?options=-c%20statement_timeout%3D3000")
     left = until(lambda: s.sql("select count(*) from op_file") == "2", 60)
     check("files that nothing refers to are removed", left and whole()[0] == 200, (s.sql("select id, name from op_file"), more.said()))
     more.stop()

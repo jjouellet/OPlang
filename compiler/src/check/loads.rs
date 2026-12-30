@@ -221,8 +221,11 @@ impl<'p> Gen<'p> {
         let (Some(base), Some(here)) = (self.sight(t, q, None), self.here.clone()) else { return };
         let mut all = vec![];
         for e in q.of.iter().chain(q.fields.iter().map(|f| &f.2)) {
-            crate::walk::expr(e, &mut |e| if let Some((on, c)) = self.leads_to(t, e) {
-                if let Some(by) = self.sight(on, q, Some(&c.name)).filter(|_| !hidden(bare(&c.ty)) && !matches!(&c.ty, Ty::Id(_))) {
+            // Of `.author.name`, they get the name, and not who that is.
+            let mut only_way = vec![];
+            crate::walk::expr(e, &mut |e| if let E::Field(on, ..) = &e.k { only_way.push(on.s) });
+            crate::walk::expr(e, &mut |e| if let Some((on, c)) = self.leads_to(t, e).filter(|_| !only_way.contains(&e.s)) {
+                if let Some(by) = self.sight(on, q, Some(&c.name)).filter(|_| !hidden(bare(&c.ty))) {
                     let by = Sight { anyone: by.anyone && base.anyone, code: by.code || base.code, loose: by.loose && base.loose };
                     all.push((on.name.clone(), c.name.clone(), by));
                 }

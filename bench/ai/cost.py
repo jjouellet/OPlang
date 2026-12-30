@@ -20,7 +20,7 @@ for a in sys.argv[1:]:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     calls.add(c.get("id") or len(calls))   # The same line can be there twice.
                     for p in re.findall(r"/(?:home|root|tmp|etc|Users)/[^\s\"'`;|)&<>\\]*", json.dumps(c.get("input"), ensure_ascii=False)):
-                        if not p.startswith(folder):
+                        if p != folder and not p.startswith(folder + "/"):   # op10 is not in op1.
                             outside.add(p[:150])
     total = lambda k: sum(x.get(k) or 0 for x in seen.values())
     print(f"{os.path.basename(folder):8}{(max(times) - min(times)).total_seconds() / 60:8.1f}{len(seen):9}{len(calls):7}{total('output_tokens'):9,}"

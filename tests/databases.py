@@ -1,7 +1,7 @@
 """What programs do with databases that have something in them already: from an older version, or from
 another program. Every check has a database of its own. Usage: databases.py [build | run | names of checks]"""
-import base64, concurrent.futures, filecmp, hashlib, itertools, json, os, re, select, shutil, signal, socket, socketserver, ssl, struct, subprocess, sys, threading, time, urllib.parse as U
-from client import Holding, MYSQLS, PG, Server, check, finish, mysql, psql, ready, token, until, waiting
+import base64, concurrent.futures, filecmp, hashlib, itertools, json, os, re, select, shutil, signal, socket, socketserver, ssl, struct, subprocess, sys, threading, time, traceback, urllib.parse as U
+from client import Holding, MYSQLS, PG, Server, check, finish, mysql, new_database, psql, ready, refuses, token, until, waiting
 
 HOME = "/tmp/databases"
 Server.ports = itertools.count(19500)
@@ -275,6 +275,12 @@ create table tasks (id bigint not null auto_increment primary key, project_id bi
 insert into projects values (1, 1, 'of ann', false, null), (2, 2, 'of bob', false, null), (3, 3, 'open', 2, null), (4, 3, 'of cat', false, 'short'), (5, 3, 'shared', false, 'fifteen or more letters');
 insert into members values (2, 1, 'reader'), (1, 2, 'writer'), (3, 1, 'writer');
 insert into tasks (project_id, text) values (1, 'a1'), (1, 'a2'), (2, 'b1'), (3, 'c1');
+create table boards (id bigint not null primary key) stats_persistent=1 stats_auto_recalc=0;
+create table seats (id bigint not null primary key, person bigint not null, board bigint not null, key (board)) stats_persistent=1 stats_auto_recalc=0;
+create table things (id bigint not null primary key, seat bigint not null, key (seat)) stats_persistent=1 stats_auto_recalc=0;
+insert into boards values (1), (2), (3), (4), (5);
+insert into seats values (1, 3, 3), (2, 2, 2), (3, 3, 2), (4, 1, 2), (5, 1, 4), (6, 1, 1), (7, 1, 3);
+insert into things values (1, 3), (2, 5), (3, 1), (4, 6);
 """
 TEAMS = """
 settings { teams_db: SecretKey }
@@ -302,6 +308,13 @@ table Task existing "tasks" in teams owned by project {
   read by .project to read .title
   add, change .text, .done by .project to change .title
 }
+// MySQL can forget for whom it is, when it only knows of these tables that they were empty, and there is
+// no index on the person.
+table Board existing "boards" in teams { id: Int read by Seat.person }
+table Seat existing "seats" in teams owned by board { id: Int person: Id<User> board: Id<Board> read .board by Seat.person }
+table Thing existing "things" in teams { id: Int seat: Id<Seat> read by everyone }
+type Where { board: Id<Board>? }
+route GET "/things" access signed_in(user) uses db.read { return json([t.board for t in db.all(Thing for user into Where { board: .seat.board } order .id limit 9)]) }
 // A table of this program can point to one of the other's.
 table Pin owned by person { person: Id<User> cascade project: Id<Project> unique .person, .project }
 type Shown { id: Id<Project> title: Text }
@@ -654,6 +667,15 @@ def build(names):
         os.makedirs(f"{HOME}/{name}", exist_ok=True)
         with open(f"{HOME}/{name}/main.opl", "w") as f: f.write(PROGRAMS[name])
         shutil.copy(make(name), f"{HOME}/{name}.app")
+    # Tests of functions work with tables of others. One with a page has none of those tables, and says so.
+    begin = 'route GET "/" access public { return json(1) }\nfn twice(n: Int) -> Int { return n * 2 }\ntest "a function" { assert twice(2) == 4 }\ntest "a page" { as ann get "/" assert status == 200 }\n'
+    for name, more in (("oursalone", ""), ("theirsthere", 'table Doc existing "docs" { id: Int name: Text }\nroute GET "/n" access public uses db.read { return json(db.count(Doc)) }'),
+                       ("theirsaway", 'settings { shop_db: SecretKey }\ndatabase shop mysql settings.shop_db\ntable Doc existing "docs" in shop { id: Int name: Text }\nroute GET "/n" access public uses db.read { return json(db.count(Doc)) }')):
+        os.makedirs(f"{HOME}/{name}", exist_ok=True)
+        with open(f"{HOME}/{name}/main.opl", "w") as f: f.write(begin + more)
+        r = subprocess.run(["oplang", "test", f"{HOME}/{name}"], env={**os.environ, "CARGO_TARGET_DIR": target}, capture_output=True, text=True)
+        said = (r.returncode, "pass  a function" in r.stdout, "pass  a page" in r.stdout, "FAIL  a page: this test opens pages or adds rows" in r.stdout + r.stderr)
+        check(f"tests of a program: {name}", said == ((0, True, True, False) if name == "oursalone" else (1, True, False, True)), r.stdout + r.stderr)
     first = next(iter(names))
     check("another program in the same build folder is not taken for this one", filecmp.cmp(make(first), app(first), False))
 def app(name): return f"{HOME}/{name}.app"
@@ -662,29 +684,34 @@ numbers = itertools.count(1)
 def database(*first):
     """A new one, with this in it."""
     db = f"databases{next(numbers)}"
-    psql("postgres", f"create database {db}")
-    for sql in first: does(db, sql)
+    new_database(db)
+    for sql in first: psql(db, sql)
     return db
-def does(db, sql):
-    r = subprocess.run(["psql", "-v", "ON_ERROR_STOP=1", "-d", db, "-qtAX", "-c", sql], capture_output=True, text=True)
-    if r.returncode: raise RuntimeError(f"{sql}\n{r.stderr}")
-    return r.stdout.strip()
-def refuses(db, sql):
-    """What the database says about something that it does not take."""
-    r = subprocess.run(["psql", "-v", "ON_ERROR_STOP=1", "-d", db, "-qtAX", "-c", sql], capture_output=True, text=True)
-    return r.stderr if r.returncode else ""
 def migrating(name, db, *how, **env):
     return subprocess.Popen([app(name), "migrate", *how], env={**os.environ, "DATABASE_URL": f"postgres://postgres:test@{PG}/{db}", **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
 def migrate(name, db, *how, **env):
-    """What it says, and nothing if all is well."""
-    p = migrating(name, db, *how, **env)
-    said = p.communicate(timeout=60)[0]
-    return said.replace("The database is up to date.\n", "") if p.returncode == 0 else f"exit {p.returncode}: {said}"
+    """What it says, and nothing if all is well. It has to work."""
+    said, end = tried(name, db, *how, **env)
+    if end: raise RuntimeError(f"migrate {name} ended with {end}: {said}")
+    return said
+def refused(name, db, *how, **env):
+    """What it says when it has to refuse. A crash is something else."""
+    said, end = tried(name, db, *how, **env)
+    if end != 1: raise RuntimeError(f"migrate {name} ended with {end}, and not with 1: {said}")
+    return "exit 1: " + said
+def either(name, db, *how, **env):
+    """The same, where both can be."""
+    said, end = tried(name, db, *how, **env)
+    if end not in (0, 1): raise RuntimeError(f"migrate {name} ended with {end}: {said}")
+    return f"exit 1: {said}" if end else said
+def tried(name, db, *how, **env):
+    p = migrating(name, db, *how, **env); said = p.communicate(timeout=60)[0]
+    return said.replace("The database is up to date.\n", ""), p.returncode
 def saves(s, **form): return s.ask("POST", "/papers", form)[0]
 def papers(s):
     status, text, _ = s.ask("GET", "/papers")
     return json.loads(text) if status == 200 else [[status, s.said()[-900:]]]
-def columns(db, table): return does(db, f"select string_agg(attname || case when attnotnull then '' else '?' end, ' ' order by attnum) from pg_attribute where attrelid = '{table}'::regclass and attnum > 0 and not attisdropped")
+def columns(db, table): return psql(db, f"select string_agg(attname || case when attnotnull then '' else '?' end, ' ' order by attnum) from pg_attribute where attrelid = '{table}'::regclass and attnum > 0 and not attisdropped")
 
 def names():
     """An update, step by step as `deploy` does it: the old version keeps the visitors for a while."""
@@ -701,7 +728,7 @@ def names():
     new = Server(app("two"), db=db)
     check("the new one reads what both saved", papers(new) == [["a", "Open", "nothing", "1", "7"], ["b", "Open", "mine", "1", "7"], ["c", "Open", "nothing", "1", "7"], ["d", "Open", "too", "1", "7"]], (papers(new), new.said()))
     check("and both go on saving", [saves(new, title="e"), saves(old, title="late")] == [200, 200] and papers(new)[-1] == ["late", "Open", "nothing", "1", "7"], (papers(new), old.said(), new.said()))
-    does(db, "delete from paper where title = 'late'"); old.stop(); said = migrate("two", db)
+    psql(db, "delete from paper where title = 'late'"); old.stop(); said = migrate("two", db)
     check("the second step takes out what goes", re.findall(r"\[note\] (.*)", said) == ["The table old is gone, as the program says.", "paper.left is gone, as the program says."], said)
     check("and nothing else", columns(db, "paper") == "id title state note pages? tags mail? copies lines added" and psql(db, "select count(*) from kept") == "1", columns(db, "paper"))
     check("nothing is empty that never is", papers(new)[2] == ["c", "Open", "nothing", "1", "7"] and saves(new, title="f") == 200, papers(new))
@@ -715,42 +742,42 @@ def names():
     old.stop()
     # An update that is given up after its first step leaves nothing of it in the way.
     own = lambda: psql(db, "select count(*) from pg_proc where proname like 'op_fill%'") + "/" + psql(db, "select count(*) from pg_attribute where attrelid = 'paper'::regclass and attname = 'note' and atthasdef")
-    db = database(); migrate("one", db); does(db, "insert into paper (title, note) values ('a', null), ('b', 'mine'), ('c', null)")
+    db = database(); migrate("one", db); psql(db, "insert into paper (title, note) values ('a', null), ('b', 'mine'), ('c', null)")
     notes = lambda: psql(db, "select string_agg(title || ':' || coalesce(note, '-'), ' ' order by id) from paper")
     migrate("two", db, "add"); during = own()
     old = Server(app("one"), db=db); saved = [saves(old, title="d"), saves(old, title="e", note="too")]; old.stop()
-    does(db, "update paper set note = 'new' where title = 'c'")
-    while_there = notes(); said = migrate("one", db); does(db, "insert into paper (title) values ('x')")
+    psql(db, "update paper set note = 'new' where title = 'c'")
+    while_there = notes(); said = migrate("one", db); psql(db, "insert into paper (title) values ('x')")
     check("an update that was given up", only(said) and (during, own()) == ("1/0", "0/0"), (during, said, own()))
     check("what it filled in is empty again", saved == [200, 200] and (while_there, notes()) == ("a:nothing b:mine c:new d:nothing e:too", "a:- b:mine c:new d:- e:too x:-") and psql(db, "select to_regclass('op_filled') is null") == "t", (while_there, notes()))
 
 def forgotten():
     db = database()
-    migrate("one", db); does(db, "insert into paper (title) values ('a')")
+    migrate("one", db); psql(db, "insert into paper (title) values ('a')")
     before = columns(db, "paper")
-    said = migrate("column", db)
+    said = refused("column", db)
     check("a column with a new name is noticed", "paper.heading is new, and the program no longer uses paper.title" in said and '`heading: Text as "title"`' in said and "`drop .title`" in said, said)
-    said = migrate("table", db)
+    said = refused("table", db)
     check("and so is a table", "the table document is new, and paper, which the program does not use, has all of its columns" in said and '`table ... as "paper"`' in said, said)
     check("and nothing was changed", columns(db, "paper") == before and psql(db, "select to_regclass('document') is null") == "t", columns(db, "paper"))
-    said = migrate("more", db)
+    said = refused("more", db)
     check("also one that got another column", "the table document is new, and paper, which the program does not use, has 9 of its columns" in said, said)
     # What someone wrote about them in the database says nothing about that.
-    does(db, "comment on column paper.title is 'What it''s called'; comment on table paper is 'All papers'")
-    said = [migrate("column", db), migrate("table", db)]
+    psql(db, "comment on column paper.title is 'What it''s called'; comment on table paper is 'All papers'")
+    said = [refused("column", db), refused("table", db)]
     check("with a comment too", "paper.heading is new, and the program no longer uses paper.title" in said[0] and "COMMENT ON TABLE \"paper\" IS 'All papers, not document'" in said[1], said)
-    does(db, "comment on table paper is 'All papers, not document'")
+    psql(db, "comment on table paper is 'All papers, not document'")
     said = migrate("table", db)
     check("until someone says what it is", said.count("[note]") == 1 and "the program no longer has the table paper. What is in there stays. To remove it, with all that is in it, write `drop table ... as \"paper\"`" in said and columns(db, "document") == "id title pages", said)
     check("which is said once", migrate("table", db) == "" and psql(db, "select obj_description('paper'::regclass)") == "All papers, not document The OPlang program does not use this.", psql(db, "select obj_description('paper'::regclass)"))
     said = migrate("one", db)
     check("and is over when it is used again", "exit" not in said and psql(db, "select obj_description('paper'::regclass), col_description('paper'::regclass, 2)") == "All papers, not document|What it's called", (said, psql(db, "select obj_description('paper'::regclass), col_description('paper'::regclass, 2)")))
     # What nobody uses is named once, also a column that could be empty anyway.
-    does(db, 'alter table paper add column "Old Notes" text, add column size int not null default 1')
+    psql(db, 'alter table paper add column "Old Notes" text, add column size int not null default 1')
     first, again = migrate("one", db), migrate("one", db)
     check("columns that nobody uses are named once", "the program does not use paper.Old Notes and paper.size. What is in there stays. To remove it, write `drop .old as \"Old Notes\"` in the table." in first and again == "", (first, again))
-    does(db, "insert into old (n) values (1)")
-    said = migrate("less", db)
+    psql(db, "insert into old (n) values (1)")
+    said = refused("less", db)
     check("a table with only one column", "the table older is new, and old, which the program does not use, has all of its columns" in said, said)
     # Without anything in it, there is nothing to lose.
     db = database(); migrate("one", db)
@@ -758,22 +785,22 @@ def forgotten():
 
 def twice():
     """Two names for one table, where what the program says about the one would not hold for the other."""
-    db = database(); migrate("one", db); does(db, "insert into old (n) values (1)")
-    said = migrate("again", db)
+    db = database(); migrate("one", db); psql(db, "insert into old (n) values (1)")
+    said = refused("again", db)
     check("a table that goes and is used by another name", said.startswith("exit 1") and "old and public.old are two names for the same table" in said and psql(db, "select count(*) from old") == "1", said)
     db = database(); migrate("peek", db)
-    said = [migrate("peeks", db), migrate("sessions", db)]; s = Server(app("peeks"), db=db); s.p.kill()
+    said = [refused("peeks", db), refused("sessions", db)]; s = Server(app("peeks"), db=db); s.p.kill()
     check("its own accounts by another name", all(x.startswith("exit 1") for x in said) and "public.user and user are two names" in said[0] and "op_session and public.op_session are two names" in said[1] and "are two names" in s.said() and "Listening" not in s.said(), (said, s.said()))
     # The names of two schemas only look the same.
-    does(db, "create schema other; create table other.user (id int primary key, email text not null, password text not null); alter database " + db + " set search_path = other, public; create table other.op_session (user_id int not null)")
-    check("another table with the same name is fine", "are two names" not in migrate("peeks", db), migrate("peeks", db))
+    psql(db, "create schema other; create table other.user (id int primary key, email text not null, password text not null); alter database " + db + " set search_path = other, public; create table other.op_session (user_id int not null)")
+    check("another table with the same name is fine", "are two names" not in refused("peeks", db), refused("peeks", db))
     links = "create extension citext; create table docs (slug text primary key); create table pages (id int primary key, doc citext not null, sheet text not null); create index on pages (doc); create index on pages (sheet);"
-    said = migrate("links", database(links))
+    said = refused("links", database(links))
     check("a link that takes two ids for the same", said.startswith("exit 1") and "pages.doc takes different texts for the same, like `A` and `a` (citext), and docs.slug does not" in said and "pages.sheet" not in said, said)
     links = "create collation loose (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create table docs (slug text primary key); create table pages (id int primary key, doc text not null, sheet text collate loose not null); create index on pages (doc); create index on pages (sheet);"
-    said = migrate("links", database(links))
+    said = refused("links", database(links))
     check("or because of its collation", "pages.sheet takes different texts for the same, like `A` and `a` (the collation loose), and docs.slug does not" in said and "pages.doc" not in said, said)
-    said = migrate("links", database(links.replace("slug text", "slug text collate loose")))
+    said = refused("links", database(links.replace("slug text", "slug text collate loose")))
     check("an id that is the same as others", said.startswith("exit 1") and "docs.slug takes different texts for the same, like `A` and `a` (the collation loose), so for the program, one row would have many ids. Write `id: none`" in said, said)
     said = migrate("othertags", database("create extension citext; create table tags (id bigserial primary key, name citext not null)"))
     check("what is no id is only said", said.startswith("[note] tags.name takes different texts for the same, like `A` and `a` (citext), and there, `==` does too.") and said.count("\n") == 1, said)
@@ -781,12 +808,12 @@ def twice():
 FILL = "insert into paper (title, note) select 'paper ' || n, repeat('x', 90) from generate_series(1, 150000) n"
 def large():
     """An index on a large table, while others are in the middle of saving something."""
-    db = database(); migrate("one", db); does(db, FILL)
+    db = database(); migrate("one", db); psql(db, FILL)
     size = int(psql(db, "select pg_table_size('paper')"))
     busy = Holding(db, "insert into paper (title) values ('slow')")
     p = migrating("two", db, "add")
     check("the index is made next to the others", until(lambda: psql(db, "select count(*) from pg_stat_activity where datname = current_database() and query like 'CREATE%INDEX CONCURRENTLY%' and wait_event_type = 'Lock'") == "1", 30), (size, psql(db, "select query, wait_event_type from pg_stat_activity where datname = current_database()")))
-    does(db, "set lock_timeout = '2s'; insert into paper (title) values ('meanwhile')")
+    psql(db, "set lock_timeout = '2s'; insert into paper (title) values ('meanwhile')")
     check("others save something meanwhile", psql(db, "select count(*) from paper where title = 'meanwhile'") == "1" and p.poll() is None)
     # Something ends it before it is done.
     os.killpg(p.pid, signal.SIGKILL); p.wait()
@@ -797,17 +824,17 @@ def large():
     said = migrate("two", db, "add")
     check("the next one makes it again", "exit" not in said and "was never finished, so it is made again" in said and said.count("is a large table") == 2 and left() == "0|2", (said, left()))
     # One that cannot be, because two rows have the same.
-    db = database(); migrate("one", db); does(db, FILL); does(db, "insert into paper (title) values ('paper 7')")
-    said = migrate("two", db, "add")
+    db = database(); migrate("one", db); psql(db, FILL); psql(db, "insert into paper (title) values ('paper 7')")
+    said = refused("two", db, "add")
     check("an index that cannot be made leaves nothing behind", "could not create unique index" in said and left() == "0|0" and columns(db, "paper").endswith("lines"), (said, left(), columns(db, "paper")))
 
 def in_parts():
     """What an update fills in, or takes back, while someone has the last of many rows and does not let go of it."""
-    db = database(); migrate("sheets", db); does(db, "insert into sheet (title) select 'sheet ' || n from generate_series(1, 150000) n")
+    db = database(); migrate("sheets", db); psql(db, "insert into sheet (title) select 'sheet ' || n from generate_series(1, 150000) n")
     first = lambda: psql(db, "select coalesce(note, '-') from sheet where title = 'sheet 1'"); state = lambda: psql(db, "select count(*) filter (where note = 'nothing'), count(*) filter (where note is null) from sheet")
     last = Holding(db, "select from sheet where title = 'sheet 150000' for update"); p = migrating("noted", db, "add")
     check("an update fills in some rows at a time", until(lambda: first() == "nothing", 10) and p.poll() is None, (first(), p.poll()))
-    does(db, "set lock_timeout = '2s'; update sheet set title = 'mine' where id = 2"); last.done(); said = p.communicate(timeout=60)[0]
+    psql(db, "set lock_timeout = '2s'; update sheet set title = 'mine' where id = 2"); last.done(); said = p.communicate(timeout=60)[0]
     check("and all of them in the end", p.returncode == 0 and "sheet.note was empty in 150000 rows" in said and state() == "150000|0" and psql(db, "select count(*), count(distinct row) from op_filled") == "150000|150000", (said, state()))
     # It is given up, and then that is ended as well before it is done.
     last = Holding(db, "select from op_filled where ctid = (select max(ctid) from op_filled) for update"); p = migrating("sheets", db)
@@ -815,16 +842,16 @@ def in_parts():
     os.killpg(p.pid, signal.SIGKILL); p.wait(); last.done(); said = migrate("sheets", db)
     check("and goes on after it was ended", "exit" not in said and state() == "0|150000" and psql(db, "select to_regclass('op_filled') is null") == "t", (said, state()))
     # The second step fails in the middle, so the version from before goes on.
-    p = migrating("noted", db); until(lambda: first() == "nothing", 10); last = Holding(db, "select from sheet where title = 'sheet 150000' for update")
-    until(lambda: waiting(db, "Lock") == 1); psql(db, "select pg_cancel_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"); last.done()
-    said = p.communicate(timeout=60)[0]; does(db, "insert into sheet (title) values ('new')")
+    last = Holding(db, "select from sheet where title = 'sheet 150000' for update"); p = migrating("noted", db); until(lambda: first() == "nothing", 10)
+    until(lambda: last.waiting() == 1); psql(db, "select pg_cancel_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"); last.done()
+    said = p.communicate(timeout=60)[0]; psql(db, "insert into sheet (title) values ('new')")
     check("an update that fails leaves no default behind", p.returncode == 1 and psql(db, "select note is null from sheet where title = 'new'") == "t", (p.returncode, said))
 
 def files_stay():
     """The files in a column that the program does not mention are still in use."""
     db = database(); migrate("photos", db)
-    def file(name): return int(does(db, f"insert into op_file (name, kind, data, created) values ('{name}', 'image/png', 'x', now() - interval '2 hours') returning id"))
-    does(db, f"insert into album (name, photo) values ('a', {file('photo')})"); there = lambda: psql(db, "select string_agg(name, ' ' order by name) from op_file")
+    def file(name): return int(psql(db, f"insert into op_file (name, kind, data, created) values ('{name}', 'image/png', 'x', now() - interval '2 hours') returning id"))
+    psql(db, f"insert into album (name, photo) values ('a', {file('photo')})"); there = lambda: psql(db, "select string_agg(name, ' ' order by name) from op_file")
     def tidied(name):
         """What is left after a server of that program has removed what nobody uses."""
         file("unused"); said = migrate(name, db); s = Server(app(name), db=db); until(lambda: "unused" not in there()); s.stop(); return there(), said
@@ -835,16 +862,16 @@ def files_stay():
 
 def both_go():
     """Two tables that point to each other, and one that something else needs."""
-    db = database(); migrate("pair", db); does(db, "insert into author (name) values ('ann'); insert into book (title, author) values ('b', 1); update author set best = 1")
-    does(db, "create table review (book bigint references book)"); left = lambda: psql(db, "select concat_ws(' ', to_regclass('author'), to_regclass('book'))"); said = migrate("nopair", db)
+    db = database(); migrate("pair", db); psql(db, "insert into author (name) values ('ann'); insert into book (title, author) values ('b', 1); update author set best = 1")
+    psql(db, "create table review (book bigint references book)"); left = lambda: psql(db, "select concat_ws(' ', to_regclass('author'), to_regclass('book'))"); said = refused("nopair", db)
     check("a table that something else needs does not go", said.startswith("exit 1") and "the tables author and book cannot go" in said and "on table review depends on table book" in said and left() == "author book", (said, left()))
-    does(db, "drop table review"); said = migrate("nopair", db)
+    psql(db, "drop table review"); said = migrate("nopair", db)
     check("two tables that point to each other can go", "The table author is gone, as the program says." in said and "The table book is gone, as the program says." in said and "exit" not in said and left() == "", (said, left()))
 
 def later_rules():
     """A rule of another program that only counts at the end of a transaction."""
     def tags(rule): return database(f"create table tags (id bigserial primary key, name text not null, constraint tags_name unique (name) {rule})")
-    said = [migrate("tags", tags(r)) for r in ("deferrable", "deferrable initially deferred", "")]
+    said = [(refused if r else migrate)("tags", tags(r)) for r in ("deferrable", "deferrable initially deferred", "")]
     check("a unique rule that is DEFERRABLE is refused before anyone saves something", all(s.startswith("exit 1") and "tags has the rule tags_name, which is DEFERRABLE" in s and "Leave out `unique`" in s for s in said[:2]) and said[2] == "", said)
     for rule in ("deferrable", "deferrable initially deferred"):
         db = tags(rule); said = migrate("othertags", db); s = Server(app("othertags"), db=db); codes = [s.ask("POST", "/", {"name": n})[0] for n in ("a", "a", "b")]
@@ -872,9 +899,9 @@ LOOKS = """select string_agg(x, E'\\n' order by x) from (select array['customers
   union all select tgname::text from pg_trigger where tgrelid = any(tables)) as all_of_it(x)"""
 def theirs():
     """Tables that another program takes care of, with all kinds of types and names."""
-    db = database(SHOP_SQL); before = does(db, LOOKS)
+    db = database(SHOP_SQL); before = psql(db, LOOKS)
     said = migrate("shop", db)
-    check("tables of another program stay as they are", does(db, LOOKS) == before and columns(db, "remark") == "id customer text mail?", (said, before, does(db, LOOKS)))
+    check("tables of another program stay as they are", psql(db, LOOKS) == before and columns(db, "remark") == "id customer text mail?", (said, before, psql(db, LOOKS)))
     check("it only says which index they miss", said.count("\n") == 1 and "billing.invoices has no index on total" in said and "CREATE INDEX CONCURRENTLY ON \"billing\".\"invoices\" (\"total\")" in said, said)
     s = Server(app("shop"), db=db)
     def get(path): status, text, _ = s.ask("GET", path); return json.loads(text) if status == 200 else status
@@ -905,11 +932,11 @@ def theirs():
     check("a view, and rows without an id", get("/busy") == [{"customer": 1, "n": 2}, {"customer": 2, "n": 1}] and post("/log", text="hello") == 1, (get("/busy"), s.said()))
     check("a new customer", [post("/customers", mail="Cat@Example.com", name="Cat"), post("/customers", mail="CAT@example.com", name="Other")] == [3, 404], s.said())
     check("a row of ours that points to one of theirs", [post("/remarks", customer=1, text="nice"), post("/remarks", customer=99, text="who")] == [1, 404] and get("/remarks") == [{"text": "nice", "name": "Ann", "mail": "ann@example.com"}], (get("/remarks"), s.said()))
-    does(db, "delete from customers where id = 1")
+    psql(db, "delete from customers where id = 1")
     check("never keeps that from going", get("/remarks") == [{"text": "nice", "name": None, "mail": "ann@example.com"}], (get("/remarks"), s.said()))
     s.stop()
     # What is wrong with them is said all at once, with what to write.
-    said = migrate("wrong", database(SHOP_SQL))
+    said = refused("wrong", database(SHOP_SQL))
     for part in ["customers.full_name is character varying, so its type is `Text` and not `Int`", "customers has no column nick. It has id, email", "customers.plan can be empty, so its type is `Text?`",
                  "customers.created at is never empty, so its type is `Time`", "two rows of customers can have the same secret, so it is not `unique`", "billing.invoices.id is uuid, so write `id: Uuid`",
                  "billing.invoices.state can also be `it's off` there", "billing.invoices.state cannot be `sent` there", "billing.invoices.total is numeric(12,2), so its type is `Decimal<2>`", "log has no column id", "there is no table nowhere",
@@ -995,9 +1022,12 @@ def teams(which):
     def post(path, who, **form): return got(s.ask("POST", path, form, who))
     # In this order they get the numbers that the rows there have.
     ann, bob, cat, dan, eve = [token(s.ask("POST", "/join", {"email": f"{n}@example.com", "password": f"{n} pass word", **({"staff": "on"} if n == "dan" else {})})[2]) for n in ("ann", "bob", "cat", "dan", "eve")]
-    def ids(path, who=None): return [r["id"] for r in get(path, who)]
-    check(f"{which}: whose rows they are there", said == "" and [ids("/projects", w) for w in (ann, bob, cat, dan, eve, None)] == [[1, 2, 3], [1, 2, 3], [3, 4, 5], [1, 2, 3, 4, 5], [3], [3]], (said, [get("/projects", w) for w in (ann, bob, cat, dan, eve, None)], s.said()))
+    def ids(path, who=None): rows = get(path, who); return [r["id"] for r in rows] if isinstance(rows, list) else rows
+    check(f"{which}: only an index that is missing", said.startswith("[note] Database `teams`: seats has no index on person,") and said.count("\n") == 1, said)
+    check(f"{which}: whose rows they are there", [ids("/projects", w) for w in (ann, bob, cat, dan, eve, None)] == [[1, 2, 3], [1, 2, 3], [3, 4, 5], [1, 2, 3, 4, 5], [3], [3]], (said, [get("/projects", w) for w in (ann, bob, cat, dan, eve, None)], s.said()))
     check(f"{which}: a link with a code, but none that someone can guess", [ids("/projects?code=" + c) for c in ("fifteen+or+more+letters", "short", "x", "")] == [[3, 5], [3], [3], [3]], ([get("/projects?code=" + c) for c in ("fifteen+or+more+letters", "short")], s.said()))
+    seen = [get("/things", w) for w in (ann, bob, cat, dan)]
+    check(f"{which}: what a row leads to, and only for whom that is", seen == [[2, 4, 3, 1], [2, None, None, None], [2, None, 3, None], [None] * 4], (seen, s.said()))
     check(f"{which}: parts of them", [ids("/tasks", w) for w in (ann, bob, cat, dan, eve)] == [[1, 2, 3, 4], [1, 2, 3, 4], [4], [1, 2, 3, 4], [4]], ([get("/tasks", w) for w in (ann, bob, cat, dan, eve)], s.said()))
     # The first may, the second only reads.
     check(f"{which}: changing them", [post(f"/projects/{p}", w, title=f"new {p}") for p, w in ((1, bob), (2, ann), (3, ann), (1, dan), (1, eve))] == [1, 0, 1, 0, 0] and my("select group_concat(title order by project_no) from projects") == "new 1,of bob,new 3,of cat,shared", (my("select title from projects"), s.said()))
@@ -1016,7 +1046,7 @@ def reaching(which):
     mysql(which, name, f"drop user if exists 'reads'@'%'; create user 'reads'@'%' identified by 'p@ss/w:rd%?é'; grant select on {name}.words to 'reads'@'%'")
     right = "reads:p%40ss%2Fw%3Ard%25%3F%C3%A9"
     # A program with nothing else needs no database of its own.
-    def tries(address, *how, program="words", **env): return migrate(program, "nowhere", *how, APP_MARKET_DB=address, DATABASE_URL="", **env)
+    def tries(address, *how, program="words", **env): return either(program, "nowhere", *how, APP_MARKET_DB=address, DATABASE_URL="", **env)
     def url(who=right, host=host, port=port, name=name, options=""): return f"mysql://{who}@{host}:{port}/{name}{options}"
     def serves(address, **env):
         s = Server(app("words"), db="nowhere", APP_MARKET_DB=address, **{"DATABASE_URL": "", **env})
@@ -1138,8 +1168,8 @@ def desk(which):
     def both(code): return my(f"select count(*) from orders where code = '{code}'") + "/" + psql(db, f"select count(*) from paid where code = '{code}'")
     orders = got(s.ask("GET", "/orders"))
     check(f"{which}: what is empty comes last, and first with `desc`", orders == [["c", "a", "b", "d"], ["b", "d", "a", "c"], ["w", "x", "-"]], (orders, said, s.said()))
-    c = buys("left"); committing.wait(10); c.close()
-    check(f"{which}: whoever leaves between the two has both", until(lambda: both("left") == "1/1"), (both("left"), s.said())); committing.clear()
+    c = buys("left"); reached = committing.wait(10); c.close()
+    check(f"{which}: whoever leaves between the two has both", reached and until(lambda: both("left") == "1/1"), (reached, both("left"), s.said())); committing.clear()
     check(f"{which}: what only the end would refuse", got(s.ask("POST", "/buy", {"customer": 99, "code": "no"})) == 400 and both("no") == "0/0", (both("no"), s.said())); committing.clear()
     begun = [got(s.ask("POST", "/buy/later", {"customer": 1, "code": code, "again": again})) for code, again in (("job", ""), ("undone", "on"))]
     check(f"{which}: a job saves in both of them, or in none", begun == [True] * 2 and until(lambda: both("job") == "1/1") and until(lambda: "will run again in 1 minute: not yet" in s.said()) and both("undone") == "0/0", (begun, both("job"), both("undone"), s.said())); committing.clear()
@@ -1154,13 +1184,13 @@ def desk(which):
         for c in some: c.close()
     busy = int(my(f"select count(*) from information_schema.processlist where db = '{name}' and command in ('Execute', 'Query') and id <> connection_id()"))
     check(f"{which}: no more connections for visitors who leave", 0 < busy <= 8 and until(lambda: isinstance(got(s.ask("GET", "/orders")), list), 20), (busy, s.said()))
-    c = buys("last"); committing.wait(10); c.close(); s.p.terminate()
-    check(f"{which}: nor does a server that stops leave a half", s.p.wait(20) == 0 and both("last") == "1/1", (both("last"), s.said()))
+    c = buys("last"); reached = committing.wait(10); c.close(); s.p.terminate()
+    check(f"{which}: nor does a server that stops leave a half", reached and s.p.wait(20) == 0 and both("last") == "1/1", (reached, both("last"), s.said()))
 
 def misdesk(which):
     """What would go wrong with such tables later on, and what is said about it before that."""
     mysql(which, "", "drop database if exists misdesk; create database misdesk character set utf8mb4"); mysql(which, "misdesk", MISDESK_SQL)
-    said = migrate("misdesk", "nowhere", DATABASE_URL="", APP_DESK_DB=f"mysql://root:test@{MYSQLS[which]}/misdesk")
+    said = refused("misdesk", "nowhere", DATABASE_URL="", APP_DESK_DB=f"mysql://root:test@{MYSQLS[which]}/misdesk")
     for part in ["orders and misdesk.orders are two names for the same table", "orders.state is an enum, and the program writes to it. There, a text like `2` is the second choice, so its type is an enum of `new`, `paid`",
                  "orders.kinds is a set, and the program writes to it", "pages.doc takes different texts for the same, like `A` and `a` (utf8mb4_general_ci), and docs.slug does not"]:
         check(f"{which}: says what would go wrong: {part[:60]}", said.startswith("exit 1") and part in said, said)
@@ -1168,7 +1198,7 @@ def misdesk(which):
     mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, DESK_SQL)
     # The old way to tell a copy what has changed.
     def told(m): return re.sub(rb"(binlog_format)(\x03ROW|\x05MIXED)", lambda f: f[1] + b"\x09STATEMENT", re.sub(rb"(\x07log_bin)\x03OFF", lambda f: f[1] + b"\x02ON", m))
-    said = migrate("desk", db, **Way(which, told=told).url(name))
+    said = refused("desk", db, **Way(which, told=told).url(name))
     check(f"{which}: where a lock is of no use", said.startswith("exit 1") and "`binlog_format = STATEMENT`" in said, said)
 
 def silent():
@@ -1178,7 +1208,7 @@ def silent():
     def asked(m):
         if m[:1] == b"\x16": quiet.set()
         return m
-    start = time.time(); said = migrate("desk", db, **Way("mariadb", asked, lambda m: None if quiet.is_set() else m).url(name))
+    start = time.time(); said = refused("desk", db, **Way("mariadb", asked, lambda m: None if quiet.is_set() else m).url(name))
     check("a database that goes silent", said.startswith("exit 1") and "it said nothing for 15 seconds" in said and time.time() - start < 40, (said, time.time() - start))
 
 def isolation():
@@ -1186,7 +1216,7 @@ def isolation():
     db, name = database(PAID_SQL), f"databases{next(numbers)}"
     mysql("mysql", "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql("mysql", name, DESK_SQL)
     for level in ("repeatable read", "serializable"):
-        does(db, f"alter database {db} set default_transaction_isolation = '{level}'")
+        psql(db, f"alter database {db} set default_transaction_isolation = '{level}'")
         there = {"APP_DESK_DB": f"mysql://root:test@{MYSQLS['mysql']}/{name}"}; migrate("desk", db, **there); s = Server(app("desk"), db=db, **there)
         course = json.loads(s.ask("POST", "/course")[1])
         with concurrent.futures.ThreadPoolExecutor(20) as pool: all_ = list(pool.map(lambda _: s.ask("POST", "/seat", {"course": course})[0], range(40)))
@@ -1196,11 +1226,10 @@ def isolation():
 def rows_read(which, does):
     """What it gives, and how many rows the server goes through for that. Others can ask something at the same time, so the fewest count."""
     def so_far(): return sum(int(l.split("\t")[1]) for l in mysql(which, "", "show global status like 'Handler_read%'").splitlines())
-    fewest = None
+    asking, all_of_it = [], []
     for _ in range(3):
-        a, b, got, c = so_far(), so_far(), does(), so_far()
-        fewest = min(c - b - (b - a), fewest if fewest is not None else c)
-    return got, max(fewest, 0)
+        a, b, got, c = so_far(), so_far(), does(), so_far(); asking.append(b - a); all_of_it.append(c - b)
+    return got, min(all_of_it) - min(asking)
 
 def there(which):
     """What such a database calls the same or cannot find quickly, although a program does not see it like that."""
@@ -1212,7 +1241,7 @@ def there(which):
     def got(answer): status, text, _ = answer; return json.loads(text) if status == 200 else status
     def get(path, who=None, **query): return got(s.ask("GET", path + ("?" + U.urlencode(query) if query else ""), cookie=who))
     def post(path, who=None, js=None, **form): return got(s.ask("POST", path, js=js) if js else s.ask("POST", path, form, who))
-    alike(which, my, get, post, db, s); alike_rights(which, my, get, post, s); gaps(which, get, s); signs(which, get, s, said); many(which, post, s); crowd(which, s)
+    alike(which, my, get, post, db, s); alike_rights(which, my, get, post, s); gaps(which, my, get, s); signs(which, get, s, said); many(which, post, s); crowd(which, s)
     s.stop()
 
 def alike(which, my, get, post, db, s):
@@ -1245,17 +1274,19 @@ def alike_rights(which, my, get, post, s):
     check(f"{which}: adding to one", [isinstance(post("/notes", ann, paper=p), int) and post("/notes", ann, paper=p) for p in ("PAPER", "p\u00e4per", "other")] == [404] * 3 and post("/notes", ann, paper="paper") == 4, (my("select * from notes"), s.said()))
     check(f"{which}: moving it to one", [post("/notes", ann, paper=p, note=1) for p in ("PAPER", "other")] in ([0, 0], [400, 0]) and my("select paper_id from notes where id = 1") == "paper", (my("select * from notes"), s.said()))
 
-def gaps(which, get, s):
+def gaps(which, my, get, s):
     """What is `none` comes last here, and first there."""
+    # Each of them numbers these rows in its own way. The days are all different, so there is one right answer.
+    after = [int(n) for n in my("select id from visits where day >= '2030-01-01' order by day limit 3").split()]
     seen, last = [], {"name": "A", "id": 1}
     while isinstance(last := get("/names", **last), dict) and len(seen) < 9: seen.append((last["name"], last["id"]))
     check(f"{which}: going on after each row skips none of them", seen == [("Ann", 1), ("ann", 3), ("ANN", 4), ("Ann", 5), ("bob", 2), ("carl", 6)], (seen, last, s.said()[-500:]))
     check(f"{which}: a day of zeros is none, also in the order", get("/visits/none") == [["some", "late", "zero", "none"], ["zero", "none", "late", "some"]], (get("/visits/none"), s.said()))
     check(f"{which}: the last total", get("/visits/last") == [["some", "late", "zero"], ["zero", "late", "some"]], (get("/visits/last"), s.said()))
     check(f"{which}: a field that is called like another column", get("/visits/per-day") == ["2026-02-01", None], (get("/visits/per-day"), s.said()))
-    for path, want in (("/visits/seen", ["late", "some", "v0"]), ("/visits/after?day=2030-01-01", None), ("/visits/days", ["2026-01-01", "2053-05-18"]), ("/visits/times", [1767225600, 1772323200])):
+    for path, want in (("/visits/seen", ["late", "some", "v0"]), ("/visits/after?day=2030-01-01", after), ("/visits/days", ["2026-01-01", "2053-05-18"]), ("/visits/times", [1767225600, 1772323200])):
         found, read = rows_read(which, lambda: get(path))
-        check(f"{which}: an index is enough for {path}", (want is None or found == want) and read < 100, (found, read, s.said()))
+        check(f"{which}: an index is enough for {path}", found == want and read < 100, (found, read, s.said()))
 
 def signs(which, get, s, said):
     """Numbers that are never below 0 there, what is neither true nor false, and ids that are written in another way."""
@@ -1300,7 +1331,7 @@ def accounts():
     def get(s, path, cookie): status, text, _ = s.ask("GET", path, cookie=cookie); return json.loads(text) if status == 200 else status
     def post(s, path, cookie=None, **form): status, text, r = s.ask("POST", path, form, cookie); return json.loads(text) if status == 200 else status
     db = database(MEMBERS_SQL)
-    stored = lambda who: does(db, f"select password_hash from auth.members where mail = '{who}@example.com'")
+    stored = lambda who: psql(db, f"select password_hash from auth.members where mail = '{who}@example.com'")
     said = migrate("members", db, **mail)
     check("accounts of another program", said == "", said)
     s = Server(app("members"), db=db, **mail)
@@ -1310,35 +1341,35 @@ def accounts():
     check("what belongs to them", [post(s, "/notes", ann, text="mine"), get(s, "/notes", ann), get(s, "/notes", signs(s, "bob@example.com", "bob pass word"))] == [1, ["mine"], []], s.said())
     # The other program has to be able to read what this one makes.
     check("a new account", post(s, "/join", email="Eve@example.com", name="Eve", password="eve pass word") is True and stored("eve").startswith("$2a$10$")
-          and does(db, f"select crypt('eve pass word', password_hash) = password_hash, crypt('eve', password_hash) = password_hash from auth.members where mail = 'eve@example.com'") == "t|f", (stored("eve"), s.said()))
+          and psql(db, f"select crypt('eve pass word', password_hash) = password_hash, crypt('eve', password_hash) = password_hash from auth.members where mail = 'eve@example.com'") == "t|f", (stored("eve"), s.said()))
     check("the address is taken", post(s, "/join", email="eve@example.com", name="Eve", password="other pass word") is False and len(signs(s, "eve@example.com", "eve pass word")) == 64, s.said())
     check("a password that bcrypt would cut off", s.ask("POST", "/join", {"email": "long@example.com", "name": "L", "password": "é" * 37})[0] == 400 and stored("long") == "", s.said())
     check("another password ends what was open", post(s, "/password", ann, password="ann has a new one") == 1 and get(s, "/me", ann) != 200 and len(signs(s, "ann@example.com", "ann has a new one")) == 64, s.said())
     ann = signs(s, "ann@example.com", "ann has a new one")
-    does(db, "update auth.members set password_hash = crypt('from the other', gen_salt('bf', 5)) where mail = 'ann@example.com'")
+    psql(db, "update auth.members set password_hash = crypt('from the other', gen_salt('bf', 5)) where mail = 'ann@example.com'")
     check("also when the other program changes it", type(get(s, "/me", ann)) is int and len(signs(s, "ann@example.com", "from the other")) == 64, s.said())
     post(s, "/forgot", email="cat@example.com")
-    code = re.search(r"code:([0-9a-f]+)", does(db, "select html from op_mail")).group(1)
+    code = re.search(r"code:([0-9a-f]+)", psql(db, "select html from op_mail")).group(1)
     check("a first password by mail", [post(s, "/new", token=code, password="cat pass word"), post(s, "/new", token=code, password="again")] == [1, 404] and len(signs(s, "cat@example.com", "cat pass word")) == 64, s.said())
     # With an address that has no account it has to take as long. The cost of a new one is the most there is.
     def took(who): start = time.monotonic(); signs(s, f"{who}@example.com", "nope"); return time.monotonic() - start
     times = [[took(who) for who in ("eve", "bob", "nobody1", "nobody2")] for _ in range(4)]
     eve, bob, none, none2 = [min(t[i] for t in times) for i in range(4)]
     check("the time tells nobody who has an account", max(eve, bob, none, none2) < 1.4 * min(eve, bob, none, none2), times)
-    does(db, "delete from auth.members where mail = 'bob@example.com'")
+    psql(db, "delete from auth.members where mail = 'bob@example.com'")
     check("an account that the other program took out", signs(s, "bob@example.com", "bob pass word") == wrong, s.said())
     s.stop()
     said = migrate("members", database(MEMBERS_SQL, "delete from auth.members"), **mail)
     check("a way to write them that nobody can know yet", said.count("[note]") == 1 and "there is no password in auth.members yet" in said, said)
     # Without the word it says so, instead of keeping everyone out.
-    said = migrate("plain", database(MEMBERS_SQL), **mail)
+    said = refused("plain", database(MEMBERS_SQL), **mail)
     check("passwords that are kept in another way", said.startswith("exit 1") and "the passwords in auth.members.password_hash are not kept the way that this program keeps them, so its type is `Password bcrypt`" in said, said)
     hashed = lambda p, salt, n: f"pbkdf2_sha256${n}${salt}$" + base64.b64encode(hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), n)).decode()
     db = database(DJANGO_SQL, f"insert into auth_user (password, is_superuser, username, first_name, last_name, email, is_staff, is_active, date_joined) values ('{hashed('ann pass word', 'abcABC123', 30000)}', true, 'ann', '', '', 'ann@example.com', true, true, now())")
     said = migrate("django", db, **mail); s = Server(app("django"), db=db, **mail)
     check("the way of Django", said == "" and get(s, "/me", signs(s, "ann@example.com", "ann pass word")) == {"id": 1, "name": "ann", "admin": True} and signs(s, "ann@example.com", "ann") == wrong, (said, s.said()))
-    made = post(s, "/join", email="bob@example.com", name="bob", password="bob pass wörd"); kind, n, salt, _ = does(db, "select password from auth_user where username = 'bob'").split("$")
-    check("and a new one that it can read", made is True and (kind, int(n)) == ("pbkdf2_sha256", 600000) and hashed("bob pass wörd", salt, int(n)) == does(db, "select password from auth_user where username = 'bob'"), (made, n, s.said()))
+    made = post(s, "/join", email="bob@example.com", name="bob", password="bob pass wörd"); kind, n, salt, _ = psql(db, "select password from auth_user where username = 'bob'").split("$")
+    check("and a new one that it can read", made is True and (kind, int(n)) == ("pbkdf2_sha256", 600000) and hashed("bob pass wörd", salt, int(n)) == psql(db, "select password from auth_user where username = 'bob'"), (made, n, s.said()))
     s.stop()
 
 FAR = "db.example.com"
@@ -1378,31 +1409,31 @@ def signed(dir, by, *names):
 def secret():
     """The way to a database that is somewhere else. Here it is the same one, by a name that sounds far away."""
     # What an earlier run left there.
-    for sql in ("copy (select 1) to program 'sed -i /databases/d pg_hba.conf'", "alter system set ssl = off", "select pg_reload_conf()"): does("postgres", sql)
+    for sql in ("copy (select 1) to program 'sed -i /databases/d pg_hba.conf'", "alter system set ssl = off", "select pg_reload_conf()"): psql("postgres", sql)
     until(lambda: psql("postgres", "show ssl") == "off")
     port, long = os.environ["PGPORT"], "made-by-chance-7261"
     psql("postgres", "drop role if exists long_one"); psql("postgres", "drop role if exists short_one")
-    does("postgres", f"create role long_one superuser login password '{long}'"); does("postgres", "create role short_one superuser login password 'short'")
+    psql("postgres", f"create role long_one superuser login password '{long}'"); psql("postgres", "create role short_one superuser login password 'short'")
     db, trusting = database("select 1"), database("select 1")
     def url(user, host=FAR, options="", db=db, port=port): return {"DATABASE_URL": f"postgres://{user}@{host}:{port}/{db}{options}"}
     strong, weak = f"long_one:{long}", "short_one:short"
-    def tries(*a, ca=None, **k): return migrate("column", None, **url(*a, **k), **({"OP_CA": ca} if ca else {}))
+    def tries(*a, ca=None, **k): return either("column", None, **url(*a, **k), **({"OP_CA": ca} if ca else {}))
     def encrypted(where, ca=None):
         """What a server does that has this address: whether it answers, and how it talks to the database."""
         s = Server(app("column"), db=db, **where, **({"OP_CA": ca} if ca else {}))
         got = s.ask("GET", "/")[1] if "Listening" in s.said() else s.said()
-        how = does(db, "select string_agg(distinct s.ssl::text, ',') from pg_stat_ssl s join pg_stat_activity a using (pid) where a.datname = current_database() and a.pid <> pg_backend_pid()"); s.stop()
+        how = psql(db, "select string_agg(distinct s.ssl::text, ',') from pg_stat_ssl s join pg_stat_activity a using (pid) where a.datname = current_database() and a.pid <> pg_backend_pid()"); s.stop()
         return got, how
     said = tries(strong)
     check("a database far away that does not encrypt", said.startswith("exit 1") and "does not encrypt what goes over the network" in said and "sslmode=disable" in said, said)
     check("unless the program says that this is fine", tries(strong, options="?sslmode=disable") == "" and encrypted(url(strong, options="?sslmode=disable")) == ("0", "false"), encrypted(url(strong, options="?sslmode=disable")))
     # From here on it encrypts, with a certificate that nobody known has signed.
     pem, key, ca = signed(f"{HOME}/tls", "Tests", FAR); other = signed(f"{HOME}/tls", "Others", "someone.example.com")
-    for file, name in ((pem, "far.crt"), (key, "far.key")): does("postgres", f"copy (select unnest(string_to_array(trim(both E'\\n' from $${open(file).read()}$$), E'\\n'))) to program 'cat >{name} && chmod 600 {name}'")
+    for file, name in ((pem, "far.crt"), (key, "far.key")): psql("postgres", f"copy (select unnest(string_to_array(trim(both E'\\n' from $${open(file).read()}$$), E'\\n'))) to program 'cat >{name} && chmod 600 {name}'")
     rules = f"hostssl {db} all all scram-sha-256\\nhostnossl {db} postgres all trust\\nhostnossl {db} all all reject\\nhostssl {trusting} all all trust\\n"
-    does("postgres", f"copy (select 1) to program 'printf \"{rules}\" | cat - pg_hba.conf >hba.new && cat hba.new >pg_hba.conf'")
-    for line in ("ssl_cert_file = 'far.crt'", "ssl_key_file = 'far.key'", "ssl = on"): does("postgres", f"alter system set {line}")
-    does("postgres", "select pg_reload_conf()"); until(lambda: psql("postgres", "show ssl") == "on" and "far.crt" in psql("postgres", "show ssl_cert_file"))
+    psql("postgres", f"copy (select 1) to program 'printf \"{rules}\" | cat - pg_hba.conf >hba.new && cat hba.new >pg_hba.conf'")
+    for line in ("ssl_cert_file = 'far.crt'", "ssl_key_file = 'far.key'", "ssl = on"): psql("postgres", f"alter system set {line}")
+    psql("postgres", "select pg_reload_conf()"); until(lambda: psql("postgres", "show ssl") == "on" and "far.crt" in psql("postgres", "show ssl_cert_file"))
     check("the certificate of who has signed it", encrypted(url(weak), ca) == ("0", "true") and encrypted(url(weak), open(ca).read().replace("\n", "\\n")) == ("0", "true"), (encrypted(url(weak), ca), psql(db, "show ssl")))
     check("or a password that nobody can guess", encrypted(url(strong)) == ("0", "true"), encrypted(url(strong)))
     said = tries(weak)
@@ -1415,8 +1446,8 @@ def secret():
     check("a certificate for another address", "it is for another address" in said and tries(weak, host="other.example.com", ca=pem) == "", said)
     old = {"ssl_ciphers": "DHE-RSA-AES256-GCM-SHA384", "ssl_max_protocol_version": "TLSv1.2"}
     def takes(**how):
-        for name, value in how.items(): does("postgres", f"alter system set {name} = '{value}'")
-        does("postgres", "select pg_reload_conf()"); until(lambda: all(psql("postgres", f"show {name}") == value for name, value in how.items()))
+        for name, value in how.items(): psql("postgres", f"alter system set {name} = '{value}'")
+        psql("postgres", "select pg_reload_conf()"); until(lambda: all(psql("postgres", f"show {name}") == value for name, value in how.items()))
     before = {name: psql("postgres", f"show {name}") for name in old}
     takes(**old); said = tries(weak, ca=ca); takes(**before)
     check("old ways to encrypt", said.startswith("exit 1") and "it only knows old ways to encrypt" in said and "sslmode=disable" in said and tries(weak, ca=ca) == "", said)
@@ -1439,7 +1470,7 @@ def waits():
     off = Server(app("waits"), **more, OP_JOBS=0); start = lambda s, text, days=0: s.ask("POST", "/notes", {"text": text, "days": days})[0]
     codes = [start(off, "now"), start(off, "later", 9), start(off, "never")]; off.stop()
     # That one did not work so often that nobody tries it again.
-    does(db, "update op_job set due = 'infinity', tries = 10 where input->>'text' = 'never'")
+    psql(db, "update op_job set due = 'infinity', tries = 10 where input->>'text' = 'never'")
     on = Server(app("waits"), **more); start(on, "new")
     done = lambda: psql(db, "select string_agg(text, ' ' order by text) from done"); left = lambda: psql(db, "select string_agg(input->>'text', ' ' order by id) from op_job")
     check("jobs that wait are still there after a restart", codes == [200] * 3 and until(lambda: done() == "new now") and until(lambda: left() == "later never"), (codes, done(), left(), on.said()[-500:])); on.stop()
@@ -1454,5 +1485,6 @@ if __name__ == "__main__":
         ready()
         with open("/etc/hosts", "a") as f: f.write(f"\n127.0.0.1 {FAR} other.example.com\n")
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
-            for done in [pool.submit(c) for c, _ in chosen]: done.result()
+            for (c, _), done in [(c, pool.submit(c[0])) for c in chosen]:
+                if e := done.exception(): check(c.__name__, False, "".join(traceback.format_exception(e)))
     finish("checks with databases that were there")

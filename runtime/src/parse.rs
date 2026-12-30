@@ -73,7 +73,7 @@ pub fn small(s: &str) -> impl Iterator<Item = char> + '_ {
 /// Whether that can only be a color, like `#2563eb`, `red` or `rgb(0 0 0 / 50%)`. With
 /// `url(...)`, it would load something.
 pub fn paint(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || b"#(),.%/ -".contains(&b)) && !s.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"url"))
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b"#(),.%/ -".contains(&b)) && !s.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"url("))
 }
 /// Whether that is an email address that mail can be sent to. Only the letters
 /// that every mail server takes: others are often not delivered, and some of
@@ -249,7 +249,7 @@ mod tests {
     /// The color of a drawing never loads something, however someone writes it.
     #[test]
     fn colors_of_drawings() {
-        for good in ["", "none", "currentColor", "#2563eb", "rgb(0 0 0 / 50%)", "hsl(1.5, 2%, 3%)", "light-dark(#fff, #000)"] {
+        for good in ["", "none", "currentColor", "#2563eb", "rgb(0 0 0 / 50%)", "hsl(1.5, 2%, 3%)", "light-dark(#fff, #000)", "burlywood"] {
             assert!(paint(good), "{good}");
         }
         for bad in ["url(#a)", "URL(https://example.com/a.svg#b)", "\\75rl(x)", "u/**/rl(x)", "image-set(\"/a\")", "red;", "var(--a:b)", "a\n", "\u{fc}rl(x)"] {

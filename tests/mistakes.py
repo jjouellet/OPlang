@@ -128,8 +128,9 @@ def own_tests(part, how_many, seed):
     PLACES = plant(folder, files)
     main = f"{folder}/{part}/src/{'main' if part == 'compiler' else 'lib'}.rs"
     with open(main, "a") as f: f.write(PLANTED)
-    chosen = random.Random(seed).sample(PLACES, min(how_many, len(PLACES)))
+    # This takes out the places that do not build, so nothing can be chosen before it.
     seen_by, never = by_own_tests(folder, part)
+    chosen = random.Random(seed).sample(PLACES, min(how_many, len(PLACES)))
     with ThreadPoolExecutor(5) as ex: seen = list(ex.map(lambda p: seen_by(p[0]), chosen))
     print(f"{sum(never(p[0]) for p in chosen)} of the {len(chosen)} are where these tests never get to")
     return chosen, seen

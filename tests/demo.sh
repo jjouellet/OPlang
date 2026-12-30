@@ -4,8 +4,6 @@
 # Usage: tests/demo.sh
 set -eu
 cd "$(dirname "$0")/.."
-# Whoever is looking at a demo would lose what is in there.
-[ -z "$(docker ps -q -f name='^oplang-demo-db$')" ] || { echo "A demo is running, so nothing tries it now."; exit 0; }
 tmp=$(mktemp -d) port=19460 failed=0
 trap 'rm -rf "$tmp"; docker rm -fv oplang-demo-machine >/dev/null 2>&1' EXIT
 # The real Docker, but with that name, and "host" is the network of another machine.
@@ -24,7 +22,7 @@ try() { # what it is like, and where it finds Docker
   timeout 900 bash -c "until grep -q 'Listening on' '$tmp/said' || ! kill -0 $p 2>/dev/null; do sleep 0.2; done" || true
   got=$(page) || true
   kill -INT -- -$p 2>/dev/null || true; wait $p || true
-  left=$(docker ps -aq -f name='^oplang-demo-db$')
+  left=$(docker ps -aq -f name="^oplang-demo-db-$p\$")
   if [[ $got == *' 200 OK'*'<form'* && -z $left ]]; then echo "./oplang demo works $1"; return; fi
   echo "FAIL ./oplang demo $1${left:+, which leaves its database behind}: ${got:0:200}"; tail -n 20 "$tmp/said"; failed=1
 }

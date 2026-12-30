@@ -104,6 +104,13 @@ pub fn ended(at: &str, why: Stop) -> String {
 
 impl World {
     pub fn new<A: App>() -> Result<World, String> {
+        // Its server would look for them in the empty database, or ask for the address of another.
+        let others = A::NEEDS.tables.iter().any(|t| t.theirs);
+        #[cfg(feature = "mysql")]
+        let others = others || !A::AWAY.is_empty();
+        if others {
+            return Err("this test opens pages or adds rows, and that needs an empty database with all tables. This program uses tables of another program, which are not in there. Tests of functions work".into());
+        }
         // Nobody holds the port that it finds until the server takes it.
         for _ in 0..4 {
             match World::with::<A>() {

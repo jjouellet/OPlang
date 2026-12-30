@@ -324,7 +324,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
     }
     // Nothing of ours may leave out for whom a query is, so another part looks once more.
     if all.is_empty() {
-        for (span, why) in second::check(&made.rust, &p, &s.text) {
+        for (span, why) in second::check(&made.rust, &p) {
             all.push(Diag { code: "OP999", msg: format!("This is a mistake in oplang, and not in your program: {why}"), span, help: Some("Please report it, with this part of the program. Until then, nothing is built, because this could show or change what belongs to someone else.".into()), edit: None });
         }
     }
@@ -2074,12 +2074,13 @@ CROSSES ACCOUNTS (worth a human look)
     /// What people see without an account, and what everyone with one does.
     #[test]
     fn explains_who_sees() {
-        let text = "table User { email: Email unique password: Password name: Text max 9 read .name by everyone }
+        let text = "table User { email: Email unique password: Password name: Text max 9 admin: Bool = false read .name by everyone }
 table Patient { name: Text max 9 ills: Text max 9 }
-table Post owned by author { author: Id<User> title: Text max 9 text: Text max 9 = \"\" draft: Text max 9 = \"\" code: Text max 40 unique read .title, .text by everyone read .draft by .code }
+table Post owned by author { author: Id<User> title: Text max 9 text: Text max 9 = \"\" draft: Text max 9 = \"\" code: Text max 40 unique read .title, .text, .author by everyone read .draft by .code }
 table Diary owned by who { who: Id<User> text: Text max 9 }
 table Shop { name: Text max 9 till: Int = 0 index .name }
 type Line { title: Text by: Text? }
+type Whose { who: Id<User> }
 fn names() -> [Text] uses db.read { return [p.name for p in db.all(Patient order .id limit 9)] }
 fn shown(t: Text) -> Html { return <b>{t}</b> }
 route GET \"/in\" access public uses db.read { return json(names()) }
@@ -2087,6 +2088,10 @@ route GET \"/posts\" access public(visitor) uses db.read {
   let mine = db.all(Diary for visitor order .id limit 9)
   let all = db.all(Post for visitor into Line { title: .title, by: .author.name } order .id limit 9)
   return json([mine.len(), all.len()])
+}
+route GET \"/whose\" access public uses db.read {
+  for p in db.all(Post for everyone into Whose { who: .author } order .id limit 9) { return json(p.who) }
+  return not_found()
 }
 route GET \"/draft\" access public query { code: Text max 40 } uses db.read {
   let p = db.one(Post with query.code into Line { title: .draft, by: none } where .code == query.code)?
@@ -2105,6 +2110,7 @@ route GET \"/body\" access public uses db.read { let body = db.one(Shop where .n
 route GET \"/form\" access public uses db.read { if let form = db.one(Shop where .name == \"a\") { return plain_text(form.name) } return not_found() }
 route POST \"/new\" access signed_in(user) uses db.write, random { db.insert(Post { author: user.id, title: \"a\", code: random.token() })? return redirect(\"/posts\") }
 route GET \"/mine\" access signed_in(user) uses db.read { return json(db.all(Diary for user order .id limit 9)) }
+route GET \"/boss\" access signed_in(user) when user.admin uses db.read { return json(db.all(Shop order .id limit 9)) }
 route GET \"/staff\" access signed_in(user) when user.name == \"x\" uses db.read { return json(db.all(Shop order .id limit 9)) }
 ";
         let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
@@ -2119,6 +2125,7 @@ route GET \"/staff\" access signed_in(user) when user.name == \"x\" uses db.read
     GET /in: name
   Post
     GET /posts: title
+    GET /whose: author
     GET /draft: draft, for whoever has the code of a row
   Shop
     GET /body: name
@@ -2127,6 +2134,7 @@ route GET \"/staff\" access signed_in(user) when user.name == \"x\" uses db.read
 EVERY ACCOUNT CAN SEE (of tables that do not say whose their rows are, worth a human look)
   Shop
     GET /shops: till
+    GET /staff: till
 
 COOKIES (kept in the browser of a visitor)
   none
@@ -2555,6 +2563,21 @@ CROSSES ACCOUNTS (worth a human look)
 "), "{said}");
     }
 
+    /// What people choose about themselves can be fine, like a color, or not.
+    #[test]
+    fn explains_what_people_choose_for_themselves() {
+        let text = |looks: &str| format!("table User {{ email: Email unique password: Password admin: Bool = false }}
+route GET \"/login\" access public {{ return not_found() }}
+route GET \"/s\" access signed_in(user) {{ {looks} }}
+route POST \"/me\" access signed_in(user) form {{ admin: Bool }} uses db.write {{ return json(db.update(User where .id == user.id set .admin = form.admin)) }}");
+        for (looks, says) in [("if not user.admin { return redirect(\"/login\") } return json(1)", true), ("return json(if user.admin { 1 } else { 0 })", true), ("return json(user.admin)", false)] {
+            let s = Source::new(text(looks), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{looks}: {}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+            let said = s.explain(&p).to_string();
+            assert_eq!(said.matches("note:  everyone chooses their own `.admin` here, and `GET /s` asks for it").count(), usize::from(says), "{looks}: {said}");
+        }
+    }
     /// What `check` cannot know to be wrong, and a person can see.
     #[test]
     fn explains_what_to_look_at() {

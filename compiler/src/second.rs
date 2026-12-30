@@ -5,47 +5,58 @@
 //!
 //! - a column that is compared with whoever is signed in, or with a row that was loaded before,
 //! - a code that is long enough that nobody can guess it,
-//! - or a condition of a line in a table, like `read by everyone where .is_public`.
+//! - or a condition of a line in that table, like `read by everyone where .is_public`: with
+//!   the same column, compared in the same way with the same value.
 //!
 //! In an `and`, one side has to be like that, and in an `or`, all of them. A query without one
-//! is only fine where the program itself says that it is meant for everyone.
+//! is only fine where the program itself says that it is meant for everyone: with `any_owner`,
+//! or with a line without a condition about every column that the query reads or changes.
 //! It is small on purpose. What a line says exactly is for `check/rights.rs`, and this only
-//! notices when nothing of that arrives in the query.
+//! notices when nothing of that arrives in the query. It does not look at the rights to rows
+//! of other tables that a query brings along, like `.author.name`.
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 
-/// Finds the queries that do not ask for whom they are, with the route or function they are in.
-pub fn check(rust: &str, p: &Program, text: &str) -> Vec<(Span, String)> {
+/// Finds the queries that do not ask for whom they are, with what they are in.
+pub fn check(rust: &str, p: &Program) -> Vec<(Span, String)> {
     let mut found = vec![];
     let sql: HashMap<&str, String> = rust.lines().filter_map(query).collect();
     let (near, open) = (lines(p), open(p));
     let guarded = |t: &&Table| t.name == "User" || !t.rules.is_empty() || t.owner.is_some();
     let tables: HashMap<String, &Table> = p.tables.iter().filter(|t| t.stored).filter(guarded).map(|t| (t.sql(), t)).collect();
-    // Each function begins on a line of its own, and ends with a `}` on one.
-    for part in rust.split("\nasync fn ").skip(1) {
-        let (code, name) = (part.split("\n}\n").next().unwrap_or(part), part.split('<').next().unwrap_or_default());
-        let (s, mut who, own) = if let Some(r) = name.strip_prefix("r_").and_then(|n| p.routes.get(n.parse::<usize>().ok()?)) {
-            (r.s, HashSet::new(), &text[r.s.0..r.end.1])
-        } else if let Some(f) = name.strip_prefix("f_").and_then(|n| p.funcs.iter().find(|f| f.name == n)) {
-            let people = f.params.iter().filter(|a| matches!(&a.2, Ty::SignedIn | Ty::Opt(_)) && signed_in(&a.2)).map(|a| a.0.as_str());
-            (f.s, people.collect(), &text[f.s.0..f.end.1])
+    let picks = picks(p);
+    // Each function begins on a line of its own. What is between them has no queries.
+    for code in rust.split("\nasync fn ").skip(1) {
+        let name = code.split('<').next().unwrap_or_default();
+        let (s, mut who, body) = if let Some(r) = name.strip_prefix("r_").and_then(|n| p.routes.get(n.parse::<usize>().ok()?)) {
+            (r.s, HashSet::new(), &r.body)
+        } else if let Some(f) = name.strip_prefix("f_").or_else(|| name.strip_prefix("j_")).and_then(|n| p.funcs.iter().find(|f| f.name == n)) {
+            let people = f.params.iter().filter(|a| f.job.is_none() && signed_in(&a.2)).map(|a| a.0.as_str());
+            (f.s, people.collect(), &f.body)
         } else {
             continue;
         };
-        // Who is signed in comes from the session or from a token, and from nowhere else.
-        for line in code.lines().filter(|l| l.contains("cx.session(") || l.contains("cx.redeem(")) {
+        // Who is signed in comes from the session, from a token or from whoever started the job,
+        // and from nowhere else.
+        for line in code.lines().filter(|l| ["cx.session(", "cx.redeem(", "cx.person("].iter().any(|c| l.contains(c))) {
             who.extend(line.split("let v_").skip(1).filter_map(|l| l.split(':').next()));
             who.extend(line.split("Some(v_").skip(1).filter_map(|l| l.split(')').next()));
         }
+        let (sent, meant) = (sent(code), meant(body, p));
         for (at, _) in code.match_indices("(&Q") {
             let Some((id, rest)) = code[at + 2..].split_once(", ") else { continue };
             let (Some(sql), Some(given)) = (sql.get(id), rest.strip_prefix("&[").and_then(|r| r.split(']').next())) else { continue };
-            let Some((t, cond)) = about(sql).and_then(|(t, c)| Some((tables.get(t)?, c))) else { continue };
+            let Some((q, t)) = about(sql).and_then(|q| Some((tables.get(q.table)?, q))).map(|(t, q)| (q, *t)) else { continue };
             let values = given.split(", ").map(|v| bound(&code[..at], v.trim_start_matches('&'))).collect();
-            let q = Query { values, who: &who, near: &near };
+            let look = Look { values, who: &who, sent: &sent, near: &near };
             // From MySQL, a row that this request has just added is loaded by its id.
             let added = code[..at].rsplit("cx.on(").next().is_some_and(|c| c.ends_with(").one")) && code[..at].rsplit_once("cx.on(").is_some_and(|c| c.0.ends_with("rt::added("));
-            if open.contains(&t.name) || added || q.asks(cond, &[]) || chosen(&code[..at], &who) || meant(own, &t.name) {
+            let everyone = || {
+                let here: Vec<&Open> = open.iter().filter(|o| o.table == t.name && (o.anyone || !who.is_empty())).collect();
+                lets(&here, &q, t)
+            };
+            let theirs = picks.get(t.name.as_str()).is_some_and(|picks| chosen(&code[..at], &who, picks));
+            if meant.iter().any(|m| m.is(&q, t)) || added || everyone() || look.asks(q.cond, &[], &[q.table]) || theirs {
                 continue;
             }
             found.push((s, format!("a query on {} does not ask for whom it is: {sql}", t.name)));
@@ -76,28 +87,139 @@ fn query(line: &str) -> Option<(&str, String)> {
     }
     Some((id, out))
 }
-/// The columns that the lines of all tables look at, as the database calls them.
-fn lines(p: &Program) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// What a condition of a line says about one column: how it is compared, and with what.
+struct Says {
+    /// The table and the column, as the database calls them.
+    on: (String, String),
+    how: &'static str,
+    /// The values, as they stand in the Rust. None if that is not only a value.
+    with: Option<Vec<String>>,
+}
+/// The opposite of a comparison.
+fn not(how: &'static str) -> &'static str {
+    match how {
+        "=" => "<>",
+        "<>" => "=",
+        "<" => ">=",
+        ">=" => "<",
+        ">" => "<=",
+        _ => ">",
+    }
+}
+/// The same comparison, with its sides the other way around.
+fn turned(how: &'static str) -> &'static str {
+    match how {
+        "<" => ">",
+        ">" => "<",
+        "<=" => ">=",
+        ">=" => "<=",
+        _ => how,
+    }
+}
+/// What the lines of all tables say about columns.
+fn lines(p: &Program) -> Vec<Says> {
+    let mut out = vec![];
     for t in &p.tables {
-        for e in t.rules.iter().filter_map(|r| r.when.as_ref()) {
-            crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k {
-                out.insert(t.column(c).to_owned());
-            });
+        // What is after `by User where` is about an account.
+        for e in t.rules.iter().filter(|r| !matches!(r.by, By::Account(_))).filter_map(|r| r.when.as_ref()) {
+            says(t, e, false, &mut out);
         }
     }
     out
 }
-/// The tables with a line that lets everyone in, or whoever may do something in another
-/// one like that.
-fn open(p: &Program) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn says(t: &Table, e: &Expr, no: bool, out: &mut Vec<Says>) {
+    let mut add = |c: &str, how, with: Option<Vec<String>>| {
+        // `.a == false` is the same as `not .a`.
+        let (no, with) = if with.as_ref().is_some_and(|v| v[..] == ["false"]) { (!no, Some(vec!["true".into()])) } else { (no, with) };
+        out.push(Says { on: (t.sql(), t.column(c).to_owned()), how: if no { not(how) } else { how }, with });
+    };
+    match &e.k {
+        E::Not(e) => says(t, e, !no, out),
+        E::Bin(Op::And | Op::Or, a, b) => {
+            says(t, a, no, out);
+            says(t, b, no, out);
+        }
+        E::Col(c) => add(c, "=", Some(vec!["true".into()])),
+        E::Bin(op, a, b) => {
+            let how = match op {
+                Op::Eq | Op::In => "=",
+                Op::Ne => "<>",
+                Op::Lt => "<",
+                Op::Le => "<=",
+                Op::Gt => ">",
+                Op::Ge => ">=",
+                _ => return,
+            };
+            match (&a.k, &b.k) {
+                (E::Col(c), _) => add(c, how, value(b)),
+                (_, E::Col(c)) => add(c, turned(how), value(a)),
+                // Something that is calculated from columns.
+                _ => columns(e).into_iter().for_each(|c| add(c, "", None)),
+            }
+        }
+        _ => columns(e).into_iter().for_each(|c| add(c, "", None)),
+    }
+}
+/// The columns that an expression looks at.
+fn columns(e: &Expr) -> Vec<&str> {
+    let mut out = vec![];
+    crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k { out.push(c.as_str()) });
+    out
+}
+/// A value that is written in the program, as it stands in the Rust.
+fn value(e: &Expr) -> Option<Vec<String>> {
+    Some(match &e.k {
+        E::Int(n) => vec![format!("{n}i64")],
+        E::Bool(b) => vec![b.to_string()],
+        E::None => vec!["none".into()],
+        E::Str(parts) => match &parts[..] {
+            [] => vec!["\"\"".into()],
+            [Part::Lit(s)] => vec![format!("{s:?}")],
+            _ => return None,
+        },
+        E::Field(_, choice, _) => vec![format!("::V_{choice}")],
+        E::List(all) => all.iter().map(value).collect::<Option<Vec<_>>>()?.concat(),
+        _ => return None,
+    })
+}
+/// What a line without a condition lets everyone do, or everyone with an account.
+struct Open<'p> {
+    table: &'p str,
+    anyone: bool,
+    rule: &'p Rule,
+}
+/// Whether such lines let everyone do all that a query does. Each column can be in another one.
+fn lets(open: &[&Open], q: &About, t: &Table) -> bool {
+    let named = |r: &Rule, c: &Column| {
+        let cols = if q.does == May::Read { &r.reads } else { &r.cols };
+        cols.is_empty() || cols.iter().any(|n| n.0 == c.name)
+    };
+    // Whoever may do something else with a row may see it, unless lines say what.
+    let may: Vec<&Rule> = open.iter().map(|o| o.rule).filter(|r| q.does == May::Read || r.may.contains(&q.does)).collect();
+    let mut cols = t.cols.iter().filter(|c| c.name != t.key.name && q.does != May::Delete && q.cols.contains(&t.column(&c.name)));
+    !may.is_empty() && cols.all(|c| may.iter().any(|r| named(r, c)))
+}
+/// The lines that let everyone in, or whoever may do that with the row that one points to,
+/// if that is everyone too.
+fn open(p: &Program) -> Vec<Open<'_>> {
+    let mut out: Vec<Open> = vec![];
     loop {
         let before = out.len();
         for t in &p.tables {
-            let leads = |c: &str| t.cols.iter().any(|x| x.name == c && matches!(bare(&x.ty), Ty::Id(to) if out.contains(to)));
-            if t.rules.iter().any(|r| r.when.is_none() && match &r.by { By::Everyone | By::SignedIn => true, By::Column(c, _) => leads(c), _ => false }) {
-                out.insert(t.name.clone());
+            for rule in t.rules.iter().filter(|r| r.when.is_none()) {
+                let anyone = match &rule.by {
+                    By::Everyone => Some(true),
+                    By::SignedIn => Some(false),
+                    // In a column with a person, it is that person.
+                    By::Column(c, _) => t.cols.iter().find(|x| x.name == *c).and_then(|x| if let Ty::Id(to) = bare(&x.ty) { Some(to) } else { None }).filter(|to| *to != "User").and_then(|to| {
+                        let enough = |o: &&Open| o.table == to && rule.takes.as_ref().map_or(o.rule.reads.is_empty(), |n| n.may == May::Read || o.rule.may.contains(&n.may));
+                        out.iter().filter(enough).map(|o| o.anyone).max()
+                    }),
+                    _ => None,
+                };
+                if let Some(anyone) = anyone.filter(|a| !out.iter().any(|o| std::ptr::eq(o.rule, rule) && o.anyone >= *a)) {
+                    out.push(Open { table: &t.name, anyone, rule });
+                }
             }
         }
         if out.len() == before {
@@ -108,16 +230,50 @@ fn open(p: &Program) -> HashSet<String> {
 fn bare(t: &Ty) -> &Ty {
     if let Ty::Opt(t) = t { t } else { t }
 }
-/// Which table a query is about, and its condition. Not for one that only adds a row.
-fn about(sql: &str) -> Option<(&str, &str)> {
-    let from = ["SELECT ", "DELETE "].iter().any(|w| sql.starts_with(w)).then(|| top(sql, " FROM ")).flatten();
-    let after = from.map(|at| at + 6).or_else(|| sql.starts_with("UPDATE ").then_some(7))?;
-    let rest = &sql[after..];
+/// What a query does with which columns of which table, and its condition.
+#[derive(Debug, PartialEq)]
+struct About<'q> {
+    table: &'q str,
+    does: May,
+    cols: Vec<&'q str>,
+    cond: &'q str,
+}
+/// Not for one that only adds a row.
+fn about(sql: &str) -> Option<About<'_>> {
+    // A new password ends the sessions in the same query, and a total can be of a few rows only.
+    if let Some(inside) = sql.strip_prefix("WITH changed AS (") {
+        return about(&inside[..end(inside)]);
+    }
+    let (does, head, rest) = if let Some(rest) = sql.strip_prefix("UPDATE ") {
+        let at = top(rest, " SET ")?;
+        let set = &rest[at + 5..];
+        (May::Change, &set[..top(set, " WHERE ").unwrap_or(set.len())], rest)
+    } else {
+        let does = if sql.starts_with("SELECT ") { May::Read } else if sql.starts_with("DELETE ") { May::Delete } else { return None };
+        let at = top(sql, " FROM ")?;
+        (does, &sql[..at], &sql[at + 6..])
+    };
+    if let Some(inside) = rest.strip_prefix('(') {
+        return about(&inside[..end(inside)]);
+    }
     let table = &rest[..rest.find([' ', ')']).unwrap_or(rest.len())];
-    let Some(at) = top(rest, " WHERE ") else { return Some((table, "")) };
-    let cond = &rest[at + 7..];
-    let end = [" ORDER BY ", " GROUP BY ", " LIMIT ", " RETURNING ", " FOR ", " OFFSET "].iter().filter_map(|w| top(cond, w)).min();
-    Some((table, &cond[..end.unwrap_or(cond.len())]))
+    // `op_1."name"` is a column of another one.
+    let mut cols = vec![];
+    let mut parts = head.split('"');
+    let mut before = parts.next().unwrap_or_default();
+    while let (Some(name), Some(after)) = (parts.next(), parts.next()) {
+        // Of `"paper"."title"`, only the last one is a column.
+        if !after.starts_with('.') && !(before.ends_with('.') && before.rsplit([' ', '(', ',']).next().is_some_and(|b| b.starts_with("op_"))) {
+            cols.push(name);
+        }
+        before = after;
+    }
+    let cond = top(rest, " WHERE ").map_or("", |at| {
+        let cond = &rest[at + 7..];
+        let end = [" ORDER BY ", " GROUP BY ", " LIMIT ", " RETURNING ", " FOR ", " OFFSET "].iter().filter_map(|w| top(cond, w)).min();
+        &cond[..end.unwrap_or(cond.len())]
+    });
+    Some(About { table, does, cols, cond })
 }
 /// Where a word stands for the first time, outside of all parentheses and quotes.
 fn top(sql: &str, word: &str) -> Option<usize> {
@@ -141,51 +297,176 @@ fn bound<'r>(before: &'r str, value: &str) -> &'r str {
     let text = &before[at..];
     text.split_once(">(cx, ").map_or("", |t| t.1.split("); ").next().unwrap_or_default())
 }
-/// Whether the program picks this query by who asks: `if v_user.c_is_staff { ... }`.
-fn chosen(before: &str, who: &HashSet<&str>) -> bool {
+/// The columns of an account that the lines of a table go by, like `read by User where .is_staff`,
+/// each with whether it may not be met. That is only for a yes or no: what else a line compares
+/// can be written in many ways. A line `by .folder` goes by those of the folder too.
+fn picks(p: &Program) -> HashMap<&str, HashSet<(&str, bool)>> {
+    fn asked<'p>(e: &'p Expr, no: bool, out: &mut HashSet<(&'p str, bool)>) {
+        match &e.k {
+            E::Not(e) => asked(e, !no, out),
+            E::Bin(Op::And | Op::Or, a, b) => [a, b].into_iter().for_each(|e| asked(e, no, out)),
+            E::Col(c) => _ = out.insert((c, no)),
+            E::Bin(op @ (Op::Eq | Op::Ne), a, b) if [a, b].iter().any(|e| matches!(e.k, E::Bool(_))) => {
+                let other = (*op == Op::Ne) != [a, b].iter().any(|e| matches!(e.k, E::Bool(false)));
+                out.extend(columns(e).into_iter().map(|c| (c, no != other)));
+            }
+            _ => out.extend(columns(e).into_iter().flat_map(|c| [(c, false), (c, true)])),
+        }
+    }
+    let mut out: HashMap<&str, HashSet<(&str, bool)>> = HashMap::new();
+    for t in &p.tables {
+        let all = out.entry(&t.name).or_default();
+        t.rules.iter().filter(|r| matches!(r.by, By::Account(_))).flat_map(|r| &r.when).for_each(|e| asked(e, false, all));
+    }
+    loop {
+        let before: usize = out.values().map(HashSet::len).sum();
+        for t in &p.tables {
+            for c in t.rules.iter().filter_map(|r| if let By::Column(c, _) = &r.by { t.cols.iter().find(|x| x.name == *c) } else { None }) {
+                let Ty::Id(to) = bare(&c.ty) else { continue };
+                let more = out.get(to.as_str()).cloned().unwrap_or_default();
+                out.entry(&t.name).or_default().extend(more);
+            }
+        }
+        if out.values().map(HashSet::len).sum::<usize>() == before {
+            return out;
+        }
+    }
+}
+/// Whether the column at this place of a condition may not be met there: `!(v_user.c_is_staff)`.
+fn refused(asks: &str, at: usize) -> bool {
+    // Without the name, or the function, that stands right after the `!`.
+    fn first(before: &str) -> &str {
+        before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+    }
+    let turned = |before: &str| first(before).ends_with('!');
+    let (mut no, mut open) = (turned(&asks[..at]), 0);
+    for (i, c) in asks[..at].char_indices().rev() {
+        match c {
+            ')' => open += 1,
+            '(' if open > 0 => open -= 1,
+            '(' => no ^= turned(&asks[..i]),
+            _ => {}
+        }
+    }
+    let after = asks[at..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+    // The other value can also stand before it.
+    let before = first(&asks[..at]);
+    let other = after.starts_with(" != ") || before.ends_with(" != ");
+    no ^ other ^ ([" == false", " != false"].iter().any(|w| after.starts_with(w)) || ["false == ", "false != "].iter().any(|w| before.ends_with(w)))
+}
+/// Whether a line picks this query by who asks: `if v_user.c_is_staff { ... }`, for
+/// `read by User where .is_staff`.
+fn chosen(before: &str, who: &HashSet<&str>, picks: &HashSet<(&str, bool)>) -> bool {
     let (mut depth, mut end) = (0, before.len());
     while let Some(at) = before[..end].rfind(['{', '}']) {
         depth += if before[at..].starts_with('}') { 1 } else { -1 };
         end = at;
         if depth < 0 {
             depth = 0;
-            let start = before[..at].rfind("if ").map_or(at, |i| i + 3);
-            if !before[start..at].contains(['{', '}', ';']) && who.iter().any(|w| before[start..at].contains(&format!("v_{w}.c_")) || before[start..at].contains(&format!("v_{w}.is_some_and("))) {
+            let asks = &before[before[..at].rfind("if ").map_or(at, |i| i + 3)..at];
+            let theirs = |w: &&str| asks.contains(&format!("v_{w}.c_")) || asks.contains(&format!("v_{w}.is_some_and("));
+            if !asks.contains(['{', '}', ';']) && who.iter().any(theirs) && words(asks).any(|w| w.strip_prefix("c_").is_some_and(|c| picks.contains(&(c, refused(asks, w.as_ptr() as usize - asks.as_ptr() as usize))))) {
                 return true;
             }
         }
     }
     false
 }
-/// Whether the route or function says itself that this goes to more people.
-fn meant(own: &str, table: &str) -> bool {
-    own.match_indices(table).any(|(i, _)| own[i + table.len()..].trim_start().starts_with("any_owner"))
+/// A query of which the route or function says itself that it goes to more people.
+struct Meant<'p> {
+    table: &'p str,
+    does: May,
+    /// Its own columns that it asks for, as the database calls them.
+    cols: Vec<&'p str>,
 }
-struct Query<'a> {
+impl Meant<'_> {
+    /// Whether this can be the one. One that changes rows can have to load them first.
+    fn is(&self, q: &About, t: &Table) -> bool {
+        self.table == t.name && (q.does == May::Read || q.does == self.does) && self.cols.iter().all(|c| q.cond.contains(c))
+    }
+}
+fn meant<'p>(body: &'p [Stmt], p: &'p Program) -> Vec<Meant<'p>> {
+    let mut out = vec![];
+    for s in body {
+        crate::walk::stmt(s, &mut |e| if let E::Db(op, q) = &e.k {
+            let Some(t) = p.tables.iter().find(|t| t.name == q.table && q.any_owner.is_some()) else { return };
+            let does = match op.as_str() {
+                "update" => May::Change,
+                "delete" => May::Delete,
+                _ => May::Read,
+            };
+            // One that leads to another row, like `.author.name`, is not in the condition itself.
+            let (mut cols, mut links) = (vec![], vec![]);
+            q.filter.iter().for_each(|f| crate::walk::expr(f, &mut |e| match &e.k {
+                E::Col(c) => cols.push((c, e.s)),
+                E::Field(of, ..) if matches!(of.k, E::Col(_)) => links.push(of.s),
+                _ => {}
+            }));
+            out.push(Meant { table: &t.name, does, cols: cols.into_iter().filter(|(c, s)| **c != t.key.name && !links.contains(s)).map(|(c, _)| t.column(c)).collect() });
+        });
+    }
+    out
+}
+/// The names of what someone sent, also after `let input = form`, or `for item in form.items`.
+fn sent(code: &str) -> HashSet<&str> {
+    let mut out = HashSet::from(["form", "query", "body"]);
+    for line in code.lines() {
+        for (start, then) in [("let v_", " = "), ("let Some(v_", " = "), ("for v_", " in ")] {
+            for (at, _) in line.match_indices(start) {
+                let rest = &line[at + start.len()..];
+                let name = &rest[..rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len())];
+                let from = rest.split_once(then).map(|r| r.1.trim_start_matches(['(', '&', '*'])).and_then(|r| r.strip_prefix("v_"));
+                if from.is_some_and(|f| out.contains(&f[..f.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(f.len())])) {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    out
+}
+/// The words of a piece of Rust, without what is in quotes.
+fn words(rust: &str) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    rust.split(move |c: char| {
+        let was = quoted;
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+        was || quoted || !c.is_alphanumeric() && c != '_'
+    }).filter(|w| !w.is_empty())
+}
+struct Look<'a> {
     /// What stands for `$1`, `$2` and so on.
     values: Vec<&'a str>,
     who: &'a HashSet<&'a str>,
-    near: &'a HashSet<String>,
+    sent: &'a HashSet<&'a str>,
+    near: &'a [Says],
 }
-impl Query<'_> {
-    /// `same` has the columns that have to be equal to a value here, like `"code" = $1`.
-    fn asks(&self, cond: &str, same: &[(&str, &str)]) -> bool {
+impl Look<'_> {
+    /// `same` has the columns that have to be equal to a value here, like `"code" = $1`, and
+    /// `of` the tables that this can be about.
+    fn asks(&self, cond: &str, same: &[(&str, &str)], of: &[&str]) -> bool {
         let cond = plain(cond);
         for (word, all) in [(" OR ", true), (" AND ", false)] {
             let parts = split(cond, word);
             if parts.len() > 1 {
                 if all {
-                    return parts.iter().all(|c| self.asks(c, same));
+                    return parts.iter().all(|c| self.asks(c, same, of));
                 }
                 let more: Vec<_> = same.iter().copied().chain(parts.iter().filter_map(|c| equal(plain(c)))).collect();
-                return parts.iter().any(|c| self.asks(c, &more));
+                return parts.iter().any(|c| self.asks(c, &more, of));
             }
         }
         // `EXISTS (SELECT ... WHERE ...)` and `id = ANY(ARRAY(SELECT ... WHERE ...))` ask in there.
         if let (Some(at), false) = (cond.find("(SELECT "), cond.starts_with("NOT ")) {
             let inside = &cond[at + 1..];
             let inside = &inside[..end(inside)];
-            return top(inside, " WHERE ").is_some_and(|w| self.asks(&inside[w + 7..], &[]));
+            let table = top(inside, " FROM ").and_then(|at| inside[at + 6..].split(' ').next());
+            let of: Vec<_> = of.iter().copied().chain(table).collect();
+            return top(inside, " WHERE ").is_some_and(|w| self.asks(&inside[w + 7..], &[], &of));
         }
         // Nobody gets anything.
         if cond == "false" {
@@ -197,12 +478,15 @@ impl Query<'_> {
         }
         // A condition of a line, with nothing in it that someone sent. Where a column has to be
         // equal to a value, the compiler puts that value in its place.
-        if !cond.contains('"') && same.iter().any(|(c, v)| self.near.contains(*c) && [":", " IS "].iter().any(|w| cond.starts_with(&format!("{v}{w}"))) && cond.contains(" IS ")) {
+        let near = |c: &str| self.near.iter().any(|s| s.on.1 == c && of.contains(&s.on.0.as_str()));
+        if !cond.contains('"') && same.iter().any(|(c, v)| near(c) && [":", " IS "].iter().any(|w| cond.starts_with(&format!("{v}{w}"))) && cond.contains(" IS ")) {
             return true;
         }
-        let mut named = cond.split('"').skip(1).step_by(2);
-        if named.any(|c| self.near.contains(c)) && cond.split('$').skip(1).all(|v| self.fixed(&format!("${v}"))) {
+        if self.line(cond, of) {
             return true;
+        }
+        if cond.starts_with("NOT ") {
+            return false;
         }
         let Some((a, b)) = cond.split_once(" = ").or_else(|| cond.split_once(" <=> ")) else { return false };
         if a.starts_with('$') && b.starts_with('$') {
@@ -211,6 +495,49 @@ impl Query<'_> {
         let (column, value) = if a.starts_with('$') { (b, a) } else { (a, b) };
         (column.contains('"') || column.ends_with(".id")) && self.given(value).is_some_and(|v| self.one_of_ours(v))
     }
+    /// Whether a line of one of these tables says that.
+    fn line(&self, cond: &str, of: &[&str]) -> bool {
+        let (mut cond, mut no) = (cond, false);
+        while let Some(rest) = cond.strip_prefix("NOT ") {
+            (cond, no) = (plain(rest), !no);
+        }
+        if !cond.split('$').skip(1).all(|v| self.fixed(&format!("${v}"))) {
+            return false;
+        }
+        let is = |s: &Says, c: &str| s.on.1 == c && of.contains(&s.on.0.as_str());
+        let forms = [(" IS NOT NULL", "<>"), (" IS NULL", "="), (" IS NOT DISTINCT FROM ", "="), (" IS DISTINCT FROM ", "<>"), (" <=> ", "="), (" IN ", "="), (" <> ", "<>"), (" <= ", "<="), (" >= ", ">="), (" = ", "="), (" < ", "<"), (" > ", ">")];
+        let found = forms.iter().find_map(|(form, how)| top(cond, form).map(|at| (&cond[..at], *how, &cond[at + form.len()..])));
+        let (column, how, with) = found.unwrap_or((cond, "=", "true"));
+        // `where 2 != .n` has the value first.
+        let (column, how, with) = if !column.contains('"') && last(with).is_some() { (with, turned(how), column) } else { (column, how, with) };
+        let given: Vec<&str> = with.split('$').skip(1).filter_map(|v| self.given(&format!("${v}"))).collect();
+        // MySQL has 0 and 1 for these.
+        let is_true = match (with, &given[..]) {
+            ("true" | "1", _) | (_, ["true"]) => Some(true),
+            ("false" | "0", _) | (_, ["false"]) => Some(false),
+            _ => None,
+        };
+        let how = if no != (is_true == Some(false)) { not(how) } else { how };
+        // `("a"."flag" <> 0) = $1`
+        // Not for `(...) OR (...)`, which has none around it, and would stay as it is.
+        let inside = plain(column);
+        if let (true, Some(_), "=" | "<>") = (inside != column, is_true, how) {
+            return self.line(&if how == "=" { inside.to_owned() } else { format!("NOT ({inside})") }, of);
+        }
+        if let Some(c) = last(column).filter(|_| !column.contains([' ', '('])) {
+            let same = |v: &String| match v.as_str() {
+                "none" => with.is_empty() || given.iter().any(|g| g.contains("None")),
+                "true" => is_true.is_some(),
+                v => given.iter().any(|g| g.contains(v)),
+            };
+            return self.near.iter().filter(|s| is(s, c)).any(|s| match &s.with {
+                None => s.how.is_empty() || s.how == how,
+                Some(v) => s.how == how && v.iter().all(same),
+            });
+        }
+        // Something that is calculated from columns.
+        cond.split('"').skip(1).step_by(2).any(|c| self.near.iter().any(|s| s.with.is_none() && is(s, c)))
+    }
     /// What this value of the query was given.
     fn given(&self, value: &str) -> Option<&str> {
         let n: usize = value.strip_prefix('$')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
@@ -218,13 +545,13 @@ impl Query<'_> {
     }
     /// Whether that is written in the program, as in `read by everyone where .status == Status.Open`.
     fn fixed(&self, value: &str) -> bool {
-        self.given(value).is_some_and(|v| !v.contains("v_") && !v.replace("cx.arena.", "").contains("cx."))
+        self.given(value).is_some_and(|v| words(&v.replace("cx.arena.", "")).all(|w| w != "cx" && !w.starts_with("v_")))
     }
     fn one_of_ours(&self, given: &str) -> bool {
         let Some((name, column)) = field(given) else { return false };
         // A field of what someone sent is none, and all other rows were loaded by a query
         // that this has looked at.
-        self.who.contains(name) || column.starts_with("c_") && !["form", "query", "body"].contains(&name)
+        self.who.contains(name) || column.starts_with("c_") && !self.sent.contains(name)
     }
 }
 /// A condition without the parentheses around all of it.
@@ -326,7 +653,7 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
     #[test]
     fn sees_what_is_missing() {
         let (p, rust) = made();
-        assert_eq!(check(&rust, &p, PROGRAM), vec![]);
+        assert_eq!(check(&rust, &p), vec![]);
         let mut tried = 0;
         for line in rust.lines().filter(|l| l.starts_with("static Q") && l.contains(" WHERE ") && !l.contains("op_session")) {
             // For someone from `User where .staff`, there is nothing to ask.
@@ -339,13 +666,112 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
             let end = if line.contains("parts: &[") { "\"), ] };" } else { "\", reads: &[], writes: &[] };" };
             for wrong in [format!("{head}{end}"), format!("{head} WHERE (\\\"id\\\" > 0) AND \\\"title\\\" <> 'x AND public'{end}"), line.replacen(" WHERE ", " WHERE \\\"id\\\" > 0 OR ", 1)] {
                 tried += 1;
-                assert_ne!(check(&rust.replace(line, &wrong), &p, PROGRAM), vec![], "{wrong}");
+                assert_ne!(check(&rust.replace(line, &wrong), &p), vec![], "{wrong}");
             }
         }
         assert!(tried >= 27, "{tried}");
         for (from, to) in [("(cx, v_user.c_id)", "(cx, v_form.c_id)"), ("(cx, v_visitor.map(|u| u.c_id))", "(cx, v_id)"), (">= 16", ">= 1"), ("cx.session(", "cx.anyone(")] {
             assert!(rust.contains(from), "{from}");
-            assert_ne!(check(&rust.replace(from, to), &p, PROGRAM), vec![], "{from}");
+            assert_ne!(check(&rust.replace(from, to), &p), vec![], "{from}");
+        }
+    }
+    /// Everything that once hid a query without a condition. Each program is right, and is not
+    /// any more once the condition of its line is taken out of the finished query, or changed.
+    #[test]
+    fn nothing_hides_a_query() {
+        let tables = r#"
+table User { email: Email unique password: Password staff: Bool = false name: Text max 9 = "" read .name by signed_in }
+table Paper { owner: Id<User> cascade title: Text max 99 state: Text max 20 = "draft" n: Int = 0
+  index .state, .id index .title, .id
+  read, change .title, delete by .owner
+  read by everyone where 7 < .n
+  read by everyone where .state == "rev_2 cx.a"
+  read .state by signed_in }
+table NewsPaper owned by owner { owner: Id<User> cascade title: Text max 99 read by everyone where .title == "x" }
+type In { name: Text max 9 }
+route GET "/login" access public { return not_found() }
+"#;
+        let all = "db.all(Paper for everyone order .id limit 10)";
+        let named = |more: &str| all.replace(" order", &format!(" where {more} order"));
+        let ends = "return json([p.title for p in all]) }";
+        let get = |before: &str, query: &str| {
+            let (takes, log) = (if before.contains("query.") { "query { x: Int min 0 max 3 }" } else { "" }, if before.contains("log.") { ", log" } else { "" });
+            format!("route GET \"/a\" access public {takes} uses db.read{log} {{ {before} let all = {query} {ends}")
+        };
+        for (name, code) in [
+            ("alone", get("", all)),
+            ("after an if", get("if query.x == 1 { return not_found() }", all)),
+            ("after a loop", get("for i in range(0, query.x) { log.info(\"{i}\") }", all)),
+            ("in a job", format!("job tell(me: SignedIn) uses db.read, log {{ for p in {all} {{ log.info(p.title) }} }}\nroute POST \"/a\" access signed_in(user) uses jobs {{ jobs.start(tell(user)) return redirect(\"/login\") }}")),
+            ("in a comment", get("// not Paper any_owner\n", all)),
+            ("of another table", get("let news = db.all(NewsPaper any_owner order .id limit 9) log.info(\"{news.len()}\")", all)),
+            ("in an if about something else", format!("route GET \"/a\" access signed_in(user) uses db.read {{ if user.name != \"x\" {{ let all = {all} {ends} return not_found() }}")),
+            ("with another condition", get("", &named(".state != \"zzz\""))),
+            ("with the same one the other way around", get("", &named("not (.state == \"rev_2 cx.a\")"))),
+            ("with a condition of another table", get("", &named(".title == \"x\""))),
+            ("with what was sent", format!("route POST \"/a\" access public form In uses db.read {{ let r = form let all = {} {ends}", named(".title == r.name"))),
+            ("with everyone else", format!("route GET \"/a\" access signed_in(user) uses db.read {{ let all = {} {ends}", named("not (.owner == user.id)"))),
+        ] {
+            let text = format!("{tables}{code}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, all) = analyze(&s);
+            assert!(all.is_empty(), "{name}: {all:?}");
+            let line = made.rust.lines().find(|l| l.starts_with("static Q") && l.contains("FROM \\\"paper\\\" WHERE")).unwrap_or_else(|| panic!("{name}"));
+            // The condition of the line, with the table before the column. Others are of the program.
+            let at = line.find("(\\\"paper\\\".\\\"state\\\" = $").unwrap_or_else(|| panic!("{name}: {line}"));
+            let end = at + line[at..].find(')').unwrap() + 1;
+            for wrong in ["(true)".to_owned(), line[at..end].replace(" = ", " <> ")] {
+                let damaged = format!("{}{wrong}{}", &line[..at], &line[end..]);
+                assert_ne!(check(&made.rust.replace(line, &damaged), &p), vec![], "{name}: {damaged}");
+            }
+        }
+    }
+    /// A line without a condition is only about what it names, and only for who it names.
+    #[test]
+    fn an_open_line_is_not_the_whole_table() {
+        for (line, open) in [("read .title by everyone", true), ("read .state by everyone read .title by everyone", true), ("read by everyone", true), ("read .state by everyone", false), ("change .title by everyone", true), ("read .title by signed_in", false)] {
+            // Next to one that lets the owner read all of it, so the compiler asks for the owner.
+            let text = format!("table User {{ email: Email unique password: Password }}\ntable Paper {{ owner: Id<User> cascade title: Text max 99 state: Text max 9 index .owner, .id\n read by .owner\n {line} }}\nroute GET \"/login\" access public {{ return not_found() }}\nroute GET \"/a\" access signed_in(user) uses db.read {{ return json([p.title for p in db.all(Paper where .owner == user.id order .id limit 9)]) }}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, all) = analyze(&s);
+            assert!(all.is_empty(), "{line}: {all:?}");
+            let gone = made.rust.replace(" WHERE (\\\"owner\\\" = $1::bigint)", "").replace("cx.session(", "cx.anyone(");
+            assert_ne!(gone, made.rust);
+            assert_eq!(check(&gone, &p).is_empty(), open, "{line}");
+        }
+    }
+    /// An `if` of the program, or an `any_owner` somewhere else, says nothing about a query.
+    #[test]
+    fn what_stands_around_it_does_not_excuse_it() {
+        let tables = r#"
+table User { email: Email unique password: Password staff: Bool = false }
+table Folder { owner: Id<User> cascade name: Text max 9 read by .owner read by User where .staff }
+table Paper { owner: Id<User> cascade title: Text max 99 folder: Id<Folder>? index .owner, .id read by .owner read by .folder }
+table Diary { owner: Id<User> cascade title: Text max 99 index .owner, .id index .title read by .owner }
+route GET "/login" access public { return not_found() }
+"#;
+        for (seen, table, cond, before) in [
+            (true, "Diary", "user.id != user.id", ""),
+            (true, "Diary", "user.staff", ""),
+            (true, "Diary", "not user.staff", ""),
+            (true, "Paper", "not user.staff", ""),
+            (true, "Paper", "not (user.id == user.id and user.staff)", ""),
+            (true, "Paper", "user.staff == false", ""),
+            // There, a line lets them.
+            (false, "Paper", "user.staff", ""),
+            (false, "Paper", "not (not user.staff)", ""),
+            (true, "Diary", "user.id == user.id", "if db.count(Diary any_owner where .title == \"x\") == 7 { return not_found() }"),
+            (true, "Diary", "user.id == user.id", "db.delete(Paper any_owner where true)"),
+        ] {
+            let writes = if before.contains("delete") { ", db.write" } else { "" };
+            let method = if writes.is_empty() { "GET" } else { "POST" };
+            let text = format!("{tables}route {method} \"/a\" access signed_in(user) uses db.read{writes} {{ {before} if {cond} {{ return json([p.title for p in db.all({table} where .owner == user.id order .id limit 9)]) }} return not_found() }}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, all) = analyze(&s);
+            assert!(all.is_empty(), "{table}, {cond}: {all:?}");
+            let gone = made.rust.replace(" WHERE (\\\"owner\\\" = $1::bigint)", "");
+            assert_ne!(gone, made.rust, "{table}, {cond}");
+            assert_eq!(!check(&gone, &p).is_empty(), seen, "{table}, {cond}, {before}");
         }
     }
     /// `and` binds before `or`, and quotes and parentheses are no words.
@@ -353,8 +779,11 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
     fn reads_conditions() {
         assert_eq!(split("a AND (b AND c) AND 'x AND y'", " AND "), ["a", "(b AND c)", "'x AND y'"]);
         assert!(closes("((a) OR (b))") && !closes("(a) OR (b)"));
-        assert_eq!(about("SELECT \"a FROM b\", (SELECT 1 FROM x) FROM \"t\" WHERE a = 1 ORDER BY b"), Some(("\"t\"", "a = 1")));
-        assert_eq!(about("UPDATE \"s\".\"t\" SET a = 1"), Some(("\"s\".\"t\"", "")));
+        assert_eq!(about("SELECT \"a FROM b\", (SELECT 1 FROM x), op_1.\"c\" FROM \"t\" WHERE a = 1 ORDER BY b"), Some(About { table: "\"t\"", does: May::Read, cols: vec!["a FROM b"], cond: "a = 1" }));
+        assert_eq!(about("UPDATE \"s\".\"t\" SET \"a\" = 1"), Some(About { table: "\"s\".\"t\"", does: May::Change, cols: vec!["a"], cond: "" }));
+        let new = about("WITH changed AS (UPDATE \"user\" SET \"password\" = $1 WHERE id = $2 RETURNING id), x AS (DELETE FROM y) SELECT count(*) FROM changed").unwrap();
+        assert_eq!((new.table, new.cond), ("\"user\"", "id = $2"));
+        assert_eq!(words(r#"f("cx.v_a \" v_b", v_c.d)"#).collect::<Vec<_>>(), ["f", "v_c", "d"]);
         assert_eq!(equal("\"a\".\"code\" = $12::text"), Some(("code", "$12")));
         assert_eq!(about("INSERT INTO \"t\" VALUES (1)"), None);
     }

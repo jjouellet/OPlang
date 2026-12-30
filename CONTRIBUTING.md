@@ -68,7 +68,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 
 Write for someone who does not know the code yet, in plain English. That goes for comments, messages of the compiler, and the texts here. A comment says why, and not what.
 
-Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`) and in the two Docker images (`tests/images.py`). The second one fails when a newer build of the pinned Rust image closes one, and says what to put into the `Dockerfile`.
+Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`) and in the two Docker images (`tests/images.py`). The second one fails when a newer build of the pinned Rust or Postgres image closes one, and says what to put into the `Dockerfile` or `tool/run.sh`.
 
 ## How it gets in
 

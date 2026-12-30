@@ -4,7 +4,9 @@ import http from "node:http";
 import { readFileSync, writeFileSync } from "node:fs";
 const [chromeAt, S] = process.argv.slice(2), [A, B, EDIT] = [19444, 19445, 19446].map(p => `http://127.0.0.1:${p}`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const chrome = spawn(chromeAt, ["--headless=new", "--remote-debugging-port=19447", `--user-data-dir=${S}/chrome`, "--no-first-run", "--disable-gpu", "about:blank"], { stdio: "ignore" });
+const chrome = spawn(chromeAt, ["--headless=new", "--remote-debugging-port=19447", `--user-data-dir=${S}/chrome`, "--no-first-run", "--disable-gpu", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+let chromeSaid = "";
+chrome.stderr.on("data", d => chromeSaid = (chromeSaid + d).slice(-9000));
 let bad = 0, all = 0; const check = (name, ok, ...more) => { all++; if (!ok) { bad++; console.log("FAIL", name, ...more); } };
 const post = (at, path, body = "") => fetch(at + path, { method: "POST", body, redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" } });
 async function open(url) {
@@ -271,7 +273,10 @@ async function edit_and_look() {
   return p;
 }
 try {
-  for (let i = 0; i < 200; i++) try { await fetch("http://127.0.0.1:19447/json/version"); break; } catch { await sleep(50); }
+  // Without this, the first part would fail with an error that says nothing about Chrome.
+  let there = false;
+  for (const end = Date.now() + 60000; !there && Date.now() < end && chrome.exitCode === null;) try { there = (await fetch("http://127.0.0.1:19447/json/version")).ok; } catch { await sleep(50); }
+  if (!there) throw new Error(`Chrome does not answer. It ended with ${chrome.exitCode}, and said: ${chromeSaid.slice(-2000)}`);
   // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
   const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, themes, drawn, people, odd, edit_and_look })[n]);
   for (const part of only.length ? only : [talk, sort, caged, pick, ready, themes, drawn, people, odd, edit_and_look, offline]) {

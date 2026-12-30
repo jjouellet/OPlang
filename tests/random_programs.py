@@ -76,7 +76,7 @@ settings {
   size: Int max 9 = 3 share: Float min 0 max 1 = 0.5 shop: Text max 90 = "x" fee: Decimal<2> = -1.5 since: Date = date("2026-01-31") noon: TimeOfDay = time_of_day("12:00")
   hub_url: Text = "https://example.com/v1" home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32 far_db: SecretKey
 }
-route GET "/find" access public query Find { return json(query.q) }
+route GET "/find" access public query Find { return json(query) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
 route GET "/docs/{n: Int min -5 max 9_999}" access public { return json(n) }
 route POST "/sheets" access signed_in(user) uses db.write, random { return json(db.insert(Sheet { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
@@ -118,6 +118,7 @@ PLAIN = {"Int": ["0", "1", "7", "1_000", "(-3)"], "Float": ["0.5", "2.0", "(-1.2
          "Decimal<2>": ["1.to_decimal(2)", "2.5.to_decimal(2)"], "Decimal<4>": ["1.to_decimal(4)", "0.0625.to_decimal(4)"], "Date": ['date("2026-01-31")', 'date("2024-02-29")'],
          "TimeOfDay": ['time_of_day("14:30")', 'time_of_day("23:59:59")'], "Zone": ['zone("UTC")', 'zone("Asia/Tokyo")'], "Language": ['language("nl")', 'language("zh-TW")'], "Color": ["Color.Red", "Color.Blue"], "Time": ['date("2026-03-01").start()']}
 
+def names(fields): return re.findall(r"(\w+): ", fields)
 def is_list(t): return t[0] == "[" and t[-1] == "]"
 def is_map(t): return t.startswith("Map<") and t[-1] == ">"
 def is_optional(t): return t[-1] == "?"
@@ -510,7 +511,7 @@ class Writer:
         does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, reads, writes]), 4))) + "\n  return json([v0 == v0])"
         writing = any(w in does for w in ["db.insert(", "db.update(", "db.delete(", " lock)"])
         form = "item: Id<Item>, asset: Id<Asset>, land: Id<Land>, label: Id<Label>, owner: Id<Owner>, lands: [Id<Land>] max 9, shop: Id<Shop>, sale: Id<Sale>, town: Id<Town>, thing: Id<Thing>, towns: [Id<Town>] max 9"
-        return "\n".join([*types, f'route POST "/linked/{n}/{{id: Id<Box>}}" access public form {{ {form} }} uses db.read{", db.write" * writing} {{\n  {does}\n}}'])
+        return "\n".join([*types, f'route POST "/linked/{n}/{{id: Id<Box>}}" access public form {{ {form} }} uses db.read{", db.write" * writing} {{\n  {s.every("form", names(form), does)}\n}}'])
     def stepped(s, n):
         """Changes from one choice to another, where the enum lets it follow."""
         r, after = s.r, {"Fresh": ["Old", "Gone"], "Old": ["Gone", "Fresh"], "Gone": []}
@@ -537,7 +538,7 @@ class Writer:
                                lambda: f"db.insert(Box {{ text: \"x\", item: form.item, stage: if form.ok {{ Stage.Fresh }} else {{ Stage.Old }}{r.choice(['', ', later: none', ', later: Stage.Gone'])}{r.choice(['', ', noted: form.later', ', noted: form.stage'])} }}).id == id"]
         does = "\n  ".join(f"let v{i} = {r.choice(ways)()}" for i in range(4)) + "\n  return json([v0 == v0])"
         form = "stage: Stage, later: Stage?, ok: Bool, owner: Id<Owner>, shop: Id<Shop>, item: Id<Item>"
-        return f'route POST "/stepped/{n}/{{id: Id<Box>}}" access public form {{ {form} }}{" uses db.write" * ("db." in does)} {{\n  {does}\n}}'
+        return f'route POST "/stepped/{n}/{{id: Id<Box>}}" access public form {{ {form} }}{" uses db.write" * ("db." in does)} {{\n  {s.every("form", names(form), does)}\n}}'
     def shown(s, n):
         """What people see of others, by columns, by what their account is like, and by a code."""
         r, open = s.r, s.r.random() < .4
@@ -558,7 +559,7 @@ class Writer:
         if not open: writes.append(lambda: f"(db.insert(Sheet for me {{ who: me.id, title: {text()}, see: random.token(), edit: random.token() }}) == none)")
         does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, writes]), 4))) + "\n  return json(1)"
         uses = ["db.read", *["db.write"] * any(w in does for w in ["db.insert(", "db.update(", "db.delete("]), *["random"] * ("random." in does)]
-        return "\n".join([*types, f'route POST "/shown/{n}/{{id: Id<Sheet>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60, who: Id<User> }} uses {", ".join(uses)} {{\n  {does}\n}}'])
+        return "\n".join([*types, f'route POST "/shown/{n}/{{id: Id<Sheet>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60, who: Id<User> }} uses {", ".join(uses)} {{\n  {s.every("form", ["code", "who"], does)}\n}}'])
 
     def clubs(s, n):
         """The same with rows in the other database, for people whose accounts are in ours."""
@@ -575,7 +576,7 @@ class Writer:
         if not open: writes += [lambda: f"(db.insert(Club for me {{ who: me.id, title: {text()}, see: random.token(), edit: random.token() }}) == none)", lambda: f"(db.insert(Guest for me {{ club: id, person: me.id, may: {s.condition(1)} }}) == none)", lambda: "db.delete(Guest where .person == me.id)"]
         does = "\n  ".join(f"let v{i} = {way()}" for i, way in enumerate(r.sample(r.choice([reads, writes]), 4))) + "\n  return json(1)"
         uses = ["db.read", *["db.write"] * any(w in does for w in ["db.insert(", "db.update(", "db.delete("]), *["random"] * ("random." in does)]
-        return f'type Club{n} {{ title: Text n: Int town: Text? }}\nroute POST "/clubs/{n}/{{id: Id<Club>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60 }} uses {", ".join(uses)} {{\n  {does}\n}}'
+        return f'type Club{n} {{ title: Text n: Int town: Text? }}\nroute POST "/clubs/{n}/{{id: Id<Club>}}" access {"public(visitor)" if open else "signed_in(me)"} form {{ code: Text max 60 }} uses {", ".join(uses)} {{\n  {s.every("form", ["code"], does)}\n}}'
 
     def jobs(s, n):
         """Jobs that people start, that start others or themselves, and one that runs by itself."""
@@ -623,6 +624,7 @@ class Writer:
         one = lambda: start(alone)
         many = lambda: f"{(loop := s.loops(1))[0]} {{ {s.within(loop[1], one)} }}"
         begin = "\n  ".join(s.within(there, lambda: [f"if {s.condition(1)} {{ {one()} }}", many(), one(), one(), alone]))
+        begin = s.every("form", [i for i, _ in form], begin)
         return "\n".join(made) + f'\nroute POST "/start/{n}" access {"signed_in(me)" if signed else "public"} form {{ {", ".join(f"{i}: {INPUTS[i]}" for i, _ in form)} }} uses jobs {{\n  {begin}\n  return json(1)\n}}'
 
     # ---- whole programs
@@ -661,7 +663,12 @@ class Writer:
         types = [(f"{kind}.{i}", re.sub(r" (min|max) [-\d._]+", "", INPUTS[i])) for i in inputs]
         method = "GET" if kind == "query" else "POST"
         def other(i): return f' as "{s.r.choice(["type", "a b", "é[]"])}-{i}"' if s.r.random() < .2 else ""
-        return f'route {method} "/{kind}/{n}" access public {kind} {{ {", ".join(f"{i}: {INPUTS[i]}{other(i)}" for i in inputs)} }}{" uses " + uses if uses else ""} {{\n  {s.within(types, write)}\n}}'
+        often = f" limit {s.r.randrange(1, 1000)} per {s.r.choice(['minute', 'hour', 'day'])}" if s.r.random() < .2 else ""
+        return f'route {method} "/{kind}/{n}" access public{often} {kind} {{ {", ".join(f"{i}: {INPUTS[i]}{other(i)}" for i in inputs)} }}{" uses " + uses if uses else ""} {{\n  {s.every(kind, inputs, s.within(types, write))}\n}}'
+    def every(s, kind, inputs, text):
+        """These lines, after some that use what they do not: a route has to do something with all that it takes."""
+        left = [i for i in inputs if not re.search(rf"\b{kind}\.{i}\b", text)]
+        return "".join(f"let {s.name()} = {kind}.{i}\n  " for i in left) + text
     def page(s):
         takes = [("lines", "[Line]"), ("counts", "Map<Text, Int>"), ("on", "Bool"), ("tags", "[Text]")]
         def body():
@@ -726,6 +733,7 @@ class Writer:
                                    "mail": ["mail.send("], "request": ["request.", "cookie.get("], "cookies": ["cookie.set(", "cookie.remove("], "secrets": ["_key.equals("]}.items() if any(re.search(r"(?<![\w.])" + re.escape(w) if w == "file(" else re.escape(w), text) for w in words)]
         access = "public" if files or r.random() < .5 else f'signed_by({r.choice(["stripe", "slack", "standard", chr(34) + "x-sig" + chr(34)])}, settings.{r.choice(["link_key", "job_key"])})'
         takes, name = "{ " + ", ".join(['o: Email as "e-mail"', "b: Text max 9", *files]) + " }", f"Outside{n}"
+        text = s.every("form", ["o", "b", *[f.split(":")[0] for f in files]], text)
         kind, takes = (f"type {name} {takes}\n", name) if r.random() < .5 else ("", takes)
         return f'{kind}route POST "/outside/{n}" access {access} form {takes}{" uses " + ", ".join(uses) if uses else ""} {{\n  {text}\n}}'
     def owned(s, n):

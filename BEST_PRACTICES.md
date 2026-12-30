@@ -104,7 +104,7 @@ It has to be written again, because nothing of the app runs in the browser here.
 **Who may do what**
 
 - Say it in the table, and not in each route. An `any_owner` needs a reason that a line in the table cannot give, such as an account that is looked up by its address, or a total for admins.
-- Whoever may change a column that a line goes by can move the row to where they have more rights. Whoever can set `.role` in their own account gives it to themselves. `explain` says `So they can change who may do what`, and `which anyone can get with POST /...`. Read each of those.
+- Whoever may change a column that a line goes by can move the row to where they have more rights. The compiler refuses it when people can set `.role` in their own account to anything, and not when they get there in two steps, or through another table. `explain` says `So they can change who may do what`, and `which anyone can get with POST /...`. Read each of those.
 - A page that only shows fewer buttons protects nothing. The route that they lead to has to refuse.
 - Give the same answer whether or not there is an account, a code or an invitation. Otherwise the answer tells who is a member.
 - Load only what a page shows, with `into`, when a row has more in it than this person should know.

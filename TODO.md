@@ -74,9 +74,9 @@ Found with small programs that the compiler accepted and that still went wrong. 
 - [x] Which choice may follow which, like `Approved` before `Paid` (`enum Status { Approved then Paid ... }`, an idea from the language Brass). Before that, a program could pay a report that was rejected, or pay one twice, and the compiler said nothing
 - [x] A table that points to something that belongs to someone, like remarks on a private note, says whose its rows are too. Before, a page could show them to everyone
 - [x] `explain` lists each column that pages show without an account, and what every account gets out of tables that do not say whose their rows are. Before, a list of patients that everyone could read was one ordinary line among many
-- [ ] Run the random programs too, and compare what comes out with a second calculation, as `tests/rights.py` does for who may see what. Now they only have to compile, so a program that calculates something wrong could go unnoticed. It takes signing people in and out as well. This is the next thing to do here: it probably finds the most
-- [ ] Put small mistakes into the compiler and the runtime with a script, and see which ones no test notices. That was done once, by hand. The number that goes unnoticed belongs in `THREAT_MODEL.md`
-- [ ] A second, small check of the queries in a finished program, which does not trust the compiler: does each one on a table with an owner ask who it is for? First design it, because it is only worth something if it is much smaller than what it checks
+- [x] Run random programs too, and compare what comes out with a second calculation in plain Python (`tests/results.py`): calculations, queries and totals on three databases, and people who sign up, in and out. No calculation was wrong. But signing in as someone else in the same browser left the first login open, where nobody could end it, and a program with hundreds of routes crashed in `oplang run` and `oplang test`
+- [x] Put small mistakes into the compiler and the runtime with a script, and see which ones no test notices (`tests/mistakes.sh`). In the compiler 71 of 340 went unnoticed, and in the web server 25 of 60. Rules that had no case of their own got one. The numbers are in `THREAT_MODEL.md`
+- [x] A second, small check of the queries in a finished program, which does not trust the compiler: does each one on a table that says who may do what ask who it is for (`compiler/src/second.rs`)? It has 281 lines, the rest of the compiler 25,000, and it runs with every `check`
 - [x] A `lock` only counts when everyone who gets to the same thing has to take the same one, on every way through. Before, one on another gift let two requests use one code, and one on the item let someone spend the same money on two items
 - [x] A token cannot go into a call to a `service`, because the compiler does not see who gets it
 
@@ -122,15 +122,15 @@ Then, how it gets to people:
 - [x] GitHub builds all of it, and a release only after a person has clicked. The jobs that put it out are the only ones that may write anything, and never run for a pull request. Every file gets a checksum and a proof of where it was built
 - [x] Install it with one line (`curl … | sh`), which checks the checksum, needs no root, and says how to take it off again (`install.sh`)
 - [x] `oplang update`, as with Lando: it gets the newest release, checks its checksum, and only then puts it in place of the old one, all at once, so that a lost connection breaks nothing. Where GitHub's own tool `gh` is there and signed in, that also checks that GitHub built it from this code. It says where to read what is new. `oplang update 0.2.1` goes back to an older one, and `oplang update --preview` takes the newest preview. The image with Rust comes along, and the old one goes. When Homebrew installed it, it says to use `brew upgrade`
-- [ ] The same check without `gh`, so that everyone has it
-- [ ] Say it louder when a newer release closes a security hole
 - [x] `oplang` says when there is a newer release. It looks at most once a day, only when a person is at the terminal, sends nothing about them or their site, and a setting switches it off. It never updates by itself
 - [x] After an update, sites that are online still run what they were built with. So `oplang update` says that they need a `deploy` to get it
 - [x] The notices of what is in the file, next to it in each release (`NOTICES.txt`)
-- [ ] The same for the image, because then we are the ones who give it to others. Each package in there has its license along. It also has programs under the GPL, such as gcc: find out what that asks for
-- [ ] Follow the README again as a stranger, on a computer that never had OPlang
 
 Later:
+- [ ] Check that a release was built on GitHub from this code also without `gh`, so that everyone has that check
+- [ ] Say it louder when a newer release closes a security hole
+- [ ] The notices of what is in the image with Rust, because we are the ones who give it to others. Each package in there has its license along. It also has programs under the GPL, such as gcc: find out what that asks for
+- [ ] Follow the README again as a stranger, on a computer that never had OPlang
 - [ ] A site says which version of OPlang it was made with, and `oplang` uses that one, so that it still builds the same in two years. Decide what happens when that version has a known hole
 - [ ] Without Docker at all: `oplang` gets Rust and Postgres by itself. That takes a version of both for every system, so first see whether anyone misses it
 - [ ] Windows without WSL. For that, the scripts have to become a part of the compiler
@@ -155,23 +155,23 @@ Later:
 - [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
 - [x] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else
 - [x] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link (`read by .code`)
-- [ ] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. Now only `GUIDE.md` and `explain` say it
+- [x] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. One of our own test programs did that
 - [ ] A quick look before the `lock`, when the same one comes again after it. Where a row is changed that is accepted, and where one is added it is refused
 - [ ] The rule about `lock` does not see everything yet. The compiler takes a lock as enough where a value that was worked out picks the row, where a loop or only the second half of an `and`, `or` or `??` takes it, and where a function gives `none` before it gets to it. Two requests at once could still use something twice there, and nothing says so. The next point is one way to close that
 - [ ] Maybe: a route in which the compiler cannot follow what decides runs so that Postgres itself refuses two at once (SERIALIZABLE, and again when it was refused). Measured with a gift code and 16 requests at a time: as fast as without on a large table, up to ten times slower on a small one, and a few gave up after 100 tries. And the papers on programs that are safe with READ COMMITTED (Vandevoort and others, 2021 to 2025) have a way to prove it instead of looking for known mistakes
 - [x] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it no longer ask whether this person may see that paper
-- [ ] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
+- [x] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
 - [x] The visitor's real address behind a proxy, for the login limit
 - [x] Building an index on a large table while people keep saving to it
 - [x] A search for any number of words in the database, and one `where` for a list, its count and its sum (`all(.title contains w for w in words)`, `let found = Paper for user where ...`)
-- [ ] A limit of its own for any route, such as how many accounts one address can make in an hour. Now only signing in and sending mail have one
+- [x] A limit of its own for any route, such as how many accounts one address can make in an hour: `limit 5 per hour`
 - [x] Reading only the columns that a page uses
 - [ ] A page that uses `user.name` also loads the `name` of every note, because the compiler only goes by the name of a column. First measure what that costs, best with a long text. Then keep the table with each name, and compare with what it finds now: a column that is left out by mistake would be empty without an error
-- [ ] A read that comes while a connection is being opened can end up behind a slow one, and then waits as long as that one takes, up to 10 seconds. Seen in 3 of 30 tries where opening one took 0.2 seconds more, as with a database that is far away or very busy. It could open one of its own then
+- [x] A read that comes while a connection is being opened no longer ends up behind a slow one. It opens one of its own. What is left is the first 20 ms, in which nobody knows yet that the other one is slow (see `SPEC.md`)
 - [ ] Caching
 - [ ] Someone who starts a program again by hand (`systemctl restart`) can give an error to whoever is saving something at that very moment: 82 of 320 times, with 12 people who save all the time. Updates and moves no longer do this, because they never start a program again that has visitors
 - [ ] SELinux is not on in the servers of the tests, neither here nor on GitHub, because those are containers. So nothing notices when it forbids something that `deploy` does. So far, that was only tried by hand, in a virtual machine
-- [ ] The compiler needs four times as long when twice as many lines of one function change the same variable: 0.26 s for 7,200 lines, and 1 s for 14,400. Up to 1,800 lines it is even, so this only matters for programs that nobody writes
+- [x] The compiler no longer needs four times as long when twice as many lines of one function change the same variable: 0.18 s for 3,600 lines, and 0.67 s for 14,400
 
 ## 6a. Scripts of others, kept in a cage
 Nobody else's script runs in a page. This keeps it that way, and still makes most things possible that need one: such a script runs in a frame that gets at nothing, and all that comes back is the value of one form field.

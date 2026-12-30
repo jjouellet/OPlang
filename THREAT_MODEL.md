@@ -28,7 +28,7 @@ An AI, or a person, who **wants** to do harm is not in this list. The rules find
 
 A mistake in any of these can open a site, whatever the program says:
 
-- **The compiler.** It decides what is refused, and it writes the queries that ask whether someone may see a row. No second program checks what it writes for your site.
+- **The compiler.** It decides what is refused, and it writes the queries that ask whether someone may see a row. A small second part looks at the finished queries once more. It only sees whether each one asks for whom it is, and not whether it asks the right thing.
 - **The part that is in every program** (`runtime/`): the web server, signing in, forms and files, and the connection to the database. It has no `unsafe` code of its own, but the packages that it uses do.
 - **About 120 packages of others**, the Rust compiler, and Postgres, or MySQL and MariaDB where you use them.
 - **On the server:** Linux, systemd, Caddy, and whoever can sign in there as `root`.
@@ -41,7 +41,7 @@ You do not have to trust the AI that wrote your program about anything that `exp
 ## What it does not do
 
 - **Wrong rules.** When a program says that everyone may read the invoices, everyone can. The compiler only asks whose something is when a table points to a person, or to something that belongs to someone. **A table that does neither can be shown to everyone without an error.** That includes a copy of something private. `explain` lists what anyone can see, column by column.
-- **Rights that people give themselves.** When a route lets people set their own `role`, and a rule goes by it, nothing refuses that. `explain` says so.
+- **Rights that people give themselves.** A route that lets people set their own `role` to anything is refused when a rule goes by it. One that gets there in two steps, or through another table, is not. `explain` says so.
 - **Wrong calculations.** Whether a price is right is up to the tests of the program.
 - **Everything at the same moment.** Many cases where two requests at once do something twice are refused, but not all.
 - **Stolen passwords,** and a visitor's computer that someone else controls.
@@ -58,8 +58,9 @@ The full list, with the smaller ones, is in [SPEC.md](SPEC.md#known-gaps).
 - **A program that runs:** it is attacked over the network, with several databases, and with too little memory, slow visitors and lost connections.
 - **Scripts of others:** one tries to get out of its cage, in Chrome and in Firefox. Not in Safari.
 - **Putting a site online:** on 13 systems, in containers. Not yet on a rented server.
-- **Random programs:** they have to be accepted by the compiler, by Rust and by Postgres. They are not run, so **a program that calculates something else than it says could go unnoticed.**
-- **The tests themselves:** once, small mistakes were put into the code on purpose, to see which ones no test notices. That is not done for each change.
+- **Random programs:** they have to be accepted by the compiler, by Rust and by Postgres.
+- **What programs calculate:** random calculations, queries and totals, on Postgres, MariaDB and MySQL, and people who sign up, in and out in a random order. Plain Python works out a second time what has to come out, only from what the guide says. That is about the common part of the language: not about pages, mail, jobs or files.
+- **The tests themselves:** a script puts small mistakes into the code, one at a time, like a condition the wrong way around, and lists those that no test notices (`tests/mistakes.sh`). On 2026-12-29, in the compiler 71 of 340 went unnoticed, and in the web server 25 of 60. Those that we looked at changed the wording of a message, a shortcut, what gets written to the log, or when memory is given back. **So a mistake of that size can get past the tests.** Not all tests took part: those with several databases, with little memory, in browsers and on servers would find some more. It is not done for each change.
 - **Known holes in packages:** looked up for every change, and once a week.
 
-What would tell more is in [TODO.md](TODO.md): a review by someone from outside, running the random programs, putting in mistakes every time, a second check of the queries of a finished program, and a proof that what visitors send cannot crash it.
+What would tell more is in [TODO.md](TODO.md): a review by someone from outside, and a proof that what visitors send cannot crash it.

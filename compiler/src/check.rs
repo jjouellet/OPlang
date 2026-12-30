@@ -3155,8 +3155,9 @@ impl<'p> Gen<'p> {
                 let People { table, id, key, password, email, typed } = self.people();
                 let find = self.query(format!("SELECT {id}::{key}, {password} FROM {table} u WHERE {email} = {typed}"));
                 // It ends with the password that it was started with, also if that
-                // changes at this moment.
-                let start = self.query(format!("WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) VALUES ($1, $2, $3, $4)"));
+                // changes at this moment. The one that this browser had until now ends
+                // here: its cookie is gone after this, so nobody could sign it out.
+                let start = self.query(format!("WITH {OLD_SESSIONS}, before AS (DELETE FROM op_session WHERE token = $5) INSERT INTO op_session (token, user_id, expires, password) VALUES ($1, $2, $3, $4)"));
                 format!("cx.login::<K_User>(&Q{find}, &Q{start}, {}, {}, {}).await?", a[0], a[1], a.get(2).map_or("false", |a| a))
             }
             "sign_in" => {
@@ -3165,7 +3166,7 @@ impl<'p> Gen<'p> {
                 // with one that this request has made.
                 let u = self.people();
                 let start = self.query(format!(
-                    "WITH {OLD_SESSIONS} INSERT INTO op_session (token, user_id, expires, password) SELECT $1::bytea, {0}, $3::timestamptz, {1} FROM {2} u \
+                    "WITH {OLD_SESSIONS}, before AS (DELETE FROM op_session WHERE token = $6) INSERT INTO op_session (token, user_id, expires, password) SELECT $1::bytea, {0}, $3::timestamptz, {1} FROM {2} u \
                      WHERE {0} = $2::{3} AND ({4} = $4::text OR {4} = $5::text)",
                     u.id, u.now(), u.table, u.key, u.password
                 ));
@@ -5616,6 +5617,12 @@ impl<'p> Gen<'p> {
             }
             _ = writeln!(body, "cx.signed_by(Signer::{by}, {key})?;");
         }
+        if let Some((n, per, s)) = &r.limit {
+            if matches!(r.access, Some(Access::SignedBy { .. })) {
+                self.err("OP300", "A service sends what it has to say, however often that is. What this refuses is lost.", *s).help = Some("Leave out the `limit`.".into());
+            }
+            _ = writeln!(body, "cx.limited({i}, {n}, rt::Per::{per:?})?;");
+        }
         if let Some(Takes { kind, s, cols, of }) = &r.input {
             let (ty, name) = match of {
                 None => (Ty::Input(i), format!("In{i}")),
@@ -5691,8 +5698,67 @@ impl<'p> Gen<'p> {
             }
         }
         self.check_effects(&r.uses, &what, None);
+        self.unused_fields(r, &what);
         self.done(&body);
         _ = write!(out, "async fn r_{i}<'a>(cx: &'a Ctx<'a>{params}) -> Result<Reply<'a>, Stop> {{\n{body}}}\n");
+    }
+
+    /// Finds fields that a route takes and does nothing with. Whoever fills one in thinks
+    /// that it is saved.
+    fn unused_fields(&mut self, r: &'p Route, what: &str) {
+        let Some(Takes { kind, cols, of, s }) = &r.input else { return };
+        let mut used = HashSet::new();
+        if self.fields_of(&r.body, kind, &mut used, &mut HashSet::new()) {
+            return;
+        }
+        for c in cols.iter().filter(|c| !used.contains(c.name.as_str())) {
+            let at = if of.is_some() { *s } else { c.s };
+            self.err("OP108", format!("{what} takes `{}` and does nothing with it.", c.name), at).help = Some(if of.is_some() {
+                format!("Use `{kind}.{}`, or give this route a `type` without it.", c.name)
+            } else {
+                format!("Use `{kind}.{}`, or take it out here and in the page that sends it.", c.name)
+            });
+        }
+    }
+    /// Which fields of `name` these lines ask for, also in the functions that get it.
+    /// Says whether they need all of it.
+    fn fields_of(&self, body: &'p [Stmt], name: &str, used: &mut HashSet<&'p str>, seen: &mut HashSet<(&'p str, usize)>) -> bool {
+        let it = |e: &Expr| matches!(&e.k, E::Name(n) if n == name);
+        let (mut all, mut given) = (false, vec![]);
+        for s in body {
+            crate::walk::stmt_if(s, &mut |e| match &e.k {
+                E::Name(_) => {
+                    all |= it(e);
+                    true
+                }
+                E::Field(on, n, _) if it(on) => {
+                    used.insert(n.as_str());
+                    false
+                }
+                E::Call(f, args) if args.iter().any(it) => {
+                    let func = if let E::Name(n) = &f.k { self.by_func.get(n.as_str()).copied() } else { None };
+                    let Some(func) = func else { return true };
+                    given.extend(args.iter().enumerate().filter(|(_, a)| it(a)).map(|(i, _)| (func, i)));
+                    // What else it gets can have fields in it.
+                    args.iter().filter(|a| !it(a)).for_each(|a| crate::walk::expr_if(a, &mut |e| match &e.k {
+                        E::Field(on, n, _) if it(on) => {
+                            used.insert(n.as_str());
+                            false
+                        }
+                        _ => {
+                            all |= it(e);
+                            true
+                        }
+                    }));
+                    false
+                }
+                _ => true,
+            });
+        }
+        all || given.into_iter().any(|(f, i)| match f.params.get(i) {
+            Some((n, ..)) if seen.insert((&f.name, i)) => self.fields_of(&f.body, n, used, seen),
+            _ => false,
+        })
     }
 
     /// The route table, the schema, and the rest of `impl App`.

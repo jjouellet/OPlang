@@ -45,6 +45,9 @@ route POST "/register" access public form { email: Email, password: Secret } use
   db.insert(User { email: form.email, password: hash })?
   return json(auth.login(form.email, form.password))
 }
+route POST "/knock" access public limit 3 per hour { return json(1) }
+route POST "/knock/day" access public limit 1 per day { return json(1) }
+route POST "/knock/in" access signed_in(user) limit 2 per minute { return json(user.id) }
 route POST "/session" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }
 // Hashes in the middle of saving, like choosing a new password with a link does.
 route POST "/register/vote" access public form { voter: Int min 0 max 999, email: Email, password: Secret } uses db.write, auth {
@@ -174,6 +177,7 @@ table Sale owned by who {
 type PerDay { day: Date n: Int cents: Int best: Int rate: Float? note: Text? }
 type Whole { n: Int cents: Int first: Date? item: Text? }
 route POST "/sales" access signed_in(user) form { item: Text max 20, day: Date, cents: Int min 0 max 9_000_000_000_000_000_000, rate: Float? min 0 max 9, back: Date? } uses db.write {
+  let _ = form.back
   return json(db.insert(Sale { who: user.id, item: form.item, day: form.day, cents: form.cents, rate: form.rate }))
 }
 route GET "/sales" access signed_in(user) query { from: Date, to: Date? } uses db.read {

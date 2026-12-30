@@ -383,6 +383,17 @@ def proxies():
     check("a proxy we do not know of is mentioned once", unaware.said().count("OP_PROXIES") == 1, unaware.said())
     s.stop(); unaware.stop()
 
+def limited_routes():
+    s = Server(FEATURES, OP_THREADS=2, OP_PROXIES=1)
+    def ask(path, ip, cookie=None): return s.ask("POST", path, {}, cookie, headers={"X-Forwarded-For": f"198.51.100.{ip}"})
+    seen = [ask("/knock", 1)[0] for _ in range(5)] + [ask("/knock", 2)[0], ask("/knock/day", 1)[0]]
+    check("a route with a limit answers each visitor so often, and counts for itself", seen == [200] * 3 + [429] * 2 + [200] * 2, seen)
+    r = ask("/knock", 1); check("and says when to try again", "Try again in an hour." in r[1] and r[2].getheader("retry-after") == "3600", (r[1], r[2].getheaders()))
+    ann, bob = (token(s.ask("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in ("ann", "bob"))
+    seen = [ask("/knock/in", ip, ann)[0] for ip in (3, 4, 5)] + [ask("/knock/in", 3, bob)[0]] + [ask("/knock/in", 6)[0] for _ in range(3)]
+    check("who is signed in counts as an account, wherever they are, and others do not count at all", seen == [200, 200, 429, 200, 401, 401, 401], seen)
+    s.stop()
+
 def socket_from_systemd():
     # What systemd does: it opens a socket, and wants to hear when the program is ready.
     door, told = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -601,7 +612,7 @@ def open_pages():
     check("nobody who only looks holds up a stop", time.time() - start < 2 and all(l.ended() for l in lines), time.time() - start)
     other.stop()
 
-all_of_them = [open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

@@ -1,7 +1,5 @@
 //! Passwords and sessions.
-#[cfg(any(feature = "outside", feature = "jobs"))]
-use crate::key::Who;
-use crate::key::{who, Key, Loose, Someone};
+use crate::key::{who, Key, Loose, Someone, Who};
 use crate::limits::lock;
 use crate::password::{self, blocking, Kept, NO_PASSWORD};
 use crate::{col, Bump, Col, Ctx, FromRow, Password, Query, Secret, Stop};
@@ -60,13 +58,15 @@ const TRY_WINDOW: Duration = Duration::from_secs(300);
 const MOST_SEEN: usize = 200_000;
 /// Tries per address and email. The key is a hash, so entries stay small.
 struct Tries {
+    /// How long one counts.
+    window: Duration,
     seen: HashMap<u64, (u32, Instant)>,
     cleaned: Instant,
     /// When the log last said that it is full.
     full: Option<Instant>,
 }
 static TRIES: LazyLock<Mutex<Tries>> =
-    LazyLock::new(|| Mutex::new(Tries { seen: HashMap::new(), cleaned: Instant::now(), full: None }));
+    LazyLock::new(|| Mutex::new(Tries::new(TRY_WINDOW)));
 static TRY_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// Counts a try just before it runs, so parallel tries cannot slip past the
@@ -79,30 +79,56 @@ fn nth_try(who: u64, most: u32) -> u32 {
     lock(&TRIES).nth(who, most, Instant::now())
 }
 impl Tries {
+    fn new(window: Duration) -> Self {
+        Tries { window, seen: HashMap::new(), cleaned: Instant::now(), full: None }
+    }
     fn nth(&mut self, who: u64, most: u32, now: Instant) -> u32 {
         if self.seen.len() > 10_000 && now - self.cleaned > Duration::from_secs(10) {
             self.cleaned = now;
-            self.seen.retain(|_, (_, since)| now - *since < TRY_WINDOW);
+            self.seen.retain(|_, (_, since)| now - *since < self.window);
             self.seen.shrink_to_fit();
         }
         // Full of tries that still count. Nothing is taken out to make room, or
         // whoever is shut out could come back in by filling it. So someone new
         // has to wait, like everyone who is in it.
         if self.seen.len() >= MOST_SEEN && !self.seen.contains_key(&who) {
-            if self.full.is_none_or(|said| now - said >= TRY_WINDOW) {
+            if self.full.is_none_or(|said| now - said >= self.window) {
                 self.full = Some(now);
-                log!("[busy] more than {MOST_SEEN} different visitors and addresses tried to sign in or to send mail in 5 minutes. Until some of that is over, new ones are refused.");
+                let what = if self.window == TRY_WINDOW { "tried to sign in or to send mail in 5 minutes. Until some of that is over, new ones are refused" } else { "asked for something that has a `limit`. Until some of that is over, it does not count for new ones" };
+                log!("[busy] more than {MOST_SEEN} different visitors and addresses {what}.");
             }
             return most + 1;
         }
         let e = self.seen.entry(who).or_insert((0, now));
-        if now - e.1 >= TRY_WINDOW {
+        if now - e.1 >= self.window {
             *e = (0, now);
         }
         e.0 += u32::from(e.0 <= most);
         e.0
     }
 }
+/// In which time a route may be asked for so often: `limit 5 per hour`.
+#[derive(Clone, Copy)]
+pub enum Per {
+    Minute,
+    Hour,
+    Day,
+}
+impl Per {
+    const ALL: [(Per, u64, &str); 3] = [
+        (Per::Minute, 60, "You have done this too often. Try again in a minute."),
+        (Per::Hour, 3600, "You have done this too often. Try again in an hour."),
+        (Per::Day, 86_400, "You have done this too often. Try again tomorrow."),
+    ];
+}
+/// Who asked for which route how often, for each of those times.
+static ASKED: LazyLock<[Mutex<Tries>; 3]> = LazyLock::new(|| Per::ALL.map(|p| Mutex::new(Tries::new(Duration::from_secs(p.1)))));
+/// After how many seconds whoever got this answer can try again. Signing in and mail
+/// are counted over 5 minutes.
+pub(crate) fn again(said: &str) -> u64 {
+    Per::ALL.iter().find(|p| p.2 == said).map_or(TRY_WINDOW.as_secs(), |p| p.1)
+}
+
 /// Whether this is the first time in 5 minutes that the log says something, so
 /// that nobody can fill it with the same line.
 pub(crate) fn first_time(what: impl Hash) -> bool {
@@ -196,8 +222,8 @@ impl<'a> Ctx<'a> {
         let (Some(user), Some(password), true) = (user, password, good) else { return Ok(false) };
         lock(&TRIES).seen.remove(&who);
         let (token, expires) = new_session(keep);
-        self.exec(start, &[&Sha256::digest(&token).as_slice(), &user.write(self.arena), &expires, &password.as_slice()]).await?;
-        self.remember(&token, keep);
+        self.exec(start, &[&Sha256::digest(&token).as_slice(), &user.write(self.arena), &expires, &password.as_slice(), &self.until_now().as_deref()]).await?;
+        self.now_in(user.who(), &token, keep);
         Ok(true)
     }
     /// Starts one for someone who has shown who they are in another way. `password`
@@ -206,15 +232,21 @@ impl<'a> Ctx<'a> {
         // Another one that this request has made is fine too.
         let made = self.made.borrow().as_ref().map(|(_, hash)| hash.clone());
         let (token, expires) = new_session(keep);
-        let started = self.exec(start, &[&Sha256::digest(&token).as_slice(), &user.write(self.arena), &expires, &password.0, &made]).await?;
+        let started = self.exec(start, &[&Sha256::digest(&token).as_slice(), &user.write(self.arena), &expires, &password.0, &made, &self.until_now().as_deref()]).await?;
         if started != 1 {
             // Someone else has just changed it, which ends all sessions.
             return Err(Stop::SignIn);
         }
-        self.remember(&token, keep);
+        self.now_in(user.who(), &token, keep);
         Ok(())
     }
-    fn remember(&self, token: &str, keep: bool) {
+    /// The session that this browser came with, as the database has it.
+    fn until_now(&self) -> Option<Vec<u8>> {
+        self.token().map(|t| Sha256::digest(t).to_vec())
+    }
+    /// From here on, this browser has this session, and no longer the one before.
+    fn now_in(&self, who: Who, token: &str, keep: bool) {
+        self.user.set(self.user.get().map(|u| (u.0, (u.0 == who).then(|| Sha256::digest(token).into()))));
         self.set_cookie(COOKIE, token, keep.then_some(SESSION_DAYS * 86_400));
     }
 
@@ -252,6 +284,18 @@ impl<'a> Ctx<'a> {
         self.one(take, &[&Sha256::digest(token.trim()).as_slice(), &purpose], read).await
     }
 
+    /// For a route with a `limit`: whether this account, or this visitor without one, has
+    /// not asked for it more often than that.
+    pub fn limited(&self, route: usize, most: u32, per: Per) -> Result<(), Stop> {
+        let who = match self.user.get() {
+            Some((id, _)) => hashed(("route of", route, id)),
+            None => hashed(("route from", route, self.req.visitor())),
+        };
+        let mut asked = lock(&ASKED[per as usize]);
+        // Whoever can fill this comes from so many addresses that no limit stops them.
+        // So then someone new is let in, and not everyone kept out.
+        if asked.nth(who, most, Instant::now()) <= most || !asked.seen.contains_key(&who) { Ok(()) } else { Err(Stop::Refused(429, Per::ALL[per as usize].2)) }
+    }
     /// For routes that send mail to anyone who asks. Counts what a visitor asks
     /// for, whether or not there is an account, and has the answer take as long
     /// for both.
@@ -330,7 +374,7 @@ mod tests {
     #[test]
     fn what_is_remembered_about_tries_has_an_end() {
         let start = Instant::now();
-        let mut t = Tries { seen: HashMap::new(), cleaned: start, full: None };
+        let mut t = Tries { cleaned: start, ..Tries::new(TRY_WINDOW) };
         let shut_out = (0..=MAX_TRIES).map(|_| t.nth(0, MAX_TRIES, start)).last();
         assert_eq!(shut_out, Some(MAX_TRIES + 1));
         (1..MOST_SEEN as u64).for_each(|who| _ = t.nth(who, MAX_TRIES, start));
@@ -342,5 +386,16 @@ mod tests {
         // After the 5 minutes there is room again.
         let later = start + TRY_WINDOW + Duration::from_secs(1);
         assert_eq!((t.nth(u64::MAX, MAX_TRIES, later), t.seen.len()), (1, 1));
+    }
+    #[test]
+    fn a_limit_counts_for_as_long_as_it_says() {
+        for (i, seconds) in [60, 3600, 86_400].into_iter().enumerate() {
+            let mut t = Tries::new(ASKED[i].lock().unwrap().window);
+            let at = |s| t.cleaned + Duration::from_secs(s);
+            let (start, just, over) = (at(0), at(seconds - 1), at(seconds));
+            assert_eq!([start, start, just, over].map(|now| t.nth(7, 2, now)), [1, 2, 3, 1], "{seconds}");
+            assert_eq!(again(Per::ALL[i].2), seconds);
+        }
+        assert_eq!(again("Something else."), TRY_WINDOW.as_secs());
     }
 }

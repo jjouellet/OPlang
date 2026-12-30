@@ -127,6 +127,8 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
   - Adding a row to something, or moving it there, takes a right to that as well. So does letting a row point to anything that not everyone may see, when its id comes from a visitor.
   - What a query finds by following a link is `none` where they may not see it. It does not compile when it would give them more of an account than a line lets them see.
   - A calculation can go wrong, and that would say something about a row that they may not see. So the database only calculates with a row after it has found that they may.
+- **A mistake of the compiler itself:** before anything is built, a small second part (`compiler/src/second.rs`, 281 lines) goes through the finished queries. Each one on a table that says who may do what has to ask for whom it is: with the account of whoever is signed in, a row that was loaded before, a code that nobody can guess, or a condition from one of those lines. It only gets the finished text, and nothing that the rest of the compiler has worked out. It does not know whether a query asks the right thing, only that it asks.
+- **People who make themselves an admin:** a route where people set a column of their own account to anything, like `role`, does not compile when an access rule or a line in a table goes by that column.
 - **People who give others, or themselves, more than they have:** who is in a list is up to whoever has the thing that it is for. When a line lets others decide that too, or change what an account is like, the compiler looks for people who could give more than they have. It tries every value that makes a difference for the conditions of that line, and refuses it if there can be any. People cannot choose there what they may do themselves, unless a line says how far that goes, and nobody can both add themselves and say yes to it. A line that lets people read a code gives them what the code opens, so that counts as well.
 - **Someone who looks at what an AI made:** `oplang explain` lists all of this, and marks each line with which people let themselves in, or change who may do what. It also lists each column that pages show to people without an account, and what everyone with an account gets out of tables that do not say whose their rows are. That comes from what the compiler loads for each page, so it can name one too many, such as a column that a page only compares with something, but leaves out none that is in an answer. What a route saves in a cookie or sends by mail is in other parts.
 
@@ -142,6 +144,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
   - What it is for can have a value in it, so one that went to a new address cannot confirm another.
   - A GET route cannot use one, because mail programs open links. Asking for more of them does not end it.
 - **A login that stays behind on a computer that others use:** it ends when the browser closes, and after 16 hours at most. Only when the program asks for more, as it should after someone has ticked a box for that, it stays for 30 days. An account has at most 100 sessions that end the same day and 100 that stay longer, so neither kind pushes out the other. Each ends with the password that it was started with, also if that changes at the same moment.
+- **A login that nobody can end any more:** when someone signs in, the login that this browser had until then ends in the database too. Its cookie is gone after that, so nobody could sign it out.
 - **Finding out who has an account, or filling a mailbox:** a route that sends mail for anyone takes the same time with and without an account, and waits for the disk in both cases. It works 10 times in 5 minutes for each visitor, and each address gets at most 10 messages in that time. Someone who is signed in cannot send more than that to one address either, and nobody can send more than 100 in all, except for people that someone picked, such as an admin. Mail from a job counts for whoever started it, also when one job starts the next.
 
 ### What comes in and what goes out
@@ -162,6 +165,7 @@ route GET "/notes/{id: Id<Note>}" access signed_in(user) uses db.read {
 ### Using up the server
 
 - **Requests that run away:** there is no recursion and no `while`, and there are limits on loops, memory, rows, time and body size. A loop is stopped after 100 million turns, or after 5 seconds without a pause. Numbers from visitors have limits, and so do lists that they can add to.
+- **Asking too often:** any route can have a limit, like `limit 5 per hour`, for each account or for each address. It is in the memory of one server. When that has room for 200,000 of them and all of it is taken, the next one gets in: who comes from so many addresses is not stopped by a limit, and everyone else would be.
 - **Slow queries:** one passes over at most 100,000 rows. One that reads a whole table because an index is missing does not compile, and only `contains` and `all` have none that could help. Nor does one that sorts a table of MySQL by a column that can be `none`, because no index there has that at the end.
 - **Slow or vanishing visitors:** whoever takes their answer too slowly is dropped, sooner when memory runs short. Whoever sends a form or a file may be as slow as a phone on a weak network, 8 kB a second. Less than that runs out of time, with status 408.
 - **One visitor, or a crowd, taking everything:** connections, waiting answers and uploads, pages being made, and password hashing each get a fixed share of the memory. A request that does not fit is told "busy", at once or after 5 seconds.
@@ -242,7 +246,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - Inside a network of your own, the connection to it is not encrypted, unless its address asks for that.
 - A request that saves in two databases can end with only one of them saved, when the server or the line breaks between the two. The visitor then hears that nobody knows, and the log says it, but nothing repairs it.
 - In a table of another program, nothing checks that the row is there which a new one points to, or keeps out what does not fit.
-- A read that shares a connection with one that turns slow within the same 20 ms still waits for it, and so do reads while a connection is being opened.
+- A read that comes within 20 ms after another one can share its connection, and waits for it when that one turns out to be slow. After those 20 ms, the server knows and takes another connection, or opens one, unless there are as many as there may be.
 - The rules for time zones are as old as the build, so an app has to be built again when a country changes its clocks. `.date_in(zone)` in a query goes by the rules that Postgres has, which can be older or newer. `.without(zone)` on a stored list does not find an older name for the same zone that another program wrote.
 
 **Pages that change by themselves**
@@ -258,6 +262,7 @@ Nobody outside the project has reviewed any of this. What we know of ourselves:
 - What a cage gets can get out. In Chrome, a script can send it away through WebRTC, although the policy forbids that, and taking that part of the browser away did not hold. So whatever goes in counts as given to whoever wrote the script, and `oplang explain` says so.
 - A script can show whatever it wants inside of its frame, also something that looks like a form for a password. What someone types there goes to the script.
 - Those with an address of their own share it, so they can get at what the others keep there.
+- `limit` on a route counts on each server by itself, and starts from nothing with every start and every update. People who share an address, like in an office, share the limit too.
 - `work` on a route slows down programs that fill in forms, and does not stop one that is made for it: a fast computer needs far less time than a browser. With several servers for one database, the same work counts once on each.
 - Visits can be made up by anyone who sends requests. For each day, only the first 500 sites that led somewhere are told apart.
 

@@ -63,6 +63,7 @@ mod visit;
 pub use bumpalo::Bump;
 pub use bumpalo::collections::String as Buf;
 pub use bumpalo::collections::Vec as List;
+pub use auth::Per;
 pub use cage::{guest, Guest, READY_CHART, READY_EDITOR, READY_MAP};
 pub use markup::markup;
 pub use visits::Visits;

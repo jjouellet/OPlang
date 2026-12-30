@@ -15,7 +15,7 @@ type Card { title: Text }
 settings { shop_name: Text = "My shop" link_key: SecretKey }
 route GET "/login" access public { return not_found() }
 route GET "/notes/{id: Id<Note>}" access public { return not_found() }
-route POST "/save" access public form { title: Text max 9, pin: Secret } { return redirect("/login") }
+route POST "/save" access public form { title: Text max 9, pin: Secret } { let _title = form.title let _pin = form.pin return redirect("/login") }
 
 //# ok stopping first, and then a value for nothing
 table Spot { name: Text max 9 note: Text? max 9 index .name }
@@ -108,7 +108,7 @@ route GET "/x" access signed_in(user) { return json(user) }
 //# OP302 searching by password hash
 route POST "/x" access public form { p: Secret } uses db.read, auth { let h = password.hash(form.p) return json(db.count(User any_owner where .password == h)) }
 //# OP302 a secret in the address
-route GET "/x" access public query { p: Secret } { return not_found() }
+route GET "/x" access public query { p: Secret } { let _p = query.p return not_found() }
 //# OP302 a visible password input
 fn f() -> Html { return <form method="post" action="/save"><input aria-label="Title" name="title"/><input aria-label="Pin" name="pin"/></form> }
 //# OP105 storing a secret as text
@@ -155,7 +155,7 @@ fn f() -> Html { return <form method="post" action="/save"><input aria-label="Ti
 //# OP105 text used as HTML
 fn f(t: Text) -> Html { return t }
 //# OP306 input without a limit
-route POST "/x" access public form { a: Text } { return not_found() }
+route POST "/x" access public form { a: Text } { let _a = form.a return not_found() }
 //# OP402 a query in a loop
 route GET "/x" access public uses db.read { var n = 0 for i in range(0, 9) { n = n + db.count(Tag) } return json(n) }
 //# OP402 a query in a loop, through a function
@@ -240,7 +240,7 @@ route GET "/x" access public uses db.read { return json(db.count(User where .adm
 //# ok changing your own account
 route POST "/x" access signed_in(user) form { p: Secret } uses auth, db.write { let h = password.hash(form.p) db.update(User where .id == user.id set .password = h) return redirect("/login") }
 //# OP302 an optional secret in the address
-route GET "/x" access public query { p: Secret? } { return not_found() }
+route GET "/x" access public query { p: Secret? } { let _p = query.p return not_found() }
 //# OP001 two access rules
 route GET "/x" access signed_in(user) access public { return not_found() }
 //# OP001 a path that ends in a slash
@@ -260,8 +260,8 @@ type Time { a: Int }
 //# OP405 too many rows at once
 route GET "/x" access public uses db.read { return json(db.all(Tag limit 10_001).len()) }
 //# ok a form that posts to a fixed path next to a parameter
-route POST "/i/{id: Int min 0 max 1000000}" access public form { a: Text max 5 } { return redirect("/login") }
-route POST "/i/new" access public form { b: Text max 5 } { return redirect("/login") }
+route POST "/i/{id: Int min 0 max 1000000}" access public form { a: Text max 5 } { let _a = form.a return redirect("/login") }
+route POST "/i/new" access public form { b: Text max 5 } { let _b = form.b return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/i/new"><input aria-label="B" name="b"/></form> }
 //# ok indexes, next to a column called index
 table Row { a: Int index: Int index .a, .index desc index .id }
@@ -435,7 +435,7 @@ fn f(a: TimeOfDay, b: TimeOfDay) -> Int { return b - a }
 //# OP105 time zones have no order
 fn f(a: Zone, b: Zone) -> Bool { return a < b }
 //# OP103 a moment in a form
-route POST "/x" access public form { at: Time } { return not_found() }
+route POST "/x" access public form { at: Time } { let _at = form.at return not_found() }
 //# OP102 a function named like a built-in one
 fn date(t: Text) -> Text { return t }
 //# OP105 a moment shown without saying where
@@ -451,63 +451,63 @@ route GET "/x" access public query { status: [Status] max 2, tag: [Text max 9] m
     <select aria-label="Tag" name="tag" multiple><option>a</option></select><a href="/x?status={query.status}&tag={query.tag}&tag=b">again</a></form>)
 }
 //# ok radio buttons, buttons, and one input or the other
-route POST "/x" access public form { status: Status, size: Int min 0 max 1000000, go: Text max 9, on: Bool } { return redirect("/login") }
+route POST "/x" access public form { status: Status, size: Int min 0 max 1000000, go: Text max 9, on: Bool } { let _status = form.status let _size = form.size let _go = form.go let _on = form.on return redirect("/login") }
 fn f(a: Bool) -> Html { return <form method="post" action="/x">
   <input aria-label="Status" type="radio" name="status" value="Open"/><input aria-label="Status" type="radio" name="status" value="Done"/>
   {if a { <input aria-label="Size" name="size" type="number"/> } else { <select aria-label="Size" name="size"><option>1</option></select> }}
   <input aria-label="On" type="checkbox" name="on"/><button name="go" value="a">a</button><button name="go" value="b">b</button></form> }
 //# OP306 a list without a limit
-route POST "/x" access public form { ids: [Int min 1 max 9] } { return not_found() }
+route POST "/x" access public form { ids: [Int min 1 max 9] } { let _ids = form.ids return not_found() }
 //# OP306 a list of texts without a limit
-route POST "/x" access public form { tags: [Text] max 5 } { return not_found() }
+route POST "/x" access public form { tags: [Text] max 5 } { let _tags = form.tags return not_found() }
 //# OP103 a list in a form that may be missing
-route POST "/x" access public form { ids: [Int min 0 max 1000000]? max 5 } { return not_found() }
+route POST "/x" access public form { ids: [Int min 0 max 1000000]? max 5 } { let _ids = form.ids return not_found() }
 //# OP103 several boxes that are ticked or not
-route POST "/x" access public form { on: [Bool] max 5 } { return not_found() }
+route POST "/x" access public form { on: [Bool] max 5 } { let _on = form.on return not_found() }
 //# OP103 nested data in a form
-route POST "/x" access public form { cards: [Card] max 5 } { return not_found() }
+route POST "/x" access public form { cards: [Card] max 5 } { let _cards = form.cards return not_found() }
 //# OP506 several values for a field that takes one
-route POST "/x" access public form { status: Status } { return redirect("/login") }
+route POST "/x" access public form { status: Status } { let _status = form.status return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x">{for s in [Status.Open, Status.Done] { <input aria-label="Status" type="checkbox" name="status" value={s}/> }}</form> }
 //# OP506 a list to choose several from, for a field that takes one
-route POST "/x" access public form { status: Status } { return redirect("/login") }
+route POST "/x" access public form { status: Status } { let _status = form.status return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><select aria-label="Status" name="status" multiple><option>Open</option></select></form> }
 //# OP506 OP506 a hidden input next to a checkbox
-route POST "/x" access public form { on: Bool } { return redirect("/login") }
+route POST "/x" access public form { on: Bool } { let _on = form.on return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><input type="hidden" name="on" value="0"/><input aria-label="On" type="checkbox" name="on"/></form> }
 //# OP506 a box that does not say what it stands for
-route POST "/x" access public form { status: [Status] max 2 } { return redirect("/login") }
+route POST "/x" access public form { status: [Status] max 2 } { let _status = form.status return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><input aria-label="Status" type="checkbox" name="status"/></form> }
 //# OP506 a form without an input for a list that needs a value
-route POST "/x" access public form { status: [Status] min 1 max 2 } { return redirect("/login") }
+route POST "/x" access public form { status: [Status] min 1 max 2 } { let _status = form.status return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><button>go</button></form> }
 //# ok a form without an input for a list
-route POST "/x" access public form { status: [Status] max 2 } { return redirect("/login") }
+route POST "/x" access public form { status: [Status] max 2 } { let _status = form.status return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><button>go</button></form> }
 //# OP504 a list in the path of an address
 fn f(t: [Text]) -> Html { return <a href="/notes/{t}">a</a> }
 //# OP504 a list in an address without a name
-route GET "/x" access public query { q: Text? max 9 } { return not_found() }
+route GET "/x" access public query { q: Text? max 9 } { let _q = query.q return not_found() }
 fn f(t: [Text]) -> Html { return <a href="/x?{t}">a</a> }
 
 //# ok nested JSON
 type Part { sku: Text max 9 amount: Int min 1 max 99 status: Status? tags: [Text max 9] max 3 }
 type Box { parts: [Part] min 1 max 50 card: Lid? on: Bool at: Time? }
 type Lid { title: Text max 9 }
-route POST "/x" access public body { box: Box, more: [Box]? max 2, ids: [Id<Tag>] max 9, email: Email, pin: Secret } { return json([p.sku for p in body.box.parts if p.amount > 1]) }
+route POST "/x" access public body { box: Box, more: [Box]? max 2, ids: [Id<Tag>] max 9, email: Email, pin: Secret } { let _more = body.more let _ids = body.ids let _email = body.email let _pin = body.pin return json([p.sku for p in body.box.parts if p.amount > 1]) }
 //# OP306 text without a limit inside nested JSON
-route POST "/x" access public body { card: Card } { return not_found() }
+route POST "/x" access public body { card: Card } { let _card = body.card return not_found() }
 //# OP306 a list without a limit inside nested JSON
 type Box { ids: [Int min 1 max 9] }
-route POST "/x" access public body { box: Box } { return not_found() }
+route POST "/x" access public body { box: Box } { let _box = body.box return not_found() }
 //# OP103 a row of a table as JSON
-route POST "/x" access public body { tag: Tag } { return not_found() }
+route POST "/x" access public body { tag: Tag } { let _tag = body.tag return not_found() }
 //# OP103 a row of a table inside nested JSON
 type Box { tag: Tag }
-route POST "/x" access public body { box: Box } { return not_found() }
+route POST "/x" access public body { box: Box } { let _box = body.box return not_found() }
 //# OP103 a lookup table inside nested JSON
 type Box { ages: Map<Text, Int> }
-route POST "/x" access public body { box: Box } { return not_found() }
+route POST "/x" access public body { box: Box } { let _box = body.box return not_found() }
 //# OP103 a password hash in a type
 type Box { p: Password }
 //# OP105 a nested field used as if it were there
@@ -697,13 +697,13 @@ table Shop { tags: [Text] min 1 = [] }
 //# ok defaults on the edge of their limits
 table Shop { size: Int min 1 max 5 = 5 name: Text max 5 = "äöüß1" low: Decimal<2> min -0.50 = -0.5 rate: Float max 1.5 = 1.5 tags: [Text] min 0 = [] }
 //# OP506 a number input that refuses cents
-route POST "/x" access public form { price: Decimal<2> min 0 max 1000000 } { return redirect("/login") }
+route POST "/x" access public form { price: Decimal<2> min 0 max 1000000 } { let _price = form.price return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><input aria-label="Price" type="number" name="price"/></form> }
 //# OP506 a number input that refuses fractions
-route POST "/x" access public form { rates: [Float min 0 max 1000000] max 5 } { return redirect("/login") }
+route POST "/x" access public form { rates: [Float min 0 max 1000000] max 5 } { let _rates = form.rates return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><input aria-label="Rates" type="number" name="rates"/></form> }
 //# ok number inputs
-route POST "/x" access public form { price: Decimal<2> min 0 max 1000000, count: Int min 0 max 1000000, all: Decimal<0> min 0 max 1000000, rate: Float min 0 max 1000000 } { return redirect("/login") }
+route POST "/x" access public form { price: Decimal<2> min 0 max 1000000, count: Int min 0 max 1000000, all: Decimal<0> min 0 max 1000000, rate: Float min 0 max 1000000 } { let _price = form.price let _count = form.count let _all = form.all let _rate = form.rate return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/x"><input aria-label="Price" type="number" name="price" step="0.01"/><input aria-label="Count" type="number" name="count"/><input aria-label="All" type="number" name="all"/><input aria-label="Rate" name="rate"/></form> }
 //# ok comparing with something that may be missing, on either side
 fn f(a: Status, b: Status?, c: Decimal<2>?, d: Decimal<4>) -> Bool { return a == b or b == a or b != b or c == 1 or 1 != c or c == d or d == c }
@@ -845,7 +845,7 @@ fn list(all: [Int]) -> Html { return <ul>{for n in all { <li>{n}</li> {if n > 1 
 //# OP002 OP002 braces around a loop and a value in a block
 fn list(all: [Int], more: Bool) -> Html { return <ul>{if more { {for n in all { {n} }} }}</ul> }
 //# ok addresses with names that the route takes
-route GET "/find" access public query { q: Text max 9, page: Int? min 0 max 1000000, tag: [Text max 9] max 3 } { return json(query.q) }
+route GET "/find" access public query { q: Text max 9, page: Int? min 0 max 1000000, tag: [Text max 9] max 3 } { let _page = query.page let _tag = query.tag return json(query.q) }
 fn links(tags: [Text], n: Int) -> Html { return <p>
   <a href="/find?q=a">a</a> <a href="/find?q={n}&page={n}#top">b</a> <a href="/find?q=a&tag={tags}&tag=b">c</a> <a href="/login">d</a> <a href="/login?">e</a>
 </p> }
@@ -890,7 +890,7 @@ fn info() -> PageInfo { return PageInfo { description: "x", language: language("
 fn error_page(status: Int, message: Text) -> Reply { return page("{status}", <p>{message}</p>, info()) }
 fn entry(t: Tag) -> Xml { return <url id={t.id}><loc>{url.to("/x?of={t.name}").full()}</loc><last-seen/></url> }
 fn part() -> Html { return <p class="a">b<br/>&nbsp;</p> }
-route GET "/x" access public query { of: Text? max 9 } { return page("x", <p>x</p>, PageInfo { image: url.to("/login"), feed: url.to("/map"), hidden: true }) }
+route GET "/x" access public query { of: Text? max 9 } { let _of = query.of return page("x", <p>x</p>, PageInfo { image: url.to("/login"), feed: url.to("/map"), hidden: true }) }
 route GET "/robots.txt" access public { return plain_text("Sitemap: {url.to("/map").full()}") }
 route GET "/map" access public uses db.read {
   let tags = db.all(Tag limit 9)
@@ -1055,7 +1055,7 @@ fn g() -> Bool { return """a""" == "a" and """""" == "" and """"a"""" == "\"a\""
 //# OP001 text as it is written that never ends
 fn f() -> Text { return """a" }
 //# ok every address of a catch-all path
-route GET "/docs/{path: [Text]}" access public query { v: Int? min 0 max 1000000 } { return json(path) }
+route GET "/docs/{path: [Text]}" access public query { v: Int? min 0 max 1000000 } { let _v = query.v return json(path) }
 route GET "/docs/{one: Text}/edit" access public { return json(one) }
 fn f(all: [Text], one: Text) -> Html {
   return <p><a href="/docs/a">1</a><a href="/docs/a/b/{one}/c">2</a><a href="/docs/{all}">3</a><a href="/docs/a/{all}?v=1#x">4</a><a href="/docs/a/edit">5</a></p>
@@ -1089,14 +1089,14 @@ type Sent { title: Text max 9 parts: [Part] max 5 }
 type Part { n: Int min 0 max 1000000 }
 fn wrong(e: Entry) -> Text? { return if e.title == "x" { "no" } else { none } }
 fn fields(e: Entry?) -> Html { return if let old = e { <input aria-label="Title" name="title" value={old.title}/> } else { <input aria-label="Title" name="title"/> } }
-route GET "/add" access public query Found { return page("x", <form method="post" action="/add">{fields(none)}<input aria-label="On" type="checkbox" name="on"/></form>) }
-route POST "/add" access public form Entry uses db.write {
+route GET "/add" access public query Found { let _q = query.q let _page = query.page return page("x", <form method="post" action="/add">{fields(none)}<input aria-label="On" type="checkbox" name="on"/></form>) }
+route POST "/add" access public form Entry uses db.write { let _on = form.on let _pin = form.pin
   if let w = wrong(form) { return bad_request(w) }
   if let t = db.insert(Tag { name: form.title }) { return json(t.id) }
   return redirect("/add?q={form.tag ?? ""}")
 }
-route POST "/edit/{id: Id<Tag>}" access public form Entry uses db.write { return json(db.update(Tag where .id == id set .name = form.title)) }
-route GET "/list" access public query Found { return json(query.q) }
+route POST "/edit/{id: Id<Tag>}" access public form Entry uses db.write { let _tag = form.tag let _on = form.on let _pin = form.pin return json(db.update(Tag where .id == id set .name = form.title)) }
+route GET "/list" access public query Found { let _page = query.page return json(query.q) }
 route POST "/api" access public body Sent { return json(body) }
 //# OP403 all columns of a table as fields
 route POST "/x" access public form Tag { return json(form.name) }
@@ -1110,7 +1110,7 @@ type Entry { part: Card }
 route POST "/x" access public form Entry { return json(form.part) }
 //# OP302 a secret in the address, from a type
 type Entry { p: Secret }
-route GET "/x" access public query Entry { return redirect("/login") }
+route GET "/x" access public query Entry { let _p = query.p return redirect("/login") }
 //# OP506 OP506 a form that lacks a field of the type
 type Entry { title: Text max 9 }
 route POST "/x" access public form Entry { return json(form.title) }
@@ -1267,7 +1267,7 @@ fn f(b: Bool) -> Html { return <form method="post" action="/t"><input aria-label
 route POST "/t" access public form { on: Bool } { return json(form.on) }
 fn f() -> Html { return <form method="post" action="/t"><input aria-label="On" type="radio" name="on" value="yes"/><input aria-label="On" type="radio" name="on" value="never"/></form> }
 //# ok yes and no in all kinds of inputs
-route POST "/t" access public form { on: Bool more: Bool? } { return json(form.on) }
+route POST "/t" access public form { on: Bool more: Bool? } { let _more = form.more return json(form.on) }
 fn f(b: Bool) -> Html { return <form method="post" action="/t"><input aria-label="On" type="checkbox" name="on" checked={b}/><input type="hidden" name="more" value={b}/></form> }
 fn g() -> Html { return <form method="post" action="/t"><input aria-label="On" type="checkbox" name="on" value="yes"/><input aria-label="More" type="radio" name="more" value="Yes"/><input aria-label="More" type="radio" name="more" value="no"/></form> }
 //# OP506 a missing input next to values that are not markup
@@ -1287,7 +1287,7 @@ fn f() -> Html { return <form method="post" action="/save"><button type="button"
 //# ok an input that is only sometimes left out
 fn f(b: Bool) -> Html { return <form method="post" action="/save"><input aria-label="Title" name="title" disabled={b}/><input aria-label="Pin" name="pin" type="password"/></form> }
 //# OP506 a search form with something that browsers replace
-route GET "/find" access public query { q: Text max 9 sort: Text? max 9 } { return json(query.q) }
+route GET "/find" access public query { q: Text max 9 sort: Text? max 9 } { let _sort = query.sort return json(query.q) }
 fn f() -> Html { return <form action="/find?sort=new"><input aria-label="Q" name="q"/></form> }
 //# OP506 OP506 a form that leads to the route for all other addresses
 route POST "/a/{id: Id<Note>}" access public form { n: Int min 0 max 1000000 } { return json(form.n) }
@@ -1445,9 +1445,9 @@ route GET "/x" access public uses secrets { return page("x", <p>{settings.link_k
 //# OP302 a key in an attribute
 route GET "/x" access public uses secrets { return page("x", <p title={settings.link_key}>x</p>) }
 //# OP302 a key in an address
-route GET "/x" access public query { key: Text? max 9 } uses secrets { return page("x", <a href="/x?key={settings.link_key}">x</a>) }
+route GET "/x" access public query { key: Text? max 9 } uses secrets { let _key = query.key return page("x", <a href="/x?key={settings.link_key}">x</a>) }
 //# OP302 a key in a redirect
-route GET "/x" access public query { key: Text? max 9 } uses secrets { return redirect("/x?key={settings.link_key}") }
+route GET "/x" access public query { key: Text? max 9 } uses secrets { let _key = query.key return redirect("/x?key={settings.link_key}") }
 //# OP302 a key for another site
 route GET "/x" access public uses secrets { return redirect_outside("https://example.com/?key={settings.link_key}") }
 //# OP302 logging a key
@@ -1455,7 +1455,7 @@ route GET "/x" access public uses secrets, log { log.info("key {settings.link_ke
 //# OP302 sending a key
 route GET "/x" access public uses secrets { return json([settings.link_key]) }
 //# OP302 comparing a key
-route POST "/x" access public form { key: Secret } uses secrets { return json(settings.link_key == settings.link_key) }
+route POST "/x" access public form { key: Secret } uses secrets { let _key = form.key return json(settings.link_key == settings.link_key) }
 //# OP302 looking for a key in a list
 fn f(key: SecretKey, all: [SecretKey]) -> Bool { return key in all }
 //# OP302 OP302 sorting by a key, and looking things up with it
@@ -1476,7 +1476,7 @@ route POST "/x" access public form { key: Text max 99 } uses secrets { return js
 //# OP103 OP103 OP103 a key in a record, a table and a form
 type Box { key: SecretKey }
 table Safe { keys: [SecretKey] }
-route POST "/x" access public form { key: SecretKey } { return not_found() }
+route POST "/x" access public form { key: SecretKey } { let _key = form.key return not_found() }
 //# OP101 what a key cannot do
 fn f(key: SecretKey) -> Int { return key.len() }
 //# OP105 OP105 OP105 signing what is not written in place
@@ -1507,14 +1507,14 @@ fn error_page(status: Int, message: Text) -> Reply uses secrets { return plain_t
 settings { a_key: SecretKey min 4 b_key: SecretKey max 12 c_key: SecretKey min 4 max 99 d_key: SecretKey min 15 e_key: SecretKey max 15 }
 //# ok the shortest key, and the longest without a `max` of its own
 settings { a_key: SecretKey min 16 max 16 b_key: SecretKey min 200 c_key: SecretKey min 201 max 201 }
-route POST "/x" access public form { pin: Secret min 200 } { return not_found() }
+route POST "/x" access public form { pin: Secret min 200 } { let _pin = form.pin return not_found() }
 //# OP103 a setting as the default of a column
 table Spot { name: Text max 99 = settings.shop_name }
 //# OP103 OP103 OP103 OP103 a key deep in a record
 type Box { a: Map<Text, SecretKey> b: [[SecretKey]] c: [SecretKey?] d: SecretKey? }
 //# OP103 OP103 limits that leave no room
 settings { a_key: SecretKey min 201 }
-route POST "/x" access public form { pin: Secret min 201 } { return not_found() }
+route POST "/x" access public form { pin: Secret min 201 } { let _pin = form.pin return not_found() }
 // ---- headers and cookies ----
 //# ok headers, languages and cookies
 route GET "/x" access public uses request { return json([request.header("user-agent") ?? "", cookie.get("theme") ?? "", request.language([language("en")]).name()]) }
@@ -1536,10 +1536,10 @@ fn f(mail: Int) -> Int { let cookie = 1 return mail + cookie }
 //# ok all the ways to sign
 settings { hook_key: SecretKey }
 type Event { id: Text max 99 kind: Text max 99 as "type" }
-route POST "/a" access signed_by(stripe, settings.hook_key) body Event { return json(body.id) }
+route POST "/a" access signed_by(stripe, settings.hook_key) body Event { let _kind = body.kind return json(body.id) }
 route POST "/b" access signed_by(slack, settings.hook_key) form { kind: Text max 9 as "type" } { return json(form.kind) }
 route POST "/c" access signed_by(standard, settings.hook_key) body Event { return json(body) }
-route POST "/d" access signed_by("x-hub-signature-256", settings.hook_key) body Event { return json(body.kind) }
+route POST "/d" access signed_by("x-hub-signature-256", settings.hook_key) body Event { let _id = body.id return json(body.kind) }
 //# OP300 a way that nobody knows
 route POST "/x" access signed_by(github, settings.link_key) { return not_found() }
 //# OP300 a header in capitals
@@ -1558,7 +1558,7 @@ route POST "/x" access signed_by(stripe) { return not_found() }
 // ---- names of others ----
 //# ok names in JSON, forms and addresses
 type Event { kind: Text max 9 as "type" at: Int? min 0 max 1000000 as "created-at" }
-route POST "/x" access public body Event { return json(Event { kind: body.kind }) }
+route POST "/x" access public body Event { let _at = body.at return json(Event { kind: body.kind }) }
 route POST "/y" access public form { many: [Int min 0 max 1000000] max 9 as "many[]" } { return json(form.many) }
 route GET "/y" access public query { kind: Text? max 9 as "type" } {
   return page("x", <><form method="post" action="/y"><input aria-label="Many" name="many[]" type="number"/></form><a href="/y?type=a">{query.kind ?? "-"}</a></>)
@@ -1758,16 +1758,16 @@ route POST "/x" access public form { file: Image max 5_000_000, more: Upload? ma
 route GET "/x/{id: Id<Photo>}" access public uses db.read { return file(db.one(Photo where .id == id)?.file) }
 route GET "/x" access public { return page("x", <form method="post" action="/x"><input aria-label="File" name="file" type="file" accept="image/*"/><input aria-label="More" type="file" name="more"/><input aria-label="All" type="file" name="all" multiple/></form>) }
 //# OP306 OP306 OP306 OP306 files of any size, and too large ones
-route POST "/x" access public form { a: Image, b: [Upload] max 5, c: Upload max 26_000_000 } { return json(form.a.size()) }
+route POST "/x" access public form { a: Image, b: [Upload] max 5, c: Upload max 26_000_000 } { let _b = form.b let _c = form.c return json(form.a.size()) }
 route POST "/y" access public form { a: [Upload max 25_000_000] max 5 } { return json(form.a.len()) }
 //# OP103 OP103 OP103 OP103 OP103 files in other places
 table Photo { file: Image files: [File] }
 type A { file: Upload max 9 }
 settings { logo: Image }
-route POST "/x" access public body { file: Upload max 9 } { return not_found() }
-route POST "/y" access public body A { return not_found() }
+route POST "/x" access public body { file: Upload max 9 } { let _file = body.file return not_found() }
+route POST "/y" access public body A { let _file = body.file return not_found() }
 //# OP103 a file by its number
-route POST "/x" access public form { file: File } { return not_found() }
+route POST "/x" access public form { file: File } { let _file = form.file return not_found() }
 //# OP105 a file that is no picture where one is needed
 fn f(i: Image) -> Int { return i.size() }
 route POST "/x" access public form { file: Upload max 9 } { return json(f(form.file)) }
@@ -1777,7 +1777,7 @@ fn f(p: Photo, u: Upload) -> Html { return <p title={u}>{p.file}</p> }
 route GET "/x" access public uses db.read { return json(db.all(Photo limit 9)) }
 route POST "/x" access public form { u: Upload max 9 } { return json(form.u) }
 //# OP506 OP506 inputs that do not fit
-route POST "/x" access public form { file: Upload max 9, name: Text max 9 } { return json(form.name) }
+route POST "/x" access public form { file: Upload max 9, name: Text max 9 } { let _file = form.file return json(form.name) }
 fn f() -> Html { return <form method="post" action="/x"><input aria-label="File" name="file"/><input aria-label="Name" name="name" type="file"/></form> }
 //# OP506 several files where one is taken
 route POST "/x" access public form { file: Upload max 9 } { return json(form.file.name()) }
@@ -1905,25 +1905,25 @@ route GET "/x" access public uses db.read { return json([db.sum(Sale .weight % 0
 //# OP306 OP306 OP306 numbers of visitors without limits
 type Order { pieces: Int max 9 }
 route POST "/x" access public form { pieces: Int } { return json(form.pieces) }
-route POST "/y" access public body { all: [Order] max 9 } { return json(1) }
+route POST "/y" access public body { all: [Order] max 9 } { let _all = body.all return json(1) }
 route GET "/x/{n: Int min 1}" access public { return json(n) }
 //# ok numbers with limits, and those that need none
 service hub "https://api.example.com"
 type Order { pieces: Int min 1 max 99 price: Decimal<2> min 0 max 1_000 part: Float? min 0 max 1 }
 type Repo { stars: Int }
 table Shop { orders: Int = 0 best: Order? }
-route POST "/x" access public body { all: [Order] max 9, note: Id<Note>, by: [Int min -5 max 5] max 3 } { return json(1) }
+route POST "/x" access public body { all: [Order] max 9, note: Id<Note>, by: [Int min -5 max 5] max 3 } { let _all = body.all let _note = body.note let _by = body.by return json(1) }
 route GET "/x/{n: Int min 1 max 9}" access public uses http.read { return json(hub.get("/a").read(Repo)?.stars + n) }
 //# ok the numbers that a service signs
 type Push { id: Int, by: Sender, sizes: [Int] max 9 }
 type Sender { id: Int }
-route POST "/push" access signed_by("x-hub-signature-256", settings.link_key) body Push { return json(body.by.id) }
+route POST "/push" access signed_by("x-hub-signature-256", settings.link_key) body Push { let _id = body.id let _sizes = body.sizes return json(body.by.id) }
 route POST "/pushed" access signed_by(slack, settings.link_key) form { id: Int } { return json(form.id) }
 //# OP306 OP306 but not the same from a visitor
 type Push { id: Int, by: Sender }
 type Sender { id: Int }
-route POST "/push" access signed_by("x-hub-signature-256", settings.link_key) body Push { return json(body.by.id) }
-route POST "/other" access public body Push { return json(body.by.id) }
+route POST "/push" access signed_by("x-hub-signature-256", settings.link_key) body Push { let _id = body.id return json(body.by.id) }
+route POST "/other" access public body Push { let _id = body.id return json(body.by.id) }
 //# OP405 passing over any number of rows
 route GET "/x" access public query { page: Int min 1 max 9 } uses db.read { return json(db.all(Tag order .name limit 9 offset (query.page - 1) * 9)) }
 //# ok passing over no more than so many
@@ -2207,7 +2207,7 @@ enum Step { Draft then Sent, Sent }
 enum Size in any order { Small, Large }
 enum Kind { One, Two }
 table Claim { n: Int in any order size: Size in any order kind: Kind in any order step: Step? = Step.Draft in any order }
-route POST "/a" access public form { step: Step in any order } { return redirect("/login") }
+route POST "/a" access public form { step: Step in any order } { let _step = form.step return redirect("/login") }
 //# ok a column in any order
 enum Step { Draft then Sent, Sent then Lost, Lost then Sent }
 table Claim { step: Step = Step.Draft before: Step? in any order first: Step in any order = Step.Lost }
@@ -2247,7 +2247,7 @@ route POST "/a/{id: Id<Work>}" access public body { progress: Progress } uses db
 //# OP103 OP103 OP103 a record with an order that means nothing
 enum Color in any order { Red, Blue }
 type Progress { color: Color in any order note: Text max 9 in any order }
-route POST "/a" access public form { color: Color in any order } { return redirect("/login") }
+route POST "/a" access public form { color: Color in any order } { let _color = form.color return redirect("/login") }
 //# OP408 a change of something that has no order yet, said once
 enum Step { Draft, Sent }
 table Claim { step: Step = Step.Draft }
@@ -4140,7 +4140,7 @@ route POST "/invites" access signed_in(user) when user.admin form { email: Email
   mail.send(form.email, "x", <a href="/join?code={settings.link_key.sign("join as {form.email}")}">x</a>)
   return json(1)
 }
-route GET "/join" access public query { code: Text max 40 } { return json(1) }
+route GET "/join" access public query { code: Text max 40 } { let _code = query.code return json(1) }
 route POST "/a" access public form { email: Email, password: Secret min 10, code: Text? max 40 } uses db.read, db.write, auth {
   var first = false
   if let code = form.code {
@@ -4166,7 +4166,7 @@ route POST "/join" access public form { email: Email, password: Secret min 10 } 
   if let user = db.insert(User { email: form.email, password: password.hash(form.password), name: "x" }) { mail.send(user.email, "x", <a href="/confirm?token={auth.token(user.id, "confirm", 60)}">x</a>) }
   return json(1)
 }
-route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
   let user = auth.redeem(form.token, "confirm")?
   if user.id != me.id { return forbidden() }
@@ -4197,7 +4197,7 @@ route POST "/join" access public form { email: Email, password: Secret min 10 } 
 fn ask(user: User, to: Email) uses auth, mail { let token = auth.token(user.id, "confirm", 60) mail.send(user.email, "x", <a href="/confirm?token={token}">x</a>) }
 fn confirm(id: Id<User>) uses db.write { db.update(User any_owner where .id == id set .admin = true) }
 fn may(user: SignedIn) -> Bool { return user.admin and user.email == settings.boss }
-route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/confirm" access public form { token: Text max 100, password: Secret } uses db.write, auth {
   let user = auth.redeem(form.token, "confirm")?
   if not auth.login(user.email, form.password) { return forbidden() }
@@ -4219,7 +4219,7 @@ route POST "/join" access public form { email: Email, password: Secret min 10 } 
   return json(db.insert(User { email: form.email, password: password.hash(form.password), name: "x" }) != none)
 }
 route POST "/ask" access signed_in(user) form { to: Email } uses auth, mail { mail.send(form.to, "x", <a href="/confirm?token={auth.token(user.id, "confirm", 60)}">x</a>) return json(1) }
-route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/confirm" access public form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, "confirm")? db.update(User where .id == user.id set .admin = true) return json(1) }
 route GET "/office" access signed_in(user) when user.admin and user.email == settings.boss { return json(1) }
 //# OP300 OP300 OP300 coming back from a mail, to an account that someone else can have made
@@ -4228,7 +4228,7 @@ route POST "/join" access public form { email: Email, password: Secret min 10 } 
   if let user = db.insert(User { email: form.email, password: password.hash(form.password), name: "x" }) { mail.send(user.email, "x", <a href="/confirm?token={auth.token(user.id, "confirm", 60)}">x</a>) }
   return json(1)
 }
-route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/confirm" access public form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, "confirm")? db.update(User where .id == user.id set .admin = user.email == settings.boss) return json(1) }
 route POST "/enter" access public form { token: Text max 100 } uses auth { auth.sign_in(auth.redeem(form.token, "confirm")?) return json(1) }
 fn enter(who: SignedIn, stay: Bool) uses auth { auth.sign_in(who, stay) }
@@ -4240,7 +4240,7 @@ fn pick(mine: Email, other: Email?) -> Email { return other ?? mine }
 fn choose(mine: Email, other: Email?) -> Email { if let to = other { return to } return mine }
 fn send(user: User, to: Email) uses auth, mail { mail.send(to, "x", <a href="/reset?token={auth.token(user.id, "reset password", 60)}">x</a>) }
 route GET "/login" access public { return not_found() }
-route GET "/reset" access public query { token: Text max 100 } { return json(1) }
+route GET "/reset" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
   let user = auth.redeem(form.token, "reset password") ?? auth.redeem(form.token, "first password")?
   db.update(User where .id == user.id set .password = password.hash(form.password))
@@ -4281,7 +4281,7 @@ fn address(user: User) -> Email { return user.email }
 fn best(user: User) -> Email { if let other = user.backup { return other } return user.email }
 fn send(user: User, to: Email) uses auth, mail { mail.send(to, "x", <a href="/reset?token={auth.token(user.id, "reset password", 60)}">x</a>) }
 route GET "/login" access public { return not_found() }
-route GET "/reset" access public query { token: Text max 100 } { return json(1) }
+route GET "/reset" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/reset" access public form { token: Text max 100, password: Secret min 10 } uses db.write, auth {
   let user = auth.redeem(form.token, "reset password")?
   db.update(User where .id == user.id set .password = password.hash(form.password))
@@ -4307,7 +4307,7 @@ route POST "/forgot" access public form { email: Email, other: Bool } uses db.re
 table User { email: Email unique password: Password name: Text max 80 backup: Email? }
 route GET "/login" access public { return not_found() }
 fn move(who: SignedIn, email: Email) uses db.write { db.update(User where .id == who.id set .email = email) }
-route GET "/moved" access public query { token: Text max 100 } { return json(1) }
+route GET "/moved" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/move" access public form { old: Email, email: Email } uses db.read, auth, mail {
   let user = db.one(User any_owner where .email == form.old)?
   mail.send(form.email, "x", <a href="/moved?token={auth.token(user.id, "move to {form.email}", 60)}">x</a>)
@@ -4331,7 +4331,7 @@ route POST "/moved/more" access public form { token: Text max 100, email: Email 
 }
 
 //# ok or for whom that account is
-route GET "/moved" access public query { token: Text max 100 } { return json(1) }
+route GET "/moved" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/move" access signed_in(user) form { email: Email } uses auth, mail {
   mail.send(form.email, "x", <a href="/moved?token={auth.token(user.id, "move to {form.email}", 60)}">x</a>)
   mail.send(user.email, "x", <a href="/moved?token={auth.token(user.id, "pick another address", 60)}">x</a>)
@@ -4405,7 +4405,7 @@ fn teams() -> Map<Email, Text> uses db.read { return {i.email: i.team for i in d
 route GET "/login" access public { return not_found() }
 route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
 route POST "/ask" access signed_in(user) uses auth, mail { mail.send(user.email, "x", <a href="/confirm?token={auth.token(user.id, "confirm", 60)}">x</a>) return json(1) }
-route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 route POST "/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, "confirm")? if user.id != me.id { return forbidden() } db.update(User where .id == user.id set .confirmed = true) return json(1) }
 route GET "/club" access signed_in(user) when user.confirmed uses db.read {
   let all = [i.email for i in db.all(Invite order .id limit 100)]
@@ -4423,7 +4423,7 @@ route POST "/join" access public form { email: Email, password: Secret min 10 } 
   mail.send(form.email, "x", <a href="/made?code={code}">x</a>)
   return json(1)
 }
-route GET "/made" access public query { code: Text max 100 } { return json(1) }
+route GET "/made" access public query { code: Text max 100 } { let _code = query.code return json(1) }
 route POST "/made" access public form { code: Text max 100 } uses db.read, db.write {
   let had = db.one(Waiting where .code == form.code)?
   return json(db.insert(User { email: had.email, password: had.password, name: "x", admin: had.email == settings.boss }) != none)
@@ -4437,7 +4437,7 @@ route POST "/join" access public form { email: Email } uses db.write, mail, rand
   mail.send(form.email, "x", <a href="/made?code={code}">x</a>)
   return json(1)
 }
-route GET "/made" access public query { code: Text max 100 } { return json(1) }
+route GET "/made" access public query { code: Text max 100 } { let _code = query.code return json(1) }
 route POST "/made" access public form { code: Text max 100, password: Secret min 10 } uses db.read, db.write, auth {
   let had = db.one(Waiting where .code == form.code)?
   return json(db.insert(User { email: had.email, password: password.hash(form.password), name: "x", admin: had.email == settings.boss }) != none)
@@ -4448,7 +4448,7 @@ route POST "/join" access public form { email: Email, password: Secret min 10 } 
   if let user = db.insert(User { email: form.email, password: password.hash(form.password), name: "x" }) { mail.send(user.email, "x", <a href="/confirm?token={auth.token(user.id, "confirm", 60)}">x</a>) }
   return json(1)
 }
-route GET "/confirm" access public query { token: Text max 100 } { return json(1) }
+route GET "/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
 fn enter(who: SignedIn, stay: Bool) uses db.write, auth {
   if not who.admin { db.update(User where .id == who.id set .admin = true, .password = password.none()) }
   auth.sign_in(who, stay)
@@ -4479,7 +4479,7 @@ route POST "/invite" access signed_in(user) when user.admin form { email: Email 
   mail.send(form.email, "Come in", <a href="/invite?code={code}">x</a>)
   return json(1)
 }
-route GET "/invite" access public query { code: Text max 40 } { return json(1) }
+route GET "/invite" access public query { code: Text max 40 } { let _code = query.code return json(1) }
 route POST "/invited" access public form { code: Text max 40, password: Secret min 10 } uses db.read, db.write, auth {
   let invite = db.one(Invite where .code == form.code lock)?
   if let old = db.one(User any_owner where .email == invite.email) {
@@ -4956,7 +4956,7 @@ fn d(l: [Int]) -> Bool { return any(x > 0, y > 0 for x in l) }
 //# OP401 OP401 OP401 OP401 what a query cannot do with each value
 route GET "/a" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any(.name == w.trim() for w in query.q))) }
 route GET "/b" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any(.name == a and .name != b for a in query.q for b in query.q))) }
-route GET "/c" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any(.name == k and v > 1 for k, v in {"a": 1}))) }
+route GET "/c" access public query { q: [Text max 9] max 5 } uses db.read { let _q = query.q return json(db.count(Tag where any(.name == k and v > 1 for k, v in {"a": 1}))) }
 route GET "/d" access public query { q: [Text max 9] max 5 } uses db.read { return json(db.count(Tag where any("{w}!" == .name for w in query.q))) }
 //# OP105 OP105 OP105 a query that goes through something else
 route GET "/a" access public uses db.read { return json(db.count(Tag where any(.name == c.title for c in [Card { title: "a" }]))) }
@@ -5877,7 +5877,7 @@ job more() uses jobs, db.read, db.write { if db.delete(Line where .id in [x.id f
 job while_there(id: Id<Line>) uses jobs, db.read { jobs.start(while_there(id)) let n = db.one(Line where .id == id)? if n.text == "" { return } }
 job tick every minute uses jobs { jobs.start(later()) }
 //# ok parts that change by themselves
-route POST "/order" access public form { a: [Id<Tag>] max 99, b: [Id<Tag>] max 99 } uses db.write { db.update(Tag where .id in form.a set .name = "x") return redirect("/live") }
+route POST "/order" access public form { a: [Id<Tag>] max 99, b: [Id<Tag>] max 99 } uses db.write { let _b = form.b db.update(Tag where .id in form.a set .name = "x") return redirect("/live") }
 fn items(all: [Tag], name: Text) -> Html { return <>{for t in all { <li>{t.name}<input type="hidden" name={name} value={t.id}/></li> }}</> }
 route GET "/live" access public query { q: Text? max 9 } uses db.read {
   let all = db.all(Tag where .name contains (query.q ?? "") order .name limit 9)
@@ -5892,10 +5892,10 @@ fn f() -> Html { return <ul id="a" live="yes"><li>a</li></ul> }
 //# OP507 a list to sort without the name of a field
 fn f() -> Html { return <ol sortable><li>a</li></ol> }
 //# OP507 an order that the route does not take
-route POST "/order" access public form { a: Int min 0 max 9 } { return redirect("/login") }
+route POST "/order" access public form { a: Int min 0 max 9 } { let _a = form.a return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/order" live><input name="a" type="hidden" value={1}/><ol sortable="b"></ol></form> }
 //# OP507 an order in a form that only a button sends
-route POST "/order" access public form { a: [Id<Tag>] max 9 } { return redirect("/login") }
+route POST "/order" access public form { a: [Id<Tag>] max 9 } { let _a = form.a return redirect("/login") }
 fn f() -> Html { return <form method="post" action="/order"><ol sortable="a"><li><input name="a" type="hidden" value={1}/></li></ol></form> }
 //# ok a test that opens pages
 test "pages" {
@@ -6023,7 +6023,7 @@ route GET "/" access public { return page("x", <guest is="e" takes={<p>x</p>}/>)
 //# OP506 what a guest gives goes nowhere
 guest e "/_op/editor.js" takes Html
 route GET "/" access public { return page("x", <form method="post" action="/"><guest is="e" title="x" takes={<p>x</p>} name="txt"/></form>) }
-route POST "/" access public form { text: Text? max 9 } { return redirect("/") }
+route POST "/" access public form { text: Text? max 9 } { let _text = form.text return redirect("/") }
 
 //# OP302 a guest does not get what nobody may see
 type Chart { label: Text value: Int who: Secret }
@@ -6043,21 +6043,21 @@ route GET "/" access public query { u: Text max 9 } { return page("x", <iframe s
 route GET "/" access public { return page("x", <iframe src="https://player.vimeo.com/video/1" title="x" allow="camera"/>) }
 
 //# ok a form that takes a moment of work, and one that knows where someone is
-route GET "/" access public query { lat: Float? min -90 max 90, lng: Float? min -180 max 180 } {
+route GET "/" access public query { lat: Float? min -90 max 90, lng: Float? min -180 max 180 } { let _lat = query.lat let _lng = query.lng
   return page("x", <main><form method="post" action="/" live><input name="a" aria-label="A"/></form>
     <form action="/" live><input type="hidden" name="lat"/><input type="hidden" name="lng"/><button type="button" locate="Not found.">Near me</button></form></main>)
 }
-route POST "/" access public work form { a: Text max 9 } { return redirect("/") }
+route POST "/" access public work form { a: Text max 9 } { let _a = form.a return redirect("/") }
 
 //# OP506 work needs our script
 route GET "/" access public { return page("x", <form method="post" action="/"><input name="a" aria-label="A"/></form>) }
-route POST "/" access public work form { a: Text max 9 } { return redirect("/") }
+route POST "/" access public work form { a: Text max 9 } { let _a = form.a return redirect("/") }
 
 //# OP300 work to look at a page
 route GET "/" access public work { return page("x", <p>x</p>) }
 
 //# OP507 nowhere to put where someone is
-route GET "/" access public query { lat: Float? min -90 max 90 } { return page("x", <form action="/"><input type="hidden" name="lat"/><button type="button" locate="No.">x</button></form>) }
+route GET "/" access public query { lat: Float? min -90 max 90 } { let _lat = query.lat return page("x", <form action="/"><input type="hidden" name="lat"/><button type="button" locate="No.">x</button></form>) }
 
 //# ok visits are counted
 table Visit { day: Date page: Text max 200 site: Text max 100 device: Text max 10 count: Int unique .day, .page, .site, .device }
@@ -6263,3 +6263,73 @@ fn f() -> Html { return <svg><path fill="url(https://example.com/a.svg#b)"/><pat
 fn f() -> Html { return <button><svg viewBox="0 0 1 1"><path d="M0 0"/></svg></button> }
 //# OP502 OP502 a list that is nowhere, and one for something else
 fn f() -> Html { return <form action="/login"><input aria-label="A" list="cites"/><datalist id="cities"><option value="Ghent"/></datalist><select aria-label="B" list="cities"></select></form> }
+//# OP108 a field that nothing uses
+route POST "/x" access public form { title: Text max 9, note: Text? max 9 } { return json(form.title) }
+//# OP108 a field that no function asks for either
+type Entry { title: Text max 9, note: Text? max 9 }
+fn title(e: Entry) -> Text { return e.title.trim() }
+route POST "/x" access public form Entry { return json(title(form)) }
+//# ok all fields are used, some of them in a function, or in all of it
+type Entry { title: Text max 9, note: Text? max 9 }
+fn note(e: Entry, more: Text) -> Text { return "{e.note ?? more}" }
+fn inner(e: Entry) -> Text { return note(e, "x") }
+route POST "/x" access public form Entry { return json([inner(form), note(form, form.title)]) }
+route POST "/y" access public form Entry { return json([form]) }
+route POST "/z" access public body { a: Int min 0 max 9 } { let b = body return json(b.a) }
+//# OP300 people choose their own role
+enum Role in any order { Member, Boss }
+table Person existing "people" { id: Int role: Role }
+settings { owner: Email }
+drop table Nothing
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 also under another name, and in a function
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+fn save(user: SignedIn, on: Bool) uses db.write { db.update(User where .id == user.id set .admin = on) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { let yes = form.admin save(user, yes) return json(1) }
+//# ok a choice that people may make themselves, or that only some may
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = if form.admin { true } else { false })) }
+//# ok nothing goes by it, or only those set it who have it
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# ok only an admin makes others one
+route POST "/x/{id: Id<User>}" access signed_in(user) when user.admin form { admin: Bool } uses db.write { return json(db.update(User any_owner where .id == id set .admin = form.admin)) }
+//# ok how often each visitor may
+route POST "/x" access public limit 5 per hour form { a: Int min 0 max 9 } { return json(form.a) }
+route GET "/y" access signed_in(user) limit 1_000 per day { return json(1) }
+route POST "/z" limit 1 per minute access public work { return json(1) }
+//# OP001 a limit without a time
+route POST "/x" access public limit 5 { return json(1) }
+//# OP001 a limit of nothing
+route POST "/x" access public limit 0 per hour { return json(1) }
+//# OP001 a limit in another time
+route POST "/x" access public limit 5 per week { return json(1) }
+//# OP001 two limits
+route POST "/x" access public limit 5 per hour limit 9 per day { return json(1) }
+//# OP300 a limit on what a service sends
+route POST "/x" access signed_by(stripe, settings.link_key) limit 5 per hour { return json(1) }
+//# ok a route that asks which choice it is
+enum Role in any order { Member, Boss }
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write {
+  if form.admin and user.name != "Ann" { return forbidden() }
+  return json(db.update(User where .id == user.id set .admin = form.admin))
+}
+//# OP301 a list of people without a person in the column that is named
+table Plan owned by owner { owner: Id<User> name: Text max 9 read by Crew.plan }
+table Crew owned by plan { plan: Id<Plan> cascade person: Id<User> cascade unique .plan, .person }
+//# ok a line that goes by a fixed day
+table Event owned by owner { owner: Id<User> day: Date read by everyone where .day == date("2026-01-01") }
+//# OP300 work for people who are signed in
+route POST "/x" access signed_in(user) work { return redirect("/login") }
+//# OP300 work for a page
+route GET "/x" access public work { return not_found() }
+//# OP102 a column with a name that Postgres would cut off
+table Long { aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: Int }
+//# OP103 a field without a name
+type Sent { name: Text as "" }
+//# OP103 a field with a very long name
+type Sent { name: Text as "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" }
+//# OP103 a field with a line break in its name
+type Sent { name: Text as "a\nb" }

@@ -805,7 +805,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             _ => "anyone".into(),
         };
         said.entry(format!("{} {}", r.method, r.path), "");
-        said.line(format!("who:   {who}{}", if r.work.is_some() { ", after a moment of work for their computer" } else { "" }));
+        let often = r.limit.as_ref().map_or(String::new(), |(n, per, _)| {
+            let each = if matches!(r.access, Some(Access::SignedIn(..))) { "person" } else { "visitor" };
+            format!(", at most {n} times for each {each} in a {}", per.word()).replace(" 1 times", " once").replace("a hour", "an hour")
+        });
+        said.line(format!("who:   {who}{}{often}", if r.work.is_some() { ", after a moment of work for their computer" } else { "" }));
         let trusted = match &r.access {
             Some(Access::SignedIn(who, s, Some(e))) => picks.get_or_insert_with(|| Picks::new(p)).picked(who, *s, e),
             by => matches!(by, Some(Access::SignedBy { .. })),

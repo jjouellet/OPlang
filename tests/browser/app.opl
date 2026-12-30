@@ -138,6 +138,7 @@ route POST "/odd" access public form { method: Text max 20, action: Text max 20,
   return redirect("/odd")
 }
 route GET "/odd/search" access public query { action: Text? max 20, id: Text? max 20 } {
+  let _ = query.id
   return page("Odd search", <form action="/odd/search" live><input name="action" aria-label="a"/><input name="id" aria-label="b"/><p id="is" live>{query.action ?? "nothing"}</p></form>)
 }
 route GET "/map/far" access public { return page("Far", <guest is="map" class="box" title="Far away" takes={[Place { name: "Far", lat: 52.0, lng: 100_000_000_000_000.0 }]}/>) }

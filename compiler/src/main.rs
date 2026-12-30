@@ -9,6 +9,7 @@ mod notices;
 /// Shared with the runtime, so both read dates and numbers the same way.
 #[path = "../../runtime/src/parse.rs"]
 mod parse;
+mod second;
 mod sql;
 mod syntax;
 mod walk;
@@ -320,6 +321,12 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
         made = rust;
         p.seen = std::mem::take(&mut made.seen);
         all.extend(more);
+    }
+    // Nothing of ours may leave out for whom a query is, so another part looks once more.
+    if all.is_empty() {
+        for (span, why) in second::check(&made.rust, &p, &s.text) {
+            all.push(Diag { code: "OP999", msg: format!("This is a mistake in oplang, and not in your program: {why}"), span, help: Some("Please report it, with this part of the program. Until then, nothing is built, because this could show or change what belongs to someone else.".into()), edit: None });
+        }
     }
     all.extend(s.problems.iter().cloned());
     // A key without quotes is wrong in more ways, and each would show a part of it.
@@ -1035,7 +1042,7 @@ mod tests {
             let mut want: Vec<&str> = title.split(' ').take_while(|w| w.starts_with("OP")).collect();
             want.sort();
             let shared = if title.ends_with(" (alone)") { "" } else { shared };
-            let diags = problems(format!("{shared}\n{code}"));
+            let diags = every_problem(format!("{shared}\n{code}"));
             let mut got: Vec<&str> = diags.iter().map(|d| d.code).collect();
             got.sort();
             if got != want {
@@ -1046,10 +1053,27 @@ mod tests {
         assert!(wrong.is_empty(), "\n{} cases are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// Many programs in here take a field only to have one, and are about something else.
+    /// The cases, the guide and the random programs hear about that, and about whoever
+    /// picks their own role.
+    fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
+        let (p, made, mut all) = super::analyze(s);
+        all.retain(is_said);
+        (p, made, all)
+    }
+    fn is_said(d: &Diag) -> bool {
+        !d.msg.ends_with(" and does nothing with it.") && !d.msg.contains(", people choose their own ")
+    }
+
     /// Finds the problems, and writes them out in both ways.
     fn problems(text: String) -> Vec<Diag> {
+        let mut all = every_problem(text);
+        all.retain(is_said);
+        all
+    }
+    fn every_problem(text: String) -> Vec<Diag> {
         let s = Source::new(text, vec![("case".into(), 0)], ".".into());
-        let (p, _, all) = analyze(&s);
+        let (p, _, all) = super::analyze(&s);
         // An older version that someone compares with can have any problem.
         let said = s.explain(&p);
         assert_eq!(explain::changes(&said, &said), "Nothing is different.\n");
@@ -1059,7 +1083,7 @@ mod tests {
         all
     }
     fn codes(text: String) -> Vec<String> {
-        problems(text).iter().map(|d| format!("{}: {}", d.code, d.msg)).collect()
+        every_problem(text).iter().map(|d| format!("{}: {}", d.code, d.msg)).collect()
     }
 
     /// The guide is what AIs learn from, so what it says has to be true.
@@ -1071,7 +1095,7 @@ mod tests {
         assert_eq!(codes(app), Vec::<String>::new());
         let accounts_start = "table User { email: Email unique password: Password }\n";
 
-        let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret }", "");
+        let shared = include_str!("../../tests/cases.opl").split_once("//# ").unwrap().0.replace("form { title: Text max 9, pin: Secret } { let _title = form.title let _pin = form.pin", "{");
         let without = shared.lines().filter(|l| !l.starts_with("settings ")).collect::<Vec<_>>().join("\n");
         assert_eq!(codes([&without, whole("settings {\n"), whole("// Sign something.")].concat()), Vec::<String>::new());
         let more = ["table Photo owned", "fn languages()", "route POST \"/forgot\"", "route POST \"/link\"", "route POST \"/email\"", "settings { github_key", "settings { stripe_hook", "settings { office"];
@@ -1092,7 +1116,7 @@ mod tests {
         for q in queries {
             let of = if q.contains("Remark") { "Remark" } else { "Paper" };
             let value = if q.starts_with("db.") { "let x = " } else { "" };
-            let one = format!("route POST \"/t/{{id: Id<{of}>}}\" access signed_in(user) form {{ title: Text max 120, text: Text max 900, friend: Id<User> }} uses db.read, db.write {{ let friend = db.one(User any_owner where .id == form.friend)?\n{value}{q}\nreturn redirect(\"/teams\") }}");
+            let one = format!("route POST \"/t/{{id: Id<{of}>}}\" access signed_in(user) form {{ title: Text max 120, text: Text max 900, friend: Id<User> }} uses db.read, db.write {{ let friend = db.one(User any_owner where .id == form.friend)? let _title = form.title let _text = form.text\n{value}{q}\nreturn redirect(\"/teams\") }}");
             assert_eq!(codes(tables.clone() + &one).into_iter().filter(|c| !c.starts_with("OP203")).collect::<Vec<_>>(), Vec::<String>::new(), "the guide says this works: {q}");
         }
         assert_eq!(codes(tables + whole("route GET \"/search\"")), Vec::<String>::new());
@@ -1120,7 +1144,7 @@ mod tests {
                 let code = code.trim_matches('`');
                 let text = match ["fn ", "import ", "//"].iter().any(|k| code.starts_with(k)) {
                     true => format!("{shared}\n{code}\n"),
-                    false => format!("{shared}\nroute POST \"/t\" access signed_in(user) form {{ title: Text max 9, on: Bool }} {{ let notes = db.all(Note where .owner == user.id limit 5)\n{code}\nreturn redirect(\"/login\") }}\n"),
+                    false => format!("{shared}\nroute POST \"/t\" access signed_in(user) form {{ title: Text max 9, on: Bool }} {{ let _title = form.title let _on = form.on let notes = db.all(Note where .owner == user.id limit 5)\n{code}\nreturn redirect(\"/login\") }}\n"),
                 };
                 // The table does not show `uses` lines.
                 codes(text).into_iter().filter(|c| !c.starts_with("OP202")).collect::<Vec<_>>()
@@ -1998,7 +2022,7 @@ type Line { sku: Text max 8 parts: [Part] note: Text? }
 type Part { size: Int min 1 color: Color }
 type Wish { sku: Text max 7 }
 type Unused { x: Int }
-route POST \"/w\" access public body { wish: Wish? } uses db.read { return json(db.count(Shop)) }
+route POST \"/w\" access public limit 5 per hour body { wish: Wish? } uses db.read { return json(db.count(Shop)) }
 route GET \"/go\" access public query Going { let to = url.parse(query.to)? return if query.to == \"\" { moved(\"/go?to=x\") } else { redirect_outside(to) } }
 route GET \"/old\" access public { return moved(\"https://example.com/{1}\") }
 type Going { to: Text max 9 }";
@@ -2022,7 +2046,7 @@ type Going { to: Text max 9 }";
 
 PAGES AND ACTIONS
   POST /w
-    who:   anyone
+    who:   anyone, at most 5 times for each visitor in an hour
     does:  reads Shop
     takes: wish (Wish?)
   GET /go

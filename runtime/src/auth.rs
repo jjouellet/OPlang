@@ -284,12 +284,14 @@ impl<'a> Ctx<'a> {
         self.one(take, &[&Sha256::digest(token.trim()).as_slice(), &purpose], read).await
     }
 
-    /// For a route with a `limit`: whether this account, or this visitor without one, has
-    /// not asked for it more often than that.
-    pub fn limited(&self, route: usize, most: u32, per: Per) -> Result<(), Stop> {
-        let who = match self.user.get() {
+    /// For a route with a `limit`: whether this account has not asked for it more often than
+    /// that, or this visitor where nobody has to be signed in. There, whoever has ten accounts
+    /// would get ten times as much.
+    pub fn limited(&self, route: usize, most: u32, per: Per, person: bool) -> Result<(), Stop> {
+        let who = match self.user.get().filter(|_| person) {
             Some((id, _)) => hashed(("route of", route, id)),
-            None => hashed(("route from", route, self.req.visitor())),
+            // What a page of another site loads, like an image, uses up nothing of theirs.
+            None => hashed(("route from", route, self.req.visitor(), self.req.loaded_elsewhere())),
         };
         let mut asked = lock(&ASKED[per as usize]);
         // Whoever can fill this comes from so many addresses that no limit stops them.

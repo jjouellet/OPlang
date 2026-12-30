@@ -46,6 +46,7 @@ route POST "/register" access public form { email: Email, password: Secret } use
   return json(auth.login(form.email, form.password))
 }
 route POST "/knock" access public limit 3 per hour { return json(1) }
+route GET "/knock/seen" access public(visitor) limit 2 per hour { return json(visitor.is_some()) }
 route POST "/knock/day" access public limit 1 per day { return json(1) }
 route POST "/knock/in" access signed_in(user) limit 2 per minute { return json(user.id) }
 route POST "/session" access public form { email: Email, password: Secret } uses auth { return json(auth.login(form.email, form.password)) }

@@ -948,7 +948,7 @@ def client(which, lines, file):
     """Runs these there, and gives what the database says, and what is wrong: the number for that, the words, and the line."""
     (host, port), lines = MYSQLS[which].split(":"), [f"SET sql_mode = '{SQL_MODE}';", *lines]
     with open(file, "w", encoding="utf-8") as f: f.write("\n".join(lines))
-    with open(file, encoding="utf-8") as f: r = run(["mariadb", "--no-defaults", "-h", host, "-P", port, "-uroot", "-ptest", "-NB", "--force", "--default-character-set=utf8mb4"], stdin=f)
+    with open(file, encoding="utf-8") as f: r = run(["mariadb", "--no-defaults", "--comments", "-h", host, "-P", port, "-uroot", "-ptest", "-NB", "--force", "--default-character-set=utf8mb4"], stdin=f)
     wrong = [(int(code), words, lines[int(line) - 1]) for code, line, words in re.findall(r"^ERROR (\d+) (?:\(\w+\) )?at line (\d+)[^:]*: (.*)", r.stderr, re.M)]
     return r.stdout, wrong or ([(0, r.stderr[:500], "")] if r.returncode else [])
 MADE = {}  # The tables that this process made last in each of those databases.

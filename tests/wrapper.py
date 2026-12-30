@@ -45,7 +45,7 @@ WORK = inside
 
 # ---- only git knows whether a file with keys is safe ----
 check("git ignores it, or there is no git", all("git does not" not in oplang("run", "shop", git=n)[0] for n in (0, 127, 128)))
-check("git is asked about the right file", open(f"{W}/git").read() == "-C shop -c core.fsmonitor=false check-ignore -q .env ", open(f"{W}/git").read())
+check("git is asked about the right file", open(f"{W}/git").read() == "--no-pager -C shop -c core.fsmonitor=false check-ignore -q .env ", open(f"{W}/git").read())
 
 # ---- the settings of the program ----
 said, _, asked = oplang("run", "shop", APP_B_KEY="hunter2 b", APP_NAME="", DATABASE_URL="hunter2 c", OP_MAIL="smtps://me:hunter2@x", OTHER="d")
@@ -69,12 +69,13 @@ def asked_for(*args, **env):
     _, given, asked = oplang(*args, **env)
     db, gone = (open(f"{W}/{n}").read().split("\0")[:-1] if os.path.exists(f"{W}/{n}") else None for n in ("started", "rm"))
     return given, asked and asked[asked.index("--network") + 1], db, gone, asked
-for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as ann get("/") }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('settings { a: Text as "get" }', False)]:
+for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as ann get("/") }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('test "a" { as ann // someone, "//"\n    // and now\n get "/" }', True), ('test "http://x" {as // who\n ann get "/" }', True), ('settings { a: Text as "get" }', False), ('test "a" { let has = ann let get = 1 }', False)]:
     put(f"{WORK}/pages/a.opl", text)
     given, network, db, gone, asked = asked_for("test", "pages", DATABASE_URL="postgres://real")
     name = db and db[db.index("--name") + 1]
     check(f"a database for {text!r}: {opens}", given == ["test", "pages"] and (network == f"container:{name}" and db[db.index("--network") + 1] == "none" and gone == ["rm", "-fv", name] if opens else (network, db, gone) == ("host", None, None)), (given, network, db, gone))
 put(f"{WORK}/pages/a.opl", 'test "a" { as ann get "/" }')
+check("it is one build of it, and no other", re.fullmatch("postgres:17-alpine@sha256:[0-9a-f]{64}", next(a for a in asked_for("test", "pages")[2] if a.startswith("postgres"))))
 check("only tests get one", all(asked_for(c, "pages")[1:4] == ("host", None, None) for c in ("check", "build", "explain")))
 
 # ---- demo, for a program in any folder ----
@@ -300,13 +301,23 @@ for args, why in [(["nowhere"], "no commit nowhere"), (["shop", "HEAD~9"], "no c
     check(f"changes {' '.join(args)}, which cannot be", why in said and given is None, (said, given))
 # A folder can come with a repository, and that with settings.
 ran = f"{W}/ran"
-for name, value in [("core.fsmonitor", f"touch {ran}; false"), ("filter.x.smudge", f"touch {ran}; cat"), ("diff.x.textconv", f"touch {ran}; cat"), ("log.showSignature", "true"), ("gpg.program", f"touch {ran}")]: git("config", name, value)
+for name, value in [("core.fsmonitor", f"touch {ran}; false"), ("filter.x.smudge", f"touch {ran}; cat"), ("diff.x.textconv", f"touch {ran}; cat"), ("log.showSignature", "true"), ("pager.check-ignore", f"touch {ran}; cat"), ("gpg.program", f"touch {ran}")]: git("config", name, value)
 put(f"{WORK}/.gitattributes", "*.opl filter=x diff=x\n"); os.utime(f"{WORK}/shop/a.opl")
 file = git("hash-object", "-w", "--stdin", input="x"); inside = git("mktree", input=f"100644 blob {file}\tout.opl\n"); tree = git("mktree", input=f"040000 tree {inside}\t..\n100644 blob {file}\ta.opl\n")
 bad = git("commit-tree", tree, "-m", "x")
 said, given, files = changes("shop"); check("nothing of what a repository says is run", files == now and not os.path.exists(ran), (said, files))
 said, given, files = changes(".", bad); check("and nothing leads out of the folder", files == {"a.opl": b"x"} and not os.path.exists(f"{W}/tmp/out.opl"), (said, files, os.listdir(f"{W}/tmp")))
 check("nothing of it stays", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
+# At a terminal, git starts what a folder names for showing something.
+kept = re.search("(?ms)^kept_out_of_git[(][)] {.*?^}", open(f"{REPOSITORY}/tool/run.sh").read())[0]; asks = "git -C . check-ignore .env"
+put(f"{WORK}/.gitignore", ".env\n"); put(f"{WORK}/.env", "x")
+def on_a_screen(run):
+    main, screen = pty.openpty(); subprocess.run(["bash", "-c", run], cwd=WORK, stdin=screen, stdout=screen, stderr=screen, env={"PATH": os.environ["PATH"], "HOME": W}); os.close(screen); os.close(main)
+    was = os.path.exists(ran)
+    if was: os.remove(ran)
+    return was
+check("nor what it says about a terminal", (on_a_screen(asks), on_a_screen(f"{kept}; kept_out_of_git ./.env")) == (True, False))
+for n in (".gitignore", ".env"): os.remove(f"{WORK}/{n}")
 # git gets what is missing in such a folder with the program that the folder names. A file that is only in there tells it what to ignore.
 LAZY = f"{WORK}/lazy"; put(f"{LAZY}/a.opl", "one"); put(f"{LAZY}/.gitignore", ".env\n"); put(f"{LAZY}/.env", "APP_A_KEY=hunter2\n")
 for args in (["init"], ["add", "a.opl", ".gitignore"], ["commit", "-m", "x"], ["update-index", "--skip-worktree", ".gitignore"]): git(*args, at=LAZY)
@@ -329,7 +340,7 @@ def needed(*files, event="pull_request"):
     ok, said = on_github(NEEDED, GITHUB_EVENT_NAME=event); said = dict(l.split("=", 1) for l in said.splitlines())
     return ok, said.get("code"), said.get("mac"), len(json.loads(said.get("systems", "[]")))
 git("init", at=PULL); check("a change that cannot be looked at stops there", needed() == (False, None, None, 0))
-for files, *want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], "false", "false", 1), (["README.md", "GUIDE.md"], "true", "false", 1), (["SERVER.md"], "true", "false", 1), (["BEST_PRACTICES.md"], "true", "false", 1),
+for files, *want in [(["README.md", "TODO.md", ".github/ISSUE_TEMPLATE/idea.md"], "false", "false", 1), (["README.md", "GUIDE.md"], "true", "false", 1), (["SERVER.md"], "true", "false", 1), (["BEST_PRACTICES.md"], "true", "false", 1), (["LICENSE"], "true", "false", 1),
                      (["tool/run.sh"], "true", "true", 13), (["examples/README.md"], "true", "false", 1), (["compiler/src/main.rs"], "true", "false", 1), (["compiler/src/alone.rs"], "true", "true", 1), (["tests/apart.sh"], "true", "true", 1), (["README.md", ".github/mac.sh"], "true", "true", 1), ([], "true", "false", 1),
                      (["README.md", "deploy/server.sh"], "true", "true", 13), (["tests/client.py"], "true", "false", 13), ([".github/needed.sh"], "true", "true", 13), ([".github/workflows/tests.yml"], "true", "true", 13), ([".github/workflows/release.yml"], "true", "false", 13)]:
     got = needed(*files); check(f"what a change of {' and '.join(files) or 'nothing'} needs", got == (True, *want), got)
@@ -413,9 +424,13 @@ r = [install(*a, **e) for a, e in ((["0.9.9"], {}), (["../0.2.1"], {}), (["1.0; 
 check("nor does what cannot be", {a[0] for a in r} == {1} and {a[2][0] for a in r} == {"0.3.0"} and "no release yet" in r[6][1] and not {n for a in r for n in a[3]}, r)
 r = [install("0.2.1"), install("v0.2.1"), install("--preview")]; check("an older one, and a preview", [a[2] for a in r] == [["0.2.1"], ["0.2.1"], ["0.3.1-preview.12"]], r)
 r = install(SYS="Darwin", CPU="arm64", dir=f"{W}/mac"); check("a Mac gets its own", r[0] == 0 and "macos-aarch64" in r[1], r)
-put(f"{NET}/gh/gh", f'#!/bin/bash\necho "$*" >>"{W}/gh"; case "$*" in *--help | "auth status") ;; *) echo "no attestation"; exit $SIGNED ;; esac\n', 0o755)
+put(f"{NET}/gh/gh", f'#!/bin/bash\necho "$*" >>"{W}/gh"; case "$*" in *--help) echo "$HELP" ;; "auth status") ;; *) echo "no attestation"; exit $SIGNED ;; esac\n', 0o755)
 r = [install("0.2.1", PATH=f"{NET}/gh:{NET}/bin:{os.environ['PATH']}", SIGNED=s, dir=f"{W}/signed{s}") for s in ("0", "1")]
-check("where GitHub's own tool is, it says whether GitHub built it", [a[0] for a in r] == [0, 1] and r[1][2] == [] and "GitHub says that it built this" in r[0][1] and "--signer-workflow labboy0276/OPlang/.github/workflows/release.yml" in open(f"{W}/gh").read(), r)
+check("where GitHub's own tool is, it says whether GitHub built it", [a[0] for a in r] == [0, 1] and r[1][2] == [] and "GitHub says that it built this" in r[0][1] and "--signer-workflow labboy0276/OPlang/.github/workflows/release.yml" in open(f"{W}/gh").read() and "source-ref" not in open(f"{W}/gh").read(), r)
+r = install("0.2.1", PATH=f"{NET}/gh:{NET}/bin:{os.environ['PATH']}", SIGNED="0", HELP="  --source-ref string", dir=f"{W}/signed0")
+check("and that it was built from main, where it can say that", r[0] == 0 and "OPlang --source-ref refs/heads/main --signer-workflow" in open(f"{W}/gh").read(), r)
+r = [install(newest=n, OPLANG_UPDATES=u) for n, u in (("0.2.1", "0.3.1-preview.12"), ("0.2.1", "0.2.1-preview.3"), ("0.2.1", "0.2.0"))]
+check("a preview stays when the newest release is older", "goes back to that release" in r[0][1] and [a[2] for a in r] == [["0.3.1-preview.12"], ["0.2.1"], ["0.2.1"]], r)
 
 def update(*args, newest="0.3.0", **env):
     """`oplang update` of a fresh copy: how it ends, what it says, which version is there then, and what Docker does."""

@@ -35,7 +35,8 @@ SQL_MODE = "ANSI_QUOTES,STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_UNSIGNED_SUBTR
 def mysql(which, db, q, *more):
     """What one of those says to this. It is an error when it says that something is wrong."""
     host, port = MYSQLS[which].split(":")
-    r = subprocess.run(["mariadb", f"-h{host}", f"-P{port}", "-uroot", "-ptest", "--default-character-set=utf8mb4", "-NBr", *more, *([db] if db else [])], input=q, capture_output=True, text=True)
+    # Without --comments, it leaves out the hints for the database that stand in a query.
+    r = subprocess.run(["mariadb", "--comments", f"-h{host}", f"-P{port}", "-uroot", "-ptest", "--default-character-set=utf8mb4", "-NBr", *more, *([db] if db else [])], input=q, capture_output=True, text=True)
     if r.returncode: raise RuntimeError(f"{q}\n{r.stderr}")
     return r.stdout.strip()
 def until(f, seconds=8):

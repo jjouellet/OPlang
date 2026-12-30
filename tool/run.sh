@@ -43,7 +43,8 @@ export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none
 kept_out_of_git() {
   [ -f "$1" ] || return 0
   # 1 means no. Everything else: there is no git here, or no repository.
-  git -C "$(dirname "$1")" -c core.fsmonitor=false check-ignore -q "$(basename "$1")" 2>/dev/null && said=0 || said=$?
+  # At a terminal, git would start the pager that the folder names.
+  git --no-pager -C "$(dirname "$1")" -c core.fsmonitor=false check-ignore -q "$(basename "$1")" >/dev/null 2>&1 && said=0 || said=$?
   [ $said = 1 ] || return 0
   # Every backup has another name, and one line will do for all of them.
   line=$(basename "$1"); case $line in *.sql.gz) line='*.sql.gz' ;; esac
@@ -59,7 +60,7 @@ compare() {
   [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
   [ -d "$at" ] || stop "there is no folder $at."
   # What a repository says about itself can name programs that git should run. None of these do that.
-  ours() { git -C "$at" -c core.fsmonitor=false -c log.showSignature=false "$@"; }
+  ours() { git --no-pager -C "$at" -c core.fsmonitor=false -c log.showSignature=false "$@"; }
   ours rev-parse --git-dir >/dev/null 2>&1 || stop "git knows nothing about $at, so there is no older version to compare with."
   commit=$(ours rev-parse -q --verify "$since^{commit}" 2>/dev/null) || stop "git has no commit $since here."
   old=$(new_folder); trap 'rm -rf "$old"' EXIT
@@ -77,11 +78,16 @@ compare() {
   else "${run[@]}" -v "$old":/old:ro "$toolchain" changes /old "$at"; fi
 }
 # Whether a test of the program in $at opens a page. Those need an empty database.
-# It can go over several lines, so all of it becomes one. With -q, nobody would read to the end.
+# It can go over several lines, also with a comment at the end of one, so all of it becomes one,
+# with another character for the end of a line. With -q, nobody would read to the end.
 opens_pages() {
-  { find "$at" -name '*.opl' -type f -exec cat {} + 2>/dev/null || true; } | LC_ALL=C tr '\n' ' ' |
-    LC_ALL=C grep -E '(^|[[:space:]{])as[[:space:]]+[a-z][a-z0-9_]*[[:space:]]+(get|post|put|patch|delete)[[:space:]"(]' >/dev/null
+  local end=$'\001' gap
+  gap="([[:space:]$end]|//[^$end]*$end)"
+  { find "$at" -name '*.opl' -type f -exec cat {} + 2>/dev/null || true; } | LC_ALL=C tr '\n' '\001' |
+    LC_ALL=C grep -aE "(^|[^a-zA-Z0-9_])as$gap+[a-z][a-z0-9_]*$gap+(get|post|put|patch|delete)([^a-zA-Z0-9_]|\$)" >/dev/null
 }
+# The database for tests and demos, exactly this build of it.
+postgres=postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 db=
 no_db() { [ -z "$db" ] || docker rm -fv "$db" >/dev/null 2>&1 || true; db=; }
 # Runs our toolchain ($with) next to a database of its own, in a network that leads nowhere.
@@ -89,7 +95,7 @@ no_db() { [ -z "$db" ] || docker rm -fv "$db" >/dev/null 2>&1 || true; db=; }
 with_db() {
   local i end code=0 inside=("${run[@]}")
   db=oplang-pages-$$
-  docker run -d --name "$db" --network none -m 1g -e POSTGRES_PASSWORD=test postgres:17-alpine -c fsync=off >/dev/null
+  docker run -d --name "$db" --network none -m 1g -e POSTGRES_PASSWORD=test "$postgres" -c fsync=off >/dev/null
   # Not with `timeout`, which a Mac does not have.
   end=$((SECONDS + 60))
   until docker exec "$db" psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
@@ -119,7 +125,7 @@ demo() {
     out=${HOST:-127.0.0.1}:$PORT:$PORT db=127.0.0.1
     export HOST=0.0.0.0 OPLANG_NETWORK=container:oplang-demo-db
   fi
-  docker run -d --name oplang-demo-db -p "$out" -e POSTGRES_PASSWORD=demo postgres:17-alpine >/dev/null
+  docker run -d --name oplang-demo-db -p "$out" -e POSTGRES_PASSWORD=demo "$postgres" >/dev/null
   end=$((SECONDS + 60))
   until docker exec oplang-demo-db psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
     [ $SECONDS -lt $end ] || stop "the database did not start."

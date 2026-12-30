@@ -26,6 +26,8 @@ pub(crate) use picked::Picks;
 pub(crate) const EFFECTS: [&str; 13] =
     ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail", "jobs"];
 /// What a link to a page must not cause.
+/// How long a setting can be: Linux gives a program no longer ones.
+const LONGEST_SETTING: f64 = 100_000.0;
 const CHANGES: [&str; 6] = ["db.write", "auth", "cookies", "http.write", "mail", "jobs"];
 const BUILT_IN: [&str; 26] = [
     "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Language", "Url", "Html", "Xml",
@@ -1274,6 +1276,11 @@ impl<'p> Gen<'p> {
     fn declarations(&mut self) {
         let p = self.p;
         self.columns(&p.settings, "setting", false);
+        for c in p.settings.iter().filter(|c| matches!(*bare(&c.ty), Ty::Text | Ty::SecretKey)) {
+            if c.limits.min.as_ref().and_then(|m| m.parse::<f64>().ok()).is_some_and(|m| m > LONGEST_SETTING) {
+                self.err("OP103", format!("No setting can have as many characters as `{}` needs.", c.name), c.s).help = Some(format!("Ask for {LONGEST_SETTING} at most."));
+            }
+        }
         self.databases();
         let (mut names, mut tables) = (HashSet::new(), HashSet::new());
         let types = p.tables.iter().map(|t| (&t.name, t.s)).chain(p.enums.iter().map(|e| (&e.name, e.s)));
@@ -5387,6 +5394,8 @@ impl<'p> Gen<'p> {
         }
         let end = |l: &Option<String>| l.as_ref().and_then(|l| l.parse::<f64>().ok());
         let (min, max) = (end(&c.limits.min), end(&c.limits.max));
+        // One that has to be longer than any setting can be is a mistake, which has been said.
+        let min = min.map(|m| if matches!(c.ty, Ty::Text | Ty::SecretKey) { m.min(LONGEST_SETTING) } else { m });
         let long = |usual: f64| usual.max(min.unwrap_or(0.0)).min(max.unwrap_or(f64::MAX)) as usize;
         let value = match &c.ty {
             Ty::Text if self.p.services.iter().any(|s| server_says(&s.address) && matches!(&s.address.k, E::Field(_, n, _) if *n == c.name)) => {
@@ -5621,7 +5630,7 @@ impl<'p> Gen<'p> {
             if matches!(r.access, Some(Access::SignedBy { .. })) {
                 self.err("OP300", "A service sends what it has to say, however often that is. What this refuses is lost.", *s).help = Some("Leave out the `limit`.".into());
             }
-            _ = writeln!(body, "cx.limited({i}, {n}, rt::Per::{per:?})?;");
+            _ = writeln!(body, "cx.limited({i}, {n}, rt::Per::{per:?}, {})?;", matches!(r.access, Some(Access::SignedIn(..))));
         }
         if let Some(Takes { kind, s, cols, of }) = &r.input {
             let (ty, name) = match of {

@@ -1192,6 +1192,11 @@ impl<'p> Gen<'p> {
                     right.extend(self.beyond(&need, &asks, ps).test().map(|r| format!(" AND {r}")));
                 }
             }
+            // Here, MySQL 8.4 can forget what is asked inside of an `EXISTS`, like for whom that is,
+            // when it turns it into a join (semijoin). Then people see what they may not.
+            if ps.away.is_some() {
+                right = right.replace("(SELECT ", "(SELECT /*+ NO_SEMIJOIN() */ ");
+            }
             sql = sql.replace(&format!("{RIGHT}{n}{RIGHT}"), &right);
         }
         sql.replace("CASE WHEN true AND ", "CASE WHEN ")

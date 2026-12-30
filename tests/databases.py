@@ -275,6 +275,12 @@ create table tasks (id bigint not null auto_increment primary key, project_id bi
 insert into projects values (1, 1, 'of ann', false, null), (2, 2, 'of bob', false, null), (3, 3, 'open', 2, null), (4, 3, 'of cat', false, 'short'), (5, 3, 'shared', false, 'fifteen or more letters');
 insert into members values (2, 1, 'reader'), (1, 2, 'writer'), (3, 1, 'writer');
 insert into tasks (project_id, text) values (1, 'a1'), (1, 'a2'), (2, 'b1'), (3, 'c1');
+create table boards (id bigint not null primary key) stats_persistent=1 stats_auto_recalc=0;
+create table seats (id bigint not null primary key, person bigint not null, board bigint not null, key (board)) stats_persistent=1 stats_auto_recalc=0;
+create table things (id bigint not null primary key, seat bigint not null, key (seat)) stats_persistent=1 stats_auto_recalc=0;
+insert into boards values (1), (2), (3), (4), (5);
+insert into seats values (1, 3, 3), (2, 2, 2), (3, 3, 2), (4, 1, 2), (5, 1, 4), (6, 1, 1), (7, 1, 3);
+insert into things values (1, 3), (2, 5), (3, 1), (4, 6);
 """
 TEAMS = """
 settings { teams_db: SecretKey }
@@ -302,6 +308,13 @@ table Task existing "tasks" in teams owned by project {
   read by .project to read .title
   add, change .text, .done by .project to change .title
 }
+// MySQL can forget for whom it is, when it only knows of these tables that they were empty, and there is
+// no index on the person.
+table Board existing "boards" in teams { id: Int read by Seat.person }
+table Seat existing "seats" in teams owned by board { id: Int person: Id<User> board: Id<Board> read .board by Seat.person }
+table Thing existing "things" in teams { id: Int seat: Id<Seat> read by everyone }
+type Where { board: Id<Board>? }
+route GET "/things" access signed_in(user) uses db.read { return json([t.board for t in db.all(Thing for user into Where { board: .seat.board } order .id limit 9)]) }
 // A table of this program can point to one of the other's.
 table Pin owned by person { person: Id<User> cascade project: Id<Project> unique .person, .project }
 type Shown { id: Id<Project> title: Text }
@@ -995,9 +1008,12 @@ def teams(which):
     def post(path, who, **form): return got(s.ask("POST", path, form, who))
     # In this order they get the numbers that the rows there have.
     ann, bob, cat, dan, eve = [token(s.ask("POST", "/join", {"email": f"{n}@example.com", "password": f"{n} pass word", **({"staff": "on"} if n == "dan" else {})})[2]) for n in ("ann", "bob", "cat", "dan", "eve")]
-    def ids(path, who=None): return [r["id"] for r in get(path, who)]
-    check(f"{which}: whose rows they are there", said == "" and [ids("/projects", w) for w in (ann, bob, cat, dan, eve, None)] == [[1, 2, 3], [1, 2, 3], [3, 4, 5], [1, 2, 3, 4, 5], [3], [3]], (said, [get("/projects", w) for w in (ann, bob, cat, dan, eve, None)], s.said()))
+    def ids(path, who=None): rows = get(path, who); return [r["id"] for r in rows] if isinstance(rows, list) else rows
+    check(f"{which}: only an index that is missing", said.startswith("[note] Database `teams`: seats has no index on person,") and said.count("\n") == 1, said)
+    check(f"{which}: whose rows they are there", [ids("/projects", w) for w in (ann, bob, cat, dan, eve, None)] == [[1, 2, 3], [1, 2, 3], [3, 4, 5], [1, 2, 3, 4, 5], [3], [3]], (said, [get("/projects", w) for w in (ann, bob, cat, dan, eve, None)], s.said()))
     check(f"{which}: a link with a code, but none that someone can guess", [ids("/projects?code=" + c) for c in ("fifteen+or+more+letters", "short", "x", "")] == [[3, 5], [3], [3], [3]], ([get("/projects?code=" + c) for c in ("fifteen+or+more+letters", "short")], s.said()))
+    seen = [get("/things", w) for w in (ann, bob, cat, dan)]
+    check(f"{which}: what a row leads to, and only for whom that is", seen == [[2, 4, 3, 1], [2, None, None, None], [2, None, 3, None], [None] * 4], (seen, s.said()))
     check(f"{which}: parts of them", [ids("/tasks", w) for w in (ann, bob, cat, dan, eve)] == [[1, 2, 3, 4], [1, 2, 3, 4], [4], [1, 2, 3, 4], [4]], ([get("/tasks", w) for w in (ann, bob, cat, dan, eve)], s.said()))
     # The first may, the second only reads.
     check(f"{which}: changing them", [post(f"/projects/{p}", w, title=f"new {p}") for p, w in ((1, bob), (2, ann), (3, ann), (1, dan), (1, eve))] == [1, 0, 1, 0, 0] and my("select group_concat(title order by project_no) from projects") == "new 1,of bob,new 3,of cat,shared", (my("select title from projects"), s.said()))

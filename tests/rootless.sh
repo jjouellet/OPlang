@@ -16,8 +16,9 @@ until inside docker info >/dev/null 2>&1; do
   [ $SECONDS -lt $end ] || { echo "FAIL a Docker without root does not start"; docker logs --tail 20 $name; exit 1; }
   sleep 0.5
 done
-docker image inspect postgres:17-alpine >/dev/null 2>&1 || docker pull -q postgres:17-alpine >/dev/null
-docker save oplang postgres:17-alpine | inside docker load -q >/dev/null
+docker save oplang | inside docker load -q >/dev/null
+# The build that ./oplang names, which `docker save` would leave without its number.
+inside docker pull -q "$(sed -n 's/^postgres=//p' tool/run.sh)" >/dev/null
 [[ $(inside docker info -f '{{.SecurityOptions}}') = *name=rootless* ]] || { echo "FAIL this Docker has root"; exit 1; }
 inside /project/tests/apart.sh
 echo "./oplang works with a Docker without root"

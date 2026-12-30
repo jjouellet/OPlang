@@ -392,6 +392,12 @@ def limited_routes():
     ann, bob = (token(s.ask("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in ("ann", "bob"))
     seen = [ask("/knock/in", ip, ann)[0] for ip in (3, 4, 5)] + [ask("/knock/in", 3, bob)[0]] + [ask("/knock/in", 6)[0] for _ in range(3)]
     check("who is signed in counts as an account, wherever they are, and others do not count at all", seen == [200, 200, 429, 200, 401, 401, 401], seen)
+    def seen_by(ip, cookie=None, **more): return s.ask("GET", "/knock/seen", cookie=cookie, headers={"X-Forwarded-For": f"198.51.100.{ip}", **{k.replace("_", "-"): v for k, v in more.items()}})
+    seen = [seen_by(7)[0], seen_by(7, ann)[0], seen_by(7, bob)[0], seen_by(7, ann)[0], seen_by(8, ann)[0]]
+    check("where nobody has to be signed in, more accounts do not get more", seen == [200, 200, 429, 429, 200], seen)
+    image = {"Sec_Fetch_Site": "cross-site", "Sec_Fetch_Mode": "no-cors", "Sec_Fetch_Dest": "image"}
+    seen = [seen_by(9, **image)[0] for _ in range(4)] + [seen_by(9)[0]] + [seen_by(9, Sec_Fetch_Site="cross-site", Sec_Fetch_Mode="navigate", Sec_Fetch_Dest="document")[0], seen_by(9)[0]]
+    check("another site cannot use up what a visitor may, and a link from there counts", seen == [200, 200, 429, 429, 200, 200, 429], seen)
     s.stop()
 
 def socket_from_systemd():

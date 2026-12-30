@@ -6287,6 +6287,35 @@ route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { ret
 route GET "/all" access signed_in(user) when user.admin { return json(1) }
 fn save(user: SignedIn, on: Bool) uses db.write { db.update(User where .id == user.id set .admin = on) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { let yes = form.admin save(user, yes) return json(1) }
+//# OP300 a choice that is only compared
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin == true)) }
+//# OP300 a choice through a function that gives it back
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+fn same(b: Bool) -> Bool { return b }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = same(form.admin))) }
+//# OP300 a word that makes someone an admin
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { kind: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.kind == "boss")) }
+//# OP300 a cookie that makes someone an admin
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) uses db.write, request { return json(db.update(User where .id == user.id set .admin = cookie.get("a") == "1")) }
+//# OP300 a name that can change
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { var yes = false yes = form.admin return json(db.update(User where .id == user.id set .admin = yes)) }
+//# OP300 a question about something else as well
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool, note: Text max 9 } uses db.write {
+  if not form.admin and form.note == "" { return forbidden() }
+  return json(db.update(User where .id == user.id set .admin = form.admin))
+}
+//# OP300 a route that asks in its body
+route GET "/all" access signed_in(user) { if not user.admin { return forbidden() } return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a route that asks with a function
+fn boss(u: SignedIn) -> Bool { return u.admin }
+route GET "/all" access signed_in(user) when boss(user) { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
 //# ok a choice that people may make themselves, or that only some may
 route GET "/all" access signed_in(user) when user.admin { return json(1) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = if form.admin { true } else { false })) }
@@ -6325,6 +6354,10 @@ table Event owned by owner { owner: Id<User> day: Date read by everyone where .d
 route POST "/x" access signed_in(user) work { return redirect("/login") }
 //# OP300 work for a page
 route GET "/x" access public work { return not_found() }
+//# OP103 a setting that is longer than any can be
+settings { shop: Text min 3_000_000_000 max 4_000_000_000 }
+//# OP103 a key like that
+settings { shop_key: SecretKey min 3_000_000_000 max 4_000_000_000 }
 //# OP102 a column with a name that Postgres would cut off
 table Long { aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: Int }
 //# OP103 a field without a name

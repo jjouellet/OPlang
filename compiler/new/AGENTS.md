@@ -2,7 +2,7 @@
 
 This site is written in OPlang. You have not seen that language before, so do not fill gaps from other languages.
 
-1. Read the guide first, all of it: `oplang guide`. It is the whole language.
+1. Read the guide first, all of it: `oplang guide`. It is the whole language. If this site takes the place of one in another language or framework, read https://github.com/labboy0276/OPlang/blob/main/MIGRATING.md too.
 2. The program is all `.opl` files in this folder. Run `oplang check --json .` after every change, and fix each problem it reports.
 3. When it passes, write `test` blocks and run `oplang test .`, which needs Docker. For every rule about who may see or change what, write one that opens the page as someone who may not. Rows that no form makes, a test adds itself with `db.insert(...)`. Never make a route for that.
 4. Run `oplang explain .` and compare what it says with what was asked for. Go through `ANYONE CAN SEE` and `EVERY ACCOUNT CAN SEE` column by column, and tell the person about each one with something about people in it. When you change something that was there already, also run `oplang changes .`, and tell the person in a few words what the site can do now that it could not do before, above all who gets to see or change more. Then go through `oplang practices`, which has what compiles and can still be wrong.

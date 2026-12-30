@@ -43,5 +43,5 @@ check "the notices of what is in it" notices
 check "what is new since the last commit" older
 check "run, and a browser gets to it" page 8123 / "It works" "$oplang" run small
 check "demo" page 8124 /login "<form" "$oplang" demo notes
-[ -z "$(docker ps -aq -f name='^oplang-demo-db$')" ] || { echo "FAIL demo leaves its database behind"; failed=1; }
+[ -z "$(docker ps -aq -f name='^oplang-demo-db-')" ] || { echo "FAIL demo leaves its database behind"; failed=1; }
 exit $failed

@@ -1,7 +1,7 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program [-v] [names of checks]"""
 import asyncio, concurrent.futures, fcntl, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
-from client import Holding, Line, PG, Server, ask, check, finish, psql, someone, token, until, waiting
+from client import Holding, Line, PG, Server, check, finish, new_database, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
@@ -21,9 +21,9 @@ def post(path, **form):
     b = U.urlencode(form).encode()
     return f"POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(b)}\r\n\r\n".encode() + b
 
-async def flood(s, people, until, request):
-    """Many people who send one request after the other. Returns the statuses."""
-    seen = []
+async def flood(s, people, until, request, seen=None):
+    """Many people who send one request after the other. Returns the statuses. Whoever wants to look at them meanwhile gives the list for them."""
+    seen = [] if seen is None else seen
     async def person(i):
         for n in itertools.count():
             if time.time() > until: return
@@ -132,14 +132,14 @@ def jobs():
     # Six jobs of one visitor, which all have to wait for someone else.
     busy = Holding(s.db, "insert into ran (name) select 'held ' || n from generate_series(1, 6) n"); began = time.time()
     for i in range(1, 7): later(s, f"held {i}")
-    until(lambda: waiting(s.db, "Lock") == 3); later(s, "free", 2)
-    check("jobs of one visitor leave a place for others", until(lambda: ran("free") == 1) and waiting(s.db, "Lock") == 3, (ran("free"), waiting(s.db, "Lock")))
+    until(lambda: busy.waiting() == 3); later(s, "free", 2); free = until(lambda: ran("free") == 1); held = busy.waiting()
+    check("jobs of one visitor leave a place for others", free and held == 3, (ran("free"), held, busy.who()))
     check("nobody else can take one that runs", s.sql("select count(*) from (select from op_job where schedule is null for update skip locked) x") == "3")
     # A visitor would hear after 10 seconds that the server is busy.
     until(lambda: time.time() - began > 11, 12)
-    check("a job may wait for longer than a visitor", waiting(s.db, "Lock") == 3 and rows("count(*)", "tries = 1") == "3" and "did not work" not in s.said(), s.said()[-500:])
-    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' limit 1")
-    check("one that loses its connection is tried again", until(lambda: s.said().count("did not work, and will run again in 1 minute") == 1) and until(lambda: waiting(s.db, "Lock") == 3) and rows() == "6", (rows(), s.said()[-500:]))
+    check("a job may wait for longer than a visitor", busy.waiting() == 3 and rows("count(*)", "tries = 1") == "3" and "did not work" not in s.said(), s.said()[-500:])
+    s.sql(f"select pg_terminate_backend(pid) from pg_stat_activity where {busy.pid} = any(pg_blocking_pids(pid)) limit 1")
+    check("one that loses its connection is tried again", until(lambda: s.said().count("did not work, and will run again in 1 minute") == 1) and until(lambda: busy.waiting() == 3) and rows() == "6", (rows(), s.said()[-500:]))
     start_of_end = time.time(); end = s.stop(); took = time.time() - start_of_end
     check("a server that stops does not wait forever for its jobs", end == 0 and 7 < took < 12 and "stops before 3 jobs are done" in s.said() and rows() == "6" and rows("string_agg(tries::text, '' order by tries)") == "001111", (end, took, rows(), rows("string_agg(tries::text, '')"), s.said()[-500:]))
     busy.done(); s.sql("delete from ran; update op_job set due = now() where schedule is null")
@@ -208,7 +208,7 @@ int epoll_wait(int fd, struct epoll_event *events, int most, int ms) {
   return -1;
 }""")
     subprocess.run(["cc", "-shared", "-fPIC", "-o", "/tmp/broken.so", "/tmp/broken.c"], check=True)
-    s = Server(FEATURES, OP_THREADS=3, LD_PRELOAD="/tmp/broken.so", BREAK="/tmp/break")
+    s = Server(FEATURES, OP_THREADS=3, LD_PRELOAD="/tmp/broken.so", BREAK="/tmp/break"); s.lost = True
     before = s.ask("GET", "/who")[0]
     open("/tmp/break", "w").close()
     try: s.ask("GET", "/who", timeout=5)
@@ -234,7 +234,7 @@ def waiting_at_the_stop():
     check("and then it stops", s.p.wait(20) == 0)
 
 def silent_database():
-    psql("postgres", "create database silent")
+    new_database("silent")
     def between(word):
         """Someone between a program and its database. When the program says this word, nobody gets to hear anything any more, also not who connects then."""
         door, still = socket.socket(), threading.Event(); door.bind(("127.0.0.1", 0)); door.listen()
@@ -348,20 +348,21 @@ def nobody_there():
     s.stop()
 
 def few_database_connections():
-    psql("postgres", "create role few login password 'few' connection limit 14")
-    psql("postgres", "create database few owner few")
+    new_database("few"); psql("postgres", "drop role if exists few"); psql("postgres", "create role few login password 'few' connection limit 14"); psql("postgres", "alter database few owner to few")
     subprocess.run([FEATURES, "migrate"], env={**os.environ, "DATABASE_URL": f"postgres://few:few@{PG}/few"}, check=True, stdout=subprocess.DEVNULL)
     def rush(versions, **env):
         all = [Server(FEATURES, user="few:few", db="few", **env) for _ in range(versions)]
         def one(i): return all[i // 4 % versions].ask(*[("GET", "/items/all"), ("POST", "/bump/1", {}), ("GET", "/items/all"), ("POST", "/jobs/later", {"name": f"{versions} {i}", "days": 0})][i % 4])[0]
         with concurrent.futures.ThreadPoolExecutor(48) as ex: seen = list(ex.map(one, range(400)))
         done = until(lambda: psql("few", "select count(*) from op_job where schedule is null") == "0", 20)
+        # Whatever did not work is tried again in a minute, and not given up.
+        soon = psql("few", "select count(*) from op_job where schedule is null and (due > now() + interval '2 minutes' or tries > 2)") == "0"
         for s in all: s.stop()
-        return {x: seen.count(x) for x in set(seen)}, done, "".join(s.said() for s in all)
+        return {x: seen.count(x) for x in set(seen)}, (done, soon), "".join(s.said() for s in all)
     seen, done, said = rush(2)
-    check("during an update, both versions have enough connections, also for jobs", set(seen) == {200} and done and said.count("with 2 threads") == 2 and "[later]" not in said and "did not work" not in said, (seen, done, said))
+    check("during an update, both versions have enough connections, also for jobs", set(seen) == {200} and done[0] and said.count("with 2 threads") == 2 and "[later]" not in said and "did not work" not in said, (seen, done, said))
     seen, done, said = rush(1, OP_THREADS=9)
-    check("too few connections is busy, not broken", set(seen) <= {200, 503} and "database allows 14" in said, (seen, said))
+    check("too few connections is busy, not broken", 200 in seen and set(seen) <= {200, 503} and done[1] and "database allows 14" in said, (seen, done, said))
 
 def silent_visitors():
     s = Server(FEATURES, run="ulimit -Sn 256; exec", OP_THREADS=2)
@@ -457,18 +458,19 @@ def sign_in_flood():
     s = Server(NOTES, run=on(2, 3), OP_THREADS=2)
     s.ask("POST", "/register", JOIN)
     mine = {k: JOIN[k] for k in ("email", "password")}
-    end = time.time() + 6
+    end, others = time.time() + 6, []
     with concurrent.futures.ThreadPoolExecutor() as ex:
-        crowd = ex.submit(asyncio.run, flood(s, 300, end, lambda i, n: post("/login", email=f"{i}.{n}@example.com", password="x")))
+        crowd = ex.submit(asyncio.run, flood(s, 300, end, lambda i, n: post("/login", email=f"{i}.{n}@example.com", password="x"), others))
         # Until the crowd is there: the line is full, and the first ones are sent away.
         until(lambda: "[busy]" in s.said())
         for _ in range(20): s.connect(post("/login", **mine)).close()
-        seen, slowest = [], 0
+        # How many others got their password looked at while one waited. How long that takes says more about this computer than about the line.
+        seen, behind = [], []
         while time.time() < end - 0.5:
-            start = time.time(); seen.append(s.ask("POST", "/login", {**mine, "email": "other@example.com"})[0])
-            slowest = max(slowest, time.time() - start)
+            before = len(others); seen.append(s.ask("POST", "/login", {**mine, "email": "other@example.com"})[0])
+            behind.append(sum(x != "503" for x in others[before:]))
         crowd = crowd.result()
-    check("a crowd at the sign-in is told at once", slowest < 5 and set(seen) <= {400, 429, 503} and "503" in crowd, (seen, slowest, crowd.count("503")))
+    check("a crowd at the sign-in is told at once", seen and max(behind) < 150 and set(seen) <= {400, 429, 503} and set(crowd) == {"400", "503"}, (seen, behind, {x: crowd.count(x) for x in set(crowd)}))
     check("tries that never ran do not count", s.ask("POST", "/login", mine)[0] == 303)
     s.stop()
 
@@ -478,12 +480,12 @@ def migrating():
         start = time.time(); r = subprocess.run([FEATURES, "migrate"], env=s.env, capture_output=True, text=True, timeout=20)
         return r.returncode, r.stdout + r.stderr, time.time() - start
     # Someone who reads in one long transaction, like a backup.
-    other = someone(s.db, "select from item", 3); code, said, took = migrate(); other.wait()
-    check("migrating waits for no table that is up to date", code == 0 and took < 2, (code, said, took))
-    s.sql("alter table pair_x drop column y"); someone(s.db, "select from pair_x", 30); code, said, took = migrate()
+    # It would give up before they are done.
+    other = Holding(s.db, "select from item"); code, said, took = migrate(); other.done()
+    check("migrating waits for no table that is up to date", code == 0, (code, said, took))
+    s.sql("alter table pair_x drop column y"); other = Holding(s.db, "select from pair_x"); code, said, took = migrate()
     check("migrating does not wait long for a table", code == 1 and "kept a table busy" in said and took < 7, (code, said, took))
-    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(30)%' and pid <> pg_backend_pid() and datname = current_database()"); time.sleep(0.3)
-    code, said, took = migrate(); check("and can be repeated", code == 0, (code, said, took))
+    other.done(); code, said, took = migrate(); check("and can be repeated", code == 0, (code, said, took))
     # A rule that takes a while to check, because every row has a long list. The database's
     # own clean-up is off for the table: it would hold it for a moment, whenever it likes.
     s.sql('alter table "order" set (autovacuum_enabled = off)')

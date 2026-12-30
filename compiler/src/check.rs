@@ -25,9 +25,9 @@ pub(crate) use picked::Picks;
 
 pub(crate) const EFFECTS: [&str; 13] =
     ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail", "jobs"];
-/// What a link to a page must not cause.
 /// How long a setting can be: Linux gives a program no longer ones.
 const LONGEST_SETTING: f64 = 100_000.0;
+/// What a link to a page must not cause.
 const CHANGES: [&str; 6] = ["db.write", "auth", "cookies", "http.write", "mail", "jobs"];
 const BUILT_IN: [&str; 26] = [
     "Int", "Float", "Decimal", "Bool", "Text", "Email", "Time", "Date", "TimeOfDay", "Zone", "Language", "Url", "Html", "Xml",

@@ -24,7 +24,7 @@ pub fn check(rust: &str, p: &Program) -> Vec<(Span, String)> {
     let (near, open) = (lines(p), open(p));
     let guarded = |t: &&Table| t.name == "User" || !t.rules.is_empty() || t.owner.is_some();
     let tables: HashMap<String, &Table> = p.tables.iter().filter(|t| t.stored).filter(guarded).map(|t| (t.sql(), t)).collect();
-    let picks: HashSet<&str> = p.tables.iter().flat_map(|t| &t.rules).filter(|r| matches!(r.by, By::Account(_))).flat_map(|r| r.when.iter().flat_map(columns)).collect();
+    let picks = picks(p);
     // Each function begins on a line of its own. What is between them has no queries.
     for code in rust.split("\nasync fn ").skip(1) {
         let name = code.split('<').next().unwrap_or_default();
@@ -42,7 +42,7 @@ pub fn check(rust: &str, p: &Program) -> Vec<(Span, String)> {
             who.extend(line.split("let v_").skip(1).filter_map(|l| l.split(':').next()));
             who.extend(line.split("Some(v_").skip(1).filter_map(|l| l.split(')').next()));
         }
-        let (sent, meant) = (sent(code), meant(body));
+        let (sent, meant) = (sent(code), meant(body, p));
         for (at, _) in code.match_indices("(&Q") {
             let Some((id, rest)) = code[at + 2..].split_once(", ") else { continue };
             let (Some(sql), Some(given)) = (sql.get(id), rest.strip_prefix("&[").and_then(|r| r.split(']').next())) else { continue };
@@ -55,7 +55,8 @@ pub fn check(rust: &str, p: &Program) -> Vec<(Span, String)> {
                 let here: Vec<&Open> = open.iter().filter(|o| o.table == t.name && (o.anyone || !who.is_empty())).collect();
                 lets(&here, &q, t)
             };
-            if meant.contains(t.name.as_str()) || added || everyone() || look.asks(q.cond, &[], &[q.table]) || chosen(&code[..at], &who, &picks) {
+            let theirs = picks.get(t.name.as_str()).is_some_and(|picks| chosen(&code[..at], &who, picks));
+            if meant.iter().any(|m| m.is(&q, t)) || added || everyone() || look.asks(q.cond, &[], &[q.table]) || theirs {
                 continue;
             }
             found.push((s, format!("a query on {} does not ask for whom it is: {sql}", t.name)));
@@ -296,9 +297,66 @@ fn bound<'r>(before: &'r str, value: &str) -> &'r str {
     let text = &before[at..];
     text.split_once(">(cx, ").map_or("", |t| t.1.split("); ").next().unwrap_or_default())
 }
+/// The columns of an account that the lines of a table go by, like `read by User where .is_staff`,
+/// each with whether it may not be met. That is only for a yes or no: what else a line compares
+/// can be written in many ways. A line `by .folder` goes by those of the folder too.
+fn picks(p: &Program) -> HashMap<&str, HashSet<(&str, bool)>> {
+    fn asked<'p>(e: &'p Expr, no: bool, out: &mut HashSet<(&'p str, bool)>) {
+        match &e.k {
+            E::Not(e) => asked(e, !no, out),
+            E::Bin(Op::And | Op::Or, a, b) => [a, b].into_iter().for_each(|e| asked(e, no, out)),
+            E::Col(c) => _ = out.insert((c, no)),
+            E::Bin(op @ (Op::Eq | Op::Ne), a, b) if [a, b].iter().any(|e| matches!(e.k, E::Bool(_))) => {
+                let other = (*op == Op::Ne) != [a, b].iter().any(|e| matches!(e.k, E::Bool(false)));
+                out.extend(columns(e).into_iter().map(|c| (c, no != other)));
+            }
+            _ => out.extend(columns(e).into_iter().flat_map(|c| [(c, false), (c, true)])),
+        }
+    }
+    let mut out: HashMap<&str, HashSet<(&str, bool)>> = HashMap::new();
+    for t in &p.tables {
+        let all = out.entry(&t.name).or_default();
+        t.rules.iter().filter(|r| matches!(r.by, By::Account(_))).flat_map(|r| &r.when).for_each(|e| asked(e, false, all));
+    }
+    loop {
+        let before: usize = out.values().map(HashSet::len).sum();
+        for t in &p.tables {
+            for c in t.rules.iter().filter_map(|r| if let By::Column(c, _) = &r.by { t.cols.iter().find(|x| x.name == *c) } else { None }) {
+                let Ty::Id(to) = bare(&c.ty) else { continue };
+                let more = out.get(to.as_str()).cloned().unwrap_or_default();
+                out.entry(&t.name).or_default().extend(more);
+            }
+        }
+        if out.values().map(HashSet::len).sum::<usize>() == before {
+            return out;
+        }
+    }
+}
+/// Whether the column at this place of a condition may not be met there: `!(v_user.c_is_staff)`.
+fn refused(asks: &str, at: usize) -> bool {
+    // Without the name, or the function, that stands right after the `!`.
+    fn first(before: &str) -> &str {
+        before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+    }
+    let turned = |before: &str| first(before).ends_with('!');
+    let (mut no, mut open) = (turned(&asks[..at]), 0);
+    for (i, c) in asks[..at].char_indices().rev() {
+        match c {
+            ')' => open += 1,
+            '(' if open > 0 => open -= 1,
+            '(' => no ^= turned(&asks[..i]),
+            _ => {}
+        }
+    }
+    let after = asks[at..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+    // The other value can also stand before it.
+    let before = first(&asks[..at]);
+    let other = after.starts_with(" != ") || before.ends_with(" != ");
+    no ^ other ^ ([" == false", " != false"].iter().any(|w| after.starts_with(w)) || ["false == ", "false != "].iter().any(|w| before.ends_with(w)))
+}
 /// Whether a line picks this query by who asks: `if v_user.c_is_staff { ... }`, for
 /// `read by User where .is_staff`.
-fn chosen(before: &str, who: &HashSet<&str>, picks: &HashSet<&str>) -> bool {
+fn chosen(before: &str, who: &HashSet<&str>, picks: &HashSet<(&str, bool)>) -> bool {
     let (mut depth, mut end) = (0, before.len());
     while let Some(at) = before[..end].rfind(['{', '}']) {
         depth += if before[at..].starts_with('}') { 1 } else { -1 };
@@ -307,19 +365,44 @@ fn chosen(before: &str, who: &HashSet<&str>, picks: &HashSet<&str>) -> bool {
             depth = 0;
             let asks = &before[before[..at].rfind("if ").map_or(at, |i| i + 3)..at];
             let theirs = |w: &&str| asks.contains(&format!("v_{w}.c_")) || asks.contains(&format!("v_{w}.is_some_and("));
-            if !asks.contains(['{', '}', ';']) && who.iter().any(theirs) && words(asks).any(|w| w.strip_prefix("c_").is_some_and(|c| picks.contains(c))) {
+            if !asks.contains(['{', '}', ';']) && who.iter().any(theirs) && words(asks).any(|w| w.strip_prefix("c_").is_some_and(|c| picks.contains(&(c, refused(asks, w.as_ptr() as usize - asks.as_ptr() as usize))))) {
                 return true;
             }
         }
     }
     false
 }
-/// The tables of which the route or function says itself that a query goes to more people.
-fn meant(body: &[Stmt]) -> HashSet<&str> {
-    let mut out = HashSet::new();
+/// A query of which the route or function says itself that it goes to more people.
+struct Meant<'p> {
+    table: &'p str,
+    does: May,
+    /// Its own columns that it asks for, as the database calls them.
+    cols: Vec<&'p str>,
+}
+impl Meant<'_> {
+    /// Whether this can be the one. One that changes rows can have to load them first.
+    fn is(&self, q: &About, t: &Table) -> bool {
+        self.table == t.name && (q.does == May::Read || q.does == self.does) && self.cols.iter().all(|c| q.cond.contains(c))
+    }
+}
+fn meant<'p>(body: &'p [Stmt], p: &'p Program) -> Vec<Meant<'p>> {
+    let mut out = vec![];
     for s in body {
-        crate::walk::stmt(s, &mut |e| if let E::Db(_, q) = &e.k {
-            out.extend(q.any_owner.map(|_| q.table.as_str()));
+        crate::walk::stmt(s, &mut |e| if let E::Db(op, q) = &e.k {
+            let Some(t) = p.tables.iter().find(|t| t.name == q.table && q.any_owner.is_some()) else { return };
+            let does = match op.as_str() {
+                "update" => May::Change,
+                "delete" => May::Delete,
+                _ => May::Read,
+            };
+            // One that leads to another row, like `.author.name`, is not in the condition itself.
+            let (mut cols, mut links) = (vec![], vec![]);
+            q.filter.iter().for_each(|f| crate::walk::expr(f, &mut |e| match &e.k {
+                E::Col(c) => cols.push((c, e.s)),
+                E::Field(of, ..) if matches!(of.k, E::Col(_)) => links.push(of.s),
+                _ => {}
+            }));
+            out.push(Meant { table: &t.name, does, cols: cols.into_iter().filter(|(c, s)| **c != t.key.name && !links.contains(s)).map(|(c, _)| t.column(c)).collect() });
         });
     }
     out
@@ -436,8 +519,9 @@ impl Look<'_> {
         };
         let how = if no != (is_true == Some(false)) { not(how) } else { how };
         // `("a"."flag" <> 0) = $1`
-        if let (true, Some(_), "=" | "<>") = (column.starts_with('('), is_true, how) {
-            let inside = plain(column);
+        // Not for `(...) OR (...)`, which has none around it, and would stay as it is.
+        let inside = plain(column);
+        if let (true, Some(_), "=" | "<>") = (inside != column, is_true, how) {
             return self.line(&if how == "=" { inside.to_owned() } else { format!("NOT ({inside})") }, of);
         }
         if let Some(c) = last(column).filter(|_| !column.contains([' ', '('])) {
@@ -654,6 +738,40 @@ route GET "/login" access public { return not_found() }
             let gone = made.rust.replace(" WHERE (\\\"owner\\\" = $1::bigint)", "").replace("cx.session(", "cx.anyone(");
             assert_ne!(gone, made.rust);
             assert_eq!(check(&gone, &p).is_empty(), open, "{line}");
+        }
+    }
+    /// An `if` of the program, or an `any_owner` somewhere else, says nothing about a query.
+    #[test]
+    fn what_stands_around_it_does_not_excuse_it() {
+        let tables = r#"
+table User { email: Email unique password: Password staff: Bool = false }
+table Folder { owner: Id<User> cascade name: Text max 9 read by .owner read by User where .staff }
+table Paper { owner: Id<User> cascade title: Text max 99 folder: Id<Folder>? index .owner, .id read by .owner read by .folder }
+table Diary { owner: Id<User> cascade title: Text max 99 index .owner, .id index .title read by .owner }
+route GET "/login" access public { return not_found() }
+"#;
+        for (seen, table, cond, before) in [
+            (true, "Diary", "user.id != user.id", ""),
+            (true, "Diary", "user.staff", ""),
+            (true, "Diary", "not user.staff", ""),
+            (true, "Paper", "not user.staff", ""),
+            (true, "Paper", "not (user.id == user.id and user.staff)", ""),
+            (true, "Paper", "user.staff == false", ""),
+            // There, a line lets them.
+            (false, "Paper", "user.staff", ""),
+            (false, "Paper", "not (not user.staff)", ""),
+            (true, "Diary", "user.id == user.id", "if db.count(Diary any_owner where .title == \"x\") == 7 { return not_found() }"),
+            (true, "Diary", "user.id == user.id", "db.delete(Paper any_owner where true)"),
+        ] {
+            let writes = if before.contains("delete") { ", db.write" } else { "" };
+            let method = if writes.is_empty() { "GET" } else { "POST" };
+            let text = format!("{tables}route {method} \"/a\" access signed_in(user) uses db.read{writes} {{ {before} if {cond} {{ return json([p.title for p in db.all({table} where .owner == user.id order .id limit 9)]) }} return not_found() }}");
+            let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, all) = analyze(&s);
+            assert!(all.is_empty(), "{table}, {cond}: {all:?}");
+            let gone = made.rust.replace(" WHERE (\\\"owner\\\" = $1::bigint)", "");
+            assert_ne!(gone, made.rust, "{table}, {cond}");
+            assert_eq!(!check(&gone, &p).is_empty(), seen, "{table}, {cond}, {before}");
         }
     }
     /// `and` binds before `or`, and quotes and parentheses are no words.

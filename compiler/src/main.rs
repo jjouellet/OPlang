@@ -2563,6 +2563,21 @@ CROSSES ACCOUNTS (worth a human look)
 "), "{said}");
     }
 
+    /// What people choose about themselves can be fine, like a color, or not.
+    #[test]
+    fn explains_what_people_choose_for_themselves() {
+        let text = |looks: &str| format!("table User {{ email: Email unique password: Password admin: Bool = false }}
+route GET \"/login\" access public {{ return not_found() }}
+route GET \"/s\" access signed_in(user) {{ {looks} }}
+route POST \"/me\" access signed_in(user) form {{ admin: Bool }} uses db.write {{ return json(db.update(User where .id == user.id set .admin = form.admin)) }}");
+        for (looks, says) in [("if not user.admin { return redirect(\"/login\") } return json(1)", true), ("return json(if user.admin { 1 } else { 0 })", true), ("return json(user.admin)", false)] {
+            let s = Source::new(text(looks), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{looks}: {}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+            let said = s.explain(&p).to_string();
+            assert_eq!(said.matches("note:  everyone chooses their own `.admin` here, and `GET /s` asks for it").count(), usize::from(says), "{looks}: {said}");
+        }
+    }
     /// What `check` cannot know to be wrong, and a person can see.
     #[test]
     fn explains_what_to_look_at() {

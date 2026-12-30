@@ -6316,6 +6316,67 @@ route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { ret
 fn boss(u: SignedIn) -> Bool { return u.admin }
 route GET "/all" access signed_in(user) when boss(user) { return json(1) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a route that writes something down before it refuses
+route GET "/all" access signed_in(user) uses log { if not user.admin { log.info("no") return forbidden() } return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a route that refuses everyone else at the end
+route GET "/all" access signed_in(user) { if user.admin { return json(1) } return forbidden() }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a route that refuses after some others
+route GET "/all" access signed_in(user) { if user.admin { return json(1) } if user.name == "Ann" { return json(2) } return forbidden() }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a route that refuses in what it returns
+route GET "/all" access signed_in(user) { return if user.admin { json(1) } else { not_found() } }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# ok a question that sends nobody away
+route GET "/all" access signed_in(user) { if not user.admin { return redirect("/login") } return json(if user.admin { 1 } else { 0 }) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# ok a row that is not there
+route GET "/all/{id: Id<User>}" access signed_in(user) uses db.read { if user.admin { let u = db.one(User any_owner where .id == id)? if u.name != "" { return json(u.name) } return not_found() } return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a word that is tidied up
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name.trim().lower())) }
+//# OP300 a word in a text
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = "{form.name} ")) }
+//# OP300 a text under another name
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { let n = "{form.name}" return json(db.update(User where .id == user.id set .name = n)) }
+//# OP300 a word that is cut off, under another name
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { let n = form.name.trim().first(9) return json(db.update(User where .id == user.id set .name = n)) }
+//# ok a word that is tidied up, and then has to be on a list
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { let n = form.name.trim() if not (n in ["reader", "writer"]) { return forbidden() } return json(db.update(User where .id == user.id set .name = n)) }
+//# ok a text that is more than what they sent
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = "guest {form.name}")) }
+//# ok whose rows someone gets, with the value before the column, and with a column of a row it leads to (alone)
+table User { email: Email unique password: Password num: Int = 0 flag: Bool = false extra: Int? read .num by User where 3 != .num }
+type Num { num: Int }
+table Leaf { who: Id<User> cascade flag: Bool num: Int index .who, .id index .num read by .who read by User where false != .flag read by User where not (3 == .num) }
+table Twig { who: Id<User> cascade read by User where .extra != none }
+route GET "/login" access public { return not_found() }
+route GET "/a" access signed_in(user) uses db.read { return json(db.all(User for user into Num { num: .num } order .id limit 9)) }
+route GET "/b" access signed_in(user) uses db.read { return json(db.count(Leaf for user) + db.count(Twig for user)) }
+route GET "/c" access public(visitor) uses db.read { return json([l.flag for l in db.all(Leaf any_owner where .who.extra == none and .num == 3 order .id limit 9)]) }
+//# ok lines that together make a long condition with `not` and `or` (alone)
+route GET "/login" access public { return not_found() }
+table A { flag: Bool num: Int
+ change .flag, read by signed_in where .num in [1, 1]
+ read .flag, delete by User where .num > 2 index .num }
+table B owned by who { who: Id<User> read by L.other }
+table L owned by to_b { who: Id<User> other: Id<User> to_b: Id<B> }
+table User { email: Email unique password: Password flag: Bool num: Int extra: Int?
+ change .extra, delete by User where .flag or (.flag and (.num in [1, 3] or (.extra != none and (.num in [1, 1])))) }
+type Out3 { id: Id<A> f0: Bool? } route POST "/q3" access public(visitor) uses db.read { let x = db.all(A for visitor into Out3 { id: .id, f0: .flag } where (.num * 2 > 3 or .flag and .flag) limit 10_000) if x.len() == -1 { return json(1) } return json(x.len()) }
 //# ok a choice that people may make themselves, or that only some may
 route GET "/all" access signed_in(user) when user.admin { return json(1) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = if form.admin { true } else { false })) }

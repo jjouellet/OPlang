@@ -107,13 +107,22 @@ with_db() {
   no_db
   return $code
 }
+# The address that the port of the app gets here. Docker wants one like ::1 in brackets.
+host_for_docker() { case ${HOST:-} in \[*) echo "$HOST" ;; *:*) echo "[$HOST]" ;; *) echo "${HOST:-127.0.0.1}" ;; esac; }
 # Runs a program with a throwaway database of its own.
 demo() {
   folder "$@"; [ -d "$at" ] || stop "there is no folder $at."
   # From inside the folder, because the program is in the one where Docker starts.
   cd "$at"
-  trap 'docker rm -fv oplang-demo-db >/dev/null 2>&1' EXIT
-  docker rm -fv oplang-demo-db >/dev/null 2>&1 || true
+  # Each has a name of its own, because someone can look at two of them at once. One that could not
+  # clean up, because it was killed, left its database here. Others can use this Docker too, and
+  # only we know which of ours still run.
+  local demo=oplang-demo-db-$$ whose old
+  whose=oplang-demo=$(id -u)-$(uname -n)
+  for old in $(docker ps -a -f label="$whose" --format '{{.Names}}'); do
+    kill -0 "${old##*-}" 2>/dev/null || docker rm -fv "$old" >/dev/null 2>&1 || true
+  done
+  trap "docker rm -fv $demo >/dev/null 2>&1" EXIT
   export PORT=${PORT:-8080} OP_THREADS=${OP_THREADS:-2}
   export OP_URL=${OP_URL:-http://localhost:$PORT}
   # The app uses the network of this computer, so it also gets to what else runs here. On a Mac, with
@@ -122,16 +131,16 @@ demo() {
   local out=127.0.0.1::5432 db= end
   case $like in 'Docker Desktop'* | OrbStack*) apart=yes ;; esac
   if [ -n "$apart" ]; then
-    out=${HOST:-127.0.0.1}:$PORT:$PORT db=127.0.0.1
-    export HOST=0.0.0.0 OPLANG_NETWORK=container:oplang-demo-db
+    out=$(host_for_docker):$PORT:$PORT db=127.0.0.1
+    export HOST=0.0.0.0 OPLANG_NETWORK=container:$demo
   fi
-  docker run -d --name oplang-demo-db -p "$out" -e POSTGRES_PASSWORD=demo "$postgres" >/dev/null
+  docker run -d --name $demo --label "$whose" -p "$out" -e POSTGRES_PASSWORD=demo "$postgres" >/dev/null
   end=$((SECONDS + 60))
-  until docker exec oplang-demo-db psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
+  until docker exec $demo psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
     [ $SECONDS -lt $end ] || stop "the database did not start."
     sleep 0.3
   done
-  export DATABASE_URL=postgres://postgres:demo@${db:-$(docker port oplang-demo-db 5432 | head -1)}/postgres
+  export DATABASE_URL=postgres://postgres:demo@${db:-$(docker port $demo 5432 | head -1)}/postgres
   echo "Open http://localhost:$PORT once it says Listening. Ctrl+C stops it and deletes the demo data."
   "${again[@]}" run
 }
@@ -153,7 +162,7 @@ case ${1:-} in
       [ -n "${PORT:-}" ] || PORT=$(sed -n 's/^PORT=["'\'']\{0,1\}\([0-9]\{1,5\}\).*/\1/p' "$at/.env" 2>/dev/null | tail -n 1) || true
       export PORT=${PORT:-8080}
       for i in "${!run[@]}"; do [ "${run[i]}" != --network ] || run[i + 1]=bridge; done
-      run+=(-p "${HOST:-127.0.0.1}:$PORT:$PORT"); export HOST=0.0.0.0
+      run+=(-p "$(host_for_docker):$PORT:$PORT"); export HOST=0.0.0.0
       echo "Note: Docker has a network of its own here. So for the app, localhost is not this computer, and it gets to no database there. \`$me demo\` brings a database of its own." >&2
     elif [ "${like#Docker Desktop}" != "$like" ]; then
       echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. \`$me demo\` works without it, and brings a database of its own." >&2

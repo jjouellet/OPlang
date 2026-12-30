@@ -828,6 +828,8 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             let f: Vec<_> = takes.cols.iter().map(|c| format!("{} ({})", name(c.called()), show(&c.ty))).collect();
             said.line(format!("takes: {}", f.join(", ")));
         }
+        let own = picks.get_or_insert_with(|| Picks::new(p)).chosen_in(&format!("{} {}", r.method, r.path));
+        own.into_iter().for_each(|l| said.line(format!("note:  {l}")));
     }
     let gives: Vec<bool> = p.routes.iter().map(|r| gives(p, r)).collect();
     // `when user.name != ""` keeps nobody out.

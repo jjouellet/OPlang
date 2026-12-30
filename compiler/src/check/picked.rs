@@ -214,6 +214,8 @@ fn signs<'p>(e: &'p Expr, name: &str) -> Option<&'p [Part]> {
 /// Whether a name for this is worth looking through.
 fn telling(e: &Expr) -> bool {
     let mut found = matches!(e.k, E::Name(_) | E::Not(_) | E::Try(_) | E::Call(..) | E::Field(..) | E::If(..) | E::Holds(..) | E::Rec(..) | E::Bin(Op::And | Op::Or | Op::Else | Op::Eq | Op::Ne | Op::In | Op::Contains, ..));
+    // A text with a value in it can be just that value.
+    found |= matches!(&e.k, E::Str(parts) if parts.iter().any(|p| matches!(p, Part::Ex(_))));
     if !found {
         crate::walk::expr(e, &mut |e| found |= called(e, "auth", "token").is_some() || signs(e, "sign").is_some());
     }
@@ -266,22 +268,71 @@ fn compared<'p>(e: &'p Expr, of: &dyn Fn(&'p Expr) -> Option<&'p str>, found: &m
         _ => if let Some(c) = of(e) { found(c, false) },
     });
 }
-/// The conditions that send someone away: `if not user.admin { return forbidden() }`.
-fn refusing<'p>(s: &'p Stmt, f: &mut dyn FnMut(&'p Expr)) {
-    let away = |body: &[Stmt]| matches!(body.first(), Some(Stmt::Return(_, Some(e))) if matches!(&e.k, E::Call(c, _) if matches!(&c.k, E::Name(n) if n == "forbidden" || n == "not_found")));
-    match s {
-        Stmt::If(all, no) => {
-            let refuses = away(no) || all.iter().any(|(_, yes)| away(yes));
-            for (c, yes) in all {
-                if let (Cond::If(e), true) = (c, refuses) {
-                    f(e);
-                }
-                yes.iter().for_each(|s| refusing(s, f));
-            }
-            no.iter().for_each(|s| refusing(s, f));
+/// Whether that turns someone away, and whether only that can be meant by it: a row that is not
+/// there gives `not_found()` too.
+fn refusal(e: &Expr) -> Option<bool> {
+    match &e.k {
+        E::Call(c, _) => match &c.k {
+            E::Name(n) if n == "forbidden" => Some(true),
+            E::Name(n) if n == "not_found" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// Whether a part of a route ends with that, also after a line for the log.
+fn away(body: &[Stmt]) -> bool {
+    fn answers(s: &Stmt) -> bool {
+        match s {
+            Stmt::Return(..) => true,
+            Stmt::If(all, no) => all.iter().flat_map(|a| &a.1).chain(no).any(answers),
+            Stmt::For(_, body) => body.iter().any(answers),
+            _ => false,
         }
-        Stmt::For(_, body) => body.iter().for_each(|s| refusing(s, f)),
-        _ => {}
+    }
+    match body.split_last() {
+        Some((Stmt::Return(_, Some(e)), before)) => refusal(e).is_some_and(|sure| sure || !before.iter().any(answers)),
+        _ => false,
+    }
+}
+/// The conditions that send someone away: `if not user.admin { return forbidden() }`, or
+/// `if user.admin { return page(...) } return forbidden()`.
+fn refusing<'p>(body: &'p [Stmt], f: &mut dyn FnMut(&'p Expr)) {
+    let mut met = |c: &'p Cond| if let Cond::If(e) = c { f(e) };
+    for (i, s) in body.iter().enumerate() {
+        match s {
+            Stmt::If(all, no) => {
+                let ways = || all.iter().map(|a| &a.1).chain([no]);
+                if ways().any(|b| away(b)) || away(&body[i + 1..]) && ways().any(|b| Gen::returns(b)) {
+                    all.iter().for_each(|a| met(&a.0));
+                }
+            }
+            Stmt::Return(_, Some(Expr { k: E::If(all, no), .. })) if all.iter().map(|a| &a.1).chain([&**no]).any(|e| refusal(e).is_some()) => all.iter().for_each(|a| met(&a.0)),
+            _ => {}
+        }
+    }
+    for s in body {
+        match s {
+            Stmt::If(all, no) => all.iter().map(|a| &a.1).chain([no]).for_each(|b| refusing(b, f)),
+            Stmt::For(_, body) => refusing(body, f),
+            _ => {}
+        }
+    }
+}
+/// All conditions, whatever happens then.
+fn asking<'p>(body: &'p [Stmt], f: &mut dyn FnMut(&'p Expr)) {
+    for s in body {
+        match s {
+            Stmt::If(all, no) => {
+                all.iter().for_each(|a| if let Cond::If(e) = &a.0 { f(e) });
+                all.iter().map(|a| &a.1).chain([no]).for_each(|b| asking(b, f));
+            }
+            Stmt::For(_, body) => asking(body, f),
+            _ => {}
+        }
+        crate::walk::stmt(s, &mut |e| if let E::If(all, _) = &e.k {
+            all.iter().for_each(|a| if let Cond::If(e) = &a.0 { f(e) });
+        });
     }
 }
 
@@ -676,6 +727,13 @@ impl<'p> Place<'p> {
             E::Bin(Op::Eq | Op::Ne, a, b) if written(b) => self.freely(a, deep),
             E::Bin(Op::Eq | Op::Ne, a, b) if written(a) => self.freely(b, deep),
             E::Bin(Op::And | Op::Or | Op::Else, a, b) => self.freely(a, deep).filter(|_| written(b) || self.freely(b, deep).is_some()),
+            // The same word, tidied up, or in a text with nothing else.
+            E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if ["trim", "lower", "upper", "first", "replace"].contains(&m.as_str())) => if let E::Field(on, ..) = &f.k { self.freely(on, deep) } else { None },
+            E::Str(parts) => {
+                let mut all = parts.iter().filter(|p| !matches!(p, Part::Lit(l) if l.trim().is_empty())).map(|p| if let Part::Ex(e) = p { self.freely(e, deep) } else { None });
+                let first = all.next()??;
+                all.all(|x| x.is_some()).then_some(first)
+            }
             E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if m == "get" && matches!(&on.k, E::Name(n) if n == "cookie")) => Some("cookie.get(...)".into()),
             E::Name(_) | E::Call(..) if deep < DEEP => {
                 let was = self.was(e).iter().find_map(|(e, at)| at.freely(e, deep + 1));
@@ -696,7 +754,7 @@ impl<'p> Place<'p> {
             }
             _ => {
                 let mut found = false;
-                crate::walk::expr(e, &mut |e| found |= matches!(e.k, E::Field(..) | E::Name(_)) && self.spell(e).is_some_and(|s| s == said));
+                crate::walk::expr(e, &mut |e| found |= matches!(e.k, E::Field(..) | E::Name(_)) && (self.spell(e).is_some_and(|s| s == said) || self.freely(e, 0).is_some_and(|s| s == said)));
                 found
             }
         }
@@ -1257,6 +1315,69 @@ impl<'p> Picks<'p> {
         at.person(who, s, What::Row, "User", true, None);
         self.picks(&at, e, true, 0)
     }
+    /// The columns of `who` that a condition asks for, also in a function that it calls.
+    fn asks_of(&self, e: &'p Expr, who: &str, deep: u8, out: &mut Vec<&'p str>) {
+        let of = |e: &'p Expr| match &e.k {
+            E::Field(on, c, _) if matches!(&on.k, E::Name(n) if n == who) => Some(c.as_str()),
+            _ => None,
+        };
+        let bool_or_enum = |c: &str| self.column(c).is_some_and(chooses);
+        compared(e, &of, &mut |c, fixed| if fixed || bool_or_enum(c) { out.push(c) });
+        if deep >= DEEP {
+            return;
+        }
+        crate::walk::expr(e, &mut |e| {
+            let E::Call(f, args) = &e.k else { return };
+            let E::Name(n) = &f.k else { return };
+            let Some(f) = self.all.funcs.get(n.as_str()) else { return };
+            for (param, _) in f.params.iter().zip(args).filter(|(_, a)| matches!(&a.k, E::Name(n) if n == who)) {
+                for s in &f.body {
+                    // Only what it gives back is known to matter.
+                    if let Stmt::Return(_, Some(e)) = s {
+                        self.asks_of(e, &param.0, deep + 1, out);
+                    }
+                }
+            }
+        });
+    }
+    /// The columns that people fill in themselves in their own account, or in one that they
+    /// make: where, which one, with what, and what they send for it.
+    fn own_choices(&self) -> Vec<(&str, &'p str, &'p Expr, String)> {
+        let mut found = vec![];
+        for (name, does, at) in &self.open {
+            // With `for user`, the lines in User decide, and there is a rule about those.
+            let Does::Saves { q, .. } = *does else { continue };
+            for (c, _, e) in q.fields.iter().filter(|_| q.whom.is_none()) {
+                if !self.column(c).is_some_and(|c| chooses(c) || matches!(bare(&c.ty), Ty::Text | Ty::Int)) {
+                    continue;
+                }
+                // What else they get was written by whoever made the program, or is in the database.
+                let Some(said) = at.freely(e, 0) else { continue };
+                // A route that asks which one it is has decided about that.
+                let asked = at.facts().any(|(at, e, met)| at.limits(e, met, &said));
+                if !asked && self.gives(q, at).iter().any(|(x, v)| x == c && v.is_none()) {
+                    found.push((&name[..], &c[..], e, said));
+                }
+            }
+        }
+        found
+    }
+    /// What each person chooses in this route about their own account, where another route
+    /// does something else for some of them. That can be fine, like for a color, so it is
+    /// only said.
+    pub(crate) fn chosen_in(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for (_, c, ..) in self.own_choices().into_iter().filter(|x| x.0 == name) {
+            let looks = self.all.p.routes.iter().find(|r| {
+                let Some(Access::SignedIn(who, ..)) = &r.access else { return false };
+                let mut asked = vec![];
+                asking(&r.body, &mut |e| self.asks_of(e, who, 0, &mut asked));
+                asked.contains(&c)
+            });
+            out.extend(looks.map(|r| format!("everyone chooses their own `.{c}` here, and `{} {}` asks for it", r.method, r.path)).filter(|s| !out.contains(s)));
+        }
+        out
+    }
     /// The route that lets anyone get an account that meets this condition, if there is one.
     pub(crate) fn anyone_gets(&self, e: &'p Expr) -> Option<&str> {
         let picked = self.picks(&Place { account: true, ..Place::new(&self.all) }, e, true, 0);
@@ -1696,31 +1817,6 @@ impl<'p> Gen<'p> {
         self.picks = Some(picks);
     }
 
-    /// The columns of `who` that a condition asks for, also in a function that it calls.
-    fn asks_of(&self, e: &'p Expr, who: &str, deep: u8, out: &mut Vec<&'p str>) {
-        let of = |e: &'p Expr| match &e.k {
-            E::Field(on, c, _) if matches!(&on.k, E::Name(n) if n == who) => Some(c.as_str()),
-            _ => None,
-        };
-        let bool_or_enum = |c: &str| self.table("User").and_then(|t| t.cols.iter().find(|x| x.name == c)).is_some_and(chooses);
-        compared(e, &of, &mut |c, fixed| if fixed || bool_or_enum(c) { out.push(c) });
-        if deep >= DEEP {
-            return;
-        }
-        crate::walk::expr(e, &mut |e| {
-            let E::Call(f, args) = &e.k else { return };
-            let E::Name(n) = &f.k else { return };
-            let Some(f) = self.by_func.get(n.as_str()) else { return };
-            for (param, _) in f.params.iter().zip(args).filter(|(_, a)| matches!(&a.k, E::Name(n) if n == who)) {
-                for s in &f.body {
-                    // Only what it gives back is known to matter.
-                    if let Stmt::Return(_, Some(e)) = s {
-                        self.asks_of(e, &param.0, deep + 1, out);
-                    }
-                }
-            }
-        });
-    }
     /// Where people fill in themselves what decides what they may do: `.role = form.role`,
     /// where another route is for `user.role == Role.Admin`.
     fn chosen(&mut self, picks: &Picks<'p>) {
@@ -1729,11 +1825,8 @@ impl<'p> Gen<'p> {
         for r in &self.p.routes {
             let Some(Access::SignedIn(who, _, when)) = &r.access else { continue };
             let mut asked = vec![];
-            when.iter().for_each(|e| self.asks_of(e, who, 0, &mut asked));
-            // `if not user.admin { return forbidden() }`
-            for s in &r.body {
-                refusing(s, &mut |e| self.asks_of(e, who, 0, &mut asked));
-            }
+            when.iter().for_each(|e| picks.asks_of(e, who, 0, &mut asked));
+            refusing(&r.body, &mut |e| picks.asks_of(e, who, 0, &mut asked));
             for c in asked {
                 // Someone's age or their points are often what they say themselves.
                 if picks.column(c).is_some_and(|c| *bare(&c.ty) != Ty::Int) {
@@ -1751,29 +1844,19 @@ impl<'p> Gen<'p> {
             }
         }
         let (mut once, mut wrong) = (HashSet::new(), vec![]);
-        for (name, does, at) in &picks.open {
-            // With `for user`, the lines in User decide, and there is a rule about those.
-            let Some(q) = (if let Does::Saves { q, .. } = *does { Some(q) } else { None }).filter(|q| q.whom.is_none()) else { continue };
-            for (c, _, e) in &q.fields {
-                let Some(col) = picks.column(c).filter(|c| chooses(c) || matches!(bare(&c.ty), Ty::Text | Ty::Int)) else { continue };
-                // What else they get was written by whoever made the program, or is in the database.
-                let Some(said) = at.freely(e, 0) else { continue };
-                // A route that asks which one it is has decided about that.
-                let asked = at.facts().any(|(at, e, met)| at.limits(e, met, &said));
-                let anything = !asked && picks.gives(q, at).iter().any(|(x, v)| x == c && v.is_none());
-                let Some(why) = decides.get(c.as_str()).filter(|_| anything && once.insert(e.s)) else { continue };
-                let free = match bare(&col.ty) {
-                    Ty::Enum(t) => {
-                        let first = col.default.as_ref().and_then(|d| if let E::Field(_, d, _) = &d.k { Some(d.as_str()) } else { None });
-                        let first = first.or_else(|| Some(&self.p.choices(t)?.first()?.name[..])).unwrap_or_default();
-                        format!("say which ones: `if not ({said} in [{t}.{first}]) {{ return forbidden() }}`")
-                    }
-                    Ty::Text => format!("say which ones: `if not ({said} in [\"reader\", \"writer\"]) {{ return forbidden() }}`"),
-                    Ty::Int => format!("say up to where: `if {said} > 3 {{ return forbidden() }}`"),
-                    _ => format!("say so: `{c}: if {said} {{ true }} else {{ false }}`"),
-                };
-                wrong.push((format!("With `{name}`, people choose their own `.{c}`, and {why}."), e.s, format!("Take it out of there, and let only people set it who were picked, like `access signed_in(me) when me.admin`. If people may choose it themselves, {free}.")));
-            }
+        for (name, c, e, said) in picks.own_choices() {
+            let (Some(col), Some(why)) = (picks.column(c), decides.get(c).filter(|_| once.insert(e.s))) else { continue };
+            let free = match bare(&col.ty) {
+                Ty::Enum(t) => {
+                    let first = col.default.as_ref().and_then(|d| if let E::Field(_, d, _) = &d.k { Some(d.as_str()) } else { None });
+                    let first = first.or_else(|| Some(&self.p.choices(t)?.first()?.name[..])).unwrap_or_default();
+                    format!("say which ones: `if not ({said} in [{t}.{first}]) {{ return forbidden() }}`")
+                }
+                Ty::Text => format!("say which ones: `if not ({said} in [\"reader\", \"writer\"]) {{ return forbidden() }}`"),
+                Ty::Int => format!("say up to where: `if {said} > 3 {{ return forbidden() }}`"),
+                _ => format!("say so: `{c}: if {said} {{ true }} else {{ false }}`"),
+            };
+            wrong.push((format!("With `{name}`, people choose their own `.{c}`, and {why}."), e.s, format!("Take it out of there, and let only people set it who were picked, like `access signed_in(me) when me.admin`. If people may choose it themselves, {free}.")));
         }
         for (text, s, help) in wrong {
             self.err("OP300", text, s).help = Some(help);

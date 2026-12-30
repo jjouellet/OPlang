@@ -36,18 +36,21 @@ APT = True
 # One line for all questions. It stays open: when it closes just as the next one comes, ssh adds a message of its own to the answer.
 LINE = ["-o", "ControlMaster=auto", "-o", f"ControlPath={W}/line-%r-%h", "-o", "ControlPersist=yes"]
 
+# Nothing here takes that long. So whatever hangs is an error, and says where.
+LONG = 1200
 def deploy(site=SHOP, settings=None, who="root", **more):
     """What it says, and how it ends."""
     if settings is not None: put(f"{W}/site/.env.{site}", settings)
-    r = subprocess.run([*COMMAND, f"{who}@{SERVER}", site, "site"], cwd=W, capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**ENV, **more})
+    r = subprocess.run([*COMMAND, f"{who}@{SERVER}", site, "site"], cwd=W, capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**ENV, **more}, timeout=LONG)
     return r.stdout + r.stderr, r.returncode
 def oplang(*args, typed="", at=W, **more):
     """Another command of ./oplang, and what someone types: what it says, and how it ends."""
-    r = subprocess.run(["/w/oplang", *args], cwd=at, capture_output=True, text=True, input=typed, env={**ENV, **more})
+    r = subprocess.run(["/w/oplang", *args], cwd=at, capture_output=True, text=True, input=typed, env={**ENV, **more}, timeout=LONG)
     return r.stdout + r.stderr, r.returncode
 def begin(line, *args, typed=""):
     """One that goes on while something else happens, and what it says up to this line."""
     p = subprocess.Popen(["/w/oplang", *args], cwd=W, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV, start_new_session=True)
+    late = threading.Timer(LONG, p.kill); late.daemon = True; late.start()
     p.stdin.write(typed); p.stdin.close(); said = ""
     while line not in (told := p.stdout.readline()) and told: said += told
     return p, said + told
@@ -56,7 +59,7 @@ def rest(p):
     said = p.stdout.read(); return said, p.wait()
 def there(command, away=False, at=SERVER, **k):
     """What a command says on the server. `away`: the server may be gone just now."""
-    r = subprocess.run(["ssh", *LINE, f"root@{at}", command], capture_output=True, text=True, **k); said = (r.stdout + r.stderr).strip()
+    r = subprocess.run(["ssh", *LINE, f"root@{at}", command], capture_output=True, text=True, **{"timeout": LONG, **k}); said = (r.stdout + r.stderr).strip()
     # 255 is ssh itself. What it says then is not what the command said, so nothing after this would mean anything.
     if r.returncode == 255 and not away: print("FAIL the server cannot be reached:", said[:300], flush=True); sys.exit(1)
     return said
@@ -144,7 +147,7 @@ def new():
     # ssh is there before the server has started everything else, such as the name service of Ubuntu.
     check("the server has started", until(lambda: there("systemctl is-system-running", away=True).endswith(("running", "degraded")), 60), there("systemctl list-jobs"))
     first = ports()
-    there("systemd-run -q --unit other perl -MIO::Socket::INET -e 'IO::Socket::INET->new(Listen => 5, LocalPort => 80) and sleep 1000'")
+    there("systemd-run -q --unit other perl -MIO::Socket::INET -e 'IO::Socket::INET->new(Listen => 5, LocalPort => 80) and sleep 1000'"); until(lambda: 80 in ports())
     said, code = deploy()
     check("another web server stays alone", code == 1 and "already answers on port 80" in said and "Checking" not in said, said)
     there("systemctl stop other")
@@ -369,7 +372,7 @@ wait; chomp(my $heir = <$r>); $SIG{TERM} = sub { wants("MAINPID=$heir"); select 
     rules, each = lambda: there("cd /; grep map=oplang $(runuser -u postgres -- psql -tAc 'show hba_file')"), [f"op_{n}_internal" for n in ("evil", "heir", "shop")]
     there(f"""cd /; at=$(runuser -u postgres -- psql -tAc 'show hba_file'); runuser -u postgres -- psql -qc 'create role oplang_sites' -c 'grant oplang_sites to {", ".join(each)}'
 {{ printf '# Made by `oplang deploy`: which users are which site is in pg_ident.conf.\nlocal all +oplang_sites peer map=oplang\n'; grep -v 'map=oplang$\\|^# Made by `oplang deploy`' $at; }} >/root/rules; cat /root/rules >$at; runuser -u postgres -- psql -qc 'select pg_reload_conf()'""")
-    knocks = ThreadPoolExecutor().submit(there, "cd /; until [ -e /root/enough ]; do runuser -u opb_evil_internal -- psql -d 'user=op_evil_internal dbname=op_evil_internal' -qtAc 'select 1' 2>&1; done | sort | uniq -c"); old = rules(); leaves("3"); there("touch /root/enough")
+    knocks = ThreadPoolExecutor().submit(there, "cd /; until [ -e /root/enough ] || [ $SECONDS -gt 600 ]; do runuser -u opb_evil_internal -- psql -d 'user=op_evil_internal dbname=op_evil_internal' -qtAc 'select 1' 2>&1; done | sort | uniq -c"); old = rules(); leaves("3"); there("touch /root/enough")
     check("each site gets a line of its own for that, and nobody waits outside meanwhile", "+oplang_sites" in old and rules() == "\n".join(f"local {n},{n}.new,{n}.before {n} peer map=oplang" for n in each) and re.fullmatch(r"\d\d+ 1", knocks.result()), (old, rules(), knocks.result()))
     # Before version 15, Postgres lets a site do this itself.
     there("cd /; for who in op_heir_internal postgres; do runuser -u $who -- psql -d op_heir_internal -qc 'grant op_heir_internal to postgres' && break; done")

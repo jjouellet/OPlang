@@ -5,7 +5,9 @@ people sign up, in and out and change their notes and passwords in a random orde
 in here says after each step who is signed in and what they see.
 
   ./test                           one program, always the same
-  ./test random [seconds] [seed]   new ones, until the time is over"""
+  ./test random [seconds] [seed]   new ones, until the time is over
+
+With a seed like 7-3, which a wrong result says, it is only that program."""
 import calendar, json, os, random, re, sys, time, urllib.parse as U
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
@@ -378,7 +380,7 @@ def queries(r, table, n):
             text = head(i) + f"return json([x.id for x in db.all({table} where .part == 1 and ({c}) order {o} limit {few}{f' offset {skip}' * (skip > 0)})])\n}}"
             out.append(("GET", text, lambda rows, me, fit=fit, sort=sort, few=few, skip=skip: [x["id"] for x in sort(fit(rows, me))][skip:skip + few], "ids"))
         elif kind == 3:
-            a, af = s.number(1); m, mf = s.money(); decimals = 5 if "1.055" in m and "round" not in m else 2
+            a, af = s.number(1); m, mf = s.money()
             text = f"type T{table}{i} {{ n: Int, sum: Int, money: Decimal<2>, low: Int?, high: Date?, mean: Float? }}\n" + head(i) + f"let found = {table} where .part == 1 and ({c})\n  return json(T{table}{i} {{ n: db.count(found), sum: db.sum(found {a}), money: db.sum(found {m}), low: db.min(found .m), high: db.max(found .d), mean: db.avg(found .k) }})\n}}"
             def total(rows, me, fit=fit, af=af, mf=mf):
                 xs = [{**x, "me": me} for x in fit(rows, me)]; ms = [x["m"] for x in xs if x["m"] is not None]
@@ -462,7 +464,9 @@ def people(r, port, steps):
     tries, passwords = {}, ["correct horse", "battery staple", "paper clip 12", "ÉÉÉÉÉÉÉÉÉÉ"]
     for step in range(steps):
         if wrong: break
-        cookie = r.choice([*sessions, None, "x" * 43]) if sessions else None
+        # Most of what people do is in a session that goes on, and now and then someone tries one that has ended.
+        going = [c for c, u in sessions.items() if u is not None]
+        cookie = r.choice(going) if going and r.random() < .75 else r.choice([*sessions, None, "x" * 43]) if sessions else None
         me, does = sessions.get(cookie), r.choice(["register", "login", "login", "logout", "password", "name", "me", "me", "me", "add", "add", "more", "more", "delete", "leave", "swap"])
         if does == "leave" and r.random() < .6: does = "me"
         email = r.choice(["ann", "bob", "cem", "dee", "eva"]) + "@example.com"; typed = r.choice([email, email.upper()]); secret = r.choice(passwords)
@@ -542,6 +546,8 @@ def refused(dir):
     a = run(["oplang", "check", "--json", dir], env=ENV)
     return json.loads(a.stdout)["problems"]
 
+# Changes that nothing was compared for.
+left_out = [0]
 def compare(seed, name="results"):
     """Builds one program, asks for everything in it, and gives how much that was and what is wrong."""
     r, dir = random.Random(seed), f"{HOME}/{name}"; parts, calculated, asked, changed = program(r)
@@ -562,7 +568,7 @@ def compare(seed, name="results"):
     server = Server(f"/t/results/{name}", db=name, OP_PROXIES=1, **env)
     if server.p.poll() is not None: server.stopped = True; return 0, ["The server ended: " + server.said()[-1500:]]
     get = lambda path, method="GET": ask(server.port, method, path, headers={"Accept": "application/json"}, **({"form": {}} if method == "POST" else {}))
-    tried, wrong, kinds = 0, [], {}
+    tried, wrong = 0, []
     try:
         given = rows(r, 24)
         for t in TABLES:
@@ -588,26 +594,31 @@ def compare(seed, name="results"):
                     if what == "groups" and s == 200 and want is not Ends:
                         # Which of two groups comes first when both are the same is not said.
                         key = lambda g: (-g["n"], g["low"], str(g.get("by"))); got = [{"by": None, **g} for g in got]
-                        if [(g["n"], g["low"]) for g in got] == [(g["n"], g["low"]) for g in sorted(want, key=key)]: got, want = sorted(got, key=key), sorted(want, key=key)
+                        want = sorted(want, key=key)
+                        if [(g["n"], g["low"]) for g in got] == [(g["n"], g["low"]) for g in want]: got = sorted(got, key=key)
                     if what == "total" and s == 200: got = {**dict.fromkeys(["low", "high", "mean"]), **got}; close(got, want)
                     if want is Ends and s in (400, 500): continue
                     if got != want: wrong.append(f"{q}\n    is {got}, and not {want}, with p = {me} in\n" + "\n".join(f"      {x}" for x in given)); break
             now = given
             for i, (q, f) in enumerate(changed[t]):
                 me = r.choice(now) if now else None
-                if not me: break
+                # Whatever takes the last row leaves nothing for those after it.
+                if not me: left_out[0] += len(changed[t]) - i; break
                 try: n, after = f(now, me)
-                except (Ends, Unsure): continue
+                except Unsure: left_out[0] += 1; continue
+                # Then all of it is undone.
+                except Ends: n, after = Ends, now
                 s, text, _ = get(f"/{t.lower()}/change/{i}/{me['id']}", "POST"); tried += 1
                 columns = "id, n, p, m"; ask_for = f"select {columns} from `rows` order by id;"
                 there_ = server.sql(f'select {columns} from "{table_of(server)}" order by id').replace("|", "\t") if t == "Row" else mysql(TABLES[t], name, ask_for).replace("NULL", "")
                 want = "\n".join(f"{x['id']}\t{x['n']}\t{rounded(x['p'], 2)}\t{'' if x['m'] is None else x['m']}" for x in after)
-                if (s, text) != (200, str(n)) or there_.strip() != want.strip(): wrong.append(f"{q}\n    answered {s} {text}, and not {n}, with p = {me}. There is\n{there_}\n    and not\n{want}"); break
+                if (s not in (400, 500) if n is Ends else (s, text) != (200, str(n))) or there_.strip() != want.strip(): wrong.append(f"{q}\n    answered {s} {text}, and not {n}, with p = {me}. There is\n{there_}\n    and not\n{want}"); break
                 now = after
         steps = 400; tried += steps
         wrong += [f"People: {w}" for w in people(r, server.port, steps)]
     except (OSError, HTTPException) as e: wrong.append(f"No answer: {e!r}, ended with {until(lambda: server.p.poll(), 2)}\n{server.said()[-1500:]}")
     finally: server.stop()
+    wrong += [f"The server: {t}" for t in server.trouble()]
     if wrong and "[error]" in server.said(): wrong[-1] += "\n" + "\n".join([l for l in server.said().split("\n") if "[error]" in l and "the handler panicked" not in l][-3:])
     return tried, wrong
 
@@ -618,9 +629,12 @@ def close(got, want):
 
 if __name__ == "__main__":
     seconds_, seed = float((sys.argv + ["0"])[1]), (sys.argv + ["", "1"])[2]
-    ready(); tried, wrong, n, end = 0, [], 0, time.time() + seconds_
-    while n == 0 or time.time() < end and not wrong:
-        more, wrong = compare(f"{seed}-{n}"); tried, n = tried + more, n + 1
+    ready(); tried, wrong, n, end, one = 0, [], 0, time.time() + seconds_, "-" in seed
+    while n == 0 or time.time() < end and not wrong and not one:
+        at = seed if one else f"{seed}-{n}"
+        try: more, wrong = compare(at)
+        except Exception as e: raise RuntimeError(f"This happened with seed {at}") from e
+        tried, n, wrong = tried + more, n + 1, [f"{at}: {w}" for w in wrong]
     for w in wrong[:int(os.environ.get("MOST", 3))]: print("FAIL", w, "\n")
-    print(f"{tried} results in {n} random programs (seed {seed}): " + (f"{len(wrong)} are wrong" if wrong else "all fine"))
+    print(f"{tried} results in {n} random programs (seed {seed}): " + (f"{len(wrong)} are wrong" if wrong else "all fine") + f", without {left_out[0]} changes that cannot be compared" * bool(left_out[0]))
     sys.exit(bool(wrong))

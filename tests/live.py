@@ -1,13 +1,21 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
 import base64, concurrent.futures, glob, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
-from client import ask, check, finish, psql, someone, token
-from client import Line, until, waiting
+from client import ask, check, finish, psql, token
+from client import Holding, Line, until
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 def notes(*a, **k): return ask(NOTES, *a, **k)
 def feat(*a, **k): return ask(FEATURES, *a, **k)
 def sql(q, port=NOTES): return psql(f"t{port}", q)
+def takes(q, port):
+    """Whether the database takes a change of a row that is there. When it does not, that has to be because of a rule that the program made."""
+    try: changed = sql(q + " returning id", port)
+    except RuntimeError as e:
+        if "violates check constraint \"op_ck_" in str(e): return False
+        raise
+    if not changed: raise RuntimeError(f"There is no such row: {q}")
+    return True
 
 def join(name, email):
     s, t, r = notes("POST", "/register", {"name": name, "email": email, "password": "correct horse"})
@@ -129,8 +137,21 @@ def wire(data):
         out = b""
         while (b := c.recv(65536)): out += b
         return out
-r = wire(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /admin HTTP/1.1\r\nHost: x\r\n\r\n")
-check("mixed body lengths do not smuggle", r.count(b"HTTP/1.1") <= 2 and b" 200 " not in r, r)
+def answers(data):
+    """The status of each answer to what comes in one go, and whether the server hangs up after that."""
+    with socket.create_connection(("127.0.0.1", NOTES), 5) as c:
+        c.sendall(data); c.settimeout(2); out, ended = b"", False
+        try:
+            while b := c.recv(65536): out += b
+            ended = True
+        except TimeoutError: pass
+        except ConnectionResetError: ended = True
+    return re.findall(rb"HTTP/1\.1 (\d+)", out), ended
+# With one of the two lengths, there is a second request in the first one. A proxy in front can go by the other one than we do.
+hidden = b"0\r\n\r\nGET /hidden HTTP/1.1\r\nHost: x\r\n\r\n"
+length, short, chunked = b"Content-Length: %d\r\n" % len(hidden), b"Content-Length: 5\r\n", b"Transfer-Encoding: chunked\r\n"
+seen = {how: answers(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n" + how + b"\r\n" + hidden) for how in (length + chunked, chunked + length, short + length, chunked)}
+check("mixed body lengths do not smuggle", list(seen.values()) == [([b"400"], True)] * 3 + [([b"400", b"404"], False)], seen)
 check("garbage refused", b" 200 " not in wire(b"\x16\x03\x01 nonsense\r\n\r\n"))
 
 # ---- guessing passwords ----
@@ -163,14 +184,19 @@ for i in range(300):
 print("peak memory after 300 abandoned sign-ups:", memory(), "MB")
 check("hanging up does not pile up memory", memory() < 400, f"{memory()} MB")
 # A password that another program stored can ask for more memory or work than ours: PHP for 64 MB and 3 rounds.
-def kept(): return int(next(l for l in open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/status") if l.startswith("VmRSS")).split()[1]) // 1024
+def server(file, how="r"): return open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/{file}", how)
+def most():
+    """The most memory that it had since the last time, in MB. It gives back what a password took as soon as that is done."""
+    had = int(next(l for l in server("status") if l.startswith("VmHWM")).split()[1]) // 1024
+    with server("clear_refs", "w") as f: f.write("5")
+    return had
 def asks(memory, rounds): return f"$argon2id$v=19$m={memory},t={rounds},p=1$c29tZXNhbHRzb21lc2FsdA${'A' * 43}"
 others = {"php": "$argon2id$v=19$m=65536,t=3,p=4$MDEyMzQ1Njc4OWFiY2RlZg$L1b1NjppUoj/KIEORq1pof4waLxklM0mqKZzt9nCsKI", "greedy": asks(262144, 1), "slow": asks(19456, 200)}
 for who, stored in others.items():
     join(who, f"{who}@example.com"); sql(f"update \"user\" set password = '{stored}' where email = '{who}@example.com'")
 check("a password that another program stored", login("php@example.com", "correct horse")[0] == 303 and "wrong" in login("php@example.com", "incorrect horse")[1])
-before, start = kept(), spent(); answers = [login(f"{who}@example.com", "correct horse") for who in ("greedy", "slow")]
-check("but not one that asks for all the memory, or for hours", all("wrong" in t for _, t in answers) and kept() - before < 100 and spent() - start < 100, (answers, kept() - before, spent() - start))
+most(); before, start = most(), spent(); said = [login(f"{who}@example.com", "correct horse") for who in ("greedy", "slow")]
+check("but not one that asks for all the memory, or for hours", all("wrong" in t for _, t in said) and (after := most()) - before < 100 and spent() - start < 100, (said, before, after, spent() - start))
 sql("insert into op_session select sha256(i::text::bytea), 1, now() - interval '1 day' from generate_series(1, 5) i")
 join("Cleo", "cleo@example.com")
 check("expired sessions are removed", sql("select count(*) from op_session where expires < now()") == "0")
@@ -227,17 +253,16 @@ def quick():
     """Whether others get their answers at once, each of them."""
     try: return all(feat("GET", "/who", cookie="b" * 64, timeout=1.5)[0] == 200 for _ in range(10))
     except TimeoutError: return False
-lock = someone(f"t{FEATURES}", "lock table item", 3)
+lock = Holding(f"t{FEATURES}", "lock table item")
 with concurrent.futures.ThreadPoolExecutor(12) as ex:
     slow = [ex.submit(feat, "GET", "/items/all") for _ in range(8)]
     for _ in range(4):  # these ask and hang up
         with socket.create_connection(("127.0.0.1", FEATURES)) as c: c.sendall(b"GET /items/all HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(0.02)
-    until(lambda: waiting(f"t{FEATURES}", "Lock"), 2)  # a slow read has reached the locked table
+    reached = until(lock.waiting)  # a slow read has reached the locked table
     # For the first 20 ms, nobody can know that these are slow, and others may join them.
     time.sleep(0.1); a = time.time()
-    check("slow reads do not hold up others", quick() and lock.poll() is None, (time.time() - a, lock.poll()))
+    check("slow reads do not hold up others", reached and quick() and not any(f.done() for f in slow), (reached, time.time() - a)); lock.done()
     check("slow reads still finish", all(f.result()[0] == 200 for f in slow))
-lock.wait()
 while connections() > idle and time.time() - lazy_since < 12: time.sleep(0.2)
 check("lazy clients are dropped", connections() <= idle, connections())
 check("fixed path beats parameter", "one" in feat("GET", "/items/all")[1])
@@ -460,14 +485,16 @@ for why, (s, t, _) in {
     check(f"refused: {why}", s == 400 and why in t, (s, t))
 check("fields that nobody asked for are skipped", order_with(code="C", extra={"a": [1, {"b": None}]}, address=None)[0] == 200)
 # Others write to the database too. What they write has to be readable.
-def meddle(change): return sql(f"update \"order\" set {change} where code = 'A1' returning id", FEATURES) != ""
+def meddle(change): return takes(f"update \"order\" set {change} where code = 'A1'", FEATURES)
 broken = ["lines = '[]'", "lines = '{}'", "lines = '[{\"sku\": \"a\"}]'", "lines = jsonb_set(lines, '{0,price}', '1.005')", "lines = jsonb_set(lines, '{0,colors}', '[\"Pink\"]')",
     "lines = jsonb_set(lines, '{0,amount}', '1.5')", "address = 'null'", "address = jsonb_set(address, '{zone}', '\"Mars/Base\"')", "address = jsonb_set(address, '{since}', '\"2026-02-30\"')",
     "address = jsonb_set(address, '{open}', '\"24:00\"')", "address = jsonb_set(address, '{at}', '1e15')", "tags = '{a,NULL}'", "tags = '{{a,b}}'", "tags = '{a,b,c,d,e,f}'", "colors = '{Pink}'",
     "sizes = '{10}'", "prices = '{NaN}'", "days = '{infinity}'", "rate = 'NaN'", "total = -1", "open = '24:00'", "zone = 'Mars/Base'", "due = 'infinity'", "at = '-infinity'"]
 check("the database refuses what cannot be read", [b for b in broken if meddle(b)] == [] and stored() == saved, [b for b in broken if meddle(b)])
 names = ["address = jsonb_set(address, '{zone}', '5')", "address = jsonb_set(address, '{zone}', '[\"UTC\"]')", "address = jsonb_set(address, '{zone}', '\"\"')", "zone = ''", "zone = 'utc'"]
-check("names of zones that are not on the list", [b for b in names if meddle(b)] == [] and [sql(f"update reader set {c} returning id", FEATURES) for c in ("more = '{nl,NULL}'", "more = '{{nl,nl}}'", "maybe = ''")] == [""] * 3, [b for b in names if meddle(b)])
+sql("insert into reader (lang, more) values ('nl', '{}')", FEATURES)
+check("names of zones that are not on the list", [b for b in names if meddle(b)] == [] and [takes(f"update reader set {c}", FEATURES) for c in ("more = '{nl,NULL}'", "more = '{{nl,nl}}'", "maybe = ''", "maybe = 'nl'")] == [False] * 3 + [True], [b for b in names if meddle(b)])
+sql("delete from reader", FEATURES)
 check("and takes what can", meddle("lines = jsonb_set(lines, '{0,price}', '19.9'), address = address - 'zip' || '{\"more\": 1}'") and stored()["lines"][0]["price"] == "19.90" and stored()["address"] == saved["address"], stored())
 found = [json.loads(feat("GET", "/orders?" + q)[1]) for q in ("tag=new&tag=x+y&above=39.99", "tag=nope", "color=Green&tag=", "above=40.0001")]
 check("several values in an address", found == [["A1", "C"], [], ["A1", "C"], []], found)
@@ -500,8 +527,8 @@ seen = [feat("GET", p)[1] for p in ("/guests", "/guests/clock")]
 check("others see whole seconds, but every key is there", seen == [
     '{"1767225600.400000":[-2],"1767225600.800000":[-2],"1767225601.200000":[-2]}',
     '{"14:30:00.400000":1767225600,"14:30:00.800000":1767225600,"14:30:01.200000":1767225601}'], seen)
-finer = [f"update guest set visits = '[{{\"at\": {at}, \"clock\": \"{clock}\"}}]' returning id" for at, clock in [("1.0000005", "14:30"), ("1", "14:30:00.0000005"), ("1", "14:30:00."), ("1", "14:30.5"), ("253402300800", "14:30")]]
-check("nothing finer than the program can hold", [q for q in finer if sql(q, FEATURES)] == [])
+finer = [f"update guest set visits = '[{{\"at\": {at}, \"clock\": \"{clock}\"}}]'" for at, clock in [("1.0000005", "14:30"), ("1", "14:30:00.0000005"), ("1", "14:30:00."), ("1", "14:30.5"), ("253402300800", "14:30")]]
+check("nothing finer than the program can hold", (taken := [q for q in finer if takes(q, FEATURES)]) == [], taken)
 s, t, _ = feat("GET", "/prefs?colors=Red&colors=Blue")
 check("a page with choices", all(x in t for x in ['value="Red" checked>', 'value="Green">', 'value="Blue" checked>', "<option selected>UTC</option>", "<option>Asia/Tokyo</option>", 'value="2026-01-31"', 'value="14:30"', 'value="9.90"',
     'href="/prefs?colors=Red&amp;colors=Blue&amp;page=1"']) and t.count("<option") > 400, t)
@@ -719,10 +746,10 @@ s, t, _ = feat("POST", "/made", {"name": "made"}); made = json.loads(t)
 s2, t2, r2 = feat("DELETE", f"/made/{made}")
 check("other good statuses", s == 201 and (s2, t2, r2.getheader("content-type")) == (204, "", None) and "made" not in json.loads(feat("GET", "/items/all")[1]), (s, t, s2, t2))
 with socket.create_connection(("127.0.0.1", FEATURES), 5) as c:
-    c.sendall(f"DELETE /made/{made} HTTP/1.1\r\nHost: x\r\n\r\nHEAD /clip.mp4 HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    c.sendall(f"DELETE /made/{made} HTTP/1.1\r\nHost: x\r\n\r\nHEAD /clip.mp4 HTTP/1.1\r\nHost: x\r\n\r\nGET /clip.mp4 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {fetch('/clip.mp4')[2].getheader('etag')}\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n".encode())
     several = b""
     while b'"c"' not in several and (b := c.recv(65536)): several += b
-check("answers without content do not mix with the next one", [a[:3] for a in several.split(b"HTTP/1.1 ")] == [b"", b"204", b"200", b"200"], several)
+check("answers without content do not mix with the next one", [(a[:3], a.partition(b"\r\n\r\n")[2]) for a in several.split(b"HTTP/1.1 ")][:4] == [(b"", b""), (b"204", b""), (b"200", b""), (b"304", b"")] and several.count(b"HTTP/1.1 200") == 2, several)
 check("addresses that changed for good", [leads("GET", "/moved/a/b%20c"), leads("HEAD", "/moved/x"), leads("GET", "/moved/away"), leads("POST", "/moved", {})] == [(301, "/files/a/b%20c?v=2"), (301, "/files/x?v=2"), (301, "https://example.com/new?a=1&b=2"), (303, "/site")], leads("GET", "/moved/a/b%20c"))
 check("other sites", [leads("GET", "/away?to=" + U.quote(u, safe="")) for u in ("https://example.com/a?b=é#c", "http://a.b")] == [(303, "https://example.com/a?b=%C3%A9#c"), (303, "http://a.b")] and
     leads("POST", "/away", {"id": "../x?y=1#z @é"}) == (303, "https://pay.example.com/start/..%2Fx%3Fy%3D1%23z%20%40%C3%A9?id=..%2Fx%3Fy%3D1%23z%20%40%C3%A9"), leads("POST", "/away", {"id": "../x?y=1#z @é"}))
@@ -796,7 +823,7 @@ check("because reading stops at the first one too many", s == 400 and "langs can
 s, t, _ = feat("POST", "/readers", js={"lang": "NL-nl", "more": ["pt-BR", "zh-Hant-TW"], "maybe": "en-us"})
 check("languages in JSON and in columns", (s, {k: v for k, v in json.loads(t).items() if k != "id"}) == (200, {"lang": "nl", "more": ["pt", "zh-TW"], "maybe": "en"}), t)
 check("in addresses, queries and keys", [json.loads(feat("GET", "/readers?l=" + l)[1]) for l in ("nl", "pt", "pt-PT")] == [{"of": {k: 1}, "all": ["Nederlands", "Português europeu"]} for k in ("nl", "pt", "pt-PT")], feat("GET", "/readers?l=nl")[1])
-check("unknown ones refused", "l must be a language, like en" in feat("GET", "/readers?l=xx")[1] and feat("POST", "/readers", js={"lang": "", "more": []})[0] == 400 and not sql("update reader set lang = 'xx' returning id", FEATURES) and not sql("update reader set more = '{nl,xx}' returning id", FEATURES))
+check("unknown ones refused", "l must be a language, like en" in feat("GET", "/readers?l=xx")[1] and feat("POST", "/readers", js={"lang": "", "more": []})[0] == 400 and not takes("update reader set lang = 'xx'", FEATURES) and not takes("update reader set more = '{nl,xx}'", FEATURES))
 def written(l): return re.search(r"<p.*</p>", feat("GET", f"/written?day=2026-12-05&amount=-1234567.5&l={l}")[1]).group()
 space = "\u00a0"
 check("dates and amounts for readers", [written(l) for l in ("nl", "en-GB", "ja", "fr")] == [
@@ -965,7 +992,8 @@ check("what is gone is gone", "<li " not in feat("GET", "/wall")[1])
 line.close()
 line = Line(FEATURES, "/wall"); line.news(.5)
 feat("POST", "/wall/clear")
-check("a change that changes nothing is no news", not line.news(.6)); line.close()
+none = not line.news(.6); feat("POST", "/wall", {"text": "b"})
+check("a change that changes nothing is no news", line.open and none and line.news(), (line.head, none)); line.close(); feat("POST", "/wall/clear")
 line = Line(FEATURES, "/wall/me", bea); line.news(.5)
 post("/people/me", bea, name="Bea")
 check("what a page shows of whoever looks counts too", line.open and line.news(), line.head); line.close()
@@ -977,8 +1005,8 @@ s, t, r = feat("POST", "/wall", {"text": "a"}, headers={"Op-Live": "1", "Content
 check("our script gets to know where a redirect goes", (s, r.getheader("op-to"), r.getheader("location")) == (204, "/wall", None), (s, r.getheaders()))
 s, t, r = feat("POST", "/wall", {"text": "a"}, headers={"Op-Live": "1", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/x-www-form-urlencoded"})
 check("and other sites still send nothing", s == 403, s)
-s, t, r = notes("POST", "/login", {}, headers={"Op-Live": "1", "Content-Type": "application/x-www-form-urlencoded"})
-check("a program without such pages knows no such thing", r.getheader("op-to") is None)
+s, t, r = notes("POST", "/login", {"email": "cleo@example.com", "password": "correct horse"}, headers={"Op-Live": "1", "Content-Type": "application/x-www-form-urlencoded"})
+check("a program without such pages knows no such thing", s == 303 and r.getheader("location") == "/" and r.getheader("op-to") is None, (s, t[:200], r.getheaders()))
 check("nothing reloads pages in a program that is online", feat("GET", "/_op/reload")[0] == 404)
 
 # ---- scripts of others ----

@@ -818,6 +818,8 @@ class Writer:
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)
 
+# How often a condition was made narrower, because no index helps with it. Then it is another program than the one that was meant.
+NARROWED = [0]
 def judge(dir, text, public=None, indexes=False):
     """What is wrong with a program that should be right, or None. With `indexes`, it gets
     those that the compiler proposes. That advice has to be right too."""
@@ -841,6 +843,7 @@ def judge(dir, text, public=None, indexes=False):
             i = next((i for i in range(first, len(before)) if " or " in before[i] or i > first and re.match(r"\s*(?:(?:let|return|if|for|route|job|fn)\b|\})", before[i])), 0)
             if indexes and "knows what is in" in p["message"]: lines[i] = lines[i].replace(" or ", " and ")
         if "\n".join(lines) == text: break
+        NARROWED[0] += 1
         with open(dir + "/main.opl", "w", encoding="utf-8") as f: f.write("\n".join(lines))
     for p in problems:
         # The end of the file can be a line of its own.
@@ -1061,12 +1064,14 @@ def check_good(program): return program[0], judge(f"{HOME}/{os.getpid()}", *prog
 
 def check_random(job):
     first, seed, end = job
-    count, found, dir = 0, {}, f"{HOME}/{os.getpid()}"
+    count, found, narrowed, dir = 0, {}, 0, f"{HOME}/{os.getpid()}"
     for n in range(first, sys.maxsize, WORKERS):
-        if time.time() > end: return count, found
+        if time.time() > end: return count, found, narrowed
         parts = Writer(random.Random(f"{seed}-{n}")).program()
-        count += 1
-        wrong = judge(dir, "\n".join(parts), indexes=True)
+        count += 1; before = NARROWED[0]
+        try: wrong = judge(dir, "\n".join(parts), indexes=True)
+        except Exception as e: raise RuntimeError(f"This happened with seed {seed}-{n}") from e
+        narrowed += NARROWED[0] > before
         if wrong and about(wrong) not in found: found[about(wrong)] = shorter(dir, parts, wrong)
 
 if __name__ == "__main__":
@@ -1078,11 +1083,11 @@ if __name__ == "__main__":
     with Pool(WORKERS, MADE.clear) as pool:
         programs = [] if bad else list(good())
         bad += [f"{name}\n{wrong}" for name, wrong in pool.imap_unordered(check_good, programs) if wrong]
-        found, count = {}, 0
+        found, count, narrowed = {}, 0, 0
         if not bad:
-            for n, some in pool.imap_unordered(check_random, [(n, seed, time.time() + seconds) for n in range(WORKERS)]):
-                count, found = count + n, {**some, **found}
+            for n, some, less in pool.imap_unordered(check_random, [(n, seed, time.time() + seconds) for n in range(WORKERS)]):
+                count, found, narrowed = count + n, {**some, **found}, narrowed + less
     for wrong in bad + list(found.values()): print("FAIL", wrong, "\n")
     if bad: sys.exit("Something is wrong with programs that are not random. Those come first.")
-    print(f"{len(programs)} good programs and {count} random ones (seed {seed}): " + (f"{len(found)} kinds of problems. The programs above come after HEAD in tests/random_programs.py." if found else "all fine"))
+    print(f"{len(programs)} good programs and {count} random ones (seed {seed}, {narrowed} of them with a condition made narrower for an index): " + (f"{len(found)} kinds of problems. The programs above come after HEAD in tests/random_programs.py." if found else "all fine"))
     sys.exit(bool(found))

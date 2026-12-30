@@ -34,7 +34,9 @@ def closed(system, all):
     return len(ids), out
 
 # If it finds nothing in an old version with well-known holes, its other answers mean nothing.
-if not closed("Debian:12", {("openssl", "3.0.9-1")})[1]: sys.exit("osv.dev knows no hole in an old version of OpenSSL, so something is wrong with this search.")
+# It says nothing about a system that it does not know, or under another name, so this is asked for each of them.
+def knows(system):
+    if not closed(system, {("openssl", "3.0.0-r0" if system.startswith("Alpine") else "3.0.9-1")})[1]: sys.exit(f"osv.dev knows no hole in an old version of OpenSSL in {system}, so something is wrong with this search.")
 rust = re.search(r"^FROM (rust:\S+)@(sha256:\S+) AS rust$", open("Dockerfile").read(), re.M)
 postgres = re.search(r"^postgres=(postgres:\S+)@(sha256:\S+)$", open("tool/run.sh").read(), re.M)
 newest = {i[1]: docker("buildx", "imagetools", "inspect", i[1], "--format", "{{.Manifest.Digest}}").strip() for i in (rust, postgres)}
@@ -43,7 +45,7 @@ todo = False
 for name, its, where in (("Rust", rust, "the Dockerfile"), ("Postgres", postgres, "tool/run.sh")):
     image = f"{its[1]}@{its[2]}"; system, all = packages(image)
     if len(all) < 20: sys.exit(f"Only {len(all)} packages were found in {image}, so something is wrong with this search.")
-    many, some = closed(system, all)
+    knows(system); many, some = closed(system, all)
     print(f"{name} ({system}, {len(all)} packages): {many} known holes, and {sum(map(len, some.values()))} of them are closed in a newer package")
     for (n, v), ids in sorted(some.items()): print(f"  {n} {v}: {', '.join(ids)}")
     if newest[its[1]] != its[2]:

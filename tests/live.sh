@@ -103,7 +103,7 @@ expect "settings from .env" "$(python3 -c 'import json; a = json.load(open("/tmp
 expect "and nothing that no program reads" "$(grep -c 'line 5: this is left out' /tmp/run.log)/$(grep -c nowhere /tmp/run.log)" 1/0
 kill $s
 # Our own old rules are replaced, a missing one is noticed, other people's stay.
-psql -qc "create database rules"
+psql -qc "drop database if exists rules with (force)" -c "create database rules" 2>/dev/null
 export DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/rules
 /tmp/t19202 migrate >/dev/null
 old=op_ck_0123456789abcdef_item_size

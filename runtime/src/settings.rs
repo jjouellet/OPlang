@@ -70,6 +70,10 @@ impl Settings {
     pub fn key<T>(&self, to: &Setting<T>, name: &str, read: impl FnOnce(&'static str) -> Result<T, Bad>) {
         self.secret(to, name, "If only this program uses it, `openssl rand -hex 32` makes a good one", read);
     }
+    /// The same for a private key, which has several lines there.
+    pub fn private_key<T>(&self, to: &Setting<T>, name: &str, read: impl FnOnce(&'static str) -> Result<T, Bad>) {
+        self.secret(to, name, "It is the private RSA key that the other service gave you, or that `openssl genrsa 2048` makes", read);
+    }
     /// Where the database of another program is. It has a password in it.
     pub fn address<T>(&self, to: &Setting<T>, name: &str, read: impl FnOnce(&'static str) -> Result<T, Bad>) {
         self.secret(to, name, "It says where the database of the other program is: mysql://user:password@host:3306/name", read);

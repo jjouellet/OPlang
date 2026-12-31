@@ -38,8 +38,10 @@ pub enum Ty {
     Reply,
     /// What a visitor types that nobody may see, like a password.
     Secret,
-    /// A key that only the server knows. Only a setting is one.
+    /// A key that only the server knows: a setting, or what a service answered.
     SecretKey,
+    /// A private RSA key that only the server knows. It can only sign.
+    PrivateKey,
     Password,
     /// What `auth.token` gives: whoever has it gets into that account. A program
     /// cannot name this type.
@@ -389,7 +391,8 @@ pub enum Access {
     SignedIn(String, Span, Option<Expr>),
     /// How a service signs what it sends, or the header that has the signature,
     /// and the key.
-    SignedBy { how: String, header: bool, s: Span, key: Expr },
+    /// `time` is the header with the time that is signed too.
+    SignedBy { how: String, header: bool, time: Option<String>, s: Span, key: Expr },
 }
 /// A database of another program: `database shop mysql settings.shop_db`.
 #[derive(Debug, Clone)]
@@ -1338,7 +1341,9 @@ impl<'s> Parser<'s> {
                     let (to, mut fields) = (self.expr()?, vec![]);
                     if self.eat("{") {
                         while !self.eat("}") {
-                            let (name, s) = self.cased(false, "the name of a field")?;
+                            // One that comes from someone else, like `type`, goes in quotes.
+                            let at = self.at;
+                            let (name, s) = if self.tok == T::Quote { (self.plain("the name of a field")?, at) } else { self.cased(false, "the name of a field")? };
                             self.expect(":")?;
                             fields.push((name, s, self.expr()?));
                             self.eat(",");
@@ -1826,6 +1831,8 @@ impl<'s> Parser<'s> {
                     "Reply" => Ty::Reply,
                     "Secret" => Ty::Secret,
                     "SecretKey" => Ty::SecretKey,
+                    // Without such a key, this can be a type of its own.
+                    "PrivateKey" if !p.declares("PrivateKey") => Ty::PrivateKey,
                     "Password" => Ty::Password,
                     "Upload" => Ty::Upload,
                     "Image" => Ty::Image,
@@ -2051,7 +2058,12 @@ impl<'s> Parser<'s> {
                     let header = self.tok == T::Quote;
                     let how = if header { self.plain("a header")? } else { self.ident("how it is signed")?.0 };
                     self.expect(",")?;
-                    access = Some(Access::SignedBy { how, header, s, key: self.expr()? });
+                    let mut time = None;
+                    if header && self.tok == T::Quote {
+                        time = Some(self.plain("a header")?);
+                        self.expect(",")?;
+                    }
+                    access = Some(Access::SignedBy { how, header, time, s, key: self.expr()? });
                     self.expect(")")?;
                 } else {
                     return self.fail("Expected `public`, `public(visitor)`, `signed_in(user)` or `signed_by(stripe, settings.hook_key)`.");

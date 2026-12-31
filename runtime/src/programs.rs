@@ -400,12 +400,17 @@ impl Boss {
     }
     /// Asks this until there is an answer, or until the run is not ours any more.
     async fn surely(&self, run: &Run, sql: &str, with: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> u64 {
+        let mut told = String::new();
         while !run.gone.get() {
             let asked = async { self.db().await?.execute(sql, with).await.map_err(|e| crate::why(&e)) };
             match asked.await {
                 Ok(n) => return n,
                 Err(why) => {
-                    log!("[later] program {} {}: {}", run.name, run.id, why.escape_debug());
+                    // The same each second would hide what else there is to read.
+                    if why != told {
+                        log!("[later] program {} {}: {}", run.name, run.id, why.escape_debug());
+                        told = why;
+                    }
                     sleep(Duration::from_secs(1)).await;
                 }
             }

@@ -62,7 +62,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 51] = [
+const RUNTIME: [(&str, &str); 52] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -101,6 +101,7 @@ const RUNTIME: [(&str, &str); 51] = [
     ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
     ("src/password.rs", include_str!("../../runtime/src/password.rs")),
     ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
+    ("src/rsa.rs", include_str!("../../runtime/src/rsa.rs")),
     ("src/reload.js", include_str!("../../runtime/src/reload.js")),
     ("src/reload.print", include_str!("../../runtime/src/reload.print")),
     ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
@@ -610,7 +611,7 @@ fn write(s: &Source, made: &Made) -> Result<(PathBuf, PathBuf), String> {
     put(dir.join(".gitignore"), "*\n")?;
     // The parts of the runtime that only some programs need.
     let kept = |k| made.kept == Some(k);
-    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (made.programs, "programs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    let parts: Vec<_> = [(made.patterns, "patterns"), (made.signs, "rs256"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (made.programs, "programs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
     put(dir.join("Cargo.toml"), &MANIFEST.replace("path = \"rt\" }", &format!("path = \"rt\", features = {parts:?} }}")))?;
     put(dir.join("Cargo.lock"), LOCK)?;
     // For cargo all of our programs have the same name. After another one in this
@@ -3018,7 +3019,7 @@ CROSSES ACCOUNTS (worth a human look)
     /// Who else a program talks to, and who else can talk to it.
     #[test]
     fn explains_the_outside() {
-        let text = "settings { hub_url: Text = \"https://hub.example\" hub_key: SecretKey hook_key: SecretKey }
+        let text = "settings { hub_url: Text = \"https://hub.example\" hub_key: SecretKey hook_key: SecretKey app_key: PrivateKey }
 service hub settings.hub_url { \"authorization\": \"Bearer {settings.hub_key}\" }
 service rates \"https://rates.example/v1\"
 type Event { kind: Text max 50 as \"type\" }
@@ -3027,6 +3028,9 @@ fn rate() -> Text? uses http.read { return rates.get(\"/usd\").text() }
 route GET \"/\" access public uses http.read, request { return json([rate() ?? \"\", request.header(\"user-agent\") ?? \"\"]) }
 route POST \"/stripe\" access signed_by(stripe, settings.hook_key) body Event { return json(body.kind) }
 route POST \"/other\" access signed_by(\"x-sig\", settings.hook_key) body Event uses cookies { cookie.set(\"a\", \"b\", 1) return json(body.kind) }
+route POST \"/timed\" access signed_by(\"x-sig\", \"x-time\", settings.hook_key) body Event { return json(body.kind) }
+fn key() -> SecretKey uses secrets { return settings.app_key.token({\"iss\": \"a\"}, 9) }
+fn first() -> Int uses http.read, secrets { return rates.get(\"/a\", {\"authorization\": \"Bearer {key()}\"}).status() }
 route POST \"/photos\" access public form { file: Image max 1000, to: Email } uses db.write, mail, http.write {
   db.insert(Photo { file: form.file })
   mail.send(form.to, \"Hi\", <p>There // you
@@ -3063,6 +3067,10 @@ PAGES AND ACTIONS
     who:   whoever signs it with APP_HOOK_KEY, in the header x-sig
     does:  sets cookies
     takes: type (Text)
+  POST /timed
+    who:   whoever signs it with APP_HOOK_KEY, in the header x-sig, with the time in x-time
+    does:  only shows a page
+    takes: type (Text)
   POST /photos
     who:   anyone
     does:  adds Photo, sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address), sends to other services
@@ -3083,29 +3091,33 @@ SETTINGS OF THE SERVER
   APP_HUB_KEY: SecretKey, required
     used by service hub, which it is sent to
   APP_HOOK_KEY: SecretKey, required
-    used by POST /stripe, POST /other
+    used by POST /stripe, POST /other, POST /timed
+  APP_APP_KEY: PrivateKey, required
+    used by function key
 
 OTHER SERVICES
   hub: APP_HUB_URL
     every call says authorization: \"Bearer {settings.hub_key}\"
-    POST /photos (a.opl:14)
+    POST /photos (a.opl:17)
       hub.post(\"/new\", {\"to\": form.to})
   rates: \"https://rates.example/v1\"
     function rate (a.opl:6)
       rates.get(\"/usd\")
+    function first (a.opl:12)
+      rates.get(\"/a\", {\"authorization\": \"Bearer {key()}\"})
 
 COOKIES (kept in the browser of a visitor)
   __Host-a
     POST /other (a.opl:9): for 1 day
 
 SENDS MAIL
-  POST /photos (a.opl:12)
+  POST /photos (a.opl:15)
     mail.send(form.to, \"Hi\", <p>There // you are</p>)
-  function invite (a.opl:20)
+  function invite (a.opl:23)
     mail.send(u.email, \"Join\", <p>{t}</p>)
 
 LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)
-  function invite (a.opl:19)
+  function invite (a.opl:22)
     auth.token(u.id, \"join\", 60)
 
 CROSSES ACCOUNTS (worth a human look)

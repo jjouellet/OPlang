@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 mod address;
+mod asked;
 mod drawn;
 mod flow;
 mod guests;
@@ -62,6 +63,8 @@ pub struct Made {
     pub given: Vec<Vec<String>>,
     pub rust: String,
     pub patterns: bool,
+    /// Whether it signs tokens with a private key.
+    pub signs: bool,
     /// Whether it talks to other servers.
     pub outside: bool,
     /// Whether it needs a database.
@@ -368,7 +371,7 @@ pub(crate) fn rust(t: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Text | Ty::Email | Ty::Token => "&'a str".into(),
         Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language => format!("{t:?}"),
-        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Upload | Ty::HttpAnswer | Ty::Ended => format!("{t:?}<'a>"),
+        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::PrivateKey | Ty::Password | Ty::Upload | Ty::HttpAnswer | Ty::Ended => format!("{t:?}<'a>"),
         Ty::Image => "Upload<'a>".into(),
         Ty::File => "FileId".into(),
         Ty::Row(n) => format!("T_{n}<'a>"),
@@ -393,7 +396,7 @@ pub(crate) fn people(t: &Table) -> String {
 }
 /// What nobody may see.
 pub(crate) fn hidden(t: &Ty) -> bool {
-    matches!(t, Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Token)
+    matches!(t, Ty::Secret | Ty::SecretKey | Ty::PrivateKey | Ty::Password | Ty::Token)
 }
 /// Whether a setting or a header with a name that ends like this is a secret.
 fn like_a_key(last: &str) -> bool {
@@ -408,7 +411,7 @@ fn is_open(name: &str) -> bool {
 fn holds_key(t: &Ty) -> bool {
     match t {
         Ty::Opt(t) | Ty::List(t) | Ty::Map(_, t) => holds_key(t),
-        t => *t == Ty::SecretKey,
+        t => matches!(t, Ty::SecretKey | Ty::PrivateKey),
     }
 }
 /// Types that a column or a form field can hold in one piece.
@@ -528,6 +531,8 @@ const SHORTEST_KEY: i64 = 16;
 /// Most characters in a key, or in what a visitor types as a secret, when the
 /// program does not say. The same for both, so that they can be equal.
 const LONGEST_SECRET: &str = "200";
+/// The same for a key that a service gives. Some are signed, and have a lot in them.
+const LONGEST_GIVEN: &str = "8000";
 /// Most decimals a Decimal can end up with after multiplying.
 const MOST_PLACES: u32 = 2 * MAX_PLACES;
 /// What arithmetic on two numbers gives. A Decimal keeps every digit, and an
@@ -852,7 +857,9 @@ impl<'p> Gen<'p> {
                 t => *t == Ty::Err,
             };
             let ok = unknown || match item {
-                _ if setting => !list && (c.ty == Ty::SecretKey || plain(item) && !matches!(item, Ty::Id(_))),
+                _ if setting => !list && (matches!(c.ty, Ty::SecretKey | Ty::PrivateKey) || plain(item) && !matches!(item, Ty::Id(_))),
+                // A service can give one. `reads` looks where such a type comes from.
+                Ty::SecretKey if kind == "type" => !list,
                 t if holds_key(t) => false,
                 Ty::Row(n) => kind == "type" || !single && self.table(n).is_some_and(|t| !t.stored),
                 Ty::Secret if kind == "type" => !list,
@@ -868,8 +875,9 @@ impl<'p> Gen<'p> {
             };
             if !ok {
                 let help = match item {
-                    Ty::SecretKey if setting && list => "Give each key a name of its own.",
-                    Ty::SecretKey if setting => "The program does not start without its keys, so that no check can run without one. Leave out the `?`.",
+                    Ty::SecretKey | Ty::PrivateKey if setting && list => "Give each key a name of its own.",
+                    Ty::SecretKey | Ty::PrivateKey if setting => "The program does not start without its keys, so that no check can run without one. Leave out the `?`.",
+                    Ty::SecretKey if kind == "type" => "Give each key a name of its own.",
                     t if holds_key(t) && !setting => "A key stays in `settings`. Read it where it is used, like `settings.link_key`.",
                     Ty::Secret | Ty::Password if setting => "A Secret is what a visitor types. A key that the server knows is a `SecretKey`.",
                     Ty::Id(_) if setting => "The same row can have another id on each server. Look it up by a column, like `db.one(Shop where .slug == settings.shop)`.",
@@ -908,7 +916,13 @@ impl<'p> Gen<'p> {
             if setting {
                 self.setting_name(c);
             }
-            self.limits(&c.limits, base, c.s);
+            if kind == "type" && *base == Ty::SecretKey {
+                if c.limits.min.is_some() || c.limits.max.is_some() {
+                    self.err("OP103", "The service decides how long its key is.", c.s).help = Some("Leave out the `min` and `max`.".into());
+                }
+            } else {
+                self.limits(&c.limits, base, c.s);
+            }
             self.limits(&c.items, item, c.s);
             // A record in a column can note a choice too.
             let kept = table || kind == "type";
@@ -950,7 +964,7 @@ impl<'p> Gen<'p> {
                 };
                 let one = if let E::Str(_) | E::List(_) = e.k { 0 } else { MAX_PLACES };
                 let limit = |n: &Option<String>| n.as_ref().and_then(|n| parse::decimal(n, one).ok());
-                if setting && *item == Ty::SecretKey {
+                if setting && matches!(item, Ty::SecretKey | Ty::PrivateKey) {
                     self.err("OP302", "A key that is written in the code is not a secret.", e.s).help =
                         Some(format!("Leave out the default. The server sets `{}`, and the program does not start without it.", env_name(&c.name)));
                 } else if setting && c.ty != *base {
@@ -1007,7 +1021,7 @@ impl<'p> Gen<'p> {
             let small = small_name(&c.name);
             self.err("OP003", format!("A setting is written in small letters: `{small}`."), c.s).help = Some(format!("On the server it is called `{}`.", env_name(&small)));
         }
-        if c.name.strip_suffix("_file").and_then(|key| self.by_setting.get(key)).is_some_and(|k| self.p.settings[*k].ty == Ty::SecretKey) {
+        if c.name.strip_suffix("_file").and_then(|key| self.by_setting.get(key)).is_some_and(|k| matches!(self.p.settings[*k].ty, Ty::SecretKey | Ty::PrivateKey)) {
             self.err("OP102", format!("`{}` already is the name of the file that the key can be in.", env_name(&c.name)), c.s);
         }
         let secret = c.name.rsplit('_').next().is_some_and(like_a_key);
@@ -1148,7 +1162,9 @@ impl<'p> Gen<'p> {
             }
             let base = bare(&c.ty);
             let item = if let Ty::List(t) = base { &**t } else { base };
-            let ok = self.in_json(item, column);
+            // Only a service has keys to give. A visitor who sends one could make it up.
+            let key = holds_key(item);
+            let ok = if key { from == From::Service && *item == Ty::SecretKey } else { self.in_json(item, column) };
             if !ok {
                 let place = match from {
                     From::Column => "kept in a column",
@@ -1159,6 +1175,7 @@ impl<'p> Gen<'p> {
                 self.err("OP103", format!("{name} is {place} as JSON, so its field `{}` cannot be {}.", c.name, show(&c.ty)), c.s).help = Some(match item {
                     Ty::Id(_) => "The database cannot look after ids inside JSON. Use a table with a row for each.".into(),
                     Ty::Row(_) => "Use a `type` with the fields it needs.".into(),
+                    _ if key => "A SecretKey only comes from `settings`, and out of the answer of a service.".into(),
                     _ => "Use a type that a table column can have.".into(),
                 });
             }
@@ -2005,10 +2022,12 @@ impl<'p> Gen<'p> {
                     (Ty::Opt(g), t) if **g == *t => Some("Use `if let`, `?` or `?? default` to handle `none`.".into()),
                     (Ty::Token, _) => Some(ONLY_SENT.into()),
                     (Ty::Secret, _) => Some("A Secret can only go to `password.hash`, `auth.login` or `key.equals`.".into()),
-                    (Ty::SecretKey, _) => Some("A key can only sign and check, with `key.sign(...)`, `key.verify(...)` and `key.equals(...)`, or go into a header of a `service`.".into()),
+                    (Ty::SecretKey, _) => Some("A key can only sign and check, with `key.sign(...)`, `key.verify(...)` and `key.equals(...)`, or go into a header of a `service` or of a call to one.".into()),
+                    (Ty::PrivateKey, _) => Some("A private key can only sign, with `key.token({\"iss\": \"my app\"}, 9)`.".into()),
                     (Ty::Upload | Ty::Image, Ty::File) => Some("It becomes a File when it is saved in a column: `db.insert(Photo { file: form.picture })`.".into()),
                     (Ty::Upload, Ty::Image) => Some("Declare it as `Image` where it comes in, like `form { picture: Image max 5000000 }`. Then it is checked.".into()),
                     (_, Ty::SecretKey) => Some("Only the server knows a key. Declare it in `settings { link_key: SecretKey }`.".into()),
+                    (_, Ty::PrivateKey) => Some("Only the server knows a key. Declare it in `settings { app_key: PrivateKey }`.".into()),
                     (Ty::Text, Ty::Secret) => Some("Declare it as `Secret` where it comes in, like `form { key: Secret }`. Then it cannot be shown or logged. In a header, that is `request.bearer()`, for `Authorization: Bearer ...`.".into()),
                     (Ty::Text, Ty::Html) => Some("Put the text in an element, like `<p>{text}</p>`.".into()),
                     (Ty::Text | Ty::Html, Ty::Xml) => Some("Write the elements inside `xml(...)`, or in a function that returns Xml.".into()),
@@ -2514,7 +2533,7 @@ impl<'p> Gen<'p> {
             }
             return (Ty::Err, String::new());
         };
-        if all[i].ty == Ty::SecretKey {
+        if matches!(all[i].ty, Ty::SecretKey | Ty::PrivateKey) {
             self.use_effect("secrets", s);
         }
         (all[i].ty.clone(), format!("S{i}.get()"))
@@ -3382,8 +3401,10 @@ impl<'p> Gen<'p> {
         };
         self.use_effect(if m == "get" { "http.read" } else { "http.write" }, s);
         let bad = (Ty::HttpAnswer, String::new());
-        let (parts, ps, more) = match a {
-            [Expr { k: E::Str(parts), s }, more @ ..] if more.len() == usize::from(!["get", "delete"].contains(&m)) => (parts, *s, more.first()),
+        // What it sends, and after that the headers of only this call.
+        let sends = usize::from(!["get", "delete"].contains(&m));
+        let (parts, ps, more, own) = match a {
+            [Expr { k: E::Str(parts), s }, more @ ..] if more.len() == sends || more.len() == sends + 1 => (parts, *s, more.first().filter(|_| sends == 1), more.get(sends)),
             _ => {
                 let like = match m {
                     "get" | "delete" => format!("{name}.{m}(\"/items/{{id}}\")"),
@@ -3407,9 +3428,10 @@ impl<'p> Gen<'p> {
             Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", self.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
             Some(e) => format!("rt::as_json(cx, {})", self.as_json(e)),
         };
+        let own = own.map_or(String::new(), |e| self.own_headers(i, e));
         self.sending = before;
         flush(&o, &mut c, &mut lit);
-        (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; cx.ask(&V{i}, Method::{method}, &{o}, b).await? }}"))
+        (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; cx.ask(&V{i}, Method::{method}, &{o}, b, &[{own}]).await? }}"))
     }
     /// `answer.read(Repo)` and `answer.read([Repo])`.
     fn answer(&mut self, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
@@ -3464,12 +3486,8 @@ impl<'p> Gen<'p> {
             };
             let (mut headers, mut names) = (String::new(), HashSet::new());
             for (n, s, e) in &v.headers {
-                let ours = ["host", "content-type", "content-length", "transfer-encoding", "connection", "te", "trailer", "upgrade", "expect"].contains(&n.as_str());
-                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-                    self.err("OP105", "The name of a header has small letters here, like `\"authorization\"`.", *s);
-                } else if ours {
-                    self.err("OP105", format!("`{n}` is written for you."), *s).help = Some("`post` sends JSON, and `post_form` a form.".into());
-                } else if !names.insert(n) {
+                self.header_name(n, *s);
+                if !names.insert(n) {
                     self.err("OP102", format!("`{n}` is set twice."), *s);
                 }
                 let mut safe = false;
@@ -3477,7 +3495,7 @@ impl<'p> Gen<'p> {
                     let of = if let E::Field(_, n, _) = &e.k { server_says(e).then_some(n) } else { None };
                     safe |= self.p.settings.iter().any(|c| Some(&c.name) == of && (*bare(&c.ty) == Ty::SecretKey || is_open(&c.name)));
                 });
-                if !safe && n.rsplit('-').next().is_some_and(|w| ["cookie", "auth", "authorization", "authentication"].contains(&w) || like_a_key(w)) {
+                if !safe && asked::for_a_key(n) {
                     self.err("OP302", format!("`{n}` is where a key goes, and only a `SecretKey` stays secret."), e.s).help =
                         Some(format!("Take it from a setting: `settings {{ {0}_key: SecretKey }}`, and `settings.{0}_key` here. If everyone may know it: `settings {{ public_{0}_key: Text = \"...\" }}`.", small_name(&v.name)));
                 }
@@ -3509,7 +3527,7 @@ impl<'p> Gen<'p> {
                 Part::Ex(x) => {
                     let (E::Field(_, n, _), true) = (&x.k, server_says(x)) else {
                         self.err("OP105", "What every call says is fixed, or comes from `settings`.", x.s).help =
-                            Some("Write it like `\"authorization\": \"Bearer {settings.github_key}\"`, or `basic(\"{settings.name}:{settings.api_key}\")`.".into());
+                            Some("Write it like `\"authorization\": \"Bearer {settings.github_key}\"`, or `basic(\"{settings.name}:{settings.api_key}\")`. A header for one call goes into that call, as the last value: `github.get(\"/user\", {\"x-trace\": trace})`.".into());
                         continue;
                     };
                     let (t, v) = self.setting(n, x.s);
@@ -3546,6 +3564,7 @@ impl<'p> Gen<'p> {
         let special = match t {
             Ty::Text => self.pattern(&c, m, a, s),
             Ty::SecretKey => self.signed(&c, m, a, s),
+            Ty::PrivateKey => self.signed_token(&c, m, a, s),
             Ty::HttpAnswer => self.answer(&c, m, a, s),
             _ => None,
         };
@@ -3733,6 +3752,7 @@ impl<'p> Gen<'p> {
                     Int | Float => &["to_decimal"],
                     Decimal(_) => &["round", "divide"],
                     SecretKey => &["sign", "verify"],
+                    PrivateKey => &["token"],
                     _ => &[],
                 };
                 let known: Vec<_> = all.iter().map(|x| x.0).chain(more.iter().copied()).map(String::from).collect();
@@ -4741,6 +4761,17 @@ pub(crate) fn literal(e: &Expr) -> Option<&str> {
         _ => None,
     }
 }
+/// Rust for the way in which a service signs what it sends.
+fn signer(how: &str, header: bool, time: Option<&str>) -> Option<String> {
+    match (how, time) {
+        (_, Some(t)) => (asked::is_header(how) && asked::is_header(t) && t != how).then(|| format!("Timed({how:?}, {t:?})")),
+        _ if header => asked::is_header(how).then(|| format!("Header({how:?})")),
+        ("stripe", _) => Some("Stripe".into()),
+        ("slack", _) => Some("Slack".into()),
+        ("standard", _) => Some("Standard".into()),
+        _ => None,
+    }
+}
 /// Whether `e` is a setting.
 fn server_says(e: &Expr) -> bool {
     matches!(&e.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if n == "settings"))
@@ -4962,6 +4993,7 @@ fn from_text(t: &Ty) -> String {
         Ty::Text => "rt::in_text".into(),
         Ty::Secret => "rt::in_secret".into(),
         Ty::SecretKey => "rt::in_key".into(),
+        Ty::PrivateKey => "rt::in_private_key".into(),
         Ty::Int => "rt::in_int".into(),
         Ty::Id(_) => "rt::in_id".into(),
         Ty::Float => "rt::in_float".into(),
@@ -5049,7 +5081,9 @@ pub(crate) fn limit(t: &Ty, l: &Limits, items: &Limits, v: &str) -> Option<Strin
 /// Rust that checks all limits of a record.
 fn checker(name: &str, cols: &[Column]) -> String {
     let all: String = cols.iter().filter_map(|c| {
-        let l = limit(&c.ty, &c.limits, &c.items, &format!("self.c_{}", c.name))?;
+        let given = Limits { min: Some("1".into()), max: Some(LONGEST_GIVEN.into()) };
+        let limits = if *bare(&c.ty) == Ty::SecretKey { &given } else { &c.limits };
+        let l = limit(&c.ty, limits, &c.items, &format!("self.c_{}", c.name))?;
         Some(format!("rt::at({:?}, {l})?; ", c.called()))
     }).collect();
     format!("impl {name}<'_> {{ fn check(&self) -> Result<(), Bad> {{ {all}Ok(()) }} }}\n")
@@ -5346,7 +5380,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     let programs = !p.programs.is_empty();
     let given = g.who_gives();
     let jobs = programs || p.funcs.iter().any(|f| f.job.is_some());
-    (Made { seen, given, answers: g.kept, rust: out, jobs, programs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
+    // Also a function that is never called can take such a key.
+    let signs = out.contains("PrivateKey<");
+    (Made { seen, given, answers: g.kept, rust: out, jobs, programs, patterns: !g.patterns.is_empty(), signs, outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Finds what has the same `id` as something else on the page, where one of the two is
 /// `live`. Only one of the ways through an `if` is there. Gives whether it is in a `for`.
@@ -5439,6 +5475,7 @@ impl<'p> Gen<'p> {
             let call = match base {
                 Ty::SecretKey if far => format!("address(&S{i}, {name:?}"),
                 Ty::SecretKey => format!("key(&S{i}, {name:?}"),
+                Ty::PrivateKey => format!("private_key(&S{i}, {name:?}"),
                 _ => format!("read(&S{i}, {name:?}, {default}"),
             };
             _ = writeln!(out, "cx.{call}, |s| {{ let v = ({})(s)?;{check} Ok({v}) }});", from_text(base));
@@ -5468,6 +5505,8 @@ impl<'p> Gen<'p> {
             Ty::Text => "test".chars().cycle().take(long(4.0)).collect(),
             // Each another one, or a mistake with two of them would work.
             Ty::SecretKey => char::from(b'a' + (n % 26) as u8).to_string().repeat(long(32.0)),
+            // The runtime makes a key for this when it is a test.
+            Ty::PrivateKey => "made up for a test".into(),
             Ty::Email => "test@example.com".into(),
             Ty::Bool => "false".into(),
             Ty::Date => "2026-01-01".into(),
@@ -5500,20 +5539,32 @@ impl<'p> Gen<'p> {
             }
         }
         let input = self.action.take().map(|r| (r, r.input.as_ref()));
-        let takes = |n: &str| input.and_then(|i| i.1).filter(|i| i.kind == "form").and_then(|i| i.cols.iter().find(|c| c.called() == n));
-        if let Some((r, Some(i))) = input.filter(|i| i.1.is_some_and(|i| i.kind == "body")) {
-            self.err("OP506", format!("`{} {}` takes JSON, and a test only sends forms.", r.method, r.path), s).help = Some(format!("Put what it does with its {} into a function, and test that.", i.kind));
-        }
-        b.push_str("let mut all: Vec<(&str, &str)> = vec![];\n");
+        let sends = |i: &Takes| i.kind == "form" || i.kind == "body";
+        let takes = |n: &str| input.and_then(|i| i.1).filter(|i| sends(i)).and_then(|i| i.cols.iter().find(|c| c.called() == n));
+        let json = input.is_some_and(|i| i.1.is_some_and(|i| i.kind == "body"));
+        b.push_str(if json { "let mut all = cx.buf();\n" } else { "let mut all: Vec<(&str, &str)> = vec![];\n" });
+        let mut given = HashSet::new();
         for (n, at, e) in fields {
             if let Some((r, i)) = input {
                 let Some(c) = takes(n) else {
-                    let known: Vec<_> = i.iter().filter(|i| i.kind == "form").flat_map(|i| &i.cols).map(|c| c.called().to_string()).collect();
+                    let known: Vec<_> = i.iter().filter(|i| sends(i)).flat_map(|i| &i.cols).map(|c| c.called().to_string()).collect();
                     self.unknown("OP506", &format!("field on `{} {}`", r.method, r.path), n, *at, &known);
                     continue;
                 };
                 if is_file(c) {
                     self.err("OP506", "A test cannot send a file.", *at);
+                    continue;
+                }
+                if json {
+                    if !given.insert(n) {
+                        self.err("OP506", format!("`{n}` is sent twice."), *at);
+                    }
+                    // Nobody can see a Secret, so a test writes it as text.
+                    let of = if *bare(&c.ty) == Ty::Secret { &Ty::Text } else { &c.ty };
+                    let v = self.want(e, of);
+                    self.sendable(of, e.s);
+                    let lead = if given.len() == 1 { "" } else { "," };
+                    _ = writeln!(b, "all.push_str({:?}); {{ let t: {} = {v}; ToJson::json(&t, &mut all, false); }}", format!("{lead}\"{}\":", n.replace('\\', "\\\\").replace('"', "\\\"")), rust(of));
                     continue;
                 }
             }
@@ -5526,19 +5577,26 @@ impl<'p> Gen<'p> {
                 _ = writeln!(b, "{each} {{ let mut o = cx.buf(); Put::text(&t, &mut o); all.push(({n:?}, o.into_bump_str())); }}");
             }
         }
-        if let Some((r, Some(i))) = input.filter(|i| i.1.is_some_and(|i| i.kind == "form")) {
+        if let Some((r, Some(i))) = input.filter(|i| i.1.is_some_and(&sends)) {
+            // JSON has to say more than a form, where a list that is empty is not there.
+            let needed = |c: &Column| if json { !matches!(c.ty, Ty::Opt(_)) } else { needed(c) };
             for c in i.cols.iter().filter(|c| needed(c) && !is_file(c) && !fields.iter().any(|f| f.0 == c.called())) {
                 self.err("OP506", format!("`{} {}` also needs `{}`.", r.method, r.path, c.called()), s);
             }
         }
-        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, &all).await?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
+        let signer = input.and_then(|i| match &i.0.access {
+            Some(Access::SignedBy { how, header, time, key: Expr { k: E::Field(_, n, _), .. }, .. }) => signer(how, *header, time.as_deref()).map(|by| format!("Some((Signer::{by}, {:?}))", env_name(n))),
+            _ => None,
+        });
+        let (sent, signer) = (if json { "Json" } else { "Form" }, signer.unwrap_or("None".into()));
+        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, Sends::{sent}(&all), {signer}).await?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
     }
 
     /// Tests run without a server, so a setting without a default has no value
     /// there. Looks in the tests, and in every function that they reach.
     fn tested(&mut self) {
         let p = self.p;
-        let open: HashSet<&str> = p.settings.iter().filter(|c| c.default.is_none() && !matches!(c.ty, Ty::Opt(_) | Ty::SecretKey)).map(|c| c.name.as_str()).collect();
+        let open: HashSet<&str> = p.settings.iter().filter(|c| c.default.is_none() && !matches!(c.ty, Ty::Opt(_) | Ty::SecretKey | Ty::PrivateKey)).map(|c| c.name.as_str()).collect();
         if open.is_empty() {
             return;
         }
@@ -5657,22 +5715,18 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        if let Some(Access::SignedBy { how, header, s, key }) = &r.access {
-            let by = match how.as_str() {
-                _ if *header && !how.is_empty() && how.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') => format!("Header({how:?})"),
-                _ if *header => {
+        if let Some(Access::SignedBy { how, header, time, s, key }) = &r.access {
+            let by = signer(how, *header, time.as_deref()).unwrap_or_else(|| {
+                if time.as_ref() == Some(how) {
+                    self.err("OP300", "The signature and the time are in two headers.", *s).help = Some("Leave out the second one if the service signs no time.".into());
+                } else if *header {
                     self.err("OP300", "The name of a header has small letters here, like `\"x-hub-signature-256\"`.", *s);
-                    String::new()
-                }
-                "stripe" => "Stripe".into(),
-                "slack" => "Slack".into(),
-                "standard" => "Standard".into(),
-                _ => {
+                } else {
                     self.err("OP300", format!("There is no way of signing called `{how}`."), *s).help =
-                        Some("Use `stripe`, `slack`, `standard` for standardwebhooks.com, or the header that has the signature, like `signed_by(\"x-hub-signature-256\", settings.github_key)`.".into());
-                    String::new()
+                        Some("Use `stripe`, `slack`, `standard` for standardwebhooks.com, or the header that has the signature, like `signed_by(\"x-hub-signature-256\", settings.github_key)`. If the time is signed too, name its header after that: `signed_by(\"x-signature\", \"x-timestamp\", settings.hook_key)`.".into());
                 }
-            };
+                String::new()
+            });
             if !server_says(key) {
                 self.err("OP300", "The key comes from `settings`.", key.s).help = Some("Declare it like `settings { hook_key: SecretKey }`, and write `settings.hook_key` here.".into());
             }

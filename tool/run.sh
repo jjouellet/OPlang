@@ -174,10 +174,11 @@ opens_pages() {
 # For each version of the app, the container leaves in $share the app itself, which is its worker,
 # and its settings. What a worker before that has started still goes on to its end.
 beside() {
-  local seen= n= line= all=() each
-  trap '' INT; trap 'for each in ${all[@]+"${all[@]}"}; do kill "$each" 2>/dev/null; done; wait; exit' TERM
+  local seen= n= line= all=() each over=
+  # What ends the app, or closes its terminal, comes here too. This is what cleans up after that.
+  trap '' INT HUP; trap 'over=yes' TERM
   # Whoever started this can be gone without a word.
-  while kill -0 $$ 2>/dev/null; do
+  while [ -z "$over" ] && kill -0 $$ 2>/dev/null; do
     n=$(cat "$share/now" 2>/dev/null) || true
     if [ -n "$n" ] && [ "$n" != "$seen" ]; then
       for each in ${all[@]+"${all[@]}"}; do kill -USR1 "$each" 2>/dev/null || true; done
@@ -193,17 +194,17 @@ beside() {
     sleep 0.3
   done
   for each in ${all[@]+"${all[@]}"}; do kill "$each" 2>/dev/null || true; done
-  wait || true
+  for each in ${all[@]+"${all[@]}"}; do wait "$each" 2>/dev/null || true; done
   rm -rf "$share"
 }
 # Runs the app, with `beside` next to it.
 with_programs() {
   local code=0
-  # Not `local`, because the end of all this needs them.
-  share=$(new_folder) worker=
+  # Not `local`, because the end of all this needs it.
+  worker=; share=$(new_folder)
   # Whatever ends this, a worker ends too, because then nobody holds this open any more.
   mkfifo -m 600 "$share/alive"; exec 8<>"$share/alive"
-  trap 'kill $worker 2>/dev/null; wait $worker 2>/dev/null; rm -rf "$share"' EXIT
+  trap 'kill $worker 2>/dev/null || true; wait $worker 2>/dev/null || true' EXIT
   beside 8>&- & worker=$!
   "${run[@]}" -v "$share":/programs -e OPLANG_PROGRAMS=/programs "$toolchain" "$@" 8>&- || code=$?
   return $code

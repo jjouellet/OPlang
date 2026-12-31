@@ -133,7 +133,6 @@ Then, how it gets to people:
 - [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Start programs of the server from a job, and follow what they say (`program agent "/usr/local/bin/agent"`, issue 22). `./app work` runs them, next to `./app serve`. They can read what the app tells them, use a terminal, get files and give some back, and have limits for memory and processors. `run --programs`, `demo --programs` and `deploy` start that worker, and a test makes up what a program says
-- [ ] The rest of that: `./oplang deploy` with a second service and a user of its own for programs, and `./oplang run` and `demo` that start them too; input for one that runs, and a terminal (PTY) for those that want one; files for it and from it; made-up output in a test, so that a page test can see what comes of it; memory and processor limits for each
 - [x] Database joins, by following a link: `.author.name`
 - [x] Migrations that rename or remove a column or a table (`as "old_name"`, `drop .column`, `drop table`)
 - [x] Existing databases that do not follow OPlang's own table layout (`table Customer existing "customers"`)
@@ -196,7 +195,8 @@ What was tried on a Mac, what still has to be, and what only a Mac needs. GitHub
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them ([#13](https://github.com/labboy0276/OPlang/pull/13))
-- [ ] Send files and JSON in such tests, and add rows with a file in them
+- [x] JSON in such tests, and what a service signs
+- [ ] Send files in such tests, and add rows with a file in them
 - [ ] When an `assert` about a page fails, say what the page has instead. Now it only says which line it was
 - [ ] Try all of the script for browsers in Firefox too. The tests have Chrome, and Firefox only for the cage. Safari is in [part 6b](#6b-on-a-mac)
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
@@ -215,10 +215,11 @@ What was tried on a Mac, what still has to be, and what only a Mac needs. GitHub
 - [ ] Making pictures smaller, and taking out where a photo was taken
 - [ ] Files larger than 25 MB, and keeping them outside the database, such as in S3
 - [ ] Colors and fonts in mail, and files that go with it
-- [ ] A header for one call, such as `Idempotency-Key`, so that a payment cannot be made twice
-- [ ] Tokens signed with a key pair (RS256), as GitHub wants from an app: a private key as a setting that can only sign
-- [ ] `signed_by` for services that call their headers something else, and sign the time, a dot and the body
-- [ ] JSON in a test that opens pages
+- [x] A header for one call, such as `Idempotency-Key`, so that a payment cannot be made twice, and keys that a service gives for an hour
+- [x] Tokens signed with a key pair (RS256), as GitHub wants from an app: a private key as a setting that can only sign
+- [ ] Such a token in a form, as Google wants it, and other kinds of keys, such as ES256 for Apple
+- [x] `signed_by` for services that call their headers something else, and sign the time, a dot and the body
+- [x] JSON in a test that opens pages
 - [ ] An `access` for programs that send a key in `Authorization: Bearer`, so that no route can forget to check it
 - [ ] The headers of an answer, such as where the next page of a list is, and services that want every call signed, such as AWS
 - [ ] Messages that arrive when the page is closed (web push). They go through the servers of Google, Mozilla and Apple, so it takes real browsers and a real site to see whether they arrive. On an iPhone, only for sites on the home screen

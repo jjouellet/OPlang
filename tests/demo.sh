@@ -66,7 +66,7 @@ END
   rm -r "$tmp/app" "$tmp/go" "$tmp/agent-began"
   ! grep -qE 'unbound variable|command not found|syntax error' "$tmp/said" || said+="the script itself fails; "
   if [ -z "$said$left" ]; then echo "./oplang demo --programs works, and all of it ends $2"; return; fi
-  echo "FAIL ./oplang demo --programs, $2: $said${left:+something still runs}"; tail -n 20 "$tmp/said"; failed=1
+  echo "FAIL ./oplang demo --programs, $2: $said${left:+something is left: $left}"; tail -n 20 "$tmp/said"; failed=1
 }
 case ${1:-} in programs) [ "${2:-}" = close ] || programs stop "with stop"; [ "${2:-}" = stop ] || programs close "when its terminal is closed"; exit $failed ;; esac
 try "on this computer" "$PATH" keys

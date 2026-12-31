@@ -154,9 +154,12 @@ def service():
     check("a program can still tidy up", len(programs) == 1 and ended == 0 and ann.whole(id, 2)[1:] == ["tidied up"], (programs, ended, ann.out(id), w.said()[-500:]))
     check("and its folder goes, soon and without a complaint", not os.path.exists(folder) and took < 8 and "[error]" not in w.said(), (took, w.said()[-500:]))
     check("it did not end well, whatever it says itself", ann.over(id) == "Failed the server that it ran on stopped", ann.state(id))
-    # Many people with many runs that wait.
-    s.sql("insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{}', '{a,b,c,d}', '{a,b,c}', 'p' || (i / 90) from generate_series(1, 9000) i")
-    w = Worker(s, OP_PROGRAMS=30); check("many that wait do not hold up each other", until(lambda: waits(s) <= 8900, 10), waits(s)); w.stop(); s.stop()
+    # Many people with many runs that wait. How fast programs start depends on the computer, so the same with few comes first.
+    def hundred(rows, most):
+        s.sql(f"insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{{}}', '{{a,b,c,d}}', '{{a,b,c}}', 'p' || (i / 90) from generate_series(1, {rows}) i")
+        w = Worker(s, OP_PROGRAMS=30); start = time.time(); done = until(lambda: waits(s) <= rows - 100, most); took = time.time() - start; w.stop(); s.sql("delete from op_program"); return done, took
+    few = hundred(100, 60); many = hundred(9000, 10 * few[1] + 10)  # one by one over all rows takes minutes
+    check("many that wait do not hold up each other", few[0] and many[0], (few, many)); s.stop()
 
 # ---- a server or a worker that is gone ----
 def broken():

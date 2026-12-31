@@ -12,7 +12,7 @@ if [ "$1" = server ]; then
   trap gone EXIT
   # Nothing in there has to last, so it does not wait for the disk.
   docker run -d --name oplang-mistakes-db --network host --cpus $((there < 3 ? there : 3)) -m 2g -e POSTGRES_PASSWORD=test \
-    postgres:17-alpine -p 19448 -c listen_addresses=127.0.0.1 -c max_connections=600 -c fsync=off >/dev/null
+    "$(sed -n 's/^postgres=//p' tool/run.sh)" -p 19448 -c listen_addresses=127.0.0.1 -c max_connections=600 -c fsync=off >/dev/null
   timeout 60 bash -c 'until docker exec oplang-mistakes-db psql -h 127.0.0.1 -p 19448 -U postgres -c "select 1" >/dev/null 2>&1; do sleep 0.3; done'
 fi
 docker run --rm --init --network host --cpus $((there < 8 ? there : 8)) -m 8g -v "$PWD":/w:ro -v oplang-target:/t -w /w \

@@ -6,5 +6,5 @@ more=(); while read -r n; do [ -z "$n" ] || more+=(-e "$n=$(printf %s "$me $n" |
 if [ $lang = op ]; then
   image=oplang; keep=(-v oplang-ai-build:/build -e "OPLANG_BUILD=/build/$me")
 else
-  image=node:22-slim; keep=(-v "$here/../.npm:/cache" -e npm_config_cache=/cache -e npm_config_update_notifier=false -e npm_config_fund=false)
+  image=node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e; keep=(-v "$here/../.npm:/cache" -e npm_config_cache=/cache -e npm_config_update_notifier=false -e npm_config_fund=false)
 fi

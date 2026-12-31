@@ -165,6 +165,8 @@ def new():
     # This time from a computer with the wrong date: what it sends looks older than a day at once.
     trust(); os.remove(f"{W}/site/.env.{SHOP}"); said, code = deploy(CLOCK="2 days ago")
     check("online, but not known everywhere yet", code == 0 and "is online. This computer does not know the address yet" in said and "Installing" not in said, said)
+    numbers = lambda v: [int(n) for n in v.split(".")]; caddy = there("caddy version").split()[0].lstrip("v"); last = re.search("(?m)^closed_caddy=(.*)$", open("/w/deploy/server.sh", encoding="utf-8").read())[1]
+    check("it says when Caddy is older than the last one that closed a hole", (f"this server has Caddy {caddy}, and version {last}" in said) == (numbers(caddy) < numbers(last)), (caddy, last, said))
     check("also from a computer whose clock is behind", "No such file" not in said and there("ls -d /var/tmp/oplang.* 2>/dev/null | wc -l") == "0", said)
     names(f"{SHOP} www.{SHOP}")
     check("every character arrives, and stays without a file", motto() == MOTTO, motto())

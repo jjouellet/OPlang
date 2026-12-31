@@ -266,7 +266,10 @@ async function edit_and_look() {
   edit("Version {oops}", "Version three"); check("and goes on once it is repaired", await p.until("document.body?.textContent.includes('Version three')", 30000) !== false);
   const hide = on => p.run(`Object.defineProperty(document, "hidden", { value: ${on}, configurable: true }); document.dispatchEvent(new Event("visibilitychange"))`);
   await sleep(500); await hide(true); edit("Version three", "Version four");
-  for (let i = 0; i < 300 && !(await (await fetch(EDIT + "/")).text()).includes("Version four"); i++) await sleep(100);
+  // The old one ends before the new one starts, so for a moment nobody answers. That is not an answer yet.
+  let four = false;
+  for (const end = Date.now() + 30000; !four && Date.now() < end;) { four = await fetch(EDIT + "/").then(r => r.text()).then(t => t.includes("Version four"), () => false); if (!four) await sleep(100); }
+  check("the next version is there", four);
   await sleep(300); check("a page that nobody looks at waits", await p.run("document.body.textContent.includes('Version three')"));
   await hide(false); check("until somebody does", await p.until("document.body?.textContent.includes('Version four')", 10000) !== false);
   return p;

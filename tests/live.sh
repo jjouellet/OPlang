@@ -103,6 +103,14 @@ CARGO_TARGET_DIR=$base-t19202 APP_ROWS= PORT=19208 oplang run /tmp/src-t19202 >/
 timeout 60 bash -c "until curl -sf http://127.0.0.1:19208/settings >/tmp/run.json; do sleep 0.1; done" || cat /tmp/run.log
 expect "settings from .env" "$(python3 -c 'import json; a = json.load(open("/tmp/run.json")); print(a["motto"], a["owner"], a["rows"], sep="|")')" "From a # file|rich@example.com|7"
 expect "and nothing that no program reads" "$(grep -c 'line 5: this is left out' /tmp/run.log)/$(grep -c nowhere /tmp/run.log)" 1/0
+# A page of another site could have its name lead to this computer. The address that people type is fine.
+by() { for host in "$@"; do curl -s -o /dev/null -w '%{http_code} ' -H "Host: $host" http://127.0.0.1:19208/settings; done; }
+expect "while someone writes it, only names of this computer" "$(by localhost:19208 192.168.1.5:19208 other.example other.example:19208 localhost.example)" "200 200 403 403 403 "
+kill $s
+wait $s 2>/dev/null || true
+CARGO_TARGET_DIR=$base-t19202 OP_URL=https://try.example PORT=19208 oplang run /tmp/src-t19202 >/tmp/run.log 2>&1 & s=$!
+timeout 60 bash -c "until curl -sf -o /dev/null http://127.0.0.1:19208/settings; do sleep 0.1; done" || cat /tmp/run.log
+expect "and the one in OP_URL" "$(by try.example localhost other.example)" "200 200 403 "
 kill $s
 # Our own old rules are replaced, a missing one is noticed, other people's stay.
 psql -qc "drop database if exists rules with (force)" -c "create database rules" 2>/dev/null

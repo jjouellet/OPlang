@@ -129,6 +129,8 @@ While you try a site out, `oplang demo` starts it again after every change to a 
 
 `oplang run` does the same with a database of your own, so what is saved stays. `oplang stop` stops that too. With Docker Desktop, that needs a setting: Settings → Resources → Network → **Enable host networking**. In `oplang demo`, a site gets to a database on your own computer at `host.docker.internal` there, not at `localhost`.
 
+Both only answer to `localhost` and to numbers like `192.168.1.5`, so that no other site can get at yours through a name that leads to your computer. To open it by another name, as through a tunnel, set `OP_URL` to that address, such as `OP_URL=https://my-tunnel.example.com`.
+
 ## Move an app you have
 
 An app in another language or framework has to be written again, page by page. OPlang runs none of its code, but the old app tells the AI what you want. What people have saved can stay where it is, if that is Postgres, MySQL or MariaDB, and they can often keep their passwords.
@@ -232,7 +234,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 ## How it works
 
-`.opl` files → the OPlang compiler checks them → Rust → one native program. `oplang` checks and explains programs by itself, and does the rest in Docker. A program is built outside of its folder, in a Docker volume named `oplang-build`, so a ready-made build that came with a folder from someone else is never used. `docker volume rm oplang-build` gives the space back, and then the next build takes a few minutes.
+`.opl` files → the OPlang compiler checks them → Rust → one native program. `oplang` checks and explains programs by itself, and does the rest in Docker. A program is built outside of its folder, in a Docker volume of its own, `oplang-build-` and 16 more letters and digits, so a ready-made build that came with a folder from someone else is never used. `docker volume rm $(docker volume ls -q -f name=oplang-build)` gives the space of all of them back, and then the next build takes a few minutes.
 
 ## To read
 
@@ -240,7 +242,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 | --- | --- |
 | [GUIDE.md](GUIDE.md) | The whole language, in one file. Written for AI, but people can read it too |
 | [BEST_PRACTICES.md](BEST_PRACTICES.md) | How to get a good and safe site out of an AI, and what to look at yourself |
-| [MIGRATING.md](MIGRATING.md) | How to move an app from another language or framework to OPlang: what takes the place of what, the data, the order of work, and what went wrong |
+| [MIGRATING.md](MIGRATING.md) | How to move an app from another language or framework to OPlang: what takes the place of what, the data, the order of work, and what went wrong. `oplang migrating` prints it |
 | [SERVER.md](SERVER.md) | Putting a site online, looking after it, backups and settings |
 | [TODO.md](TODO.md) | What is done, and what comes next |
 | [SPEC.md](SPEC.md) | Why it is the way it is, what it protects against, the known gaps, and how well AI does with it |

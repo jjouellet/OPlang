@@ -242,7 +242,7 @@ fn asked(e: &Expr) -> Option<&str> {
     }
 }
 /// Whether a column has a few values to choose from, which each mean something.
-fn chooses(c: &Column) -> bool {
+pub(super) fn chooses(c: &Column) -> bool {
     matches!(bare(&c.ty), Ty::Bool | Ty::Enum(_))
 }
 /// The columns in a condition, as `of` finds them, each with whether it is compared there
@@ -281,7 +281,7 @@ fn refusal(e: &Expr) -> Option<bool> {
     }
 }
 /// Whether a part of a route ends with that, also after a line for the log.
-fn away(body: &[Stmt]) -> bool {
+pub(super) fn away(body: &[Stmt]) -> bool {
     fn answers(s: &Stmt) -> bool {
         match s {
             Stmt::Return(..) => true,

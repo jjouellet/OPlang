@@ -39,7 +39,7 @@ elif does == "spy":
     say("found", found)
 elif does == "much": sys.stdout.write(("z" * 999 + "\n") * 10400); sys.stdout.flush()
 elif does == "halts": child(rest); os.kill(os.getppid(), signal.SIGSTOP); say("ready"); time.sleep(300)
-elif does == "kills": child(rest); say("ready"); os.kill(os.getppid(), signal.SIGKILL); time.sleep(300)
+elif does == "kills": child(rest); say(os.getcwd()); os.kill(os.getppid(), signal.SIGKILL); time.sleep(300)
 elif does == "tidy":
     signal.signal(signal.SIGTERM, lambda *_: (time.sleep(1), say("tidied up"), os._exit(0))); say(os.getcwd()); time.sleep(300)
 elif does == "flood":
@@ -128,10 +128,12 @@ def usual():
     id = ann.run("flood"); check("one that says too much", ann.over(id, 40) == "Failed it said too much", ann.state(id))
     size = int(s.sql(f"select sum(length(array_to_string(lines, ''))) from output where run = {id}") or 0); check("does not fill the database", size <= 11_000_000, size)
     ids = [ann.run("much") for _ in range(3)]; x = [ann.over(i, 40) for i in ids]; check("also when it ends before anyone looks", x == ["Failed it said too much"] * 3, x)
+    id = ann.run("many 250000"); x = ann.over(id, 60); n = len(ann.lines(id)[1]); check("many short lines are too much as well, because each part is a job", x == "Failed it said too much" and n <= 2000, (x, n))
     # Those that turn against the process that watches them.
     marks = [f"starts-mark-{s.port}-{does}" for does in ("halts", "kills")]
     a, b = ann.run(f"halts {marks[0]}"), ann.run(f"kills {marks[1]}"); until(lambda: ann.out(a)); ann.stop(a)
     check("one that ends its watcher goes with it", ann.over(b, 10) == "Failed the server that it ran on stopped" and until(lambda: not alive(marks[1]), 5), (ann.state(b), alive(marks[1])))
+    folder = ann.whole(b, 1); check("and its folder too", len(folder) == 1 and folder[0].startswith("/tmp/op-") and until(lambda: not os.path.exists(folder[0])), folder)
     check("one that halts its watcher is ended too", ann.over(a, 40) == "Failed it was stopped" and until(lambda: not alive(marks[0]), 5), (ann.state(a), alive(marks[0])))
     # Two at once for the same row: the second one waits as a job, and is tried again.
     id = ann.run("slow twice", "quiet", again=True); check("one program for a row at a time", until(lambda: f"quiet still runs for {id}" in s.said()) and waits(s) == 0, s.said()[-500:])
@@ -159,7 +161,11 @@ def service():
         s.sql(f"insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{{}}', '{{a,b,c,d}}', '{{a,b,c}}', 'p' || (i / 90) from generate_series(1, {rows}) i")
         w = Worker(s, OP_PROGRAMS=30); start = time.time(); done = until(lambda: waits(s) <= rows - 100, most); took = time.time() - start; w.stop(); s.sql("delete from op_program"); return done, took
     few = hundred(100, 60); many = hundred(9000, 10 * few[1] + 10)  # one by one over all rows takes minutes
-    check("many that wait do not hold up each other", few[0] and many[0], (few, many)); s.stop()
+    check("many that wait do not hold up each other", few[0] and many[0], (few, many))
+    # Places come free all the time here, for longer than a database gets to answer.
+    s.sql("insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{}', '{a,b,c,d}', '{a,b,c}', 'p' || i from generate_series(1, 9000) i")
+    w = Worker(s, OP_PROGRAMS=30); time.sleep(13); w.stop(); left = s.sql("select count(*) from op_program where taken is not null")
+    check("nor is one forgotten while many wait", "does not answer" not in w.said() and left == "0" and waits(s) < 9000, (left, waits(s), w.said()[-500:])); s.stop()
 
 # ---- a server or a worker that is gone ----
 def broken():
@@ -175,13 +181,21 @@ def broken():
     check("then the run is lost, and does not start again", ann.over(id, 10) == "Failed the server that it ran on stopped" and waits(s) == 0 and not alive(mark), ann.state(id))
     id = ann.run("slow"); until(lambda: ann.out(id)); mark = f"starts-mark-{s.port}-end"; other = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
     ended = w.stop(); check("a worker that stops ends what it runs, and says so", ended == 0 and ann.over(id) == ann.over(other) == "Failed the server that it ran on stopped" and not alive(mark), (ended, ann.state(id), ann.state(other), w.said()[-500:]))
-    id = ann.run("about"); time.sleep(1); check("without a worker, a run waits", ann.state(id).startswith("Working") and waits(s) == 1)
+    id = ann.run("about"); there = until(lambda: waits(s) == 1); time.sleep(1); check("without a worker, a run waits", there and ann.state(id).startswith("Working") and waits(s) == 1, (ann.state(id), waits(s)))
     # One ends just after the server looked for news, and before it asks whether any still runs.
     s.sql("""begin; lock table op_program; select pg_sleep(1); with run as (delete from op_program returning ended, whose, starter, parts) insert into op_job (name, input, starter)
         select ended[1], jsonb_build_object(ended[2], whose::jsonb, ended[3], jsonb_build_object('how', 'stopped', 'code', null, 'errors', '', 'parts', parts)), starter from run; commit""")
     check("an end is not missed between two looks", ann.over(id, 8) == "Failed it was stopped", ann.state(id))
+    # Nobody was there for a while. Then the server does not look often any more, but often enough.
+    id = ann.run("about"); until(lambda: waits(s) == 1); s.sql("update op_program set since = now() - interval '2 minutes'"); time.sleep(1.5)
+    w = Worker(s); check("what a worker does after a long wait is seen soon", ann.over(id, 8).startswith("Done"), ann.state(id)); w.stop()
+    # Programs that the app does not have any more. The second one can be of a newer version, which starts just now.
+    old, new = ann.run("about"), ann.run("about"); until(lambda: waits(s) == 2)
+    for id, name, hours in (old, "older", 25), (new, "newer", 23): s.sql(f"update op_program set name = '{name}', since = now() - interval '{hours} hours' where whose = '{id}'")
+    w = Worker(s); check("a run of a program that is gone does not wait forever", ann.over(old, 8) == "Failed it could not be started\nThe app has no program older any more", ann.state(old))
+    check("but one of a program that can be new does", ann.state(new).startswith("Working") and waits(s) == 1, ann.state(new)); s.sql("delete from op_program")
     # A connection that breaks is no reason to say anything twice.
-    w = Worker(s); ann.over(id); id = ann.run("count 150"); until(lambda: len(ann.out(id)) > 5)
+    id = ann.run("count 150"); until(lambda: len(ann.out(id)) > 5)
     for _ in range(3): s.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and query like '%op_program%' and pid <> pg_backend_pid()"); time.sleep(.6)
     check("a connection that breaks loses nothing", ann.whole(id, 150) == [f"line {i}" for i in range(150)], (len(ann.out(id)), w.said()[-600:]))
     mark = f"starts-mark-{s.port}-gone-row"; id = ann.run(f"slow {mark}"); until(lambda: ann.out(id)); s.sql(f"delete from op_program where whose = '{id}'")

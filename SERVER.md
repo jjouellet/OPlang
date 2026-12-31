@@ -22,6 +22,13 @@ Run it again to put a new version online. Nobody on the site notices, because th
 - **Another system** will do if it has systemd, and glibc 2.34 or newer. `deploy` then says what to install yourself.
 - **Cloudflare**, or another proxy in front of the server: put the site online without it first ("DNS only"). Then add `OP_BEHIND=cloudflare` to the settings, or the addresses of the other proxy, like `OP_BEHIND=203.0.113.0/24`, and run `deploy` again. After that, switch it on, with the encryption mode "Full (strict)". Without that setting, the sign-in limit counts many visitors as one.
 
+## Updates of the system
+
+What `deploy` installs on the server gets its updates from the system, like everything else there. `deploy` does not switch that on. But each time, it says when Caddy or Postgres is older than the last version that closed a security hole. It only knows those that were out when your `oplang` was made. After `apt upgrade` or `dnf upgrade` it says nothing more, unless the makers of the system have no newer one yet.
+
+- **Debian and Ubuntu:** where `unattended-upgrades` is on, as on most rented servers, it updates Postgres, and Caddy too: `deploy` adds the source of Caddy to it.
+- **AlmaLinux, Rocky Linux, CentOS Stream and Fedora:** normally, nothing updates itself there until you install `dnf-automatic`, set `apply_updates = yes` in `/etc/dnf/automatic.conf`, and switch on its timer: `systemctl enable --now dnf-automatic.timer`. Newer versions of Fedora have other names for these. Leave `upgrade_type` at `default`. With `security`, Caddy gets no updates on the first three, because its source does not say which ones are for security. `deploy` cannot change that, and does not change what you have chosen for the whole server.
+
 ## Backups
 
 ```sh
@@ -87,12 +94,12 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 
 | Setting | |
 | --- | --- |
-| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name`. Outside of your own network, the connection is encrypted unless the address itself says `sslmode=disable`, and the database has to show who it is: with a certificate that someone known has signed, or with one in `OP_CA`. Many who rent out databases sign their own. Then a password of at least 16 letters, made by chance, will do as well |
+| `DATABASE_URL` | Such as `postgres://user:password@127.0.0.1/name`. Outside of your own network, the connection is encrypted unless the address itself says `sslmode=disable`, and the database has to show who it is: with a certificate that someone known has signed, or with one in `OP_CA`. Many who rent out databases sign their own. Then a password of at least 16 letters, made by chance, will do as well. Not with `sslmode=verify-full`, `sslmode=verify-ca` or `sslrootcert=` and a file: then only the certificate counts. Without encryption, the password itself is never sent, unless the address says `send_password=yes` |
 | `APP_...` | What the app itself asks for in its `settings`, such as `APP_SHOP_NAME`. `oplang explain` lists them. When one is missing or wrong, the app says so and does not start. An empty one counts as not set. A secret key can also be in a file, with `APP_LINK_KEY_FILE=/run/secrets/link_key` |
 | `OP_URL` | What people type to get there, such as `https://example.com`. Feeds, sitemaps and shared links need it, because they hold whole addresses |
 | `HOST`, `PORT` | Where to listen. Normally `127.0.0.1` and `8080`. With `StandardInput=socket`, systemd can give it a socket that only the proxy may use, as `deploy` does |
 | `OP_MAIL`, `OP_MAIL_FROM` | Only for an app that sends mail: the mail server, such as `smtps://name:password@smtp.example.com` (or `smtp://` for port 587), and whom mail is from, such as `Shop <hello@example.com>`. `OP_MAIL=log` writes mail to the log instead, to try things out. In a password, write `%40` for `@`, `%2F` for `/` and `%25` for `%` |
-| `OP_CA` | Certificates to trust as well, for databases, and for services and mail servers inside a company: the name of a file, or the text itself |
+| `OP_CA` | Certificates to trust as well, for databases, and for services and mail servers inside a company: the name of a file, or the text itself. One that may sign others counts for everything that it has signed, and for every connection of the app. Any other counts for itself, for the names in it, and until it ends. For one database only, name the file in its address: `sslrootcert=` for Postgres, `ssl-ca=` for MySQL. There, the certificate of that database may have another name in it |
 | `OP_GUESTS` | Only for an app with a `guest` that has an `own address`, and then required: where those scripts run, such as `https://guests.example.com`. That name leads to the same server, and must be another one than that of the site |
 | `OP_PROXIES` | How many proxies visitors come through, usually `1` for the one that does HTTPS. Without it, the sign-in limit counts everyone as one visitor. Only set it when nobody can reach the program any other way |
 | `OP_THREADS`, `OP_READERS`, `OP_WRITERS` | Threads, and database connections for each. Normally chosen from the processors, the memory, and what the database allows. Each is at most 1024. After a minute without visitors, the connections are closed. An app with `live` pages, or with answers that it keeps, takes one more while people use it |

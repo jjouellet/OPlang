@@ -18,7 +18,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::{mpsc, OnceLock};
@@ -73,7 +73,7 @@ const SAVE: &str = "WITH run AS (UPDATE op_program SET parts = $2 WHERE id = $1 
      SELECT heard[1], jsonb_build_object(heard[2], whose::jsonb, heard[3], $2::bigint, heard[4], to_jsonb($3::text[])), starter FROM run";
 macro_rules! end {
     ($which:literal, $how:literal, $code:literal, $errors:literal) => {
-        concat!("WITH run AS (DELETE FROM op_program WHERE ", $which, " RETURNING ended, whose, starter, parts) INSERT INTO op_job (name, input, starter) \
+        concat!("WITH run AS (DELETE FROM op_program WHERE ", $which, " RETURNING name, ended, whose, starter, parts) INSERT INTO op_job (name, input, starter) \
              SELECT ended[1], jsonb_build_object(ended[2], whose::jsonb, ended[3], jsonb_build_object('how', ", $how, "::text, 'code', ", $code, "::bigint, 'errors', ", $errors, "::text, 'parts', parts)), starter FROM run RETURNING id")
     };
 }
@@ -81,9 +81,13 @@ const END: &str = end!("id = $1", "$2", "$3", "$4");
 const CALL_OFF: &str = end!("name = $1 AND whose = $2 AND taken IS NULL", "'stopped'", "NULL", "''");
 /// Of these, the worker is gone. Nobody starts them again: what they did stays done.
 const LOST: &str = end!("taken IS NOT NULL AND seen < now() - interval '60 seconds'", "'lost'", "NULL", "''");
-/// Whether something of a program can come soon. Of one that was taken, that is so until its
-/// row is gone: when its worker is gone, someone still says that it is lost.
-pub(crate) const BUSY: &str = "SELECT EXISTS (SELECT FROM op_program WHERE taken IS NOT NULL OR since > now() - interval '60 seconds')";
+/// The app has no such program any more, so no worker takes these. Not at once, because
+/// while an app is updated, a newer version of it can have programs that this one does not know.
+const UNKNOWN: &str = end!("taken IS NULL AND name <> ALL($1) AND since < now() - interval '1 day'", "'none'", "NULL", "'The app has no program ' || name || ' any more'");
+/// Whether something of a program can come at any moment, or as soon as a worker starts. Of one
+/// that was taken, the first is so until its row is gone: when its worker is gone, someone
+/// still says that it is lost.
+const BUSY: &str = "SELECT EXISTS (SELECT FROM op_program WHERE taken IS NOT NULL OR since > now() - interval '60 seconds'), EXISTS (SELECT FROM op_program)";
 
 /// How often the worker looks for new runs, and for those that someone wants to stop.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
@@ -92,6 +96,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(500);
 const SIGN_AGAIN: Duration = Duration::from_secs(5);
 const ALONE: Duration = Duration::from_secs(40);
 const LOST_AGAIN: Duration = Duration::from_secs(20);
+/// How long it only takes programs that wait, before it looks after those that run again.
+const TAKING: Duration = Duration::from_secs(1);
 /// How long a program gets to end by itself, and how long until nobody waits any more.
 const POLITE: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(5);
@@ -104,14 +110,16 @@ const GATHER: Duration = Duration::from_millis(200);
 const LONGEST: usize = 16_000;
 const PART_LINES: usize = 200;
 const PART_BYTES: usize = 64_000;
-/// The most that one run may say in all, and how much of its errors is kept.
+/// The most that one run may say in all, and how much of its errors is kept. Many short lines
+/// are little to read, but a lot of jobs.
 const MOST: usize = 10_000_000;
+const MOST_LINES: usize = 200_000;
 const ERRORS: usize = 4_000;
 
 /// A program that the app declares. Where it is and what it gets are settled before the
 /// first job starts it.
 pub struct Runs {
-    name: &'static str,
+    pub(crate) name: &'static str,
     most: Duration,
     silent: Duration,
     how: OnceLock<How>,
@@ -217,13 +225,26 @@ pub(crate) fn hide() {
         log!("[note] The programs that this app starts could read its keys: {e}.");
     }
 }
-/// Says of runs whose worker is gone that they are over.
-pub(crate) async fn lost(db: &Client) -> Result<(), tokio_postgres::Error> {
+/// Says of runs whose worker is gone that they are over, and of those that no worker takes.
+pub(crate) async fn lost(db: &Client, names: &[&str]) -> Result<(), tokio_postgres::Error> {
     match db.execute(LOST, &[]).await? {
         0 => {}
         n => log!("[note] {n} programs are lost, because the worker that ran them has stopped."),
     }
+    match db.execute(UNKNOWN, &[&names]).await? {
+        0 => {}
+        n => log!("[note] {n} programs that waited do not start, because the app does not have them any more."),
+    }
     Ok(())
+}
+/// How long the server can rest until it looks for news of programs, if there can be any.
+pub(crate) async fn news(db: &Client) -> Result<Option<Duration>, tokio_postgres::Error> {
+    let r = db.query_one(BUSY, &[]).await?;
+    Ok(match (r.get(0), r.get(1)) {
+        (true, _) => Some(Duration::from_millis(300)),
+        (_, true) => Some(Duration::from_secs(1)),
+        _ => None,
+    })
 }
 
 // ---- the worker --------------------------------------------------------------
@@ -240,6 +261,12 @@ struct Run {
     /// When it last said something, and how much in all.
     last: Cell<Instant>,
     said: Cell<usize>,
+    lines: Cell<usize>,
+}
+impl Run {
+    fn too_much(&self) -> bool {
+        self.said.get() > MOST || self.lines.get() > MOST_LINES
+    }
 }
 struct Boss {
     at: Database,
@@ -295,7 +322,7 @@ pub(crate) fn work<A: App>(main: tokio::runtime::Runtime, database: Database, pl
     use tokio::signal::unix::{signal, SignalKind};
     let names: Vec<&str> = A::PROGRAMS.iter().map(|p| p.name).collect();
     for p in A::PROGRAMS {
-        if let Some(how) = p.how.get().filter(|h| !std::path::Path::new(&h.path).is_file()) {
+        if let Some(how) = p.how.get().filter(|h| !Path::new(&h.path).is_file()) {
             log!("[note] There is no program {} on this computer, so each start of {} fails.", how.path, p.name);
         }
     }
@@ -339,10 +366,15 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
                 signed = Instant::now();
             }
             if swept.is_none_or(|t| t.elapsed() >= LOST_AGAIN) {
-                lost(&db).await.map_err(trouble)?;
+                lost(&db, &names).await.map_err(trouble)?;
                 swept = Some(Instant::now());
             }
+            // Places come free all the time, so with many that wait this could go on for long.
+            let since = Instant::now();
             while boss.runs.borrow().len() < places {
+                if since.elapsed() >= TAKING {
+                    return Ok(true);
+                }
                 // The last place is for someone else.
                 let full: Vec<String> = {
                     let runs = boss.runs.borrow();
@@ -353,7 +385,7 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
                 let (name, args): (String, Vec<String>) = (r.get(1), r.get(2));
                 let Some(p) = A::PROGRAMS.iter().find(|p| p.name == name) else { continue };
                 let run = Rc::new(Run {
-                    id: r.get(0), name, starter: r.get(3), stop: Cell::new(false), gone: Cell::new(false), parts: Cell::new(0), last: Cell::new(Instant::now()), said: Cell::new(0),
+                    id: r.get(0), name, starter: r.get(3), stop: Cell::new(false), gone: Cell::new(false), parts: Cell::new(0), last: Cell::new(Instant::now()), said: Cell::new(0), lines: Cell::new(0),
                 });
                 boss.runs.borrow_mut().insert(run.id, run.clone());
                 let boss = boss.clone();
@@ -365,11 +397,12 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
                     boss.runs.borrow_mut().remove(&run.id);
                 });
             }
-            Ok::<(), String>(())
+            Ok::<bool, String>(false)
         };
+        let mut more = false;
         // A database that says nothing must not keep it from seeing that it is alone.
         match timeout(SIGN_AGAIN * 2, round).await.unwrap_or(Err("the database does not answer".into())) {
-            Ok(()) => well = true,
+            Ok(waiting) => (well, more) = (true, waiting),
             Err(why) => {
                 if std::mem::take(&mut well) {
                     log!("[later] programs: {}", why.escape_debug());
@@ -380,7 +413,9 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
             }
         }
         while running.try_join_next().is_some() {}
-        tokio::select! { biased; _ = stop.wait_for(|s| *s) => {}, _ = sleep(LOOK_AGAIN) => {} }
+        if !more {
+            tokio::select! { biased; _ = stop.wait_for(|s| *s) => {}, _ = sleep(LOOK_AGAIN) => {} }
+        }
     }
     boss.stopping.set(true);
     let all = async { while running.join_next().await.is_some() {} };
@@ -394,7 +429,8 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
     let Some(how) = p.how.get() else { return };
     log!("[program] {} {} starts", run.name, run.id);
     let mut tail = Tail::default();
-    let (how, code) = match hold_it(how, args) {
+    let folder = folder(how);
+    let (how, code) = match folder.as_ref().map_err(|e| std::io::Error::other(e.to_string())).and_then(|f| hold_it(how, f, args)) {
         Err(why) => {
             tail.push(format!("{}: {why}", how.path).as_bytes());
             ("none", None)
@@ -427,7 +463,7 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
                             _ if run.stop.get() => "stopped",
                             _ if start.elapsed() > p.most => "slow",
                             _ if run.last.get().elapsed() > p.silent => "silent",
-                            _ if run.said.get() > MOST => "much",
+                            _ if run.too_much() => "much",
                             _ => continue,
                         };
                     };
@@ -455,7 +491,7 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
                 // The whole service ends, so nobody knows what the program still had to do.
                 None if said.lines().any(|l| l == "told") => ("lost", None),
                 // It ended before anyone looked at how much that was.
-                None if run.said.get() > MOST => ("much", None),
+                None if run.too_much() => ("much", None),
                 None => match (word(&said, "code "), word(&said, "signal "), word(&said, "none ")) {
                     (Some(n), ..) => ("status", n.parse::<i64>().ok()),
                     (_, Some(n), _) => ("signal", n.parse().ok()),
@@ -468,6 +504,10 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
             }
         }
     };
+    // `hold` does that itself, unless someone has ended it by force.
+    if let Ok(folder) = folder {
+        let _ = tokio::task::spawn_blocking(|| std::fs::remove_dir_all(folder)).await;
+    }
     let errors = tail.text(&p.how.get().unwrap().keys);
     boss.surely(run, END, &[&run.id, &how, &code, &errors]).await;
     let shown = code.map_or(String::new(), |c| format!(" {c}"));
@@ -484,11 +524,11 @@ fn over(said: &str) -> bool {
 
 type Held = (tokio::process::Child, tokio::net::UnixStream, tokio::process::ChildStdout, tokio::process::ChildStderr);
 /// Starts `hold` with the program in it, and gives the line to it and what comes out.
-fn hold_it(how: &How, args: &[String]) -> std::io::Result<Held> {
+fn hold_it(how: &How, folder: &Path, args: &[String]) -> std::io::Result<Held> {
     let (ours, theirs) = UnixStream::pair()?;
     ours.set_nonblocking(true)?;
     let mut c = Command::new("/proc/self/exe");
-    c.arg("hold").arg(&how.path).args(args).env_clear().envs(how.env.iter().map(|(n, v)| (n, v)));
+    c.arg("hold").arg(folder).arg(&how.path).args(args).env_clear().envs(how.env.iter().map(|(n, v)| (n, v)));
     // In a group of its own, or Ctrl+C would end it before it can end the program.
     c.current_dir("/").stdin(OwnedFd::from(theirs)).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = tokio::process::Command::from(c).spawn()?;
@@ -501,16 +541,17 @@ async fn listen(boss: &Boss, run: &Run, how: &How, mut out: impl AsyncRead + Unp
     let (mut a, mut b) = (vec![0; 32 << 10], vec![0; 4 << 10]);
     let (mut lines, mut ready, mut open) = (Lines::new(&how.keys), vec![], (true, true));
     let mut due = tokio::time::Instant::now();
-    let heard = |n: usize| {
+    let heard = |bytes: &[u8]| {
         run.last.set(Instant::now());
-        run.said.set(run.said.get() + n);
-        run.said.get() <= MOST
+        run.said.set(run.said.get() + bytes.len());
+        !run.too_much()
     };
     while open.0 || open.1 {
         tokio::select! {
             r = out.read(&mut a), if open.0 => match r {
                 Ok(n) if n > 0 => {
-                    if heard(n) {
+                    run.lines.set(run.lines.get() + memchr::memchr_iter(b'\n', &a[..n]).count());
+                    if heard(&a[..n]) {
                         if ready.is_empty() {
                             due = tokio::time::Instant::now() + GATHER;
                         }
@@ -520,7 +561,7 @@ async fn listen(boss: &Boss, run: &Run, how: &How, mut out: impl AsyncRead + Unp
                 _ => open.0 = false,
             },
             r = err.read(&mut b), if open.1 => match r {
-                Ok(n) if n > 0 => if heard(n) { tail.push(&b[..n]) },
+                Ok(n) if n > 0 => if heard(&b[..n]) { tail.push(&b[..n]) },
                 _ => open.1 = false,
             },
             _ = sleep_until(due), if !ready.is_empty() => boss.save(run, &mut ready).await,
@@ -651,7 +692,7 @@ enum News {
 /// Runs one program, and ends all that it started. Its own input is the line to the worker.
 pub(crate) fn hold() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let (Some(path), line) = (args.next(), std::io::stdin().as_fd().try_clone_to_owned()) else { return Err("only `work` starts this".into()) };
+    let (Some(folder), Some(path), line) = (args.next(), args.next(), std::io::stdin().as_fd().try_clone_to_owned()) else { return Err("only `work` starts this".into()) };
     let mut line = UnixStream::from(line.map_err(|e| e.to_string())?);
     line.peer_addr().map_err(|_| "only `work` starts this")?;
     // What loses its parent in here comes to this process, wherever it went.
@@ -659,7 +700,8 @@ pub(crate) fn hold() -> Result<(), String> {
     // Before there is a program, because this has to last longer than that.
     let (tell, news) = mpsc::channel();
     told(tell.clone())?;
-    let folder = folder().map_err(|e| e.to_string())?;
+    // One that is there already is not ours, so this fails, and nothing of it is removed.
+    std::fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| e.to_string())?;
     let started = Command::new(&path).args(args).stdin(Stdio::null()).current_dir(&folder).process_group(0).spawn();
     let said = match started {
         Err(e) => format!("none {e}"),
@@ -687,13 +729,13 @@ fn told(tell: mpsc::Sender<News>) -> Result<(), String> {
     }));
     Ok(())
 }
-/// A new folder for one run, that nobody else can look into.
-fn folder() -> std::io::Result<PathBuf> {
+/// Where one run gets a folder that nobody else can look into. `hold` makes it.
+fn folder(how: &How) -> std::io::Result<PathBuf> {
     let mut name = [0; 12];
     getrandom::fill(&mut name).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let to = std::env::temp_dir().join(format!("op-{}", name.iter().map(|b| format!("{b:02x}")).collect::<String>()));
-    std::fs::DirBuilder::new().mode(0o700).create(&to)?;
-    Ok(to)
+    // Only a whole path is the same place for `hold`, which runs in another folder than this.
+    let place = how.env.iter().find(|(n, _)| *n == "TMPDIR").map(|(_, to)| to.as_str()).filter(|to| to.starts_with('/')).unwrap_or("/tmp");
+    Ok(Path::new(place).join(format!("op-{}", name.iter().map(|b| format!("{b:02x}")).collect::<String>())))
 }
 fn watch_over(id: u32, line: &UnixStream, tell: mpsc::Sender<News>, news: &mpsc::Receiver<News>) -> String {
     let Some(pid) = i32::try_from(id).ok().and_then(Pid::from_raw) else { return "none it has no number".into() };
@@ -780,6 +822,14 @@ mod tests {
         pieces.iter().for_each(|p| l.push(p, &mut out));
         l.last(&mut out);
         out
+    }
+    #[test]
+    fn a_folder_that_is_the_same_place_for_everyone() {
+        for (to, want) in [(None, "/tmp"), (Some("/var/tmp"), "/var/tmp"), (Some(""), "/tmp"), (Some("own"), "/tmp"), (Some("../own"), "/tmp")] {
+            let env = to.map(|to| ("TMPDIR", to.to_string())).into_iter().collect();
+            let got = folder(&How { path: "/bin/true".into(), env, keys: vec![] }).unwrap();
+            assert_eq!(got.parent(), Some(Path::new(want)), "{to:?}");
+        }
     }
     #[test]
     fn lines_of_what_comes_in() {

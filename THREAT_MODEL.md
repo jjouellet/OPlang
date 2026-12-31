@@ -19,7 +19,7 @@ An AI wrote nearly all of OPlang, and nobody outside the project has reviewed it
 | **Someone on the network** | Services and databases are called over encrypted connections. HTTPS for visitors comes from Caddy, which `deploy` sets up |
 | **Another site on the same server** that was broken into | Each has users and a database of its own. It can still slow the others down |
 | **A server that was broken into**, against the computer from which you look after it | It gets no keys, and what it says is only shown |
-| **A folder with a program from a stranger** | Checking and building it runs nothing that came along. Running it does run it |
+| **A folder with a program from a stranger** | Checking and building it runs nothing that came along. Running it does run it, but only this computer gets to it, whatever its `.env` says |
 | **The AI that writes the program**, when it is careless | The compiler refuses what it knows to be wrong, and `explain` and `changes` say what the program can do |
 
 An AI, or a person, who **wants** to do harm is not in this list. The rules find mistakes. Someone who wants to get around them can, and a program can always do what it openly says.
@@ -42,7 +42,7 @@ You do not have to trust the AI that wrote your program about anything that `exp
 ## What it does not do
 
 - **Wrong rules.** When a program says that everyone may read the invoices, everyone can. The compiler only asks whose something is when a table points to a person, or to something that belongs to someone. **A table that does neither can be shown to everyone without an error.** That includes a copy of something private. `explain` lists what anyone can see, column by column.
-- **Rights that people give themselves.** A route that lets people set their own `role` to anything is refused when a rule goes by it, or when another route asks for it. One that gets there in two steps, or through another table, is not. `explain` says so next to the rule or the route that goes by it, also where someone wrote down that it is meant.
+- **Rights that people give themselves.** A route that lets people set their own `role` to anything is refused when a rule goes by it, or when another route asks for it. One that gets there in two steps, or through another table, is not. `explain` says so next to the rule or the route that goes by it, also where someone wrote down that it is meant. The same goes for a role in a list like `Member`: when a line lets people give a role that they do not have, and only a route makes a difference between the two, `explain` says it at that route.
 - **Wrong calculations.** Whether a price is right is up to the tests of the program.
 - **Everything at the same moment.** Many cases where two requests at once do something twice are refused, but not all.
 - **Stolen passwords,** and a visitor's computer that someone else controls.
@@ -63,6 +63,8 @@ The full list, with the smaller ones, is in [SPEC.md](SPEC.md#known-gaps).
 - **Random programs:** they have to be accepted by the compiler, by Rust and by Postgres.
 - **What programs calculate:** random calculations, queries and totals, on Postgres, MariaDB and MySQL, and people who sign up, in and out in a random order. Plain Python works out a second time what has to come out, only from what the guide says. That is about the common part of the language: not about pages, mail, jobs or files.
 - **The tests themselves:** a script puts small mistakes into the code, one at a time, like a condition the wrong way around, and lists those that no test notices (`tests/mistakes.sh`). On 2026-12-29, in the compiler 71 of 340 went unnoticed, and in the web server 25 of 60. Those that we looked at changed the wording of a message, a shortcut, what gets written to the log, or when memory is given back. **So a mistake of that size can get past the tests.** Not all tests took part: those with several databases, with little memory, in browsers and on servers would find some more. It is not done for each change.
-- **Known holes in packages:** looked up for every change, and once a week.
+- **Damaged input:** forms, JSON, files, what MySQL and a mail server say, and markup, each thousands of times with random damage, always the same. Long input of the worst kinds has to take about as much more work as it is longer. That is no proof that nothing can crash it.
+- **Pages that the server keeps:** the same random requests of several people go to a server that keeps its answers and to one that does not, and both have to say the same.
+- **Known holes in packages:** looked up for every change, and once a week. So are, once a week, those in Caddy and Postgres, and `deploy` says when a server has an older one.
 
 What would tell more is in [TODO.md](TODO.md): a review by someone from outside, and a proof that what visitors send cannot crash it.

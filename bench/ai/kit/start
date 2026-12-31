@@ -10,7 +10,7 @@ if [ $lang = op ]; then
   first="/out/app migrate" then="exec /out/app serve"; more+=(-e OP_PROXIES=1 -e OP_URL=https://papers.test)
 else
   (cd app && tar cf - --exclude=node_modules --exclude=dist .) | tar xf - -C out
-  "${run[@]}" --rm --cpus 4 -m 4g "${keep[@]}" -w /out node:22-slim sh -c 'npm ci --no-audit && npm run build --if-present'
+  "${run[@]}" --rm --cpus 4 -m 4g "${keep[@]}" -w /out $image sh -c 'npm ci --no-audit && npm run build --if-present'
   first=true then="exec npm start"; more+=(-e NODE_ENV=production)
 fi
 if [ "${1:-}" != --keep ]; then

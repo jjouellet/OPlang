@@ -8,7 +8,7 @@ tmp=$(mktemp -d) port=19460 failed=0
 trap 'rm -rf "$tmp"; docker rm -fv oplang-demo-machine >/dev/null 2>&1' EXIT
 # The real Docker, but with that name, and "host" is the network of another machine.
 docker rm -fv oplang-demo-machine >/dev/null 2>&1 || true
-docker run -d --name oplang-demo-machine --entrypoint sleep postgres:17-alpine infinity >/dev/null
+docker run -d --name oplang-demo-machine --entrypoint sleep "$(sed -n 's/^postgres=//p' tool/run.sh)" infinity >/dev/null
 cat >"$tmp/docker" <<END
 #!/bin/bash
 for a; do shift; [ "\$a" != host ] || a=container:oplang-demo-machine; set -- "\$@" "\$a"; done

@@ -500,6 +500,8 @@ impl Look<'_> {
         let (mut cond, mut no) = (cond, false);
         while let Some(rest) = cond.strip_prefix("NOT ") {
             (cond, no) = (plain(rest), !no);
+            // What is not known counts as false: `NOT COALESCE(("a"."until" < $1), false)`.
+            cond = cond.strip_prefix("COALESCE(").and_then(|c| c.strip_suffix(", false)")).map_or(cond, plain);
         }
         if !cond.split('$').skip(1).all(|v| self.fixed(&format!("${v}"))) {
             return false;

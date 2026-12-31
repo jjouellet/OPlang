@@ -4810,12 +4810,43 @@ table Up owned by b { b: Id<B> cascade person: Id<User> cascade add, delete by .
 table C owned by who { who: Id<User> t: Text max 9 read by To.person where .n < 9 change .t by To.person where .n < 3 }
 table To owned by c { c: Id<C> cascade person: Id<User> cascade n: Int add by .c to read where .n >= 3 and .n < 20 change .n by .c to change .t }
 //# OP301 OP301 OP301 a list where a comparison leaves a way to more
-table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .n != 3 }
-table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int? add by .a to read where .n != 4 }
+table A owned by who { who: Id<User> t: Text max 9 read by In.person change .t by In.person where .n == none or .n != 3 }
+table In owned by a { a: Id<A> cascade person: Id<User> cascade n: Int? add by .a to read where .n == none or .n != 4 }
 table B owned by who { who: Id<User> t: Text max 9 read by On.person change .t by On.person where .n in [1, 2] }
 table On owned by b { b: Id<B> cascade person: Id<User> cascade n: Int add by .b to read where .n > 1 }
 table C owned by who { who: Id<User> t: Text max 9 read by To.person change .t by To.person where .role == "boss" or .n > 2 }
 table To owned by c { c: Id<C> cascade person: Id<User> cascade n: Int role: Text max 9 add by .c to read where .role != "boss" and .n > 1 }
+
+//# OP301 OP301 OP301 OP301 OP301 a line that is also true where a column is empty
+enum Mood { Good, Bad }
+table A { t: Text max 9 until: Time? read by everyone where not (.until < time.now()) }
+table B { t: Text max 9 mood: Mood? read by everyone where .mood != Mood.Bad }
+table C { t: Text max 9 a: Int? b: Int? read by signed_in where .a == .b }
+table D { t: Text max 9 mood: Mood? read by everyone where not (.mood in [Mood.Bad]) }
+table E { t: Text max 9 a: Int? b: Int? read by signed_in where .a != none and not (.a < .b) }
+
+//# OP301 the same in a line with so many conditions that not all of it can be tried
+table A { t: Text max 9 until: Time? b0: Bool b1: Bool b2: Bool b3: Bool b4: Bool b5: Bool b6: Bool b7: Bool b8: Bool b9: Bool b10: Bool b11: Bool b12: Bool read by everyone where not (.until < time.now()) and not .b0 and not .b1 and not .b2 and not .b3 and not .b4 and not .b5 and not .b6 and not .b7 and not .b8 and not .b9 and not .b10 and not .b11 and not .b12 }
+
+//# ok a line with as many that says it, or that has no empty column
+table A { t: Text max 9 until: Time? b0: Bool b1: Bool b2: Bool b3: Bool b4: Bool b5: Bool b6: Bool b7: Bool b8: Bool b9: Bool b10: Bool b11: Bool b12: Bool read by everyone where .until != none and not (.until < time.now()) and not .b0 and not .b1 and not .b2 and not .b3 and not .b4 and not .b5 and not .b6 and not .b7 and not .b8 and not .b9 and not .b10 and not .b11 and not .b12 }
+table B { t: Text max 9 until: Time b0: Bool b1: Bool b2: Bool b3: Bool b4: Bool b5: Bool b6: Bool b7: Bool b8: Bool b9: Bool b10: Bool b11: Bool b12: Bool read by everyone where not (.until < time.now()) and not .b0 and not .b1 and not .b2 and not .b3 and not .b4 and not .b5 and not .b6 and not .b7 and not .b8 and not .b9 and not .b10 and not .b11 and not .b12 }
+
+//# OP301 the same for accounts (alone)
+enum Role { Guest, Staff }
+table User { email: Email unique password: Password role: Role? }
+table A { t: Text max 9 read by User where .role != Role.Guest }
+
+//# ok a line that says what it means where a column is empty, or that is not true there
+enum Mood { Good, Bad }
+table A { t: Text max 9 until: Time? read by everyone where .until == none or not (.until < time.now()) }
+table B { t: Text max 9 mood: Mood? read by everyone where .mood != none and .mood != Mood.Bad }
+table C { t: Text max 9 a: Int? b: Int? read by signed_in where .a != none and .a == .b }
+table D { t: Text max 9 mood: Mood? on: Bool read by everyone where .on or .mood == Mood.Good }
+table E { t: Text max 9 until: Time? read by everyone where .until > time.now() }
+table F { t: Text max 9 a: Int? b: Int read by signed_in where .a == .b }
+table G { on: Bool n: Int? read, delete by everyone where .n == none or not (.n < 3) }
+route POST "/g" access signed_in(user) uses db.write { return json(db.delete(G for user where .on)) }
 
 //# OP301 OP301 a kind of account that gives others more than it may do itself (alone)
 table User { email: Email unique password: Password staff: Bool = false boss: Bool = false age: Int? read .email, .age by everyone change .staff by User where .boss change .age by User where .staff }

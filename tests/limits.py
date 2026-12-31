@@ -333,7 +333,9 @@ def database_trouble():
         ours = {os.readlink(f"/proc/{s.p.pid}/fd/{f}") for f in os.listdir(f"/proc/{s.p.pid}/fd") if os.path.lexists(f"/proc/{s.p.pid}/fd/{f}")}
         lines = [l.split() for l in open("/proc/net/tcp").read().splitlines()[1:]]
         return [(int(when, 16) / 100, kind) for l in lines if f"socket:[{l[9]}]" in ours and l[2].endswith(f":{door.getsockname()[1]:04X}") for kind, when in [l[5].split(":")]]
-    seen = timers(); check("a line to the database that has nothing to say is asked about soon", seen and all(kind == "02" and wait <= 30 for wait, kind in seen), seen)
+    # One that says something just now has another timer, so this looks until none does. One that nobody asks about has none, forever.
+    idle = lambda: (seen := timers()) and all(kind == "02" and wait <= 30 for wait, kind in seen)
+    check("a line to the database that has nothing to say is asked about soon", until(idle), timers())
     s.stop()
 
 def nobody_there():
@@ -670,7 +672,38 @@ def kept_answers():
     until(lambda: kept(soon)); by_hand("for a second"); check("and no answer gets older than it is told", until(lambda: has(soon, "for a second"), 3))
     off.stop(); soon.stop()
 
-all_of_them = [kept_answers, limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+def the_same_as_fresh():
+    """Two servers with the same rows: one keeps its answers, and one makes each of them again. Nobody may see a difference, whoever they are."""
+    few = {"OP_THREADS": 2, "OP_READERS": 2, "OP_WRITERS": 2}; s = Server(FEATURES, OP_KEEP_SECONDS=60, **few); fresh = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=0, **few)
+    chance = random.Random(9); names = ("kim", "lou")
+    kim, lou = (token(s.ask("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in names)
+    stories = [(int(s.ask("POST", "/stories", {"title": f"of {n} {i}"}, c)[1]), c) for i in range(3) for n, c in zip(names, (kim, lou))]
+    visitors = {"nobody": None, "kim": kim, "lou": lou, "an old session": "f" * 64}
+    ways = [{}, {}, {}, {"Accept": "application/json"}, {"Op-Live": "1"}, {"X-Word": "one"}, {"Accept-Language": "nl"}]
+    paths = [f"/stories/{i}{more}" for i, _ in stories for more in ("", "/turn")] + ["/stories", "/stories?q=of", "/stories?q=kim&page=2", "/stories?q=&utm_source=a", "/stories?page=99", "/stories/999999", "/stories/language", "/stories/long?n=3&from=1"]
+    def answer(server, path, who, way, method):
+        status, text, r = server.ask(method, path, cookie=visitors[who], headers=way)
+        return status, text, sorted((k.lower(), v) for k, v in r.getheaders() if k.lower() != "date")
+    def by_hand(word): s.sql(f"update story set title = '{word}' where id = {stories[0][0]}")
+    def keeps(n=itertools.count()):
+        # It is told of nothing here, so the old answer says that it is one it has kept.
+        word = f"by hand {next(n)}"; s.ask("POST", f"/stories/{stories[0][0]}", {"title": "seen", "open": "on"}, stories[0][1]); s.ask("GET", "/stories"); by_hand(word)
+        return word not in s.ask("GET", "/stories")[1]
+    kept, wrong, asked = until(keeps), [], 0
+    for _ in range(120):
+        # Told through the one that keeps them, so it knows at once.
+        (story, owner), other = chance.choice(stories), chance.random() < .2
+        what = chance.choice(["", "", "/turn"])
+        s.ask("POST", f"/stories/{story}{what}", {"title": f"title {chance.randrange(9)}", **({"open": "on"} if chance.random() < .6 else {})}, (lou if owner == kim else kim) if other else owner)
+        for path in chance.sample(paths, 5):
+            asks = [(path, who, chance.choice(ways), chance.choice(["GET"] * 5 + ["HEAD"])) for who in chance.sample(list(visitors), 3)] * 2
+            for each in asks:
+                asked += 1; got, want = answer(s, *each), answer(fresh, *each)
+                if got != want: wrong.append((each, got, want))
+    check("what is kept is the same as what is made again, for every visitor", kept and until(keeps) and asked == 3600 and not wrong, (kept, asked, len(wrong), wrong[:2]))
+    s.stop(); fresh.stop()
+
+all_of_them = [kept_answers, the_same_as_fresh, limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

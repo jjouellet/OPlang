@@ -8,7 +8,7 @@ name=${1:-oplang-test-rootless}
 gone() { docker rm -fv $name >/dev/null 2>&1 || true; }
 trap gone EXIT; gone
 # It gets more rights than other containers, or it could not have a Docker of its own.
-docker run -d --name $name --privileged -v "$PWD":/project:ro docker:29-dind-rootless >/dev/null
+docker run -d --name $name --privileged -v "$PWD":/project:ro docker:29-dind-rootless@sha256:e56c5ebc87cf108b571f65b11955793eeeda593c7ef40565e368a222c28f9ad9 >/dev/null
 docker exec -u root $name apk add -q bash curl git
 inside() { docker exec -i -e DOCKER_HOST=unix:///run/user/1000/docker.sock -e HOME=/home/rootless $name "$@"; }
 end=$((SECONDS + 60))

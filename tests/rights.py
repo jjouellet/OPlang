@@ -67,7 +67,13 @@ def condition(r, cols):
     c = r.choice([c for c in cols if c != "id"])
     kind, empty = cols[c]
     n = r.randint(0, 3)
-    if empty: one = r.choice([(f".{c} == none", lambda x: x[c] is None), (f".{c} != none", lambda x: x[c] is not None)])
+    if empty:
+        some = [(f".{c} == none", lambda x: x[c] is None), (f".{c} != none", lambda x: x[c] is not None)]
+        # What is true of nothing at all has to say so.
+        if kind == "Int": some += [(f".{c} == {n}", lambda x: x[c] == n), (f"(.{c} == none or .{c} != {n})", lambda x: x[c] != n), (f"(.{c} != none and .{c} != {n})", lambda x: x[c] not in (None, n))]
+        # Of an account, the program only compares what is there for sure.
+        if kind == "Int" and cols is not ACCOUNT: some += [(f".{c} > {n}", lambda x: x[c] is not None and x[c] > n), (f"(.{c} != none and not (.{c} in [1, {n}]))", lambda x: x[c] not in (None, 1, n)), (f"(.{c} == none or not (.{c} < {n}))", lambda x: x[c] is None or x[c] >= n)]
+        one = r.choice(some)
     elif kind == "Bool": one = r.choice([(f".{c}", lambda x: x[c]), (f"not .{c}", lambda x: not x[c]), (f".{c} == false", lambda x: not x[c])])
     elif kind == "Int": one = r.choice([(f".{c} > {n}", lambda x: x[c] > n), (f"{n} != .{c}", lambda x: x[c] != n), (f".{c} in [1, {n}]", lambda x: x[c] in (1, n))])
     else: return condition(r, cols)
@@ -93,7 +99,7 @@ def draw(r, which):
         if not list and r.random() < .15: t.cols["up"] = name, True
         if not list and r.random() < .3: t.cols["code"] = "Code", False
         if not list and r.random() < .1: t.cols["key"] = "Code", False
-        t.cols |= {"flag": ("Bool", False), "num": ("Int", False)}
+        t.cols |= {"flag": ("Bool", False), "num": ("Int", False)} | ({"lvl": ("Int", True)} if r.random() < .5 else {})
         owners = [c for c, k in t.links() if not t.cols[c][1] and (k == "User" and not list or k in every and every[k].guarded())]
         t.owner = r.choice(owners) if owners and r.random() < (.9 if list else .75) else None
         t.ruled = r.random() < .85 or not t.owner and any(k == "User" for _, k in t.links())
@@ -857,6 +863,7 @@ def branches(code):
     test = re.sub(r"v_\w+\.is_some_and\(\|u\| (.*)\)$", r"u is not None and (\1)", code[3:at])
     test = re.sub(r"&\*cx\.arena\.alloc_slice_copy\(&\[([^\]]*)\]\)", r"[\1]", test).replace(".contains(&(", ".__contains__((")
     test = re.sub(r"\(([^()]*)\)\.is_(none|some)\(\)", lambda m: f"({m[1]} is {'not ' * (m[2] == 'some')}None)", test)
+    test = re.sub(r"\bSome\((\d+i64)\)", r"\1", test)
     test = re.sub(r"\b(?:u|v_\w+)\.c_(\w+)", r"u['\1']", re.sub(r"(\d+)i64", r"\1", test))
     test = re.sub(r"!(?!=)", " not ", test.replace("&&", " and ").replace("||", " or ").replace("true", "True").replace("false", "False"))
     return test, branches(yes), branches(no)

@@ -421,7 +421,12 @@ fn others<'p>(p: &'p Program, t: &'p Table, code: &dyn Fn(&Expr) -> String, pick
             } else {
                 ""
             };
-            out.push((format!("{who} may {}{when}{sees}{so}", does(&may)), r.s.0));
+            // One that is taken is refused, and that says that it is there.
+            let reads = |c: &str| t.rules.iter().any(|o| o.may.contains(&May::Read) && (same(o) || matches!(o.by, By::Everyone | By::SignedIn)) && (o.reads.is_empty() || o.reads.iter().any(|x| x.0 == c)));
+            let sets = |c: &str| may.contains(&May::Add) || may.contains(&May::Change) && r.cols.iter().any(|x| x.0 == c);
+            let taken: Vec<_> = t.cols.iter().filter(|c| parted && c.unique && sets(&c.name) && !reads(&c.name)).map(|c| format!("`{}`", c.name)).collect();
+            let taken = if taken.is_empty() { String::new() } else { format!(". They can find out whether a {} is taken, and may not read it", listed(&taken)) };
+            out.push((format!("{who} may {}{when}{sees}{so}{taken}", does(&may)), r.s.0));
         }
     }
     if t.owner.is_none() && t.name != "User" && t.rules.iter().all(|r| !r.may.contains(&May::Add)) {
@@ -877,7 +882,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             _ => {}
         }
         let own = picks.get_or_insert_with(|| Picks::new(p)).chosen_in(&format!("{} {}", r.method, r.path));
-        own.into_iter().for_each(|l| said.line(format!("note:  {l}")));
+        own.iter().chain(p.given.get(i).into_iter().flatten()).for_each(|l| said.line(format!("note:  {l}")));
     }
     let gives: Vec<bool> = p.routes.iter().map(|r| gives(p, r)).collect();
     // `when user.name != ""` keeps nobody out.
@@ -1003,6 +1008,14 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             said.line(format!("{who}{}\n      {}", at(e.s.0), code(e)));
             if matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "start")) {
                 from.insert(who.as_str());
+            }
+            // Only the program knows which of its options take the next argument.
+            if let E::Call(_, args) = &e.k {
+                let all = args.get(1).map_or(&[][..], |a| if let E::List(all) = &a.k { all } else { &[] });
+                let before = all.windows(2).find(|w| crate::check::literal(&w[1]) == Some("--")).and_then(|w| crate::check::literal(&w[0]));
+                if let Some(o) = before.filter(|o| o.starts_with('-') && !o.contains('=') && *o != "--") {
+                    said.line(format!("note: if `{o}` takes a value, it takes the `--` after it, and what comes then can be an option"));
+                }
             }
         }
         for (what, can) in causes(p, &from, &opens) {

@@ -87,7 +87,7 @@ struct Lacks<'p> {
 
 /// What a column can be, as far as conditions can tell.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Val<'p> {
+pub(super) enum Val<'p> {
     Bool(bool),
     Num(f64),
     /// A text, or a choice of an enum.
@@ -100,7 +100,7 @@ enum Val<'p> {
 /// `none`, or both.
 const COMPARE: [Val; 5] = [Val::Num(-1.0), Val::Num(0.0), Val::Num(1.0), Val::None, Val::Other];
 /// A condition without `and`, `or` and `not` in it.
-enum Atom<'p> {
+pub(super) enum Atom<'p> {
     /// The column, and what it is compared with.
     Col(&'p str, Op, Vec<Val<'p>>),
     /// Two values that are compared, in the order of the alphabet.
@@ -112,12 +112,12 @@ enum Atom<'p> {
 /// A condition that has to be true or not, about one of two rows: what one was before
 /// an update, and what it is after that.
 #[derive(Clone, Copy)]
-struct Test<'a, 'p> {
-    e: &'p Expr,
-    is: bool,
-    after: bool,
+pub(super) struct Test<'a, 'p> {
+    pub e: &'p Expr,
+    pub is: bool,
+    pub after: bool,
     /// If only these columns are what they are, and all others can be as it has to be.
-    about: Option<&'a [&'p str]>,
+    pub about: Option<&'a [&'p str]>,
 }
 /// What can be different: a column or a comparison, in the row after an update or not,
 /// and at which moment, for what compares with the time.
@@ -324,6 +324,93 @@ impl<'p> Gen<'p> {
                 self.err("OP301", says, s).help = Some(help);
             }
         }
+    }
+    /// Refuses a line that is about rows, or accounts, only because a column is empty there:
+    /// `where not (.until < time.now())`. Mostly nobody thought of those, so the line has to
+    /// say what it means for them.
+    pub(super) fn empties(&mut self, t: &'p Table, l: &Line<'p>) {
+        let Some(e) = &l.rule.when else { return };
+        if self.diags.iter().any(|d| e.s.0 <= d.span.0 && d.span.1 <= e.s.1) {
+            return;
+        }
+        let of = match &l.via {
+            Via::Account(..) => self.table("User"),
+            Via::Listed { table, .. } => Some(*table),
+            _ => Some(t),
+        };
+        let Some(t) = of else { return };
+        let empty = |c: &str| self.col(t, c).is_some_and(|c| matches!(c.ty, Ty::Opt(_)));
+        // Those that it speaks about itself: `.until == none or ...`.
+        let mut said: Vec<&str> = vec![];
+        crate::walk::expr(e, &mut |e| match &e.k {
+            E::Bin(Op::Eq | Op::Ne, a, b) => for (a, b) in [(a, b), (b, a)] {
+                said.extend(col_of(a).filter(|_| matches!(b.k, E::None)));
+            },
+            E::Call(f, _) => if let E::Field(on, m, _) = &f.k {
+                said.extend(col_of(on).filter(|_| m == "is_some" || m == "is_none"));
+            },
+            _ => {}
+        });
+        // Each part that can be about something empty, with what it can be then.
+        struct Part<'p>(Free, Vec<Val<'p>>, Option<(&'p str, &'p Expr)>);
+        let mut parts: Vec<Part<'p>> = vec![];
+        self.may_be(t, e, &mut |atom, e| {
+            let Some(key) = key(&atom, e, (&[], false, 0)) else { return };
+            let mut cols: Vec<&'p str> = vec![];
+            crate::walk::expr(e, &mut |e| if let E::Col(c) = &e.k { cols.push(c) });
+            let about = cols.iter().find(|c| empty(c) && !said.contains(c)).map(|c| (*c, e));
+            let vals = match atom {
+                Atom::Col(c, _, vals) => self.values(t, c, &vals),
+                // Both are empty only where both can be, and the line says nothing about either.
+                Atom::Pair(..) => {
+                    let both = matches!(&e.k, E::Bin(_, a, b) if [a, b].iter().all(|x| matches!(&x.k, E::Col(c) if empty(c) && !said.contains(&c.as_str()))));
+                    COMPARE[..if both { 5 } else if about.is_some() { 4 } else { 3 }].to_vec()
+                }
+                _ => vec![Val::Bool(true), Val::Bool(false)],
+            };
+            match parts.iter_mut().find(|p| p.0 == key) {
+                Some(p) => vals.into_iter().for_each(|v| if !p.1.contains(&v) { p.1.push(v) }),
+                None => parts.push(Part(key, vals, about)),
+            }
+        });
+        let Some(all) = parts.iter().try_fold(1, |n: usize, p| n.checked_mul(p.1.len()).filter(|n| *n <= 1 << 14)) else {
+            // Nothing passes only because it is too long to look at.
+            let Some((c, part)) = parts.iter().find_map(|p| p.2) else { return };
+            self.err("OP301", format!("This line has so many conditions that nothing shows what it means where `.{c}` is `none`."), part.s).help =
+                Some(format!("Say it: add `.{c} != none and ...` to leave those out, or `.{c} == none or ...` if they are meant too."));
+            return;
+        };
+        let is = |now: &[Val<'p>]| self.is_true(t, e, &|atom, e| match key(atom, e, (&[], false, 0)) {
+            Some(key) => parts.iter().position(|p| p.0 == key).is_some_and(|i| holds(atom, now[i])),
+            None => matches!(atom, Atom::Fixed(true)),
+        });
+        // True when this is empty, and not for something else there, with the rest the same.
+        let found = (0..all).find_map(|mut n| {
+            let mut now: Vec<Val<'p>> = parts.iter().map(|p| {
+                let v = p.1[n % p.1.len()];
+                n /= p.1.len();
+                v
+            }).collect();
+            let yes = is(&now);
+            (0..parts.len()).filter(|_| yes).find_map(|i| {
+                let Part(_, vals, Some(about)) = &parts[i] else { return None };
+                let pair = matches!(self.atom(t, about.1), Atom::Pair(..));
+                let was = now[i];
+                if was != Val::None && !(pair && was == Val::Other) {
+                    return None;
+                }
+                let no = vals.iter().filter(|v| **v != Val::None && !(pair && **v == Val::Other)).any(|v| {
+                    now[i] = *v;
+                    !is(&now)
+                });
+                now[i] = was;
+                no.then_some(*about)
+            })
+        });
+        let Some((c, part)) = found else { return };
+        let what = if t.name == "User" { "accounts" } else { "rows" };
+        let d = self.err("OP301", format!("This is also true for {what} where `.{c}` is `none`."), part.s);
+        d.help = Some(format!("Say what it means for those: add `.{c} != none and ...` to leave them out, or `.{c} == none or ...` if they are meant too."));
     }
     /// Whether people have rows of their own in a table and the program deletes some there,
     /// or in one that these belong to.
@@ -547,7 +634,7 @@ impl<'p> Gen<'p> {
     /// of it, for which all of these tests are right. With `later`, what is true now does
     /// not have to be true for the next one. It tries all that makes a difference. If
     /// that is too much, it says yes.
-    fn can_be(&self, t: &'p Table, sets: &[&str], tests: &[Test<'_, 'p>], later: bool) -> bool {
+    pub(super) fn can_be(&self, t: &'p Table, sets: &[&str], tests: &[Test<'_, 'p>], later: bool) -> bool {
         // What is not about the columns that count is only free for that one test.
         let (mut free, mut own): (Vec<(Free, Vec<Val<'p>>)>, _) = (vec![], vec![vec![]; tests.len()]);
         let when = |i: usize| if later { i + 1 } else { 0 };
@@ -596,7 +683,7 @@ impl<'p> Gen<'p> {
         })
     }
     /// Calls `f` for everything in a condition that is true or false by itself.
-    fn may_be(&self, t: &'p Table, e: &'p Expr, f: &mut dyn FnMut(Atom<'p>, &'p Expr)) {
+    pub(super) fn may_be(&self, t: &'p Table, e: &'p Expr, f: &mut dyn FnMut(Atom<'p>, &'p Expr)) {
         match &e.k {
             E::Bin(Op::And | Op::Or, a, b) => {
                 self.may_be(t, a, f);
@@ -615,11 +702,12 @@ impl<'p> Gen<'p> {
         }
     }
     /// What a condition compares. Nothing that is `none` is more or less than something.
-    fn atom(&self, t: &'p Table, e: &'p Expr) -> Atom<'p> {
+    pub(super) fn atom(&self, t: &'p Table, e: &'p Expr) -> Atom<'p> {
         let text = |e: &Expr| one_line(self.src, &self.p.comments, e.s);
         match &e.k {
             E::Bool(yes) => Atom::Fixed(*yes),
             E::Col(c) => Atom::Col(c, Op::Eq, vec![Val::Bool(true)]),
+            E::Field(_, c, _) if col_of(e).is_some() && self.col(t, c).is_some_and(|c| c.ty == Ty::Bool) => Atom::Col(c, Op::Eq, vec![Val::Bool(true)]),
             E::Bin(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), a, b) => {
                 let other = match op {
                     Op::Lt => Op::Gt,
@@ -629,7 +717,7 @@ impl<'p> Gen<'p> {
                     op => *op,
                 };
                 for (a, b, op) in [(a, b, *op), (b, a, other)] {
-                    if let (E::Col(c), Some(v)) = (&a.k, self.fixed(b)) {
+                    if let (Some(c), Some(v)) = (col_of(a), self.fixed(b)) {
                         if self.is_plain(t, c, op) {
                             return Atom::Col(c, op, vec![v]);
                         }
@@ -638,8 +726,8 @@ impl<'p> Gen<'p> {
                 let (a, b) = (text(a), text(b));
                 if a <= b { Atom::Pair(format!("{a} and {b}"), *op) } else { Atom::Pair(format!("{b} and {a}"), other) }
             }
-            E::Bin(Op::In, a, b) => match (&a.k, &b.k) {
-                (E::Col(c), E::List(all)) if self.is_plain(t, c, Op::In) => match all.iter().map(|e| self.fixed(e)).collect() {
+            E::Bin(Op::In, a, b) => match (col_of(a), &b.k) {
+                (Some(c), E::List(all)) if self.is_plain(t, c, Op::In) => match all.iter().map(|e| self.fixed(e)).collect() {
                     Some(vals) => Atom::Col(c, Op::In, vals),
                     None => Atom::Text(text(e)),
                 },
@@ -711,6 +799,14 @@ impl<'p> Gen<'p> {
         matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if m == "now" && matches!(&on.k, E::Name(n) if n == "time")))
     }
 }
+/// The column that this is: `.role`, or `member.role` where a route asks for it.
+fn col_of(e: &Expr) -> Option<&str> {
+    match &e.k {
+        E::Col(c) => Some(c),
+        E::Field(on, c, _) if matches!(on.k, E::Name(_)) => Some(c),
+        _ => None,
+    }
+}
 /// Whether a part of a condition goes by one of the columns that count.
 fn counts(test: &Test, e: &Expr) -> bool {
     let mut any = test.about.is_none();
@@ -727,14 +823,14 @@ fn key(atom: &Atom, e: &Expr, (sets, after, when): (&[&str], bool, usize)) -> Op
     };
     let (mut changed, mut now) = (false, false);
     crate::walk::expr(e, &mut |e| match &e.k {
-        E::Col(c) => changed |= sets.contains(&c.as_str()),
+        E::Col(_) | E::Field(..) => changed |= col_of(e).is_some_and(|c| sets.contains(&c)),
         E::Call(f, _) => now |= matches!(&f.k, E::Field(_, m, _) if m == "now"),
         _ => {}
     });
     Some((text, changed && after, if now { when } else { 0 }))
 }
 /// Whom a line is about, as the program says it.
-fn whom(r: &Rule) -> String {
+pub(super) fn whom(r: &Rule) -> String {
     match &r.by {
         By::Everyone => "everyone".into(),
         By::SignedIn | By::Account(_) => "signed_in".into(),

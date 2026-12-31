@@ -236,6 +236,7 @@ Installing it:
 - [ ] Windows without WSL. For that, the scripts have to become a part of the compiler
 
 Bigger apps:
+- [ ] Try workers for programs (`./app work`) on several computers with one database, and `work` as a real service of systemd, on Intel/AMD and ARM. Until now, two workers on one computer were tried, and the signal that systemd sends
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
 - [ ] Sign-in with Google and others, two-factor codes, API keys

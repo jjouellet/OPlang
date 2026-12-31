@@ -14,7 +14,7 @@ new() { # folder, name, language, port
   docker network inspect oplang-ai >/dev/null 2>&1 || docker network create oplang-ai >/dev/null
   if ! docker inspect oplang-ai-db >/dev/null 2>&1; then
     docker run -d --name oplang-ai-db --network oplang-ai --cpus 4 -m 2g -e POSTGRES_PASSWORD="$(openssl rand -hex 16)" \
-      postgres:17-alpine -c shared_buffers=256MB -c max_connections=400 >/dev/null
+      "$(sed -n 's/^postgres=//p' "$here/../../tool/run.sh")" -c shared_buffers=256MB -c max_connections=400 >/dev/null
     # Over the network, because the first start is only for itself.
     timeout 60 bash -c 'until docker exec oplang-ai-db pg_isready -qh 127.0.0.1; do sleep 0.3; done'
   fi

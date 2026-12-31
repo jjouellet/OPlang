@@ -58,6 +58,8 @@ pub struct Made {
     pub seen: Vec<Seen>,
     /// See `Program::answers`.
     pub answers: Vec<Option<Result<Vec<String>, String>>>,
+    /// See `Program::given`.
+    pub given: Vec<Vec<String>>,
     pub rust: String,
     pub patterns: bool,
     /// Whether it talks to other servers.
@@ -4725,7 +4727,7 @@ fn is_file(c: &Column) -> bool {
     matches!(if let Ty::List(t) = t { t } else { t }, Ty::Upload | Ty::Image)
 }
 /// A text without any values in it.
-fn literal(e: &Expr) -> Option<&str> {
+pub(crate) fn literal(e: &Expr) -> Option<&str> {
     match &e.k {
         E::Str(parts) => match &parts[..] {
             [] => Some(""),
@@ -5327,8 +5329,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
     let programs = !p.programs.is_empty();
+    let given = g.who_gives();
     let jobs = programs || p.funcs.iter().any(|f| f.job.is_some());
-    (Made { seen, answers: g.kept, rust: out, jobs, programs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
+    (Made { seen, given, answers: g.kept, rust: out, jobs, programs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Finds what has the same `id` as something else on the page, where one of the two is
 /// `live`. Only one of the ways through an `if` is there. Gives whether it is in a `for`.

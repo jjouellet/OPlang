@@ -59,8 +59,8 @@ const LONGEST: i64 = 720;
 /// How often to look for work that another server left behind, or that someone put there
 /// by hand, and whether all that runs by itself has its row.
 const LOOK_AGAIN: Duration = Duration::from_secs(20);
-/// The same while a program runs, so that a page shows at once what it says.
-const SHORT: Duration = Duration::from_millis(300);
+/// For a shorter rest than this, the line to the database stays open.
+const SHORT: Duration = Duration::from_secs(1);
 const PLAN_AGAIN: Duration = Duration::from_secs(60);
 /// So many seconds after its time, nobody else looks after a job that runs by itself.
 const LEFT_ALONE: i64 = 300;
@@ -270,8 +270,9 @@ struct Boss {
     /// All names of rows that are for this program.
     names: Vec<String>,
     planned: Cell<Option<Instant>>,
-    /// Whether they start programs, whose output comes in as jobs from somewhere else.
-    programs: bool,
+    /// The programs that they start, whose output comes in as jobs from somewhere else.
+    #[cfg(feature = "programs")]
+    programs: Vec<&'static str>,
     /// When each job that runs by itself is due next, as far as this version knows.
     known: RefCell<HashMap<&'static str, Time>>,
 }
@@ -304,12 +305,6 @@ impl Drop for Seat {
         }
     }
 }
-fn programs<A: App>() -> bool {
-    #[cfg(feature = "programs")]
-    return !A::PROGRAMS.is_empty();
-    #[cfg(not(feature = "programs"))]
-    false
-}
 fn trouble(e: tokio_postgres::Error) -> String {
     format!("jobs: {}", crate::why(&e))
 }
@@ -329,7 +324,9 @@ pub(crate) async fn work<A: App>(at: Database, pool: Rc<Pool>, places: usize, mu
     let names = A::JOBS.iter().map(|n| n.to_string()).chain(plans.iter().map(|p| p.2.clone())).collect();
     let boss = Rc::new(Boss {
         at, pool, places, plans, names, all: A::JOBS, db: Mutex::default(), busy: RefCell::default(), turns: RefCell::default(), sure: Rc::default(),
-        planned: Cell::new(None), programs: programs::<A>(), known: RefCell::default(),
+        planned: Cell::new(None), known: RefCell::default(),
+        #[cfg(feature = "programs")]
+        programs: A::PROGRAMS.iter().map(|p| p.name).collect(),
     });
     let resting = boss.pool.clone();
     tokio::task::spawn_local(async move { resting.rest().await });
@@ -406,15 +403,15 @@ impl Boss {
         if self.planned.get().is_none_or(|t| t.elapsed() > PLAN_AGAIN) {
             self.plan(&db).await.map_err(trouble)?;
             #[cfg(feature = "programs")]
-            if self.programs {
-                crate::programs::lost(&db).await.map_err(trouble)?;
+            if !self.programs.is_empty() {
+                crate::programs::lost(&db, &self.programs).await.map_err(trouble)?;
             }
             self.planned.set(Some(Instant::now()));
         }
         // First, because its end can come at any moment. After the look for jobs, that end would
         // be missed, and nobody would look again for a while.
         #[cfg(feature = "programs")]
-        let busy: bool = self.programs && db.query_one(crate::programs::BUSY, &[]).await.map_err(trouble)?.get(0);
+        let news = if self.programs.is_empty() { None } else { crate::programs::news(&db).await.map_err(trouble)? };
         loop {
             let (enough, own) = self.enough();
             let (had, last) = (self.turns.borrow().had.clone(), self.turns.borrow().own);
@@ -433,8 +430,8 @@ impl Boss {
         let soon: Option<f64> = db.query_one(SOON, &[&self.names]).await.map_err(trouble)?.get(0);
         let soon = soon.map_or(LOOK_AGAIN, |s| Duration::from_secs_f64(s.max(0.0)));
         #[cfg(feature = "programs")]
-        if busy {
-            return Ok(Err(soon.min(SHORT)));
+        if let Some(news) = news {
+            return Ok(Err(soon.min(news)));
         }
         Ok(Err(soon))
     }

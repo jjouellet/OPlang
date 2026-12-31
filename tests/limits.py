@@ -333,7 +333,9 @@ def database_trouble():
         ours = {os.readlink(f"/proc/{s.p.pid}/fd/{f}") for f in os.listdir(f"/proc/{s.p.pid}/fd") if os.path.lexists(f"/proc/{s.p.pid}/fd/{f}")}
         lines = [l.split() for l in open("/proc/net/tcp").read().splitlines()[1:]]
         return [(int(when, 16) / 100, kind) for l in lines if f"socket:[{l[9]}]" in ours and l[2].endswith(f":{door.getsockname()[1]:04X}") for kind, when in [l[5].split(":")]]
-    seen = timers(); check("a line to the database that has nothing to say is asked about soon", seen and all(kind == "02" and wait <= 30 for wait, kind in seen), seen)
+    # One that says something just now has another timer, so this looks until none does. One that nobody asks about has none, forever.
+    idle = lambda: (seen := timers()) and all(kind == "02" and wait <= 30 for wait, kind in seen)
+    check("a line to the database that has nothing to say is asked about soon", until(idle), timers())
     s.stop()
 
 def nobody_there():

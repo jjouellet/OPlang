@@ -144,6 +144,9 @@ jobs:
   publish:
     name: put it out
     needs: [number, files, arm]
+    # On GitHub, `release` can have a rule that a person has to say yes first, see CONTRIBUTING.md.
+    # Without rules, neither of the two stops anything. A preview comes after every merge, so it has another name.
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'preview' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

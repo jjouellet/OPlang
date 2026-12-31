@@ -69,7 +69,15 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 
 Write for someone who does not know the code yet, in plain English. That goes for comments, messages of the compiler, and the texts here. A comment says why, and not what.
 
-Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`) and in the two Docker images (`tests/images.py`). The second one fails when a newer build of the pinned Rust or Postgres image closes one, and says what to put into the `Dockerfile` or `tool/run.sh`.
+Once a week, GitHub also looks for known holes in the packages (`tests/holes.py`) and in the two Docker images (`tests/images.py`). The second one fails when a newer build of the pinned Rust or Postgres image closes one, and says what to put into the `Dockerfile` or `tool/run.sh`. `tests/versions.py` fails when Caddy or Postgres have closed a hole since the versions that `deploy/server.sh` knows, and says what to put there.
+
+## New versions of what others make
+
+- **Wait a week.** A new version of a package, an image or an action comes in when it has been out for at least 7 days. When someone puts something bad into one, that is mostly found within days. That also goes for what a package brings along, so look at all that changes in a `Cargo.lock`.
+- **Unless it closes a hole that matters here.** Then it can come in at once. Say in the pull request which hole, and look at what has changed in it.
+- **Always exactly one version:** a lock file for packages, a `sha256` for images, also for those that only tests use, and a commit for actions. The packages of Debian that build for the other kind of processor have a sum in the `Dockerfile`. The parts of Rust have to be the ones that its image knows. Only the systems in `tests/deploy.sh`, and the tools from Debian that only tests use, are always the newest, because servers are too.
+
+There is no Dependabot that makes pull requests here. If someone switches it on, give it `cooldown: default-days: 7`.
 
 ## How it gets in
 
@@ -83,5 +91,17 @@ Nothing goes into `main` directly. Make a branch or a fork, and open a pull requ
 - **A release** comes when a maintainer starts it: on GitHub under Actions, Release, Run workflow. `repairs` makes 0.2.1 out of 0.2.0. `new` makes 0.3.0 out of it, and is also for when programs may have to change. The list of what is new has the titles of the merged pull requests, so write those for the people who read them. Say it first there when a program may have to change.
 
 Run `bench/record.sh` before a release, and `./test` after that.
+
+What is out never changes: when the step that puts a release there runs again with other files, it stops. A mistake in a release gets a new version.
+
+**So that a stolen login is not enough for a release,** whoever owns the repository can switch this on once. Without it, releases work as before.
+
+1. On GitHub: Settings, Environments, New environment, with the name `release`. If a release has been made since this was written, it is there already.
+2. Tick "Required reviewers", and add who may say yes. "Prevent self-review" makes that someone other than who started it, so it takes two people. Without a second person, leave it off. Then this only guards against a mistake, because the same login can start a release and say yes to it.
+3. Untick "Allow administrators to bypass configured protection rules".
+4. Under "Deployment branches and tags", take "Selected branches and tags", and add `main`.
+5. Settings, General, Releases: tick "Enable release immutability". Then nobody can change the files of a release that is out, also not with a login.
+
+After that, a release waits at its last step, "put it out", until someone presses "Review deployments". While it waits, no preview comes out. Previews go through an environment named `preview`. Leave that one without reviewers, or each merge waits for someone. For all of this, everyone who can write here needs two-factor sign-in, and a change to `.github/workflows/` needs a careful look, because it could take the environment out.
 
 By sending something, you agree that it comes under the same [Apache License 2.0](LICENSE) as the rest. Only send what is yours to give.

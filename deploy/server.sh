@@ -36,6 +36,30 @@ taken() { (: <"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 # Whether version $2 is $1 or newer.
 newer() { [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
 has() { command -v "$1" >/dev/null; }
+# The last versions of Caddy and Postgres that closed a hole. Of Postgres, that is one for each
+# line that it still looks after, and for older ones that a system does. Once a week,
+# tests/versions.py asks both whether this is still right.
+closed_caddy=2.11.9
+closed_postgres='14.25 15.20 16.16 17.12 18.7'
+# Says so when this server has an older one. $1 is what Caddy says, and $2 what Postgres says, if a
+# site has its database there. It is no reason to stop: the site is not better off without its update.
+outdated() {
+  local caddy=${1#v} postgres=$2 each last= how='apt update && apt upgrade' number='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+  has apt-get || how='dnf upgrade'
+  caddy=${caddy%% *} postgres=${postgres%% *}
+  if [[ $caddy =~ $number ]] && ! newer $closed_caddy "$caddy"; then
+    say "Note: this server has Caddy $caddy, and version $closed_caddy closed a security hole. To update it: $how. If that brings no newer one, the makers of the system have none yet, or closed the hole in their own way."
+  fi
+  [[ $postgres =~ $number ]] || return 0
+  for each in $closed_postgres; do [ "${each%%.*}" != "${postgres%%.*}" ] || last=$each; done
+  if [ -z "$last" ]; then
+    # A line that is newer than all of these had no hole yet.
+    newer "${closed_postgres%%.*}" "${postgres%%.*}" ||
+      say "Note: this server has Postgres $postgres, and nobody closes security holes in Postgres ${postgres%%.*} any more. It needs a newer one, or a newer system."
+  elif ! newer "$last" "$postgres"; then
+    say "Note: this server has Postgres $postgres, and version $last closed a security hole. To update it: $how. If that brings no newer one, the makers of the system have none yet, or closed the hole in their own way."
+  fi
+}
 # What Caddy does now, such as `running`. With `auto-restart`, it tries again and again.
 state() { systemctl show -p SubState --value caddy; }
 # Whether Caddy only has the settings that it came with, which show a page about Caddy.
@@ -892,6 +916,7 @@ if [ ${#need[@]} -gt 0 ]; then
     fail "this server has no apt or dnf, so this cannot install anything. Install ${need[*]} yourself, and run this again."
   fi
 fi
+outdated "$(caddy version)" "$([ -z "$ours" ] || sql 'show server_version')"
 allowed
 if ! grep -qsx "import $sites/\*" $caddyfile; then
   # What someone wrote stays.

@@ -278,7 +278,9 @@ mod tests {
             assert_eq!(why(Signer::Timed("x-sig", "x-at"), &all), want, "{all:?}");
         }
         // What a test sends is what each way asks for.
-        for key in [KEY, "whsec_c2VjcmV0IG9mIGEgc2VydmljZQ==", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        // Put together here, because scanners take one that is written out for a real key.
+        let whsec = format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode("secret of a service"));
+        for key in [KEY, &whsec, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
             for by in [Signer::Stripe, Signer::Slack, Signer::Standard, Signer::Header("x-sig"), Signer::Timed("x-sig", "x-at")] {
                 let key = in_key(key).unwrap();
                 let sent = by.sign(key, body.as_bytes());

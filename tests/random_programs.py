@@ -641,13 +641,14 @@ class Writer:
             return free() if after and r.random() < .6 else r.choice(sure)()
         def begin():
             some = [argument(False) for _ in range(r.randrange(4))] + (['"--"'] + [argument(True) for _ in range(r.randrange(4))]) * (r.random() < .7)
-            files = r.choice(["", "", ', { "in.txt": f? }', ', { "in.txt": f?, "b_2": f? }'])
+            files = r.choice(["", "", ', { "in.txt": kept.file }', ', { "in.txt": kept.more?, "b_2": kept.file }'])
             start = f"tool.start(id, [{', '.join(some)}], heard{n}, ended{n}{files})"
             more = r.sample([f"tool.tell(id, {s.e('Text', 1)})", f"if {s.condition(1)} {{ tool.close(id) }}"], r.randrange(3))
             return [r.choice([start, f"if {s.condition(1)} {{ {start} }} else {{ tool.stop(id) }}"]), *more]
-        def ended(): return [f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(['how.ok()', 'how.stopped()', 'how.lost()', 'how.code() == none', 'how.parts() > 0', 'how.file("out.txt") == none'], 3))}]"]
+        ends = ["how.ok()", "how.stopped()", "how.lost()", "how.code() == none", "how.parts() > 0", 'how.file("out.txt") == none']
+        def ended(): return [f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(ends, 3))}]"]
         nl = "\n  "
-        return f"""job begin{n}(id: Id<Item>, t: Text, k: Int, o: Text?, f: File?) uses programs {{\n  {nl.join(s.within(there, begin))}\n}}
+        return f"""job begin{n}(id: Id<Item>, t: Text, k: Int, o: Text?, f: Id<Kept>?) uses db.read, programs {{\n  let kept = db.one(Kept where .id == f?)?\n  {nl.join(s.within(there, begin))}\n}}
 job heard{n}(id: Id<Item>, part: Int, lines: [Text]) uses log {{ log.info("{{id}} {{part}} {{lines.len()}}") }}
 job ended{n}(id: Id<Item>, how: Ended) uses log {{\n  {nl.join(ended())}\n}}
 route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 60 }} uses jobs {{ jobs.start(begin{n}(id, form.t, 1, none, none)) return json(1) }}"""

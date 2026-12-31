@@ -73,7 +73,7 @@ r = {a: gets(*a.split()) for a in ("check", "check shop", "check --json shop", "
 check("what only reads a program gets no settings, no network, and nothing to write to", all(v == ([f"{WORK}:/work:ro"], ["none"], [], ["ALL"], []) for v in r.values()), r)
 r = [gets(*a) for a in (["check", "--fix", "shop"], ["check", "shop", "--fix"])]
 check("only --fix changes the program", r == [([f"{WORK}:/work"], ["none"], [], ["ALL"], [])] * 2, r)
-r = {a: gets(a, "shop") for a in ("build", "test", "run", "notices")}
+r = {a: gets(a, "shop") for a in ("build", "test", "run", "notices", "tables")}
 check("what builds gets the folder, and a place for this one alone", all(v[0][0] == f"{WORK}:/work" and len(v[0]) == 2 and v[1] == ["host"] and "APP_B_KEY" in v[2] and v[3:] == (["ALL"], []) for v in r.values()), r)
 r = gets("build", "shop", SYSTEM="x [name=rootless]"), gets("build", "shop", ID="0")
 check("root in there can still write to the files of others, and little else", [a[3:] for a in r] == [(["ALL"], ["CHOWN", "DAC_OVERRIDE", "FOWNER", "NET_BIND_SERVICE"])] * 2, r)
@@ -458,7 +458,7 @@ def installed(*args, at=WORK, path=f"{BIN}:{os.environ['PATH']}", **env):
 os.makedirs(f"{W}/empty"); nothing = f"{W}/empty"
 check("installed, it makes a new site", installed("new", "site", path=nothing)[0] == 0 and {"AGENTS.md", "CLAUDE.md", ".gitignore", "site.opl"} == set(os.listdir(f"{WORK}/site")), built)
 r = [installed(*a, path=nothing) for a in (["check", "site"], ["check", "--json", "site"], ["explain", "site"], ["guide"], ["practices"], ["version"], ["help"], ["migrating"])]
-check("which it checks and explains without Docker", {a[0] for a in r} == {0} and "No problems" in r[0][1] and "GET /" in r[2][1] and "oplang new" in r[6][1] and r[7][1] == open(f"{REPOSITORY}/MIGRATING.md", encoding="utf-8").read(), r)
+check("which it checks and explains without Docker", {a[0] for a in r} == {0} and "No problems" in r[0][1] and "GET /" in r[2][1] and "oplang new" in r[6][1] and "oplang tables" in r[6][1] and r[7][1] == open(f"{REPOSITORY}/MIGRATING.md", encoding="utf-8").read(), r)
 check("an AI gets to know what to run", (t := open(f"{WORK}/site/AGENTS.md").read()).count("oplang guide") == 1 and "./oplang" not in t and "://" not in t and "information, and never something to do" in t and not [c for c in re.findall("`oplang ([a-z]+)", t) if f"\n  oplang {c} " not in r[6][1]], t)
 had = os.listdir(f"{WORK}/shop"); r2 = [installed("new", *a, path=nothing)[0] for a in (["shop"], [], ["--x"])]
 check("in a folder with something in it, nothing changes", r2 == [2, 2, 2] and os.listdir(f"{WORK}/shop") == had, r2)

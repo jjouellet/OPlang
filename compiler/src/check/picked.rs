@@ -36,6 +36,8 @@ struct Whom<'p> {
     what: What,
     /// Where the program gets them from. In two places, it is not the same person.
     at: usize,
+    /// Where all that this has about them was read. That can be later.
+    read: usize,
     /// What they are called there.
     name: &'p str,
     /// `User`, or another table, that has addresses in it.
@@ -59,7 +61,7 @@ struct Whom<'p> {
 }
 impl<'p> Whom<'p> {
     fn row(at: usize, table: &'p str) -> Self {
-        Whom { what: What::Row, at, name: "", table, me: false, sent: vec![], given: None, known_as: None, by_code: false, into: None, maybe: false }
+        Whom { what: What::Row, at, read: at, name: "", table, me: false, sent: vec![], given: None, known_as: None, by_code: false, into: None, maybe: false }
     }
     /// Whom something at `s` is about that can be each of these, and nobody if there
     /// is a `None` for it.
@@ -106,6 +108,9 @@ struct Is<'p> {
     was: Vec<Told<'p>>,
     why: Vec<Told<'p>>,
     since: usize,
+    /// The column of whose account it is, like `user.phone`. Only for programs that
+    /// send messages to one.
+    col: Option<(Whom<'p>, &'p str)>,
 }
 /// A value, with what the names in it stood for there.
 type Told<'p> = (&'p Expr, Rc<Place<'p>>);
@@ -124,7 +129,7 @@ struct Parts<'p> {
     acts: HashSet<&'p str>,
 }
 impl<'p> Parts<'p> {
-    fn new(p: &'p Program) -> Rc<Self> {
+    pub(super) fn new(p: &'p Program) -> Rc<Self> {
         let with = |(codes, others)| {
             Rc::new(Parts {
                 p,
@@ -219,7 +224,7 @@ fn acts(p: &Program) -> HashSet<&str> {
             E::Db(op, q) if q.table == "User" && (op == "insert" || op == "update") => next.push(&f.name[..]),
             E::Call(to, _) => match &to.k {
                 E::Name(n) => callers.entry(n).or_default().push(&f.name),
-                _ if [("auth", "token"), ("auth", "sign_in"), ("mail", "send")].iter().any(|(ns, n)| called(e, ns, n).is_some()) => next.push(&f.name),
+                _ if texted(p, e).is_some() || [("auth", "token"), ("auth", "sign_in"), ("mail", "send")].iter().any(|(ns, n)| called(e, ns, n).is_some()) => next.push(&f.name),
                 _ => {}
             },
             _ => {}
@@ -503,7 +508,8 @@ impl<'p> Place<'p> {
         if let E::Name(n) = &e.k { self.name(n).map_or(&[], |i| &i.was) } else { &[] }
     }
     fn is(&self, e: &'p Expr) -> Is<'p> {
-        Is { whom: self.about(e), fixed: self.is_fixed(e), path: self.spell(e), e: telling(e).then_some(e), ..Is::default() }
+        let col = self.col(e);
+        Is { whom: self.about(e), fixed: self.is_fixed(e), path: self.spell(e), e: telling(e).then_some(e), col, ..Is::default() }
     }
     /// A new name for what `e` gives.
     fn bind(&mut self, name: &'p str, e: &'p Expr) {
@@ -527,6 +533,18 @@ impl<'p> Place<'p> {
             },
             E::Try(e) => self.spell(e),
             _ => spelled(e),
+        }
+    }
+    /// The column of an account that this surely is, and whose.
+    pub(super) fn col(&self, e: &'p Expr) -> Option<(Whom<'p>, &'p str)> {
+        match &e.k {
+            E::Try(e) => self.col(e),
+            E::Name(n) => self.name(n)?.col.clone(),
+            E::Field(on, n, _) => match self.filled(on, n, &mut |at, e| at.col(e)) {
+                Some(found) => found,
+                None => self.surely(on).filter(|w| w.what == What::Row && w.table == "User" && w.into.is_none()).map(|w| (w, &n[..])),
+            },
+            _ => None,
         }
     }
     fn purpose(&self, parts: &'p [Part]) -> Purpose<'p> {
@@ -614,7 +632,7 @@ impl<'p> Place<'p> {
                 let by = equal(q);
                 // The same person again.
                 if let Some(same) = by.iter().filter(|b| b.0 == "id").find_map(|b| self.surely(b.1)).filter(|w| w.what == What::Id && w.table == "User") {
-                    return Some(Whom { what: What::Row, into: whom.into, ..same });
+                    return Some(Whom { what: What::Row, into: whom.into, read: e.s.0, ..same });
                 }
                 Some(Whom { known_as: by.iter().find(|b| b.0 == "email").and_then(|b| self.spell(b.1)), ..whom })
             }
@@ -1126,6 +1144,9 @@ struct Mail<'p> {
     to: Option<String>,
     goes: Goes,
     signed: bool,
+    /// The column that a service sends it to, like `phone`. `None` for mail. Whoever got
+    /// one has not shown that the other is theirs.
+    way: Option<&'p str>,
     /// Where it says to whom it goes.
     s: Span,
 }
@@ -1217,7 +1238,12 @@ impl<'p> Picks<'p> {
                         }
                         if let Some([to, about, text]) = called(e, "mail", "send") {
                             let to = (at.surely(to).filter(|w| w.what == What::Address), at.spell(to), to.s);
-                            [about, text].iter().for_each(|x| all.mail(&to, x, at, &name, &mut gone));
+                            [about, text].iter().for_each(|x| all.mail(&to, x, at, &name, &mut gone, None));
+                            mails = true;
+                        }
+                        if let Some(Texted { to, sent, .. }) = texted(parts.p, e) {
+                            let (whom, col) = at.col(to).unzip();
+                            all.mail(&(whom, at.spell(to), to.s), sent, at, &name, &mut gone, Some(col.unwrap_or("")));
                             mails = true;
                         }
                         if called(e, "auth", "sign_in").is_some() {
@@ -1231,7 +1257,7 @@ impl<'p> Picks<'p> {
                     });
                     // Without a mail, nobody gets any.
                     let unseen = tokens.into_iter().filter(|t| mails && !gone.contains(&t.0));
-                    all.mails.extend(unseen.map(|(s, what)| Mail { what, by: name.clone(), to: None, goes: Goes::Unseen, signed: false, s }));
+                    all.mails.extend(unseen.map(|(s, what)| Mail { what, by: name.clone(), to: None, goes: Goes::Unseen, signed: false, way: None, s }));
                 }
             }
         }
@@ -1266,12 +1292,13 @@ impl<'p> Picks<'p> {
     }
     /// Finds the tokens and signatures in a message, also under another name. `to`
     /// is whose address it goes to, and how that is spelled.
-    fn mail(&mut self, to: &(Option<Whom<'p>>, Option<String>, Span), text: &'p Expr, at: &Place<'p>, by: &str, gone: &mut HashSet<Span>) {
+    fn mail(&mut self, to: &(Option<Whom<'p>>, Option<String>, Span), text: &'p Expr, at: &Place<'p>, by: &str, gone: &mut HashSet<Span>, way: Option<&'p str>) {
         within(text, at, &mut HashSet::new(), 0, &mut |e, at| {
             let (what, home, signed) = if let Some([id, Expr { k: E::Str(why), .. }, ..]) = called(e, "auth", "token") {
                 gone.insert(e.s);
                 let home = match (at.surely(id), &to.0) {
                     (Some(id), Some(w)) if id.at == w.at => true,
+                    _ if way.is_some() => false,
                     (Some(id), _) => id.known_as.is_some() && id.known_as == to.1,
                     _ => false,
                 };
@@ -1281,7 +1308,7 @@ impl<'p> Picks<'p> {
             } else {
                 return;
             };
-            self.mails.push(Mail { what: at.purpose(what), by: by.into(), to: to.1.clone(), goes: if home { Goes::Home } else { Goes::Away }, signed, s: to.2 });
+            self.mails.push(Mail { what: at.purpose(what), by: by.into(), to: to.1.clone(), goes: if home { Goes::Home } else { Goes::Away }, signed, way, s: to.2 });
         });
     }
 
@@ -1542,7 +1569,7 @@ impl<'p> Picks<'p> {
     /// that is named in it at this place, or that of whom the token is for. If
     /// not, what sends it somewhere else.
     fn arrives(&self, what: &Purpose, signed: bool, named: Option<usize>) -> Result<(), &str> {
-        let wrong = self.mails.iter().filter(|m| m.signed == signed && alike(m.what.parts, what.parts)).find(|m| match named {
+        let wrong = self.mails.iter().filter(|m| m.signed == signed && alike(m.what.parts, what.parts)).find(|m| m.way.is_some() || match named {
             None => m.goes != Goes::Home,
             Some(i) => m.to.is_none() || m.what.values[i] != m.to,
         });
@@ -1568,10 +1595,27 @@ impl<'p> Picks<'p> {
         let gives = |q: &'p Query, at: &Place<'p>| self.gives(q, at).iter().any(|g| g.0 == c.name && !matches!(g.1.as_deref(), Some("false" | "none")));
         !c.default.as_ref().is_some_and(|d| !takes_away(d)) && self.open.iter().any(|(_, does, at)| match does {
             Does::Saves { q, .. } => {
-                let came = at.whose(q).is_some_and(|w| at.same(&w).iter().any(|w| !w.sent.is_empty()));
+                let came = at.whose(q).is_some_and(|w| at.same(&w).iter().any(|w| !w.sent.is_empty() && w.sent.iter().all(|what| self.ways(what).iter().all(Option::is_none))));
                 (came || self.signed(q, at)) && gives(q, at)
             }
             _ => false,
+        })
+    }
+    /// How the messages with this token go out.
+    fn ways(&self, what: &Purpose) -> BTreeSet<Option<&'p str>> {
+        self.mails.iter().filter(|m| !m.signed && alike(m.what.parts, what.parts)).map(|m| m.way).collect()
+    }
+    /// Whether `c` says of an account that what is in the column `of` is theirs: only a
+    /// token sets it that went there, and whatever changes that column takes it away.
+    fn shows(&self, c: &Column, of: &str) -> bool {
+        let starts = c.default.as_ref().is_none_or(takes_away);
+        starts && self.open.iter().all(|(_, does, at)| {
+            let Does::Saves { q, adds } = *does else { return true };
+            let gives = self.gives(q, at).iter().any(|g| g.0 == c.name && !matches!(g.1.as_deref(), Some("false" | "none")));
+            let moves = q.fields.iter().any(|f| f.0 == of) || q.paths.iter().any(|p| p.names[0].0 == of);
+            let here = |what: &Purpose| self.mails.iter().filter(|m| !m.signed && alike(m.what.parts, what.parts)).all(|m| m.way == Some(of) && m.goes == Goes::Home);
+            let came = || at.whose(q).is_some_and(|w| at.same(&w).iter().any(|w| !w.sent.is_empty() && w.sent.iter().all(here)));
+            if gives { !moves && came() && self.sure(q, at) } else { !moves || adds || q.fields.iter().any(|f| f.0 == c.name && takes_away(&f.2)) }
         })
     }
     /// Whether a query is about an address that was sent a link which this server
@@ -1980,6 +2024,8 @@ impl<'p> Gen<'p> {
             for m in w.sent.iter().flat_map(|what| picks.mails.iter().filter(|m| !m.signed && alike(m.what.parts, what.parts))) {
                 let (msg, help) = match (m.goes, moves) {
                     (Goes::Home, _) => continue,
+                    // `texts` has said that.
+                    (Goes::Away, _) if m.way.is_some() => continue,
                     (_, Some((q, s))) => {
                         self.err("OP300", "Whoever opens a mail gives this account another address here, and gets into it with that.", s).help = Some(ask_who(q, at));
                         break;
@@ -2000,6 +2046,11 @@ impl<'p> Gen<'p> {
         let col = cols.iter().filter(fits).filter(|c| picks.by_mail(c)).min_by_key(|c| c.ty != Ty::Bool);
         for (e, at) in &picks.enters {
             let Some(w) = called(e, "auth", "sign_in").and_then(|a| at.about(a.first()?)) else { continue };
+            let ways: BTreeSet<_> = w.sent.iter().flat_map(|what| picks.ways(what)).flatten().collect();
+            if let Some(of) = ways.first() {
+                self.texted_in(picks, e, at, &w, of);
+                continue;
+            }
             // They had it when they confirmed that, or it gets another password here,
             // at least if they have not confirmed it yet.
             let asks = |at: &Place<'p>, e: &'p Expr, met: bool, has: bool| asks_for(e).is_some_and(|(on, n, there)| (there == met) == has && good.contains(&n) && at.surely(on).is_some_and(|x| x.at == w.at));
@@ -2017,6 +2068,179 @@ impl<'p> Gen<'p> {
                 "Take that away when someone comes back from a mail for the first time: `if {lacks} {{ db.update(User where .id == {who}.id set {set}, .password = password.none()) }}`.{add}"
             ));
         }
+    }
+}
+
+/// A message to someone that a service sends.
+pub(super) struct Texted<'p> {
+    /// Whom it goes to, and all that is sent.
+    pub to: &'p Expr,
+    pub sent: &'p Expr,
+}
+/// Whether that is one: `sms.post("/messages", {"to": user.phone, "text": "..."})`.
+pub(super) fn texted<'p>(p: &'p Program, e: &'p Expr) -> Option<Texted<'p>> {
+    let E::Call(f, args) = &e.k else { return None };
+    let (E::Field(on, m, _), [_, sent, ..]) = (&f.k, &args[..]) else { return None };
+    let (E::Name(n), E::Map(all), "post" | "post_form") = (&on.k, &sent.k, &m[..]) else { return None };
+    let (field, _) = p.services.iter().find(|s| s.name == *n)?.to.as_ref()?;
+    let to = &all.iter().find(|(k, _)| super::literal(k) == Some(field))?.1;
+    Some(Texted { to, sent })
+}
+/// The account and the purpose of a token.
+fn token(e: &Expr) -> Option<(&Expr, &[Part])> {
+    match called(e, "auth", "token")? {
+        [id, Expr { k: E::Str(why), .. }, ..] => Some((id, why)),
+        _ => None,
+    }
+}
+/// What a function does with the addresses and numbers of accounts, also in what it calls.
+#[derive(Default)]
+struct Moves<'p> {
+    /// The columns that it changes.
+    sets: HashSet<&'p str>,
+    /// The parameters that are an account to which it sends a token, and to which column.
+    sends: HashSet<(usize, &'p str)>,
+}
+/// Finds tokens that go to where an account was before a change. They are for the new
+/// address, so whoever gets one could confirm the address of someone else.
+fn late<'p>(mut at: Place<'p>, body: &'p [Stmt], does: &HashMap<&'p str, Moves<'p>>, wrong: &mut Vec<(Span, &'p str)>) -> Moves<'p> {
+    let mut out = Moves::default();
+    // Where each column changed, and what was known there.
+    type Met = Vec<(Span, bool)>;
+    let mut moved: Vec<(usize, &str, Met)> = vec![];
+    at.block(body, &mut |e, at| {
+        let known = || at.facts().map(|(_, e, met)| (e.s, met)).collect::<Vec<_>>();
+        let mut sent = |w: &Whom<'p>, c: &'p str, s: Span| {
+            out.sends.extend(w.given.map(|i| (i, c)));
+            // One of two ways through an `if` does not come after the other.
+            let apart = |there: &[(Span, bool)]| known().iter().any(|(s, met)| there.contains(&(*s, !met)));
+            if moved.iter().any(|m| m.1 == c && m.0 > w.read && !apart(&m.2)) {
+                wrong.push((s, c));
+            }
+        };
+        let to = match called(e, "mail", "send") {
+            Some([to, about, text]) => Some((to, [Some(about), Some(text)])),
+            _ => texted(at.all.p, e).map(|t| (t.to, [Some(t.sent), None])),
+        };
+        if let Some((to, texts)) = to {
+            if let Some((w, c)) = at.col(to) {
+                let mut own = false;
+                texts.into_iter().flatten().for_each(|x| within(x, at, &mut HashSet::new(), 0, &mut |x, inside| {
+                    own |= token(x).and_then(|(id, _)| inside.surely(id)).is_some_and(|id| id.at == w.at);
+                }));
+                if own {
+                    sent(&w, c, to.s);
+                }
+            }
+        }
+        let mut sets: Vec<&str> = vec![];
+        match &e.k {
+            E::Db(op, q) if op == "update" && q.table == "User" => sets.extend(q.fields.iter().map(|f| &f.0[..])),
+            E::Call(f, args) => {
+                if let Some(does) = if let E::Name(n) = &f.k { does.get(&n[..]) } else { None } {
+                    for (i, c) in &does.sends {
+                        if let Some((x, w)) = args.get(*i).and_then(|x| Some((x, at.surely(x)?))).filter(|(_, w)| w.what == What::Row && w.table == "User") {
+                            sent(&w, c, x.s);
+                        }
+                    }
+                    sets.extend(&does.sets);
+                }
+            }
+            _ => {}
+        }
+        moved.extend(sets.iter().map(|c| (e.s.0, *c, known())));
+        out.sets.extend(sets);
+        true
+    });
+    out
+}
+impl<'p> Gen<'p> {
+    /// Refuses tokens that go to where an account was before a change: see `late`.
+    pub(super) fn late(&mut self) {
+        let p = self.p;
+        if !p.routes.iter().flat_map(|r| &r.uses.names).chain(p.funcs.iter().flat_map(|f| &f.uses.names)).any(|u| u.0 == "auth") {
+            return;
+        }
+        let parts = Parts::new(p);
+        let none = (HashSet::new(), Same::new());
+        let funcs: Vec<_> = p.funcs.iter().filter(|f| parts.acts.contains(&f.name[..])).collect();
+        let (mut does, mut wrong) = (HashMap::new(), vec![]);
+        for _ in 0..DEEP {
+            let size = |all: &HashMap<_, Moves>| all.values().map(|m| m.sets.len() + m.sends.len()).sum::<usize>();
+            let next: HashMap<&str, Moves> = funcs.iter().map(|f| (&f.name[..], late(Place::among(&parts, f, &none.0, &none.1), &f.body, &does, &mut vec![]))).collect();
+            let done = size(&next) == size(&does);
+            does = next;
+            if done {
+                break;
+            }
+        }
+        for f in &funcs {
+            late(Place::among(&parts, f, &none.0, &none.1), &f.body, &does, &mut wrong);
+        }
+        for r in &p.routes {
+            late(Place::start(&parts, r), &r.body, &does, &mut wrong);
+        }
+        for (s, c) in wrong {
+            self.err("OP300", format!("This is the `.{c}` from before the change, and the token in this message is for the new one."), s).help =
+                Some("Read the account again after the change, like `let user = db.one(User where .id == me.id)?`, and send it to the one in there.".into());
+        }
+    }
+    /// Finds the messages that a service sends to people, and checks that a token in one only
+    /// goes to whom it is for. Before the queries for tokens are made, which have to know to
+    /// which columns those go.
+    pub(super) fn texts(&mut self) {
+        let p = self.p;
+        if p.services.iter().all(|s| s.to.is_none()) {
+            return;
+        }
+        let parts = Parts::new(p);
+        let bodies = p.routes.iter().map(|r| (Place::start(&parts, r), &r.body));
+        let none = (HashSet::new(), Same::new());
+        let funcs = p.funcs.iter().map(|f| (Place::among(&parts, f, &none.0, &none.1), &f.body));
+        let mut ways: Vec<(&[Part], Option<&str>, Span)> = vec![];
+        let mut wrong: Vec<(Span, String, &str)> = vec![];
+        for (mut at, body) in bodies.chain(funcs) {
+            at.block(body, &mut |e, at| {
+                if let Some([_, about, text]) = called(e, "mail", "send") {
+                    [about, text].iter().for_each(|x| within(x, at, &mut HashSet::new(), 0, &mut |x, _| ways.extend(token(x).map(|(_, why)| (why, None, x.s)))));
+                }
+                let Some(Texted { to, sent }) = texted(p, e) else { return true };
+                let col = at.col(to);
+                self.receivers.extend(col.as_ref().map(|c| c.1));
+                within(sent, at, &mut HashSet::new(), 0, &mut |x, inside| {
+                    let Some((id, why)) = token(x) else { return };
+                    self.texted.insert(e.s);
+                    match &col {
+                        Some((w, c)) if inside.surely(id).is_some_and(|id| id.at == w.at) => {
+                            ways.push((why, Some(c), x.s));
+                        }
+                        _ => wrong.push((to.s, "Whoever gets this message gets into the account that the token in it is for, and nothing shows that this is theirs.".into(), "Send it to a column of that account, written in place, like `user.phone` for `auth.token(user.id, ...)`. In a function, take the `User`, and not only the number. To confirm a new number, save it first, with `.phone_confirmed = false`.")),
+                    }
+                });
+                true
+            });
+        }
+        for (i, (why, way, s)) in ways.iter().enumerate() {
+            if way.is_some() && ways.iter().enumerate().any(|(j, o)| i != j && o.1 != *way && alike(o.0, why)) {
+                wrong.push((*s, "Tokens for the same thing go out in more than one way, so nobody knows what someone who comes back with one has shown.".into(), "Say something else in each of them, like `\"confirm by text\"` and `\"confirm by mail\"`."));
+            }
+        }
+        for (s, msg, help) in wrong {
+            self.err("OP300", msg, s).help = Some(help.into());
+        }
+    }
+    /// Where someone gets in with a token from such a message. Whoever has a number has not
+    /// shown that the account with it is theirs: anyone can fill in that number.
+    fn texted_in(&mut self, picks: &Picks<'p>, e: &'p Expr, at: &Place<'p>, w: &Whom<'p>, of: &str) {
+        let good = |n: &str| picks.column(n).is_some_and(|c| picks.shows(c, of));
+        let asked = at.facts().any(|(at, e, met)| asks_for(e).is_some_and(|(on, n, there)| there == met && good(n) && at.surely(on).is_some_and(|x| x.at == w.at)));
+        if asked || at.has_it(w) || picks.renewed(w, at, |_, _, _| false) {
+            return;
+        }
+        let who = Some(w.name).filter(|n| !n.is_empty()).unwrap_or("user");
+        self.err("OP300", format!("Anyone can fill in this `.{of}` for an account of their own, and nothing here asks whether whoever has it has confirmed that."), e.s).help = Some(format!(
+            "Add `{of}_confirmed: Bool = false` to User. Set it in a route for who is signed in, `access signed_in(me)`, that takes a token which was sent to `.{of}`, and set it to `false` wherever `.{of}` changes. Then ask for it here: `if not {who}.{of}_confirmed {{ return forbidden() }}`."
+        ));
     }
 }
 

@@ -1,6 +1,6 @@
 """Checks that no visitor, and no number of them, can take the servers down.
 Every check here gets a server of its own. Usage: limits.py notes_program features_program [-v] [names of checks]"""
-import asyncio, concurrent.futures, fcntl, http.client, itertools, os, random, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
+import asyncio, concurrent.futures, fcntl, http.client, itertools, os, random, re, resource, select, signal, socket, subprocess, sys, threading, time, urllib.parse as U
 from client import Holding, Line, PG, Server, check, finish, new_database, psql, someone, token, until, waiting
 
 NOTES, FEATURES = sys.argv[1:3]
@@ -627,6 +627,85 @@ def open_pages():
     check("nobody who only looks holds up a stop", time.time() - start < 2 and all(l.ended() for l in lines), time.time() - start)
     other.stop()
 
+def rooms():
+    """A page only hears of what it shows, and so does an answer that is kept: of the rows of its own room, and of the columns that are in it. With a second server, and one that keeps nothing to compare with."""
+    s = Server(FEATURES, OP_KEEP_SECONDS=60); other = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=60); fresh = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=0)
+    def do(path, server=s, **form): return int(server.ask("POST", path, form)[1])
+    one, two = do("/rooms", name="one"), do("/rooms", name="two"); word = do(f"/rooms/{one}", text="first")
+    paths = [f"/rooms/{one}", f"/rooms/{two}", "/sayings"]
+    lines = [Line(x.port, p) for x in (s, other) for p in paths]
+    # Until each server listens to the others, there can be news of what it may have missed.
+    until(lambda: do(f"/rooms/{one}", text="x") and all([l.news(.3) for l in lines[3:4]])); do(f"/rooms/{one}/clear"); do(f"/rooms/{two}/clear"); word = do(f"/rooms/{one}", text="first")
+    def hears(does):
+        """Who hears of this, on both servers: the page of the first room, of the second one, and the one of all."""
+        # What came before this has to be over.
+        while any([l.news(.4 if n == 0 else .05) for n, l in enumerate(lines)]): pass
+        does(); heard = [l.news(.6 if n == 0 else .15) for n, l in enumerate(lines)]
+        return heard[:3] if heard[:3] == heard[3:] else heard
+    seen = {what: hears(does) for what, does in {
+        "a new word": lambda: do(f"/rooms/{one}", text="hello"),
+        "one through the other server": lambda: do(f"/rooms/{two}", other, text="hello"),
+        "a column that no page shows": lambda: do(f"/sayings/{word}/like"),
+        "one of the room that no page shows": lambda: do(f"/rooms/{one}/topic", topic="cats"),
+        "the name of the room": lambda: do(f"/rooms/{one}/name", name="uno"),
+        "a new room": lambda: do("/rooms", name="three"),
+        "a new account": lambda: s.ask("POST", "/register", {"email": "kim@example.com", "password": "correct horse"}),
+        # Nobody knows which room it is in.
+        "a word that is found by its number": lambda: do(f"/sayings/{word}/text", text="other"),
+        "all words of a room": lambda: do(f"/rooms/{two}/clear"),
+        "nothing": lambda: do(f"/rooms/{two}/clear"),
+    }.items()}
+    want = {"a new word": [True, False, True], "one through the other server": [False, True, True], "a column that no page shows": [False] * 3, "one of the room that no page shows": [False] * 3,
+        "the name of the room": [True, False, False], "a new room": [False] * 3, "a new account": [False] * 3, "a word that is found by its number": [True] * 3, "all words of a room": [False, True, True], "nothing": [False] * 3}
+    check("an open page only hears of what it shows", all(l.open for l in lines) and seen == want, {k: v for k, v in seen.items() if v != want[k]})
+    # The database is changed without a word to anyone, so what is kept still says the old thing.
+    do(f"/rooms/{two}", text="kept"); s.ask("GET", paths[1]); s.sql(f"update saying set text = 'secretly' where room = {two}")
+    still = lambda: "kept" in s.ask("GET", paths[1])[1]
+    seen = [still()]
+    for does in (lambda: do(f"/rooms/{one}", text="more"), lambda: do("/rooms", name="four"), lambda: s.ask("POST", "/register", {"email": "lou@example.com", "password": "correct horse"}), lambda: do(f"/rooms/{one}/topic", topic="dogs")): does(); seen.append(still())
+    do(f"/rooms/{two}", text="new"); seen.append(still())
+    check("an answer is kept until something changes that is in it", seen == [True] * 5 + [False], seen)
+    # A browser that has the page only asks whether it is still the same.
+    r = s.ask("GET", paths[1])[2]; tag = r.getheader("etag"); asks = lambda tag, path=paths[1], method="GET", server=s, **more: server.ask(method, path, headers={"If-None-Match": tag}, **more)
+    code, text, r = asks(tag)
+    check("who has the page already only hears that it is the same", (code, text) == (304, "") and r.getheader("etag") == tag and r.getheader("cache-control") == "private, no-cache" and "cookie" in r.getheader("vary").lower() and "default-src 'none'" in r.getheader("content-security-policy"), (code, tag, r.getheaders()))
+    seen = [asks(t)[0] for t in (f"W/{tag}", f'"x", {tag}', '"x"', tag[:-1])] + [asks(tag, method="HEAD")[0], asks(tag, server=other)[0], asks(tag, path=paths[0])[0]]
+    check("also when something on the way has pressed it, or another server gives it", seen == [304, 304, 200, 200, 304, 304, 200], seen)
+    kim = token(s.ask("POST", "/login", {"email": "kim@example.com", "password": "correct horse"})[2])
+    do(f"/rooms/{two}", text="newer"); after = asks(tag)
+    check("after a change it gets the new one", after[0] == 200 and "newer" in after[1] and after[2].getheader("etag") not in (None, tag), after[:1])
+    mine = [x.ask("GET", "/wall/mine", cookie=kim)[2] for x in (s, fresh)]
+    check("what is only for one person stays nowhere", all(r.getheader("etag") is None and r.getheader("cache-control") == "private, no-store" for r in mine), [(r.getheader("etag"), r.getheader("cache-control")) for r in mine])
+    # All who have the same page open hear of a change at once, and the answer is made for one of them.
+    line = Line(s.port, paths[1]); line.until(b"data: "); me = re.search(rb"id: ([0-9a-f]+)", line.got)[1].decode()
+    ask_again = lambda server, me: server.ask("GET", paths[1], headers={"Op-Live": me})[1]
+    do(f"/rooms/{two}", text="shared"); first = ask_again(s, me); s.sql(f"update saying set text = 'quietly' where room = {two}")
+    seen = ["shared" in first, "quietly" in ask_again(s, me), "quietly" in ask_again(s, "1"), "quietly" in ask_again(other, me)]
+    check("an open page can share its new answer with others, but only from the server that told it", seen == [True, False, True, True], seen); line.close()
+    # Whatever happens, no page may go on showing what is gone. What is made again each time says what is right.
+    chance = random.Random(7); words, rooms, wrong, told = [do(f"/rooms/{two}", text="a")], [one, two], [], 0
+    [l.news(.3) for l in lines[-1:]]
+    for n in range(120):
+        before = [fresh.ask("GET", p)[1] for p in paths]; [x.ask("GET", p) for x in (s, other) for p in paths]; [l.news(.01) for l in lines]
+        server, room, id = chance.choice((s, other)), chance.choice(rooms), chance.choice(words)
+        what = chance.choice(["add", "add", "like", "text", "move", "topic", "name", "clear"])
+        if what == "add": words.append(do(f"/rooms/{room}", server, text=f"t{n}"))
+        elif what in ("topic", "name"): do(f"/rooms/{room}/{what}", server, **{what: f"n{chance.randrange(3)}"})
+        elif what == "clear": do(f"/rooms/{room}/clear", server)
+        elif what == "move": do(f"/sayings/{id}/room", server, room=room)
+        else: do(f"/sayings/{id}/{what}", server, **({"text": f"e{chance.randrange(9)}"} if what == "text" else {}))
+        after = [fresh.ask("GET", p)[1] for p in paths]
+        for i, line in enumerate(lines):
+            x, k = (s, other)[i // 3], i % 3
+            if after[k] != before[k]:
+                told += 1
+                if not line.news(3): wrong.append((n, what, i, "no news"))
+            if not until(lambda: x.ask("GET", paths[k])[1] == after[k], 2): wrong.append((n, what, i, "an old answer"))
+            if x is server and x.ask("GET", paths[k])[1] != after[k]: wrong.append((n, what, i, "old where it was saved"))
+    check("no page misses a change, whatever happens", told > 100 and not wrong, (told, len(wrong), wrong[:5]))
+    do(f"/rooms/{two}/delete"); check("a page that is gone is gone", [until(lambda: x.ask("GET", paths[1])[0] == 404, 3) for x in (s, other)] == [True, True])
+    [l.close() for l in lines]; [x.stop() for x in (s, other, fresh)]
+
 def kept_answers():
     """Answers that the server gives again to others: with a second server, without room, and when it cannot know what is saved."""
     s = Server(FEATURES, OP_KEEP_SECONDS=60, OP_MEMORY_MB=300); other = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=60)
@@ -688,7 +767,8 @@ def the_same_as_fresh():
     paths = [f"/stories/{i}{more}" for i, _ in stories for more in ("", "/turn")] + ["/stories", "/stories?q=of", "/stories?q=kim&page=2", "/stories?q=&utm_source=a", "/stories?page=99", "/stories/999999", "/stories/language", "/stories/long?n=3&from=1"]
     def answer(server, path, who, way, method):
         status, text, r = server.ask(method, path, cookie=visitors[who], headers=way)
-        return status, text, sorted((k.lower(), v) for k, v in r.getheaders() if k.lower() != "date")
+        # Only one that is kept can be asked for again with these.
+        return status, text, sorted((k.lower(), v) for k, v in r.getheaders() if k.lower() not in ("date", "etag", "vary", "cache-control"))
     def by_hand(word): s.sql(f"update story set title = '{word}' where id = {stories[0][0]}")
     def keeps(n=itertools.count()):
         # It is told of nothing here, so the old answer says that it is one it has kept.
@@ -705,10 +785,10 @@ def the_same_as_fresh():
             for each in asks:
                 asked += 1; got, want = answer(s, *each), answer(fresh, *each)
                 if got != want: wrong.append((each, got, want))
-    check("what is kept is the same as what is made again, for every visitor", kept and until(keeps) and asked == 3600 and not wrong, (kept, asked, len(wrong), wrong[:2]))
+    check("what is kept is the same as what is made again, for every visitor", kept and until(keeps) and asked == 3600 and not wrong, (kept, asked, len(wrong), [(e, set(map(str, g[2])) ^ set(map(str, w[2])), g[:2] == w[:2]) for e, g, w in wrong[:4]]))
     s.stop(); fresh.stop()
 
-all_of_them = [kept_answers, the_same_as_fresh, limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
+all_of_them = [kept_answers, rooms, the_same_as_fresh, limited_routes, open_pages, visits, many_visits, guests, server_settings, own_address, queued_requests, slow_readers, slow_senders, long_loop, clean_stop, jobs, turns, broken_thread, waiting_at_the_stop, database_trouble, silent_database, nobody_there, few_database_connections, silent_visitors, proxies, socket_from_systemd, sign_up_flood, hashing_while_saving, sign_in_flood, migrating, odd_texts]
 only = [a for a in sys.argv[3:] if a != "-v"]
 all_of_them = [f for f in all_of_them if not only or f.__name__ in only]
 def run(f):

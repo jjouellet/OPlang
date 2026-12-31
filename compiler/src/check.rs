@@ -17,12 +17,13 @@ pub use guests::shown_by;
 mod jobs;
 mod programs;
 mod loads;
+mod news;
 pub(crate) mod picked;
 pub(crate) mod rights;
 mod slow;
 mod spoken;
 pub(crate) mod steps;
-pub(crate) use loads::COLUMNS;
+pub(crate) use loads::{unmarked, COLUMNS};
 pub(crate) use picked::Picks;
 
 pub(crate) const EFFECTS: [&str; 14] =
@@ -280,6 +281,10 @@ pub(crate) struct Gen<'p> {
     pub unused: bool,
     /// While checking what goes into a mail or to another service.
     sending: Option<Sending>,
+    /// The columns of an account that a service sends messages to, like `phone`.
+    receivers: BTreeSet<&'p str>,
+    /// Which of those messages have a token in them that only goes to whom it is for.
+    texted: HashSet<Span>,
     names: Names<'p, Var>,
     /// What the queries look for.
     needs: Vec<slow::Need<'p>>,
@@ -493,7 +498,7 @@ pub(crate) fn common(a: &Ty, b: &Ty) -> Ty {
     if [a, b].iter().any(|t| matches!(t, Ty::Opt(_))) { opt(t) } else { t }
 }
 /// What to say about a token in any other place.
-const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be written inside `mail.send(...)`, like `<a href=\"/reset?token={token}\">`, and not in a call to a `service`, because nothing shows to whom that passes it on.";
+const ONLY_SENT: &str = "Whoever has it gets into that account. It can only be written inside `mail.send(...)`, like `<a href=\"/reset?token={token}\">`, or in a message of a `service` that says which field has the receiver: `service sms settings.sms_url { ... } sends to \"to\"`. Of any other call, nothing shows to whom it passes that on.";
 /// How queries get to the people who can sign in, in a table that they call `u`.
 struct People {
     table: String,
@@ -503,6 +508,8 @@ struct People {
     /// The password that someone has now, and the address.
     password: String,
     email: String,
+    /// What else a token was sent to, like a phone number.
+    others: String,
     /// What each address is compared with.
     typed: &'static str,
 }
@@ -512,7 +519,7 @@ impl People {
         format!("sha256(convert_to({}, 'UTF8'))", self.password)
     }
     fn account(&self) -> String {
-        format!("sha256(convert_to({} || ' ' || {}, 'UTF8'))", self.password, self.email)
+        format!("sha256(convert_to({} || ' ' || {}{}, 'UTF8'))", self.password, self.email, self.others)
     }
 }
 /// Removes expired sessions, and the oldest of this account beyond 100. Those
@@ -2177,7 +2184,7 @@ impl<'p> Gen<'p> {
                 }
             },
             E::Col(n) => match (self.account.clone(), self.table("User")) {
-                (Some(account), Some(t)) => (self.column(t, n, e.s), format!("{account}.c_{n}")),
+                (Some(account), Some(t)) => (self.column(t, n, e.s), format!("{account}.c_{n}{}", loads::of("User"))),
                 _ => {
                     self.err("OP401", format!("`.{n}` only means something inside a database query."), e.s);
                     none(self)
@@ -2575,7 +2582,7 @@ impl<'p> Gen<'p> {
             }
         };
         if id && n == "id" {
-            return (Ty::Id(name), format!("{c}.c_id"));
+            return (Ty::Id(name), format!("{c}.c_id{}", loads::of("")));
         }
         let col = match &t {
             // What a route takes has no name of its own.
@@ -2583,7 +2590,9 @@ impl<'p> Gen<'p> {
             _ => self.by_column.get(&(name.as_str(), n)).copied(),
         };
         if let Some(col) = col {
-            return (col.ty.clone(), format!("{c}.c_{n}"));
+            // What a route takes is no table, whatever it is called.
+            let of = loads::of(if matches!(t, Ty::Input(_)) { "" } else { &name });
+            return (col.ty.clone(), format!("{c}.c_{n}{of}"));
         }
         let mut known = self.others(cols.iter().map(|c| &c.name));
         if id {
@@ -3203,7 +3212,7 @@ impl<'p> Gen<'p> {
             }
             "login" => {
                 self.needs_user(s);
-                let People { table, id, key, password, email, typed } = self.people();
+                let People { table, id, key, password, email, typed, .. } = self.people();
                 let find = self.query(format!("SELECT {id}::{key}, {password} FROM {table} u WHERE {email} = {typed}"));
                 // It ends with the password that it was started with, also if that
                 // changes at this moment. The one that this browser had until now ends
@@ -3423,15 +3432,54 @@ impl<'p> Gen<'p> {
         // Also inside a mail, where a token could be written.
         let before = self.sending.take();
         self.path_of(parts, ps, true, &o, &mut c, &mut lit);
+        // Whoever gets a message like that counts, as they do for mail.
+        let mut counts = None;
         let sent = match more {
             None => "None".into(),
+            Some(e) if self.p.services[i].to.is_some() && m.starts_with("post") => {
+                let (sent, to) = self.message(i, m, e, s);
+                counts = to;
+                sent
+            }
             Some(e) if m == "post_form" => format!("rt::as_form(cx, {})", self.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))),
             Some(e) => format!("rt::as_json(cx, {})", self.as_json(e)),
         };
         let own = own.map_or(String::new(), |e| self.own_headers(i, e));
         self.sending = before;
         flush(&o, &mut c, &mut lit);
-        (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; cx.ask(&V{i}, Method::{method}, &{o}, b, &[{own}]).await? }}"))
+        let ask = match counts {
+            None => "cx.ask(".into(),
+            Some((to, ours)) => format!("cx.message({to}, {ours}, "),
+        };
+        (Ty::HttpAnswer, format!("{{ let mut {o} = cx.buf(); {c} let b = {sent}; {ask}&V{i}, Method::{method}, &{o}, b, &[{own}]).await? }}"))
+    }
+    /// What a service sends to someone, and to whom. A token can be in there.
+    fn message(&mut self, i: usize, m: &str, e: &'p Expr, s: Span) -> (String, Option<(String, bool)>) {
+        let service = &self.p.services[i];
+        let field = service.to.as_ref().map_or("", |t| &t.0);
+        let to = if let E::Map(all) = &e.k { all.iter().find(|(k, _)| literal(k) == Some(field)).map(|x| &x.1) } else { None };
+        let Some(to) = to.filter(|to| matches!(&to.k, E::Name(_) | E::Field(..))) else {
+            self.err("OP105", format!("A `{m}` to `{}` says to whom it goes.", service.name), e.s).help = Some(format!(
+                "Write that in place, as a value that has a name: `{}.{m}(\"/messages\", {{\"{field}\": user.phone, \"text\": \"...\"}})`. For calls that send no message, declare a second `service` with the same address, and without `sends to`.",
+                service.name
+            ));
+            self.visit(std::slice::from_ref(e));
+            return ("None".into(), None);
+        };
+        let mut goes = false;
+        let sent = self.sends(|g| {
+            let sent = if m == "post_form" { format!("rt::as_form(cx, {})", g.want(e, &Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))) } else { format!("rt::as_json(cx, {})", g.as_json(e)) };
+            goes = g.sending.as_ref().is_some_and(|to| to.token);
+            sent
+        });
+        if goes && !self.texted.contains(&s) {
+            self.err("OP302", "Nothing here shows whom the token in this message is for.", e.s).help = Some("Write it right into the message, or give it a name with `let` before that: `let token = auth.token(user.id, \"confirm by text\", 15)`.".into());
+        }
+        let (t, to_whom) = self.quiet(|g| g.expr(to, None));
+        if !matches!(t, Ty::Text | Ty::Email | Ty::Err) {
+            self.err("OP105", format!("`{field}` says to whom this goes, so it is a Text, and not {}.", show(&t)), to.s).help = matches!(t, Ty::Opt(_)).then(|| "Ask whether it is there first: `if let phone = user.phone { ... }`.".into());
+        }
+        (sent, Some((to_whom, server_says(to))))
     }
     /// `answer.read(Repo)` and `answer.read([Repo])`.
     fn answer(&mut self, c: &str, m: &str, a: &'p [Expr], s: Span) -> Option<Typed> {
@@ -5118,6 +5166,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         by_func: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
         ordered: vec![],
         by_setting: p.settings.iter().enumerate().rev().map(|(i, c)| (c.name.as_str(), i)).collect(),
+        receivers: BTreeSet::new(),
+        texted: HashSet::new(),
         by_service: p.services.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
         by_program: p.programs.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
         by_path,
@@ -5199,6 +5249,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         }
     }
 
+    g.late();
+    g.texts();
     for f in &p.funcs {
         g.here = Some(loads::Place::Func(f.name.clone()));
         g.writes = f.uses.names.iter().any(|u| u.0 == "db.write");
@@ -5362,6 +5414,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         }
     }
     let seen = g.loads(&mut out);
+    out = unmarked(&out);
+    debug_assert!(!out.contains(['\u{2}', '\u{3}']), "What stands for a record is still in here");
     // A form can have files in it, and they never come from JSON.
     let json: BTreeSet<&String> = g.readable.iter().map(|r| &r.0).chain(g.taken.iter().filter(|t| t.1 == "body").map(|t| &t.0)).collect();
     for t in &p.tables {
@@ -5627,16 +5681,18 @@ impl<'p> Gen<'p> {
     fn people(&self) -> People {
         let Some(t) = self.table("User") else {
             // That there is none has been said.
-            return People { table: String::new(), id: String::new(), key: "", password: String::new(), email: String::new(), typed: "" };
+            return People { table: String::new(), id: String::new(), key: "", password: String::new(), email: String::new(), others: String::new(), typed: "" };
         };
         let of = |c: &str| format!("u.\"{}\"", t.column(c));
         let key = sql::pg_key(t.key.kind);
+        // A token that went to a number is worth nothing once that is another one.
+        let others = self.receivers.iter().filter(|c| t.cols.iter().any(|x| x.name == **c)).map(|c| format!(" || ' ' || coalesce({}::text, '')", of(c))).collect();
         match t.theirs {
             // There, both can be missing. Then nothing fits the password.
             true => People {
-                table: t.sql(), id: of("id"), key, password: format!("coalesce({}::text, '{NO_PASSWORD}')", of("password")), email: format!("coalesce({}::text, '')", of("email")), typed: "$1",
+                table: t.sql(), id: of("id"), key, password: format!("coalesce({}::text, '{NO_PASSWORD}')", of("password")), email: format!("coalesce({}::text, '')", of("email")), others, typed: "$1",
             },
-            false => People { table: t.sql(), id: "u.id".into(), key, password: of("password"), email: of("email"), typed: "$1::text" },
+            false => People { table: t.sql(), id: "u.id".into(), key, password: of("password"), email: of("email"), others, typed: "$1::text" },
         }
     }
     /// Adds a query that gives someone from there.
@@ -5809,7 +5865,7 @@ impl<'p> Gen<'p> {
             _ = writeln!(body, "if KEEP_{i} {{ if let Some(kept) = cx.kept({i}, &{fields:?}).await {{ return Ok(kept); }} }}");
         }
         self.no_programs(r);
-        if jobs::uses(&r.uses, "mail") || jobs::uses(&r.uses, "jobs") && self.led(&r.body, &self.mailing).is_some() {
+        if jobs::uses(&r.uses, "mail") || self.texting(&r.body) || self.led(&r.body, &self.mailing).is_some_and(|(n, _)| self.by_func.get(n).is_some_and(|f| jobs::uses(&f.uses, "http.write"))) || jobs::uses(&r.uses, "jobs") && self.led(&r.body, &self.mailing).is_some() {
             match &r.access {
                 Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
                 Some(Access::SignedIn(who, s, Some(e))) if self.picks.get_or_insert_with(|| Picks::new(self.p)).picked(who, *s, e) => body.push_str("cx.some_mail();\n"),
@@ -5969,10 +6025,9 @@ impl<'p> Gen<'p> {
         let theirs = p.tables.iter().any(|t| t.theirs && t.place.is_none());
         let of = |away: Option<usize>| self.queries.iter().enumerate().filter(|q| q.1.away == away).map(|(i, _)| format!("&Q{i}, ")).collect::<String>();
         let queries = if theirs { of(None) } else { String::new() };
-        let live: Vec<String> = self.watched().iter().map(|t| t.called()).collect();
         let made_up: Vec<_> = p.settings.iter().enumerate().filter_map(|(n, c)| self.made_up(n, c)).collect();
         let gone: Vec<&String> = p.gone.iter().map(|g| &g.0).collect();
-        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst SCRIPTED: bool = {};\nconst LIVE: &'static [&'static str] = &{live:?};\nconst MADE_UP: &'static [(&'static str, &'static str)] = &{made_up:?};\nconst POLICY: &'static str = {policy:?};\nconst LIVE_POLICY: &'static str = {live_policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.live, self.patterns.len(), self.mails, !p.services.is_empty());
+        _ = write!(out, "const HEAD: &str = {head:?};\nstruct Program;\nimpl App for Program {{\nconst STYLE: File = File {{ path: \"/_op/style.css\", kind: \"text/css; charset=utf-8\", version: {:?}, data: {style:?}.as_bytes() }};\nconst LOGIN: Option<&'static str> = {login};\nconst ZONES: bool = {zones};\nconst FULL: bool = {};\nconst SCRIPTED: bool = {};\nconst LIVE: &'static [Follow] = FOLLOWS;\nconst MADE_UP: &'static [(&'static str, &'static str)] = &{made_up:?};\nconst POLICY: &'static str = {policy:?};\nconst LIVE_POLICY: &'static str = {live_policy:?};\nconst PATTERNS: usize = {};\nconst MAIL: bool = {};\nconst CALLS: bool = {};\nconst FILES: &'static [File] = &[\n{files}];\nconst NEEDS: &'static Needs = &Needs {{ tables: &[\n{tables}], gone: &{gone:?}, queries: &[{queries}] }};\n", version(style.as_bytes()), self.full, self.live, self.patterns.len(), self.mails, !p.services.is_empty());
         if !p.databases.is_empty() {
             let all: String = p.databases.iter().enumerate().map(|(n, d)| {
                 format!("Away {{ name: {:?}, setting: {:?}, tables: &[\n{}], asks: &[{}] }},\n", d.name, env_name(&d.setting.0), sql::schema(p, Some(n)), of(Some(n)))

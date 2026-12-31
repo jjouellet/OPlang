@@ -1,6 +1,6 @@
 // Files, mail, other services, headers and cookies. Driven by tests/outside.py,
 // which also plays the service and the mail server.
-table User { email: Email unique password: Password name: Text max 50 = "Ann" confirmed: Bool = false avatar: File? }
+table User { email: Email unique password: Password name: Text max 50 = "Ann" confirmed: Bool = false avatar: File? phone: Text? max 20 phone_ok: Bool = false index .phone }
 table Photo { title: Text max 50 file: File }
 table Message { key: Text max 100 unique kind: Text max 50 note: Text? max 50 }
 table Order { item: Text max 50 paid: Bool = false }
@@ -16,6 +16,8 @@ settings {
 service hub settings.hub_url { "authorization": "Bearer {settings.hub_key}", "x-version": "v{settings.hub_version}" }
 // The same place, where not every call says who asks.
 service bare settings.hub_url { "x-version": "v{settings.hub_version}" }
+// Messages to people. A token in one lets whoever gets it into an account.
+service sms settings.hub_url { "x-version": "sms" } sends to "To"
 service safe "https://localhost:19399" { "authorization": basic("me:{settings.hub_key}") }
 
 // ---- headers and cookies ----
@@ -108,6 +110,36 @@ route POST "/enter/new" access public form { token: Text max 100, password: Secr
   auth.sign_in(user)
   return json("in")
 }
+// The same with a message to a phone.
+fn text_to(user: User, about: Text) -> Bool uses auth, http.write {
+  if let phone = user.phone {
+    let token = auth.token(user.id, "sign in by text", 15)
+    return sms.post_form("/messages", {"To": phone, "Body": "{about}: {url.to("/enter?token={token}").full()}"}).ok()
+  }
+  return false
+}
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { return json(sms.post("/messages", {"To": phone, "text": "Yours? token={auth.token(user.id, "confirm by text", 15)}"}).ok()) }
+  return json(false)
+}
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  return json(db.update(User where .id == user.id set .phone_ok = true))
+}
+route POST "/text/link" access public form { phone: Text max 20 } uses db.read, auth, http.write {
+  if let user = db.one(User any_owner where .phone == form.phone) { let _sent = text_to(user, "Come in") }
+  return json("sent")
+}
+route POST "/enter/text" access public form { token: Text max 100 } uses auth {
+  let user = auth.redeem(form.token, "sign in by text")?
+  if not user.phone_ok { return forbidden() }
+  auth.sign_in(user)
+  return json("in")
+}
+route POST "/text" access signed_in(user) form { phone: Text max 20 } uses http.write { return json([sms.post("/messages", {"To": form.phone, "text": "Hello from {user.name}"}).status()]) }
 // Whoever is signed in can start another session, and then stay for longer.
 route POST "/stay" access signed_in(user) uses auth { auth.sign_in(user, true) return json("in") }
 route POST "/teams" access public body { mails: [Email] max 9, boss: Email? } uses db.write { return json(db.insert(Team { mails: body.mails, boss: body.boss }).mails) }

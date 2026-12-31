@@ -1,6 +1,6 @@
 //! HTTP/1.1 server: one single-threaded event loop per core. They share next to nothing: what
 //! is counted for all of them, and the answers that are kept.
-use crate::live::Line;
+use crate::live::{Line, Seen};
 use crate::limits::{address, divide, local, memory, outgoing, outgoing_kept, owner, share, tight, Held, Places, Room, Shares, MEMORY, PROXIES, SMALL};
 use crate::file::{self, File, Part};
 use crate::tls::Database;
@@ -79,7 +79,7 @@ pub trait App: 'static {
     /// Whether pages change by themselves, or have forms that our script sends.
     const SCRIPTED: bool = false;
     /// The tables that can change on pages that do so by themselves, if it has any.
-    const LIVE: &'static [&'static str] = &[];
+    const LIVE: &'static [crate::live::Follow] = &[];
     /// The same for pages with our own script.
     const LIVE_POLICY: &'static str = "";
     /// The files in the folder `public`, in the order of their paths.
@@ -646,7 +646,7 @@ async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Opt
         let cx = Ctx::new(&arena, &req, &w.pool);
         *cx.incoming.borrow_mut() = later;
         if A::SCRIPTED && !writes && req.header("accept") == Some(EVENTS) {
-            *cx.read.borrow_mut() = Some(vec![]);
+            *cx.read.borrow_mut() = Some(Seen::default());
         }
         finish::<A>(&cx).await
     };
@@ -663,7 +663,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let mut held = Held::default();
     let mut result = guarded(cx, &mut held, REQUEST_TIME, A::handle(cx)).await;
     let mut ok = matches!(result, Ok(Reply { status: ..400, .. }));
-    let (mut text, mut file) = (Bytes::new(), None);
+    let (mut text, mut file, mut tag) = (Bytes::new(), None, None);
     // Many can ask for what is not there, and need not wait for each other.
     if matches!(result, Err(Stop::NotFound)) {
         if let Some(making) = cx.making.take() {
@@ -675,11 +675,18 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         Ok(reply @ Reply { kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, text: t, .. }) => {
             let visitor = || cx.req.visitor();
             let others = match cx.kept.take() {
-                Some(kept) => Some(kept.text.clone()),
+                Some(kept) => Some(kept),
                 None => cx.making.take().filter(|_| cx.cookies.borrow().is_empty()).and_then(|m| m.keep(reply, cx.live.get())),
             };
             match others {
-                Some(all) => outgoing_kept(&all, visitor),
+                // Whoever has it already gets no text, unless our script asks: that one
+                // compares the text itself.
+                Some(kept) => {
+                    if cx.req.header("op-live").is_none() {
+                        tag = Some((kept.tag.clone(), crate::file::has(&kept.tag, &cx.req.parts.headers)));
+                    }
+                    if matches!(tag, Some((_, true))) { Some(Bytes::new()) } else { outgoing_kept(&kept.text, visitor) }
+                }
                 None => outgoing(t, cx.sure(), visitor),
             }.map(|b| text = b).ok_or(Stop::Busy)
         }
@@ -729,6 +736,16 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
         }
         _ => respond(status, kind, A::POLICY, text),
     };
+    let page = |status: u16, kind: &'static str| {
+        let Some((tag, has)) = tag else { return page(status, kind) };
+        let mut out = page(if has { 304 } else { status }, kind);
+        put(&mut out, header::ETAG, &tag);
+        // The browser may keep it, and asks each time whether it is still the same. Whoever
+        // signs in after that gets another one.
+        out.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        out.headers_mut().insert(header::VARY, HeaderValue::from_static("cookie"));
+        out
+    };
     let read = cx.read.take();
     // Our own script follows a redirect itself. If the browser did, nobody would know
     // where it led, and one to another site would look as if nothing was done.
@@ -749,7 +766,7 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     };
     let mut out = match result {
         Ok(Reply { status: 200, kind: Kind::Page, .. }) if read.is_some() && cx.live.get() => {
-            match Line::new(cx.req.visitor(), &read.unwrap_or_default(), cx.print.get()) {
+            match Line::new(cx.req.visitor(), read.unwrap_or_default(), cx.print.get()) {
                 Some(line) => listening::<A>(line),
                 None => failed(503, BUSY),
             }
@@ -1134,6 +1151,35 @@ fn there<A: App>() -> Result<Vec<String>, String> {
     }
     one_thread()?.block_on(crate::mysql::visit(A::AWAY, A::addresses()))
 }
+/// Writes down the tables of other programs that this one does not have yet.
+#[cfg(debug_assertions)]
+fn list<A: App>() -> Result<(), String> {
+    let mut all = String::new();
+    let main = one_thread()?;
+    #[cfg(feature = "mysql")]
+    {
+        let settings = Settings::new(std::env::vars_os());
+        A::settings(&settings);
+        if A::addresses().iter().any(Option::is_none) {
+            settings.done()?;
+        }
+        all += &main.block_on(crate::mysql::tables(A::AWAY, A::addresses()))?;
+    }
+    match std::env::var("DATABASE_URL").ok().filter(|a| !a.trim().is_empty()) {
+        Some(at) => {
+            let client = main.block_on(crate::connect(&Database::new(&at)?))?;
+            let there = main.block_on(crate::tables::postgres(&client, A::NEEDS.tables))?;
+            all += &crate::tables::write(&there, None);
+        }
+        None if cfg!(feature = "mysql") => {}
+        None => return Err("DATABASE_URL is not set, so there is nowhere to look. For MySQL or MariaDB, first write `database shop mysql settings.shop_db`".into()),
+    }
+    match all.trim_end() {
+        "" => log!("There are no tables that this program does not have already."),
+        all => say!("// Made from the tables that are there. Leave out what the program does not need, and say who may see what.\n{all}"),
+    }
+    Ok(())
+}
 /// Starts a thread that runs routes or jobs. In what `oplang run` and `oplang test` build,
 /// which is not optimized, each route takes some room on the stack, also while another one
 /// runs. With the usual 2 MB, a program with hundreds of them ended at its first request.
@@ -1176,6 +1222,10 @@ fn run<A: App>() -> Result<(), String> {
         more.iter().flatten().for_each(|n| log!("[note] {n}."));
         say!("{}", if more.is_some() { "The tables of other programs fit." } else { "This program has no tables, so there is nothing to do." });
         return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if command == "tables" {
+        return list::<A>();
     }
     if ["serve", "check", "work", "due"].contains(&&*command) {
         let all = Settings::new(std::env::vars_os());

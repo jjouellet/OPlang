@@ -6,10 +6,12 @@
 //! An answer goes with the `count` of each table that it has read, taken before the query.
 //! It is given again only while all of them are the same. What this server does not hear
 //! of, like a change that someone makes by hand, shows up when the answer is too old.
-use crate::live;
+use crate::live::{self, Read, Seen};
 use crate::reply::{Kind, Reply};
 use crate::Ctx;
+use base64::prelude::*;
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -50,15 +52,23 @@ pub(crate) struct Kept {
     pub text: Bytes,
     /// Whether parts of it change by themselves.
     pub live: bool,
-    read: Vec<(u16, u64)>,
+    /// Stands for the text. A browser that has it says so.
+    pub tag: String,
+    read: Seen,
     since: Instant,
     /// Whether anyone got it a second time. Those stay when there is no room.
     used: AtomicBool,
 }
 impl Kept {
     fn fits(&self, age: Duration) -> bool {
-        self.since.elapsed() < age && self.read.iter().all(|(n, had)| live::count(*n) == *had)
+        self.since.elapsed() < age && self.read.same()
     }
+}
+
+/// The same text has the same one on every server and after every update.
+fn tag(text: &[u8]) -> String {
+    let print = Sha256::digest(text);
+    format!("\"{}\"", BASE64_URL_SAFE_NO_PAD.encode(&print[..16]))
 }
 
 enum Slot {
@@ -71,7 +81,7 @@ enum Slot {
 }
 impl Slot {
     fn size(&self, key: &[u8]) -> usize {
-        EACH + 2 * key.len() + if let Slot::Kept(k) = self { k.text.len() } else { 0 }
+        EACH + 2 * key.len() + if let Slot::Kept(k) = self { k.text.len() + 40 * k.read.len() } else { 0 }
     }
 }
 #[derive(Default)]
@@ -119,7 +129,7 @@ fn store() -> MutexGuard<'static, Store> {
 /// An answer that this request makes for others too.
 pub(crate) struct Making {
     key: Arc<[u8]>,
-    read: RefCell<Vec<(u16, u64)>>,
+    read: RefCell<Seen>,
     since: Instant,
     room: usize,
     age: Duration,
@@ -130,27 +140,22 @@ pub(crate) struct Making {
 }
 impl Making {
     /// Before a query, or nobody would hear of what changes in between.
-    pub fn reads(&self, tables: &[u16]) {
-        let mut read = self.read.borrow_mut();
-        for n in tables {
-            // The first time counts.
-            if !read.iter().any(|r| r.0 == *n) {
-                read.push((*n, live::count(*n)));
-            }
-        }
+    pub fn reads(&self, reads: &[Read], p: &[crate::Param<'_>]) {
+        self.read.borrow_mut().add(reads, p);
     }
-    /// Keeps this answer, and gives its text to send. `None` if it is not one to keep.
-    pub fn keep(mut self, reply: &Reply, live: bool) -> Option<Bytes> {
+    /// Keeps this answer, and gives it to send. `None` if it is not one to keep.
+    pub fn keep(mut self, reply: &Reply, live: bool) -> Option<Arc<Kept>> {
         let fits = matches!(reply, Reply { status: 200, kind: Kind::Page | Kind::Json | Kind::Text | Kind::Xml, .. });
         if !fits || reply.text.len() > largest(self.room) {
             self.refuse();
             return None;
         }
         let text = Bytes::copy_from_slice(reply.text.as_bytes());
-        let kept = Kept { kind: reply.kind, text: text.clone(), live, read: self.read.take(), since: self.since, used: AtomicBool::new(false) };
+        let kept = Kept { kind: reply.kind, tag: tag(&text), text, live, read: self.read.take(), since: self.since, used: AtomicBool::new(false) };
         self.told = true;
-        store().put(&self.key, Slot::Kept(Arc::new(kept)), self.room);
-        Some(text)
+        let kept = Arc::new(kept);
+        store().put(&self.key, Slot::Kept(kept.clone()), self.room);
+        Some(kept)
     }
     /// It turned out to be only for this visitor, or too large, or there is no such page.
     /// So for a while, those who ask for it do not wait for each other.
@@ -225,7 +230,7 @@ impl<'a> Ctx<'a> {
         }
         // Our script asks right after it heard of a change. Behind several servers, this can
         // be one that has not heard of it yet, and nothing would make the page ask again.
-        if self.req.header("op-live").is_some() {
+        if self.req.header("op-live").is_some_and(|from| !live::is_me(from)) {
             return None;
         }
         let room = *ROOM.get()?;
@@ -314,7 +319,7 @@ mod tests {
         let mut s = Store::default();
         let kept = |used| {
             let (kind, text) = (Kind::Page, Bytes::from_static(b"page"));
-            Slot::Kept(Arc::new(Kept { kind, text, live: false, read: vec![], since: Instant::now(), used: AtomicBool::new(used) }))
+            Slot::Kept(Arc::new(Kept { kind, text, live: false, tag: String::new(), read: Seen::default(), since: Instant::now(), used: AtomicBool::new(used) }))
         };
         for n in 0..5000 {
             s.put(&key(n, &[], &[], &[]), kept(true), usize::MAX);
@@ -333,7 +338,8 @@ mod tests {
         let one = name(1);
         let making = make(&one);
         assert!(matches!(look(&one, ROOM, false), Next::Wait(_)) && matches!(look(&one, ROOM, true), Next::Alone));
-        assert_eq!(making.keep(&page("first"), false).unwrap(), "first");
+        let first = making.keep(&page("first"), false).unwrap();
+        assert!(first.text == "first" && first.tag == tag(b"first") && first.tag != tag(b"second") && first.tag.len() == 24);
         assert_eq!(have(&one).unwrap(), "first");
         // It gets too old.
         assert!(matches!(look(&one, (ROOM.0, Duration::ZERO), false), Next::Make(_)));

@@ -7,7 +7,7 @@
 
 use crate::check::rights::{worked, Asks, At, Beyond, Right, Role, MOST_ASKED, MOST_ROLES};
 use crate::check::steps::Step;
-use crate::check::{also, bare, common, fixed, from_json, hidden, limit, list, maybe, opt, plain, result, rust, show, written, Gen, COLUMNS, NO_PASSWORD};
+use crate::check::{also, bare, common, fixed, from_json, hidden, limit, list, maybe, opt, plain, result, rust, show, unmarked, written, Gen, COLUMNS, NO_PASSWORD};
 use crate::parse;
 use crate::syntax::*;
 use std::collections::HashSet;
@@ -713,7 +713,7 @@ impl<'p> Params<'p> {
             Some(_) if !mail => sql.into(),
             Some(n) => {
                 let code = format!("rt::small(cx, p{n})");
-                let small = self.all.iter().position(|p| *p == code).map_or_else(|| self.push(code), |i| i + 1);
+                let small = self.all.iter().position(|p| unmarked(p) == unmarked(&code)).map_or_else(|| self.push(code), |i| i + 1);
                 sql.replacen(&n.to_string(), &small.to_string(), 1)
             }
             None if sql.starts_with(IT) => if mail { format!("LOWER({sql})") } else { sql.into() },
@@ -754,8 +754,8 @@ impl<'p> Params<'p> {
     }
     /// The SQL for a value that the query has already.
     pub fn find(&self, t: &Ty, code: &str) -> Option<String> {
-        let code = self.sent(t, code);
-        self.all.iter().position(|p| *p == code).map(|n| format!("${}{}", n + 1, self.says(t)))
+        let code = unmarked(&self.sent(t, code));
+        self.all.iter().position(|p| unmarked(p) == code).map(|n| format!("${}{}", n + 1, self.says(t)))
     }
     /// Adds a value, unless it has that.
     pub fn again(&mut self, t: &Ty, code: &str) -> String {

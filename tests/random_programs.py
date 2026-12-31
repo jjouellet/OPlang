@@ -69,6 +69,9 @@ table Row owned by sheet { sheet: Id<Sheet> cascade who: Id<User>? text: Text ma
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
 program tool "/usr/bin/tool" { "NAME": "{settings.mail}" } max 2 hours input gives "out.txt" max 900, "b-2" max 1 silent 1 minute memory 1 GB terminal processors 2
 service near "http://localhost:8080/api/"
+service talk settings.hub_url { "x-n": "{settings.size}" } sends to "to"
+route POST "/talk" access signed_in(me) uses auth, http.write { let nick = me.nick let t = auth.token(me.id, "by text {nick}", 5) return json([talk.post("/m", {"to": nick, "text": "x {t}"}).ok(), talk.post_form("/m", {"b": "{t}", "to": me.nick}).ok()]) }
+route POST "/talked" access signed_in(me) form { t: Text max 99 } uses auth { return json(auth.redeem(form.t, "by text {me.nick}")?.id == me.id) }
 type Access { token: SecretKey as "access-token" more: SecretKey? n: Int? }
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
 type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
@@ -738,6 +741,9 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
         hubs = []
         def ask():
             hubs.append(r.random() < .5)  # `hub` says who asks in every call
+            if r.random() < .2:
+                to, more = f'"to": {r.choice(["form.b", "settings.shop"])}', f'"a b": {t()}'
+                return f"talk.{r.choice(['post', 'post_form'])}({path()}, {{{', '.join(r.sample([to, more], 2))}}}{own()})"
             return ("hub" if hubs[-1] else "near") + s.pick(lambda: f".get({path()}{own()})", lambda: f".delete({path()}{own()})", lambda: f".{r.choice(['post', 'put', 'patch'])}({path()}, {s.e(r.choice(TYPES), 1)}{own()})", lambda: f".post_form({path()}, {s.e('Map<Text, Text>', 1)}{own()})")
         files = r.sample(["one: Image max 5_000_000", "two: Upload? min 1 max 9", "all: [Image max 1000] max 9"], r.randrange(1, 4)) if r.random() < .5 else []
         mail = lambda: r.choice(["settings.mail", "form.o", *s.having("Email")])
@@ -763,7 +769,7 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
             del s.scope[before:]
             return "\n  ".join(out)
         text = s.within([("form.o", "Email"), ("form.b", "Text")], body)
-        uses = [e for e, words in {"db.read": ["db.one(", "file("], "db.write": ["db.insert(", "db.update("], "http.read": ["hub.get(", "near.get("], "http.write": [f"{h}.{m}(" for h in ("hub", "near") for m in ("post", "post_form", "put", "patch", "delete")],
+        uses = [e for e, words in {"db.read": ["db.one(", "file("], "db.write": ["db.insert(", "db.update("], "http.read": ["hub.get(", "near.get("], "http.write": [f"{h}.{m}(" for h in ("hub", "near", "talk") for m in ("post", "post_form", "put", "patch", "delete")],
                                    "mail": ["mail.send("], "request": ["request.", "cookie.get("], "cookies": ["cookie.set(", "cookie.remove("], "secrets": ["_key.equals(", "settings.link_key", "settings.job_key", "settings.app_key"]}.items() if any(re.search(r"(?<![\w.])" + re.escape(w) if w == "file(" else re.escape(w), text) for w in words)]
         ways = ["stripe", "slack", "standard", '"x-sig"', '"x-sig", "x-time"']
         access = "public" if files or r.random() < .5 else f'signed_by({r.choice(ways)}, settings.{r.choice(["link_key", "job_key"])})'

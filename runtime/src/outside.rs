@@ -362,6 +362,17 @@ impl<'a> Ctx<'a> {
         self.step_aside()?;
         Ok(place)
     }
+    /// A message to someone, which a service sends. Counts like a mail to `to`, so that nobody
+    /// can fill someone's phone with them, or cost the owner of the site any amount of money.
+    /// One that is too much is left out, as if the service had not answered.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn message(&self, to: &str, ours: bool, s: &'static Service, method: Method, path: &str, sent: Option<Sent>, own: &[(&'static str, &str)]) -> Result<HttpAnswer<'a>, Stop> {
+        if !ours && !self.signed.get() && (self.mails_before()?.is_none() || !self.may_mail(to)) {
+            log!("[service] {}: not called, because the same person already got 10 messages in 5 minutes, or caused too many", s.name);
+            return Ok(HttpAnswer { service: s.name, status: 0, text: None });
+        }
+        self.ask(s, method, path, sent, own).await
+    }
     pub async fn ask(&self, s: &'static Service, method: Method, path: &str, sent: Option<Sent>, own: &[(&'static str, &str)]) -> Result<HttpAnswer<'a>, Stop> {
         let own = headers(own)?;
         let to = s.to.get().ok_or_else(|| Stop::Internal("a service is not ready".into()))?;

@@ -1802,6 +1802,66 @@ fn judge(t: &Table, all: &[Found], indexes: &[(String, bool, Vec<String>)], kind
         notes.push(format!("{table} is kept by {}, which cannot take anything back. When a page saves something there and then fails, that stays", kind[2]));
     }
 }
+/// For `oplang tables`: what is in each of these databases that this program has not.
+#[cfg(debug_assertions)]
+pub(crate) async fn tables(all: &[Away], keys: Vec<Option<SecretKey<'_>>>) -> Result<String, String> {
+    use crate::tables::{write, Col, There};
+    let mut out = String::new();
+    for (away, key) in all.iter().zip(keys) {
+        let mut conn = first(away, key).await?.1;
+        let mut ask = async |sql: &str| -> Result<Vec<Vec<String>>, String> {
+            let all = conn.once(sql, &[]).await.map_err(|f| cannot_look(away, &f))?;
+            (0..all.rows.len()).map(|i| all.row(i).map(|r| (0..r.0.len()).map(|i| r.text(i)).collect()).map_err(|_| cannot_look(away, &odd()))).collect()
+        };
+        let mut there: Vec<There> = vec![];
+        for t in ask("SELECT table_name, table_type LIKE '%TABLE%' FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name LIMIT 2000").await? {
+            if !away.tables.iter().any(|a| a.name.eq_ignore_ascii_case(&t[0])) {
+                there.push(There { name: t[0].clone(), kept: t[1] == "1", ..There::default() });
+            }
+        }
+        let at = |there: &[There], name: &str| there.iter().position(|t| t.name == name);
+        for c in ask("SELECT table_name, column_name, data_type, column_type, is_nullable = 'YES', COALESCE(numeric_scale, 0), privileges LIKE '%select%', COALESCE(collation_name, ''), COALESCE(character_maximum_length, 0) \
+             FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position").await? {
+            let Some(i) = at(&there, &c[0]) else { continue };
+            let f = Found { name: c[1].clone(), ty: c[2].to_lowercase(), whole: c[3].clone(), null: c[4] == "1", filled: true, counts: false, decimals: c[5].clone(), readable: c[6] == "1", fillable: true, letters: c[7].clone() };
+            // As an id, that is a uuid. Anywhere else, it is a text.
+            let says = f.suits().into_iter().find(|s| s != "Uuid").filter(|s| s != "JSON" && s.strip_prefix("Decimal<").is_none_or(|n| n.trim_end_matches('>').parse::<u32>().is_ok_and(|n| n <= 12)));
+            let labels = if f.ty == "enum" { f.choices() } else { vec![] };
+            // Those sizes are in bytes, and nobody chose them.
+            let max = c[8].parse().ok().filter(|_| f.ty == "varchar" || f.ty == "char");
+            let sql = if ["uuid", "json"].contains(&f.ty.as_str()) { f.ty.clone() } else { f.whole.clone() };
+            let loose = if f.letters.ends_with("_bin") { String::new() } else { f.letters.clone() };
+            there[i].columns.push(Col { name: f.name, sql, says, null: f.null, max, labels, loose, readable: f.readable });
+        }
+        let mut indexes: Vec<(String, String, bool, Vec<String>)> = vec![];
+        // One that goes by a part of a text, or by what is worked out, says less than its columns do.
+        for x in ask("SELECT table_name, index_name, non_unique = 0, COALESCE(column_name, ''), sub_part IS NOT NULL OR column_name IS NULL OR index_type <> 'BTREE' FROM information_schema.statistics \
+             WHERE table_schema = DATABASE() ORDER BY table_name, index_name, seq_in_index").await? {
+            let on = if x[4] == "1" { String::new() } else { x[3].clone() };
+            match indexes.last_mut().filter(|i| i.0 == x[0] && i.1 == x[1]) {
+                Some(i) => i.3.push(on),
+                None => indexes.push((x[0].clone(), x[1].clone(), x[2] == "1", vec![on])),
+            }
+        }
+        for (table, name, unique, on) in indexes.into_iter().filter(|i| !i.3.iter().any(String::is_empty)) {
+            let Some(t) = at(&there, &table).map(|i| &mut there[i]) else { continue };
+            match (name.as_str(), unique) {
+                ("PRIMARY", _) => t.key = on,
+                (_, true) => t.uniques.push(on),
+                _ => t.indexes.push(on),
+            }
+        }
+        for l in ask("SELECT MIN(table_name), MIN(column_name), MIN(referenced_table_name), MIN(referenced_column_name) FROM information_schema.key_column_usage \
+             WHERE table_schema = DATABASE() AND referenced_table_schema = DATABASE() GROUP BY table_name, constraint_name HAVING COUNT(*) = 1 ORDER BY 1, 2").await? {
+            if let Some(i) = at(&there, &l[0]) {
+                there[i].links.push((l[1].clone(), l[2].clone(), l[3].clone()));
+            }
+        }
+        out += &write(&there, Some(away.name));
+        conn.leave().await;
+    }
+    Ok(out)
+}
 /// Most rows that `migrate` looks at.
 const LOOKED_AT: usize = 200_000;
 /// What `migrate` has to say about these tables. It changes nothing in there.

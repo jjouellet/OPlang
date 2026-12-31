@@ -96,6 +96,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(500);
 const SIGN_AGAIN: Duration = Duration::from_secs(5);
 const ALONE: Duration = Duration::from_secs(40);
 const LOST_AGAIN: Duration = Duration::from_secs(20);
+/// How long it only takes programs that wait, before it looks after those that run again.
+const TAKING: Duration = Duration::from_secs(1);
 /// How long a program gets to end by itself, and how long until nobody waits any more.
 const POLITE: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(5);
@@ -367,7 +369,12 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
                 lost(&db, &names).await.map_err(trouble)?;
                 swept = Some(Instant::now());
             }
+            // Places come free all the time, so with many that wait this could go on for long.
+            let since = Instant::now();
             while boss.runs.borrow().len() < places {
+                if since.elapsed() >= TAKING {
+                    return Ok(true);
+                }
                 // The last place is for someone else.
                 let full: Vec<String> = {
                     let runs = boss.runs.borrow();
@@ -390,11 +397,12 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
                     boss.runs.borrow_mut().remove(&run.id);
                 });
             }
-            Ok::<(), String>(())
+            Ok::<bool, String>(false)
         };
+        let mut more = false;
         // A database that says nothing must not keep it from seeing that it is alone.
         match timeout(SIGN_AGAIN * 2, round).await.unwrap_or(Err("the database does not answer".into())) {
-            Ok(()) => well = true,
+            Ok(waiting) => (well, more) = (true, waiting),
             Err(why) => {
                 if std::mem::take(&mut well) {
                     log!("[later] programs: {}", why.escape_debug());
@@ -405,7 +413,9 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, mut stop: w
             }
         }
         while running.try_join_next().is_some() {}
-        tokio::select! { biased; _ = stop.wait_for(|s| *s) => {}, _ = sleep(LOOK_AGAIN) => {} }
+        if !more {
+            tokio::select! { biased; _ = stop.wait_for(|s| *s) => {}, _ = sleep(LOOK_AGAIN) => {} }
+        }
     }
     boss.stopping.set(true);
     let all = async { while running.join_next().await.is_some() {} };

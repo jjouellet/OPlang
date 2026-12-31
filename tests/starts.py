@@ -161,7 +161,11 @@ def service():
         s.sql(f"insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{{}}', '{{a,b,c,d}}', '{{a,b,c}}', 'p' || (i / 90) from generate_series(1, {rows}) i")
         w = Worker(s, OP_PROGRAMS=30); start = time.time(); done = until(lambda: waits(s) <= rows - 100, most); took = time.time() - start; w.stop(); s.sql("delete from op_program"); return done, took
     few = hundred(100, 60); many = hundred(9000, 10 * few[1] + 10)  # one by one over all rows takes minutes
-    check("many that wait do not hold up each other", few[0] and many[0], (few, many)); s.stop()
+    check("many that wait do not hold up each other", few[0] and many[0], (few, many))
+    # Places come free all the time here, for longer than a database gets to answer.
+    s.sql("insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{}', '{a,b,c,d}', '{a,b,c}', 'p' || i from generate_series(1, 9000) i")
+    w = Worker(s, OP_PROGRAMS=30); time.sleep(13); w.stop(); left = s.sql("select count(*) from op_program where taken is not null")
+    check("nor is one forgotten while many wait", "does not answer" not in w.said() and left == "0" and waits(s) < 9000, (left, waits(s), w.said()[-500:])); s.stop()
 
 # ---- a server or a worker that is gone ----
 def broken():
@@ -177,7 +181,7 @@ def broken():
     check("then the run is lost, and does not start again", ann.over(id, 10) == "Failed the server that it ran on stopped" and waits(s) == 0 and not alive(mark), ann.state(id))
     id = ann.run("slow"); until(lambda: ann.out(id)); mark = f"starts-mark-{s.port}-end"; other = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
     ended = w.stop(); check("a worker that stops ends what it runs, and says so", ended == 0 and ann.over(id) == ann.over(other) == "Failed the server that it ran on stopped" and not alive(mark), (ended, ann.state(id), ann.state(other), w.said()[-500:]))
-    id = ann.run("about"); time.sleep(1); check("without a worker, a run waits", ann.state(id).startswith("Working") and waits(s) == 1)
+    id = ann.run("about"); there = until(lambda: waits(s) == 1); time.sleep(1); check("without a worker, a run waits", there and ann.state(id).startswith("Working") and waits(s) == 1, (ann.state(id), waits(s)))
     # One ends just after the server looked for news, and before it asks whether any still runs.
     s.sql("""begin; lock table op_program; select pg_sleep(1); with run as (delete from op_program returning ended, whose, starter, parts) insert into op_job (name, input, starter)
         select ended[1], jsonb_build_object(ended[2], whose::jsonb, ended[3], jsonb_build_object('how', 'stopped', 'code', null, 'errors', '', 'parts', parts)), starter from run; commit""")

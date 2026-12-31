@@ -115,7 +115,7 @@ def usual():
     before = time.time(); check("someone stops it", ann.stop(id) == 303 and ann.over(id) == "Failed it was stopped", ann.state(id)); took = time.time() - before
     check("soon", took < 4, took); check("the page heard of it", line.news())
     # How soon a line is there.
-    id = ann.run("count 100"); until(lambda: ann.out(id)); seen = []
+    id = ann.run("count 300"); until(lambda: ann.out(id)); seen = []
     while ann.state(id).startswith("Working") and len(seen) < 400: seen.append((time.time(), len(ann.out(id)))); time.sleep(.02)
     news = [t for (t, n), (_, m) in zip(seen[1:], seen) if n != m]; gaps = [b - a for a, b in zip(news, news[1:])]
     check("lines come within about a second", len(gaps) >= 3 and max(gaps) < 1.5, gaps)
@@ -170,8 +170,9 @@ def broken():
     mark = f"starts-mark-{s.port}-gone"; id = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
     w.stop(signal.SIGKILL); check("without its worker, a program ends too", until(lambda: not alive(mark), 20), alive(mark))
     check("nobody says it is lost before that is sure", ann.state(id).startswith("Working") and waits(s) == 1, ann.state(id))
-    s.sql("update op_program set seen = now() - interval '61 seconds'"); w = Worker(s)
-    check("then the run is lost, and does not start again", ann.over(id) == "Failed the server that it ran on stopped" and waits(s) == 0 and not alive(mark), ann.state(id))
+    s.sql("update op_program set seen = now() - interval '61 seconds'"); time.sleep(1); w = Worker(s)
+    # The server still looks often, until someone has said so.
+    check("then the run is lost, and does not start again", ann.over(id, 10) == "Failed the server that it ran on stopped" and waits(s) == 0 and not alive(mark), ann.state(id))
     id = ann.run("slow"); until(lambda: ann.out(id)); mark = f"starts-mark-{s.port}-end"; other = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
     ended = w.stop(); check("a worker that stops ends what it runs, and says so", ended == 0 and ann.over(id) == ann.over(other) == "Failed the server that it ran on stopped" and not alive(mark), (ended, ann.state(id), ann.state(other), w.said()[-500:]))
     id = ann.run("about"); time.sleep(1); check("without a worker, a run waits", ann.state(id).startswith("Working") and waits(s) == 1)

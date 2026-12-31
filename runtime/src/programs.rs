@@ -81,8 +81,9 @@ const END: &str = end!("id = $1", "$2", "$3", "$4");
 const CALL_OFF: &str = end!("name = $1 AND whose = $2 AND taken IS NULL", "'stopped'", "NULL", "''");
 /// Of these, the worker is gone. Nobody starts them again: what they did stays done.
 const LOST: &str = end!("taken IS NOT NULL AND seen < now() - interval '60 seconds'", "'lost'", "NULL", "''");
-/// Whether something of a program can come soon.
-pub(crate) const BUSY: &str = "SELECT EXISTS (SELECT FROM op_program WHERE coalesce(seen, since) > now() - interval '60 seconds')";
+/// Whether something of a program can come soon. Of one that was taken, that is so until its
+/// row is gone: when its worker is gone, someone still says that it is lost.
+pub(crate) const BUSY: &str = "SELECT EXISTS (SELECT FROM op_program WHERE taken IS NOT NULL OR since > now() - interval '60 seconds')";
 
 /// How often the worker looks for new runs, and for those that someone wants to stop.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);

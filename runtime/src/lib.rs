@@ -15,7 +15,29 @@ macro_rules! say {
 }
 pub(crate) fn write_line(mut to: impl std::io::Write, line: std::fmt::Arguments) {
     // In one piece, so that nothing else ends up in the middle of it.
-    let _ = to.write_all(format!("{line}\n").as_bytes());
+    let _ = to.write_all(format!("{}\n", harmless(line.to_string())).as_bytes());
+}
+/// Some of it can be the words of a database, or of another server. What would tell a terminal
+/// to do something, or what nobody sees, is written out, like `\u{1b}`.
+fn harmless(line: String) -> String {
+    if line.bytes().all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\t')) {
+        return line;
+    }
+    // Languages and emoji need two that nobody sees: U+200C and U+200D.
+    let odd = |c: char| match c {
+        '\n' | '\t' => false,
+        '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' => true,
+        '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}' => true,
+        c => c.is_control(),
+    };
+    line.chars().fold(String::with_capacity(line.len() + 16), |mut out, c| {
+        if odd(c) { out.extend(c.escape_unicode()) } else { out.push(c) }
+        out
+    })
+}
+/// For the words of someone else in the middle of a line, so that they do not begin another one.
+pub(crate) fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
 }
 
 mod address;
@@ -42,6 +64,8 @@ mod mail;
 mod map;
 #[cfg(feature = "mysql")]
 mod mysql;
+#[cfg(test)]
+mod noise;
 #[cfg(feature = "outside")]
 mod outside;
 #[cfg_attr(not(feature = "outside"), allow(dead_code))]
@@ -400,4 +424,20 @@ pub enum Stop {
     /// The status and text to answer.
     Refused(u16, &'static str),
     Internal(String),
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_terminal_gets() {
+    let written = |s: &str| {
+        let mut out = vec![];
+        write_line(&mut out, format_args!("{s}"));
+        String::from_utf8(out).unwrap()
+    };
+    // What people can read stays as it is, with accents and in any language.
+    for fine in ["it's \"fine\"\n\tC:\\x", "caf\u{e9} cafe\u{301} \u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} \u{65e5}\u{672c} \u{1f468}\u{200d}\u{1f467} \u{645}\u{6cc}\u{200c}\u{62e}"] {
+        assert_eq!(written(fine), format!("{fine}\n"));
+    }
+    assert_eq!(written("a\u{1b}]0;x\u{7}\r\u{9b}2J \u{202e}b"), "a\\u{1b}]0;x\\u{7}\\u{d}\\u{9b}2J \\u{202e}b\n");
+    assert_eq!(one_line("a\r\n[error] b"), "a  [error] b");
 }

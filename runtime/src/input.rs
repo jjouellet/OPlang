@@ -234,3 +234,71 @@ pub(crate) fn too_many(max: i64) -> Bad {
 pub fn check_each<T: Copy>(l: &[T], check: impl Fn(T) -> Result<(), Bad>) -> Result<(), Bad> {
     l.iter().enumerate().try_for_each(|(i, v)| check(*v).map_err(|b| b.nth(i)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::noise::{grows_evenly, Chance};
+    use crate::testing;
+
+    /// What every type makes of a value. None of them may crash, and what comes out has to be right.
+    fn read_all(cx: &Ctx, s: &str) {
+        _ = (in_int(s), in_float(s), in_decimal::<2>(s), in_decimal::<0>(s), in_bool(s), in_date(s), in_time_of_day(s), in_zone(s), in_language(s), crate::parse_url(s));
+        assert!(in_text(s).is_ok() != s.contains('\0'));
+        if let Ok(address) = in_email(cx.arena, s) {
+            assert!(parse::email(address) && !address.contains(['\r', '\n', ' ', '<', '>', '\0']), "{address:?}");
+        }
+        assert!(in_float(s).is_ok_and(f64::is_finite) || in_float(s).is_err());
+    }
+
+    #[test]
+    fn damaged_forms() {
+        let good = "title=A+caf%C3%A9&n=-12&mail=Ann%40Example.com&day=2026-02-28&at=14%3A30&price=12.50&tag=a&tag=b&on=on&url=https%3A%2F%2Fa.b%2F%3Fx%3D1&zone=Europe%2FParis&empty=&&alone";
+        let pieces = ["%", "%0", "%00", "%ff", "%zz", "+", "&", "=", "%E2%80%AE", "\u{e9}", "99999999999999999999", "1e999", "-0", "24:00", "@", "xn--", "%F0%9F%98%80", "0000-00-00", "tag=c"];
+        let mut chance = Chance::new(4);
+        let mut read = 0;
+        for _ in 0..20_000 {
+            let body = chance.damage_text(good, &pieces);
+            testing(|cx| {
+                let body: &str = cx.arena.alloc_str(&body);
+                let Ok(fields) = cx.pairs(body) else { return };
+                read += 1;
+                assert!(fields.len() <= body.matches('&').count() + 1);
+                for (name, value) in fields {
+                    // Each has it once, or is refused.
+                    let once = fields.iter().filter(|f| f.0 == *name).count() == 1;
+                    assert_eq!(need(fields, name, |v| Ok(v == *value)).ok(), once.then_some(true));
+                    assert_eq!(several(cx.arena, fields, name, 1, in_text).is_err(), fields.iter().filter(|f| f.0 == *name && f.1.filled()).count() > 1 || fields.iter().any(|f| f.0 == *name && f.1.filled() && f.1.contains('\0')));
+                    read_all(cx, value);
+                }
+                // Written again, it says the same.
+                let mut again = cx.buf();
+                for (name, value) in fields {
+                    crate::value::percent(&mut again, name);
+                    again.push('=');
+                    crate::value::percent(&mut again, value);
+                    again.push('&');
+                }
+                assert_eq!(cx.pairs(again.into_bump_str()).ok(), Some(fields), "{body:?}");
+            });
+        }
+        assert!(read > 5_000, "{read}");
+    }
+
+    #[test]
+    fn long_forms() {
+        for (what, one) in [("fields", "a=1&"), ("empty ones", "&"), ("signs", "%C3%A9"), ("spaces", "+"), ("names", "%61%62"), ("equals", "=")] {
+            grows_evenly(what, 4_000, |n| one.repeat(n), |s| testing(|cx| {
+                let fields = cx.pairs(cx.arena.alloc_str(s)).unwrap();
+                _ = (need(fields, "a", in_text), several(cx.arena, fields, "a", 5, in_text));
+                fields.iter().take(1).for_each(|f| read_all(cx, f.0));
+            }));
+        }
+        for (what, one) in [("digits", "9"), ("zeros", "0"), ("dots", "."), ("letters", "\u{e9}"), ("places", "a@"), ("parts", "a."), ("dashes", "-")] {
+            grows_evenly(what, 4_000, |n| one.repeat(n), |s| testing(|cx| read_all(cx, s)));
+        }
+        for (what, one) in [("stars", "*"), ("two stars", "**a"), ("links", "[a]("), ("brackets", "["), ("code", "`a"), ("backslashes", "\\"), ("lines", "- a\n"), ("quotes", "> *\n"), ("fences", "```\n")] {
+            grows_evenly(what, 2_000, |n| one.repeat(n), |s| testing(|cx| _ = crate::markup(cx, s)));
+        }
+    }
+}

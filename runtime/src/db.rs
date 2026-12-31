@@ -519,7 +519,7 @@ fn internal(e: &tokio_postgres::Error) -> Stop {
 /// detail can quote what is in a row, so that is left out.
 pub(crate) fn why(e: &tokio_postgres::Error) -> String {
     match (e.as_db_error(), e.source()) {
-        (Some(d), _) => format!("{} {}", d.code().code(), d.message()),
+        (Some(d), _) => format!("{} {}", d.code().code(), crate::one_line(d.message())),
         (None, Some(cause)) => format!("{e}: {cause}"),
         (None, None) => e.to_string(),
     }

@@ -145,9 +145,19 @@ impl<'a> Ctx<'a> {
                 (Some(time(at)?), same_mac(&mac_of(key.as_bytes(), &[b"v0:", at.as_bytes(), b":", body]), &hex(given)?))
             }
             Signer::Standard => {
-                // Some still use the names from before others joined.
-                let get = |name: &str| self.sent(&format!("webhook-{name}")).or_else(|| self.sent(&format!("svix-{name}")));
-                let (id, at, all) = (get("id")?, get("timestamp")?, get("signature")?);
+                // Some still use the names from before others joined. A message can have both,
+                // if they say the same. Otherwise a program could read one that is not signed.
+                const NAMES: [&str; 3] = ["id", "timestamp", "signature"];
+                let family = |of: &str| {
+                    let names = NAMES.map(|n| format!("{of}-{n}"));
+                    let there = names.iter().any(|n| self.req.parts.headers.contains_key(n));
+                    there.then(|| names.map(|n| self.sent(&n)))
+                };
+                let [id, at, all] = match (family("webhook"), family("svix")) {
+                    (Some(new), Some(old)) if new != old => return None,
+                    (new, old) => new.or(old)?,
+                };
+                let (id, at, all) = (id?, at?, all?);
                 let key = base64(key.strip_prefix("whsec_").unwrap_or(key)).unwrap_or_else(|| key.as_bytes().to_vec());
                 let want = mac_of(&key, &[id.as_bytes(), b".", at.as_bytes(), b".", body]);
                 let mut given = all.split(' ').filter_map(|g| g.strip_prefix("v1,")).take(10);
@@ -247,6 +257,17 @@ mod tests {
             assert!(with(&[(names[0], "m1"), (names[1], &at), (names[2], &sig)], "{\"a\":1}", |cx| cx.signed_by(Signer::Standard, secret).is_ok()));
             assert!(with(&[(names[0], "m2"), (names[1], &at), (names[2], &sig)], "{\"a\":1}", |cx| cx.signed_by(Signer::Standard, secret).is_err()));
         }
+        // With the names of both, only when they say the same, and never a part from each.
+        let (at, good) = (now.to_string(), format!("v1,{}", text(&mac_of(KEY.as_bytes(), &[b"m1.", now.to_string().as_bytes(), b".", body.as_bytes()]))));
+        let new = [("webhook-id", "m1"), ("webhook-timestamp", &at), ("webhook-signature", &good)];
+        let old = [("svix-id", "m1"), ("svix-timestamp", &at), ("svix-signature", &good)];
+        let takes = |all: &[(&'static str, &str)]| with(all, "{\"a\":1}", |cx| cx.signed_by(Signer::Standard, secret).is_ok());
+        assert!(takes(&new) && takes(&old) && takes(&[new, old].concat()));
+        for (name, value) in [("svix-id", "m2"), ("svix-id", ""), ("svix-id", "m1"), ("svix-timestamp", "1"), ("svix-signature", "v1,x"), ("webhook-id", "m1")] {
+            assert!(!takes(&[&new[..], &[(name, value)]].concat()), "{name}: {value}");
+        }
+        assert!(!takes(&[&old[..], &[("webhook-id", "m2")]].concat()));
+        assert!(!takes(&[new[0], old[1], old[2]]) && !takes(&[old[0], new[1], new[2]]));
         let raw = mac_of(KEY.as_bytes(), &[body.as_bytes()]);
         for (given, want) in [(format!("sha256={}", hex(&[body])), ""), (hex(&[body]), ""), (hex(&[body]).to_uppercase(), ""), (format!("sha256={}", hex(&[body]).to_uppercase()), ""), (text(&raw), ""), (hex(&["{}"]), "does"), ("x".into(), "does"), (format!("sha1={}", hex(&[body])), "does")] {
             assert_eq!(why(Signer::Header("x-sig"), &[("x-sig", &given)]), want, "{given}");

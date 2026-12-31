@@ -2,7 +2,7 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own. `oplang stop` stops either of them.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own. `oplang stop` stops either of them. Both only answer to `localhost`, to a number like `192.168.1.5`, and to the name in `OP_URL`.
 
 If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 
@@ -285,6 +285,8 @@ table Pin { customer: Id<Customer> text: Text max 99 index .customer }
 ```
 
 - Your own tables, and `User`, are always in Postgres. A program that has neither needs no Postgres.
+- The address can end in options, like `?ssl-mode=required`, which encrypts also inside your own network. Outside of it, that is always so. `ssl-ca=` and the name of a file is a certificate to trust for this database.
+- Without encryption, the server never sends the password itself, because anyone in between could read it. MySQL 8 asks for it when it does not remember that user, such as after a restart. Then the error says what to do: `ssl-mode=required`, or `send-password=yes` when nobody else can get in between.
 - **One query looks at one database.** An id of a row there can be saved here, but no dot leads from one to the other: load both. Lines like `read by .customer` do not get there either. To save the id of a row that not everyone may see, load that row first, with `for user`.
 - **A route can save in both, but not as one thing.** What goes there is saved first, and what is here right after that. If the connection breaks in between, the visitor hears that the server does not know whether it was saved, and the log says which of them has its part.
 - In there, a query cannot look inside lists, work out the day in a time zone, change a list or a record in its place, or change rows while it looks at others of the same table. Load the row with `lock`, and set the whole column. The compiler says so where it matters.
@@ -1036,6 +1038,7 @@ route POST "/hooks/stripe" access signed_by(stripe, settings.stripe_hook) body E
 
 - `signed_by(way, key)` lets in only what was signed with that key, and nobody else. The key comes from `settings`, and it is the one that the service shows for this, often called a signing secret. It needs no `uses secrets`. Numbers in such a message need no `min` and `max`.
 - The ways are `stripe`, `slack` and `standard`, which is what standardwebhooks.com says and many services do. For others, it is the name of the header that has an HMAC-SHA256 of the message, in hex or base64: `signed_by("x-hub-signature-256", settings.github_hook)`.
+- With a header of its own, only the body is signed. Someone can send the same body again with something else in every other header, like the id of the message. So tell by something in the body whether it came before. With `standard`, the id is signed too.
 - Services send a message again when they are not sure that it arrived. So do everything only once, as above, or keep the id of the message in a `unique` column, and answer a second one with success. Someone who gets hold of a message cannot use it later: after 5 minutes it is refused, except with a header of its own, which does not say when it was signed.
 
 ## Mail

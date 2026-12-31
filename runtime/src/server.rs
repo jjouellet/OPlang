@@ -561,9 +561,26 @@ async fn answer<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Op
     out
 }
 
+/// Whether a program that someone is still writing answers to this name. It is on their own
+/// computer, and a page of another site could have its name lead there, to read what is only
+/// for them. Names of this computer and numbers cannot do that, and OP_URL is their own.
+fn own_name(host: Option<&HeaderValue>, site: &str) -> bool {
+    let Some(given) = host else { return true };
+    let name = |host: &str| host.rsplit_once(':').filter(|h| !h.1.is_empty() && h.1.bytes().all(|b| b.is_ascii_digit())).map_or(host, |h| h.0).to_ascii_lowercase();
+    let Some(asked) = given.to_str().ok().map(name) else { return false };
+    let number = asked.parse::<std::net::Ipv4Addr>().is_ok() || asked.strip_prefix('[').and_then(|a| a.strip_suffix(']')).is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok());
+    at_home(host) || number || site.split_once("://").is_some_and(|s| name(s.1) == asked)
+}
+const OTHER_NAME: &str = "While you write an app, it only answers to localhost, to numbers like 192.168.1.5, and to the name in OP_URL. To open it by this name, set OP_URL to the address in your browser, and start it again.";
+
 async fn reply<A: App>(w: &Worker, req: Request<Incoming>, ip: IpAddr, sure: Option<Rc<Sure>>) -> Out {
     let (parts, mut body) = req.into_parts();
     let asked = parts.headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    if crate::live::reload().is_some() && !own_name(parts.headers.get(header::HOST), crate::reply::SITE.get().map_or("", |s| s)) && !crate::cage::apart(asked) {
+        let mut out = respond(403, "text/plain; charset=utf-8", A::POLICY, Bytes::from_static(OTHER_NAME.as_bytes()));
+        out.headers_mut().insert(header::CACHE_CONTROL, NEVER);
+        return out;
+    }
     let apart = !A::GUESTS.is_empty() && crate::cage::apart(asked);
     // Only in a frame. As a page of its own it would stand under the name of this site, and
     // look like a part of it. `empty` is a script that asks, like the one of ours that has a
@@ -718,10 +735,15 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
     let by_script = A::SCRIPTED && cx.req.header("op-live").is_some();
     let redirect = |status: u16, to: &str| {
         let mut out = redirect::<A>(status, to)?;
+        // A cache in front of the server may not give one of them the answer of the other.
+        if A::SCRIPTED {
+            out.headers_mut().insert(header::VARY, HeaderValue::from_static("op-live"));
+        }
         if by_script {
             let to = out.headers_mut().remove(header::LOCATION)?;
             *out.status_mut() = hyper::StatusCode::NO_CONTENT;
             out.headers_mut().insert(HeaderName::from_static("op-to"), to);
+            out.headers_mut().insert(header::CACHE_CONTROL, NEVER);
         }
         Some(out)
     };
@@ -1206,7 +1228,7 @@ fn run<A: App>() -> Result<(), String> {
             log!("[note] The database does not know {} of the time zones, like {first}. A query with `.date_in(zone)` fails for them. Update Postgres.", unknown.len());
         }
         // Someone else changed them, and most pages may still work.
-        elsewhere.iter().for_each(|e| log!("[note] The program does not match a table that another program takes care of: {e}."));
+        elsewhere.iter().for_each(|e| log!("[note] The program does not match a table that another program takes care of: {}.", crate::one_line(e)));
         let config = &mut database.config;
         config.connect_timeout(Duration::from_secs(5));
         // Ours first, so options in DATABASE_URL are kept and win.
@@ -1540,6 +1562,23 @@ fn only_the_whole_name_is_this_computer() {
         assert!(!at(host), "{host}");
     }
     assert!(!at_home(None));
+}
+
+#[cfg(test)]
+#[test]
+fn names_while_someone_writes() {
+    let takes = |host: &str, site: &str| own_name(Some(&HeaderValue::from_str(host).unwrap()), site);
+    // A phone gets there by a number, and a tunnel by the name that OP_URL says.
+    for host in ["localhost:8080", "app.localhost", "127.0.0.1:8080", "[::1]:8080", "192.168.1.5:8080", "10.0.0.7", "[fd00::1]:8080"] {
+        assert!(takes(host, "http://localhost:8080"), "{host}");
+    }
+    for host in ["site.example", "site.example:8080", "SITE.example"] {
+        assert!(takes(host, "https://site.example") && takes(host, "http://site.example:9090") && !takes(host, "http://localhost:8080"), "{host}");
+    }
+    for host in ["other.example", "site.example.org", "localhost.example", "127.0.0.1.example", "192.168.1.5.example:80", "1.2.3", "", ":8080", "[::1].example", "laptop"] {
+        assert!(!takes(host, "https://site.example") && !takes(host, ""), "{host}");
+    }
+    assert!(own_name(None, "") && !own_name(Some(&HeaderValue::from_bytes(b"\xff").unwrap()), ""));
 }
 
 #[cfg(test)]

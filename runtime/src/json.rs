@@ -507,7 +507,11 @@ mod tests {
         let arena = Bump::new();
         let ours = Json::read(&arena, s, true, anything).ok();
         let skipped = Json::read(&arena, s, true, Json::skip).is_ok();
-        let theirs = serde_json::from_str::<Value>(s).ok();
+        let theirs = match serde_json::from_str::<Value>(s) {
+            // It reads every number at once, and ours keeps the digits for whoever wants it.
+            Err(e) if e.to_string().contains("out of range") => return ours.is_some(),
+            theirs => theirs.ok(),
+        };
         assert_eq!(ours.is_some(), theirs.is_some(), "{s:?}");
         assert_eq!(ours.is_some(), skipped, "{s:?}");
         // Names in another order or twice are fine for `anything`, but not for `Value`.
@@ -547,6 +551,46 @@ mod tests {
                 agree(&format!("{}{extra}{}", &src[..w[0]], &src[w[1]..]));
             }
         }
+    }
+
+    #[test]
+    fn damaged_json() {
+        let good = r#"{"name": "caf\u00e9 \ud83d\ude00", "n": -12.50e1, "tags": ["a", "b\n"], "more": {"on": true, "off": null, "deep": [[{"x": [0]}]]}, "at": 1767225600, "price": "12.50"}"#;
+        let pieces = ["\"", "\\", "\\u", "\\ud83d", "\\udc00", ",", ":", "[", "]", "{", "}", "0", "-", ".", "e", "null", "true", "\u{1f}", "\u{e9}", "9999999999999999999999", "\"name\":", " "];
+        let mut chance = crate::noise::Chance::new(5);
+        let mut fine = 0;
+        for _ in 0..30_000 {
+            let s = chance.damage_text(good, &pieces);
+            fine += usize::from(agree(&s));
+            // The same as a program reads it, with types that may not fit.
+            let arena = Bump::new();
+            let (mut name, mut n, mut at, mut tags, mut price) = (None, None, None, None, None);
+            let read = Json::read(&arena, &s, true, |j| j.object(|j, k| match k {
+                "name" => j.member(&mut name, k, Json::text),
+                "n" => j.member(&mut n, k, |j| j.number_or_text().map(String::from)),
+                "at" => j.member(&mut at, k, Json::time),
+                "tags" => j.member(&mut tags, k, |j| j.list(3, Json::email).map(<[_]>::len)),
+                "price" => j.member(&mut price, k, Json::int),
+                _ => j.skip(),
+            }));
+            if read.is_ok() {
+                assert!(agree(&s) && tags.flatten().is_none_or(|n| n <= 3), "{s}");
+            }
+        }
+        assert!((500..25_000).contains(&fine), "{fine}");
+    }
+
+    #[test]
+    fn long_json() {
+        let read = |s: &String| _ = Json::read(&Bump::new(), s, true, Json::skip);
+        for (what, before, one, after) in [
+            ("items", "[", "1,", "1]"), ("lists", "[", "[],", "0]"), ("names", "{", "\"a\":1,", "\"b\":1}"), ("signs", "\"", "\\n", "\""), ("letters", "\"", "\u{e9}", "\""), ("halves", "\"", "\\ud83d\\ude00", "\""),
+            ("digits", "", "9", ""), ("spaces", "", " ", "1"), ("openings", "", "[", ""), ("a text without an end", "\"", "\\\\", ""), ("texts", "[", "\"\\t\",", "x"),
+        ] {
+            crate::noise::grows_evenly(what, 4_000, |n| format!("{before}{}{after}", one.repeat(n)), read);
+        }
+        let arena = Bump::new();
+        crate::noise::grows_evenly("writing", 4_000, |n| "<\"\u{2028}\u{1}".repeat(n), |s| s.as_str().json(&mut Buf::new_in(&arena), false));
     }
 
     #[test]

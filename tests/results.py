@@ -563,7 +563,7 @@ def compare(seed, name="results"):
     database(name)
     make = ", ".join(f"`{c}` {k}{' character set utf8mb4' * k.startswith('varchar')}{'' if o[-1] == '?' else ' not null'}" for c, (o, k, _) in COLS.items())
     for which in ("mariadb", "mysql"): mysql(which, None, f"drop database if exists {name}; create database {name}; use {name}; create table `rows` (id bigint primary key auto_increment, part bigint not null default 1, {make}, index (part));")
-    env = {f"APP_{n}": f"mysql://root:test@127.0.0.1:{p}/{name}" for n, p in (("MARIA", 19441), ("MYSQL", 19442))}
+    env = {f"APP_{n}": f"mysql://root:test@127.0.0.1:{p}/{name}?send-password=yes" for n, p in (("MARIA", 19441), ("MYSQL", 19442))}
     if (m := run([f"/t/results/{name}", "migrate"], env={**os.environ, **env, "DATABASE_URL": f"postgres://postgres:test@127.0.0.1:19438/{name}"})).returncode: return 0, ["migrate: " + (m.stdout + m.stderr)[-2000:]]
     server = Server(f"/t/results/{name}", db=name, OP_PROXIES=1, **env)
     if server.p.poll() is not None: server.stopped = True; return 0, ["The server ended: " + server.said()[-1500:]]

@@ -1121,7 +1121,7 @@ fn thread(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
     const STACK: usize = if cfg!(debug_assertions) { 128 << 20 } else { 8 << 20 };
     std::thread::Builder::new().stack_size(STACK).spawn(f).map(drop).map_err(|e| format!("cannot start a thread: {e}"))
 }
-fn one_thread() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn one_thread() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
 }
 
@@ -1135,6 +1135,12 @@ fn run<A: App>() -> Result<(), String> {
     if command == "hold" {
         return crate::programs::hold();
     }
+    // The programs that `work` starts are of the same user, and would find our keys here,
+    // also while this only runs `migrate` or `check`.
+    #[cfg(feature = "programs")]
+    if !A::PROGRAMS.is_empty() {
+        crate::programs::hide();
+    }
     let tables = A::NEEDS.tables;
     #[cfg(feature = "mysql")]
     let more = if command == "migrate" && !A::AWAY.is_empty() { Some(there::<A>()?) } else { None };
@@ -1144,11 +1150,6 @@ fn run<A: App>() -> Result<(), String> {
         more.iter().flatten().for_each(|n| log!("[note] {n}."));
         say!("{}", if more.is_some() { "The tables of other programs fit." } else { "This program has no tables, so there is nothing to do." });
         return Ok(());
-    }
-    // The programs that `work` starts are of the same user, and would find our keys here.
-    #[cfg(feature = "programs")]
-    if ["serve", "work"].contains(&&*command) && !A::PROGRAMS.is_empty() {
-        crate::programs::hide();
     }
     if ["serve", "check", "work"].contains(&&*command) {
         let all = Settings::new(std::env::vars_os());

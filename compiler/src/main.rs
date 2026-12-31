@@ -2210,6 +2210,22 @@ job ended(id: Id<Bill>, how: Ended) uses log {{ log.info(\"{{id}} {{how.why()}}\
       tool.stop(id)
     POST /bills/{id: Id<Bill>} can get it started, for signed-in users when user.may_run");
         assert!(text.contains("the program tool, from job begin (a.opl:9), starts it at the end") && text.contains("used by program tool, which can do with it what it likes"), "{text}");
+        // What a program tells a job leads on from there, to another program and to mail.
+        let text = of("table User { email: Email unique password: Password }
+table Bill owned by owner { owner: Id<User> title: Text max 99 }
+settings { to: Email }
+program one \"/bin/one\"
+program two \"/bin/two\"
+route GET \"/login\" access public { return not_found() }
+route POST \"/go/{id: Id<Bill>}\" access signed_in(user) uses db.read, jobs { let b = db.one(Bill for user where .id == id)? jobs.start(begin(b.id)) return json(1) }
+job begin(id: Id<Bill>) uses programs { one.start(id, [], heard, next) }
+job next(id: Id<Bill>, how: Ended) uses programs { if how.ok() { two.start(id, [], heard, last) } }
+job heard(id: Id<Bill>, part: Int, lines: [Text]) uses log { log.info(\"{id} {part} {lines.len()}\") }
+job last(id: Id<Bill>, how: Ended) uses mail { mail.send(settings.to, how.why(), <p>{id}</p>) }").to_string();
+        let two = text.split("  two: /bin/two\n").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(two.contains("POST /go/{id: Id<Bill>} can get it started, for signed-in users"), "{two}");
+        let route = text.split("POST /go/").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(route.contains("leads to"), "{route}");
         let new = app("signed_in(user)", "{ \"KEY\": \"{settings.tool_key}\" } max 2 hours");
         let changed = explain::changes(&old, &new).to_string();
         assert!(changed.contains("can get it started, for signed-in users\n") && changed.contains("for at most 2 hours"), "{changed}");

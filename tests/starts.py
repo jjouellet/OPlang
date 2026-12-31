@@ -1,6 +1,6 @@
 """Programs that jobs start: what comes out of them, how they end, and that nothing of them
 stays. Usage: starts.py program, which is examples/agent with tests/starts in it."""
-import concurrent.futures, itertools, json, os, re, signal, subprocess, sys, time, traceback
+import concurrent.futures, itertools, json, os, re, signal, socket, subprocess, sys, time, traceback
 from client import Line, Server, check, finish, token, until
 
 APP = sys.argv[1]
@@ -37,6 +37,11 @@ elif does == "spy":
         try: found += b"DATABASE_URL=" in open(f"/proc/{p}/environ", "rb").read()
         except OSError: pass
     say("found", found)
+elif does == "much": sys.stdout.write(("z" * 999 + "\n") * 10400); sys.stdout.flush()
+elif does == "halts": child(rest); os.kill(os.getppid(), signal.SIGSTOP); say("ready"); time.sleep(300)
+elif does == "kills": child(rest); say("ready"); os.kill(os.getppid(), signal.SIGKILL); time.sleep(300)
+elif does == "tidy":
+    signal.signal(signal.SIGTERM, lambda *_: (time.sleep(1), say("tidied up"), os._exit(0))); say(os.getcwd()); time.sleep(300)
 elif does == "flood":
     while True: sys.stdout.write("y" * 1000 + "\n")
 ''' % STARTED)
@@ -53,7 +58,7 @@ class Worker:
         self.all.append(self)
         if not until(lambda: "Starts " in self.said() or self.p.poll() is not None, 30): raise RuntimeError(self.said())
     def said(self): return open(self.log).read()
-    def children(self): return open(f"/proc/{self.p.pid}/task/{self.p.pid}/children").read().split()
+    def children(self, of=None): of = of or self.p.pid; return open(f"/proc/{of}/task/{of}/children").read().split()
     def stop(self, how=signal.SIGTERM, wait=30): self.p.send_signal(how); return self.p.wait(wait)
 class Person:
     def __init__(self, s, name="ann"):
@@ -113,7 +118,7 @@ def usual():
     id = ann.run("count 100"); until(lambda: ann.out(id)); seen = []
     while ann.state(id).startswith("Working") and len(seen) < 400: seen.append((time.time(), len(ann.out(id)))); time.sleep(.02)
     news = [t for (t, n), (_, m) in zip(seen[1:], seen) if n != m]; gaps = [b - a for a, b in zip(news, news[1:])]
-    check("lines come within about a second", news and max(gaps, default=0) < 1.5, gaps)
+    check("lines come within about a second", len(gaps) >= 3 and max(gaps) < 1.5, gaps)
     # Nothing stays, however it ends.
     marks = [f"starts-mark-{s.port}-{i}" for i in range(2)]
     a, b = ann.run(f"stubborn {marks[0]}"), ann.run(f"leaves {marks[1]}")
@@ -122,6 +127,12 @@ def usual():
     ann.stop(a); check("whoever does not want to end is ended", ann.over(a, 25) == "Failed it was stopped" and until(lambda: not alive(marks[0])), (ann.state(a), alive(marks[0])))
     id = ann.run("flood"); check("one that says too much", ann.over(id, 40) == "Failed it said too much", ann.state(id))
     size = int(s.sql(f"select sum(length(array_to_string(lines, ''))) from output where run = {id}") or 0); check("does not fill the database", size <= 11_000_000, size)
+    ids = [ann.run("much") for _ in range(3)]; x = [ann.over(i, 40) for i in ids]; check("also when it ends before anyone looks", x == ["Failed it said too much"] * 3, x)
+    # Those that turn against the process that watches them.
+    marks = [f"starts-mark-{s.port}-{does}" for does in ("halts", "kills")]
+    a, b = ann.run(f"halts {marks[0]}"), ann.run(f"kills {marks[1]}"); until(lambda: ann.out(a)); ann.stop(a)
+    check("one that ends its watcher goes with it", ann.over(b, 10) == "Failed the server that it ran on stopped" and until(lambda: not alive(marks[1]), 5), (ann.state(b), alive(marks[1])))
+    check("one that halts its watcher is ended too", ann.over(a, 40) == "Failed it was stopped" and until(lambda: not alive(marks[0]), 5), (ann.state(a), alive(marks[0])))
     # Two at once for the same row: the second one waits as a job, and is tried again.
     id = ann.run("slow twice", "quiet", again=True); check("one program for a row at a time", until(lambda: f"quiet still runs for {id}" in s.said()) and waits(s) == 0, s.said()[-500:])
     check("nothing is left of any", waits(s) == 0 and until(lambda: not w.children()), [(alive(APP), open(f"/proc/{c}/status").read()[:200], open(f"/proc/{c}/cmdline").read()) for c in w.children()])
@@ -133,6 +144,19 @@ def limits():
     s = Server(APP); w = Worker(s); ann = Person(s); a, b = ann.run("slow", "brief"), ann.run("slow", "quiet"); until(lambda: ann.out(a) and ann.out(b)); before = time.time()
     check("one that takes too long", ann.over(a, 80) == "Failed it took too long", ann.state(a)); check("one that says nothing", ann.over(b, 20) == "Failed it said nothing for too long", ann.state(b))
     check("and not before its time", time.time() - before > 55, time.time() - before); w.stop(); s.stop()
+
+# ---- when all of a service ends at once, as with systemd ----
+def service():
+    s = Server(APP); w = Worker(s); ann = Person(s); id = ann.run("tidy"); folder = ann.whole(id, 1)[0]
+    holds = w.children(); programs = [p for h in holds for p in w.children(h)]; before = time.time()
+    for p in [*programs, *holds, w.p.pid]: os.kill(int(p), signal.SIGTERM)
+    ended = w.p.wait(40); took = time.time() - before
+    check("a program can still tidy up", len(programs) == 1 and ended == 0 and ann.whole(id, 2)[1:] == ["tidied up"], (programs, ended, ann.out(id), w.said()[-500:]))
+    check("and its folder goes, soon and without a complaint", not os.path.exists(folder) and took < 8 and "[error]" not in w.said(), (took, w.said()[-500:]))
+    check("it did not end well, whatever it says itself", ann.over(id) == "Failed the server that it ran on stopped", ann.state(id))
+    # Many people with many runs that wait.
+    s.sql("insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{}', '{a,b,c,d}', '{a,b,c}', 'p' || (i / 90) from generate_series(1, 9000) i")
+    w = Worker(s, OP_PROGRAMS=30); check("many that wait do not hold up each other", until(lambda: waits(s) <= 8900, 10), waits(s)); w.stop(); s.stop()
 
 # ---- a server or a worker that is gone ----
 def broken():
@@ -175,7 +199,14 @@ def spied():
     s = Server(APP); nobody = "exec setpriv --reuid=65534 --regid=65534 --clear-groups"; w = Worker(s, run=nobody); ann = Person(s)
     # The same server once more, as that user, so that a program could look at both.
     other = Server(APP, db=s.db, run=nobody)
-    id = ann.run("spy"); check("a program cannot read the settings of those who start it", ann.whole(id, 1) == ["found 0"], (ann.out(id), ann.state(id)))
+    # And as `migrate`, which waits here for a database that says nothing.
+    silent = socket.create_server(("127.0.0.1", 0)); env = {**s.env, "DATABASE_URL": f"postgres://a:b@127.0.0.1:{silent.getsockname()[1]}/x?sslmode=disable"}
+    migrate = subprocess.Popen(["bash", "-c", f"{nobody} {APP} migrate"], env=env, stderr=subprocess.DEVNULL); silent.settimeout(10); line = silent.accept()
+    # One that hides nothing, so that this sees something at all.
+    plain = subprocess.Popen(["bash", "-c", f"{nobody} sleep 60"], env=env); until(lambda: open(f"/proc/{plain.pid}/comm").read() == "sleep\n")
+    id = ann.run("spy"); check("a program cannot read the settings of those who start it", ann.whole(id, 1) == ["found 1"] and migrate.poll() is None, (ann.out(id), ann.state(id), migrate.poll()))
+    for p in migrate, plain: p.kill(); p.wait()
+    line[0].close(); silent.close()
     look = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", APP, "hold", "/bin/true"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     check("only a worker can use what starts them", look.returncode == 1 and "only `work` starts this" in look.stderr, look)
     w.stop(); other.stop(); s.stop()
@@ -184,7 +215,7 @@ def whole(f):
     try: f()
     except Exception: check(f"all of {f.__name__}", False, traceback.format_exc() + "".join(w.said()[-600:] for w in Worker.all))
 try:
-    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, (limits, usual, broken, two, spied)))
+    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, (limits, usual, broken, service, two, spied)))
 finally:
     for w in Worker.all:
         if w.p.poll() is None: w.p.kill()

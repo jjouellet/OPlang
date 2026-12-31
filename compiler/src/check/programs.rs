@@ -189,13 +189,15 @@ impl<'p> Gen<'p> {
                 } else if !names.insert(n) {
                     self.err("OP102", format!("`{n}` is set twice."), *s);
                 }
-                let code = self.environment(e, &mut keys);
+                let mut here = BTreeSet::new();
+                let code = self.environment(e, &mut here);
                 let last = n.rsplit('_').next().unwrap_or("").to_ascii_lowercase();
-                let open = keys.is_empty() && !self.p.settings.iter().any(|c| is_open(&c.name) && matches!(&e.k, E::Field(_, n, _) if *n == c.name));
+                let open = here.is_empty() && !self.p.settings.iter().any(|c| is_open(&c.name) && matches!(&e.k, E::Field(_, n, _) if *n == c.name));
                 if like_a_key(&last) && open {
                     self.err("OP302", format!("`{n}` is where a key goes, and only a `SecretKey` stays secret."), e.s).help =
                         Some(format!("Take it from a setting: `settings {{ {0}_key: SecretKey }}`, and `settings.{0}_key` here.", small_name(&v.name)));
                 }
+                keys.extend(here);
                 _ = write!(given, "({n:?}, {code}), ");
             }
             let keys: String = keys.into_iter().map(|i| format!("({:?}, S{i}.get()), ", env_name(&self.p.settings[i].name))).collect();

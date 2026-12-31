@@ -17,14 +17,11 @@ pub(super) fn uses(u: &Uses, effect: &str) -> bool {
 /// The functions and jobs that `body` names, each where it does.
 fn named<'p>(body: &'p [Stmt], look: &mut dyn FnMut(&'p str, Span)) {
     for s in body {
-        crate::walk::stmt(s, &mut |e| if let E::Call(f, _) = &e.k {
-            if let E::Name(n) = &f.k {
-                look(n, e.s);
-            }
-        });
+        crate::walk::stmt(s, &mut |e| crate::walk::names(e).into_iter().for_each(|(n, s)| look(n, s)));
     }
 }
-/// The jobs that this one starts whatever happens, and without a pause.
+/// The jobs that this one starts whatever happens, and without a pause. However a program
+/// ends, one of them hears it.
 fn always_starts(f: &Func) -> Vec<&str> {
     fn returns(s: &Stmt) -> bool {
         match s {
@@ -40,6 +37,7 @@ fn always_starts(f: &Func) -> Vec<&str> {
     let started = |s| match s {
         &Stmt::Ex(Expr { k: E::Call(ref on, ref args), .. }) => match (&on.k, &args[..]) {
             (E::Field(on, m, _), [Expr { k: E::Call(job, _), .. }]) if m == "start" && matches!(&on.k, E::Name(n) if n == "jobs") => if let E::Name(n) = &job.k { Some(&n[..]) } else { None },
+            (E::Field(_, m, _), [_, _, _, Expr { k: E::Name(ended), .. }]) if m == "start" => Some(&ended[..]),
             _ => None,
         },
         _ => None,

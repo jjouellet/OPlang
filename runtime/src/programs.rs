@@ -57,10 +57,13 @@ pub const PROGRAMS_TABLE: Table = Table {
     ..OURS
 };
 
-const TAKE: &str = "UPDATE op_program SET taken = now(), seen = now() WHERE id = (\
-     SELECT id FROM op_program p WHERE taken IS NULL AND name = ANY($1) AND (starter IS NULL OR starter <> ALL($2)) \
-     ORDER BY (SELECT count(*) FROM op_program r WHERE r.taken IS NOT NULL AND r.starter IS NOT DISTINCT FROM p.starter), id \
-     LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, args, starter";
+/// Whoever has the fewest that run comes first. Those are counted once, and not again for
+/// each one that waits.
+const TAKE: &str = "WITH busy AS (SELECT starter, count(*) AS n FROM op_program WHERE taken IS NOT NULL GROUP BY starter) \
+     UPDATE op_program SET taken = now(), seen = now() WHERE id = (\
+     SELECT p.id FROM op_program p LEFT JOIN busy ON busy.starter IS NOT DISTINCT FROM p.starter \
+     WHERE p.taken IS NULL AND p.name = ANY($1) AND (p.starter IS NULL OR p.starter <> ALL($2)) \
+     ORDER BY coalesce(busy.n, 0), p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED) RETURNING id, name, args, starter";
 const LOOK: &str = "SELECT id, stop FROM op_program WHERE id = ANY($1)";
 const SIGN: &str = "UPDATE op_program SET seen = now() WHERE id = ANY($1) RETURNING id, stop";
 /// Saves the next part of what came out. When this is asked again because nobody knows
@@ -92,6 +95,8 @@ const LOST_AGAIN: Duration = Duration::from_secs(20);
 const POLITE: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_secs(5);
 const AT_LAST: Duration = Duration::from_secs(20);
+/// When a program ends because the whole service does, `hold` hears of that so soon.
+const AS_WELL: Duration = Duration::from_millis(50);
 /// What came out waits this long for more.
 const GATHER: Duration = Duration::from_millis(200);
 /// The longest line, and the most in one part. A longer line becomes more of them.
@@ -394,10 +399,25 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
             ("none", None)
         }
         Ok((mut child, mut line, out, err)) => {
-            let (why, mut said, start) = (Cell::new(None::<&str>), String::new(), Instant::now());
+            // Kept out here, because nobody may wait for the end of it.
+            let (why, said, start) = (Cell::new(None::<&str>), RefCell::new(vec![]), Instant::now());
+            let end_group = || {
+                if let Some(group) = word(&text(&said.borrow()), "pid ").and_then(|n| Pid::from_raw(n.parse().ok()?)) {
+                    let _ = kill_process_group(group, Signal::KILL);
+                }
+            };
             let (mut ear, mut mouth) = line.split();
             let end = {
-                let work = async { tokio::join!(listen(boss, run, how, out, err, &mut tail), ear.read_to_string(&mut said)) };
+                let hear = async {
+                    let mut piece = [0; 256];
+                    while let Ok(n @ 1..) = ear.read(&mut piece).await {
+                        said.borrow_mut().extend_from_slice(&piece[..n]);
+                    }
+                    if !over(&text(&said.borrow())) {
+                        end_group();
+                    }
+                };
+                let work = async { tokio::join!(listen(boss, run, how, out, err, &mut tail), hear) };
                 let limits = async {
                     let reason = loop {
                         sleep(LOOK_AGAIN / 2).await;
@@ -414,24 +434,28 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
                     let _ = mouth.write_all(b"s").await;
                     sleep(AT_LAST).await;
                 };
-                tokio::select! { r = work => r.1.is_ok(), _ = limits => false }
+                tokio::select! { _ = work => true, _ = limits => false }
             };
-            if !end || !said.lines().any(|l| ["code ", "signal ", "none "].iter().any(|w| l.starts_with(w))) {
+            if !end {
+                end_group();
+            }
+            let said = text(&said.take());
+            if !end || !over(&said) {
                 // Someone has ended `hold` itself, or it cannot end the program.
                 log!("[error] program {} {}: it could not be watched to its end, so something of it may still run.", run.name, run.id);
-                if let Some(group) = said.lines().find_map(|l| l.strip_prefix("pid ")?.parse().ok()).and_then(Pid::from_raw) {
-                    let _ = kill_process_group(group, Signal::KILL);
-                }
                 let _ = child.start_kill();
             }
             let _ = timeout(POLITE, child.wait()).await;
             if said.lines().any(|l| l == "left") {
                 log!("[error] program {} {}: something that it started cannot be ended, and still runs.", run.name, run.id);
             }
-            let word = |w: &str| said.lines().find_map(|l| l.strip_prefix(w));
             match why.get() {
                 Some(why) => (why, None),
-                None => match (word("code "), word("signal "), word("none ")) {
+                // The whole service ends, so nobody knows what the program still had to do.
+                None if said.lines().any(|l| l == "told") => ("lost", None),
+                // It ended before anyone looked at how much that was.
+                None if run.said.get() > MOST => ("much", None),
+                None => match (word(&said, "code "), word(&said, "signal "), word(&said, "none ")) {
                     (Some(n), ..) => ("status", n.parse::<i64>().ok()),
                     (_, Some(n), _) => ("signal", n.parse().ok()),
                     (.., Some(why)) => {
@@ -447,6 +471,14 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String]) {
     boss.surely(run, END, &[&run.id, &how, &code, &errors]).await;
     let shown = code.map_or(String::new(), |c| format!(" {c}"));
     log!("[program] {} {} is over: {how}{shown}", run.name, run.id);
+}
+/// What comes after `w` in what `hold` said.
+fn word<'s>(said: &'s str, w: &str) -> Option<&'s str> {
+    said.lines().find_map(|l| l.strip_prefix(w))
+}
+/// Whether it said how the program ended.
+fn over(said: &str) -> bool {
+    ["code ", "signal ", "none "].iter().any(|w| word(said, w).is_some())
 }
 
 type Held = (tokio::process::Child, tokio::net::UnixStream, tokio::process::ChildStdout, tokio::process::ChildStderr);
@@ -608,6 +640,8 @@ impl Tail {
 
 enum News {
     Stop,
+    /// Someone told this process itself to end, as systemd does with all of a service at once.
+    Told,
     /// It has ended, with what there is to say about that.
     Over(String),
     /// Nothing that it started is there any more.
@@ -621,14 +655,35 @@ pub(crate) fn hold() -> Result<(), String> {
     line.peer_addr().map_err(|_| "only `work` starts this")?;
     // What loses its parent in here comes to this process, wherever it went.
     set_child_subreaper(Some(rustix::process::getpid())).map_err(|e| e.to_string())?;
+    // Before there is a program, because this has to last longer than that.
+    let (tell, news) = mpsc::channel();
+    told(tell.clone())?;
     let folder = folder().map_err(|e| e.to_string())?;
     let started = Command::new(&path).args(args).stdin(Stdio::null()).current_dir(&folder).process_group(0).spawn();
     let said = match started {
         Err(e) => format!("none {e}"),
-        Ok(child) => watch_over(child.id(), &line),
+        Ok(child) => watch_over(child.id(), &line, tell, &news),
     };
     let _ = std::fs::remove_dir_all(&folder);
     let _ = writeln!(line, "{said}");
+    Ok(())
+}
+/// Without this, the end of the service would end this process at once, and nobody would let
+/// the program end by itself, or take away its folder.
+fn told(tell: mpsc::Sender<News>) -> Result<(), String> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let main = crate::server::one_thread()?;
+    let on = |kind| {
+        let _in = main.enter();
+        signal(kind).map_err(|e| e.to_string())
+    };
+    let (mut a, mut b, mut c) = (on(SignalKind::terminate())?, on(SignalKind::interrupt())?, on(SignalKind::hangup())?);
+    std::thread::spawn(move || main.block_on(async {
+        loop {
+            tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
+            let _ = tell.send(News::Told);
+        }
+    }));
     Ok(())
 }
 /// A new folder for one run, that nobody else can look into.
@@ -639,17 +694,16 @@ fn folder() -> std::io::Result<PathBuf> {
     std::fs::DirBuilder::new().mode(0o700).create(&to)?;
     Ok(to)
 }
-fn watch_over(id: u32, line: &UnixStream) -> String {
+fn watch_over(id: u32, line: &UnixStream, tell: mpsc::Sender<News>, news: &mpsc::Receiver<News>) -> String {
     let Some(pid) = i32::try_from(id).ok().and_then(Pid::from_raw) else { return "none it has no number".into() };
     let mut line = line;
     let _ = writeln!(line, "pid {id}");
-    let (tell, news) = mpsc::channel();
-    let told = tell.clone();
+    let stop = tell.clone();
     if let Ok(mut line) = line.try_clone() {
         std::thread::spawn(move || {
             // Anything means stop, also that the worker is not there any more.
             let _ = line.read(&mut [0]);
-            let _ = told.send(News::Stop);
+            let _ = stop.send(News::Stop);
         });
     }
     std::thread::spawn(move || loop {
@@ -669,14 +723,15 @@ fn watch_over(id: u32, line: &UnixStream) -> String {
         }
     });
     let end = |s: Signal| _ = kill_process_group(pid, s);
-    let (mut said, mut alone, mut until) = (None, false, None::<Instant>);
+    let (mut said, mut alone, mut told, mut until) = (None, false, false, None::<Instant>);
     while said.is_none() && !alone {
         let next = match until {
             None => news.recv().ok(),
             Some(t) => news.recv_timeout(t.saturating_duration_since(Instant::now())).ok(),
         };
         match next {
-            Some(News::Stop) => {
+            Some(n @ (News::Stop | News::Told)) => {
+                told |= matches!(n, News::Told);
                 end(Signal::TERM);
                 until = until.or(Some(Instant::now() + POLITE));
             }
@@ -695,9 +750,15 @@ fn watch_over(id: u32, line: &UnixStream) -> String {
         for p in children() {
             let _ = rustix::process::kill_process(p, Signal::KILL);
         }
-        alone = matches!(news.recv_timeout(Duration::from_millis(20)), Ok(News::Alone));
+        match news.recv_timeout(Duration::from_millis(20)) {
+            Ok(News::Alone) => alone = true,
+            Ok(News::Told) => told = true,
+            _ => {}
+        }
     }
-    format!("{}{}", if alone { "" } else { "left\n" }, said.unwrap_or_else(|| "signal 0".into()))
+    // The end of the service can have reached the program before it reaches this process.
+    told |= until.is_none() && matches!(news.recv_timeout(AS_WELL), Ok(News::Told));
+    format!("{}{}{}", if alone { "" } else { "left\n" }, if told { "told\n" } else { "" }, said.unwrap_or_else(|| "signal 0".into()))
 }
 /// Every process that has this one as its parent.
 fn children() -> Vec<Pid> {

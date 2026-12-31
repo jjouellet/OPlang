@@ -465,11 +465,7 @@ fn minutes(n: i64) -> String {
 fn causes(p: &Program, to: &BTreeSet<&str>, opens: &[String]) -> Vec<(String, String)> {
     let names = |body: &[Stmt]| {
         let mut all = HashSet::new();
-        body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| if let E::Call(f, _) = &e.k {
-            if let E::Name(n) = &f.k {
-                all.insert(n.clone());
-            }
-        }));
+        body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| all.extend(crate::walk::names(e).into_iter().map(|n| n.0.to_string()))));
         all
     };
     let calls: Vec<_> = p.funcs.iter().map(|f| (f, names(&f.body))).collect();
@@ -585,6 +581,8 @@ fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
         begins(attrs, "src").into_iter().for_each(&mut *f);
     });
 }
+/// In what is touched: a job that a program tells something.
+const TOLD: usize = TOUCHES.len() + 1;
 /// What these statements do with rows and jobs, and the functions that they call.
 fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p str>) {
     /// The type of a path in a query on `t`. On its way, that gets to rows of other tables.
@@ -616,6 +614,9 @@ fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p s
                     Some(_) => _ = all.insert((4, n)),
                     None => _ = calls.insert(n.as_str()),
                 }
+            } else {
+                // The program tells these something, and that is said where they are too.
+                all.extend(crate::walk::names(e).into_iter().map(|n| (TOLD, n.0)));
             },
             _ => {}
         });
@@ -646,13 +647,14 @@ fn touches<'p>(p: &'p Program, uses: &'p Uses, body: &'p [Stmt], funcs: &HashMap
     if all.contains(&(TOUCHES.len(), "")) {
         does.push("keeps parts of the page up to date".into());
     }
-    // One job can start others.
-    let (mut next, mut seen): (Vec<&str>, HashSet<_>) = (all.iter().filter(|t| t.0 == 4).map(|t| t.1).collect(), HashSet::new());
+    // One job can start others, also through a program.
+    let job = |t: &&(usize, &'p str)| t.0 == 4 || t.0 == TOLD;
+    let (mut next, mut seen): (Vec<&str>, HashSet<_>) = (all.iter().filter(job).map(|t| t.1).collect(), HashSet::new());
     let mut later = false;
     while let Some(f) = next.pop() {
         if let Some((more, calls)) = funcs.get(f).filter(|_| seen.insert(f)) {
             later |= p.funcs.iter().any(|x| x.name == f && sends(&x.uses));
-            next.extend(calls.iter().copied().chain(more.iter().filter(|t| t.0 == 4).map(|t| t.1)));
+            next.extend(calls.iter().copied().chain(more.iter().filter(job).map(|t| t.1)));
         }
     }
     (does, if sends(uses) { Some("sends") } else { later.then_some("leads to") })

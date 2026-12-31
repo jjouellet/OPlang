@@ -1839,6 +1839,26 @@ program c "/usr/bin/"
 program d "/bin/d" { "A": "{1 + 1}" }
 //# OP105 OP105 OP102 OP302 names in an environment
 program a "/bin/a" { "A B": "x", "1": "x", "C": "x", "C": "y", "API_KEY": "x" }
+//# OP302 a key that is written there, next to one that is not
+settings { tool_key: SecretKey }
+program a "/bin/a" { "A_KEY": "{settings.tool_key}", "B_TOKEN": "not really a key" }
+//# OP104 a program that always starts again when it has ended
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log, programs { log.info("{id} {how.why()}") tool.start(id, [], heard, ended) }
+//# ok one that starts again only if there is a reason
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses programs { if how.lost() { tool.start(id, [], heard, ended) } }
+//# OP510 a route for everyone that leads to one at the end of another
+program tool "/bin/tool"
+program near "/bin/near"
+job begin(id: Id<Note>) uses programs { near.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+route POST "/x/{id: Id<Note>}" access public(visitor) limit 5 per hour uses jobs { let _v = visitor jobs.start(begin(id)) return json(1) }
 //# OP102 OP102 OP102 names of programs that are taken
 service near "https://api.example.com"
 program near "/bin/a"

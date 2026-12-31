@@ -1498,11 +1498,7 @@ impl<'p> Gen<'p> {
         let places: HashMap<&str, usize> = self.p.funcs.iter().enumerate().rev().map(|(i, f)| (f.name.as_str(), i)).collect();
         let calls: Vec<Vec<usize>> = self.p.funcs.iter().map(|f| {
             let mut calls = vec![];
-            let mut find = |e: &Expr| if let E::Call(c, _) = &e.k {
-                if let E::Name(n) = &c.k {
-                    calls.extend(places.get(n.as_str()));
-                }
-            };
+            let mut find = |e: &Expr| calls.extend(crate::walk::names(e).iter().filter_map(|n| places.get(n.0)));
             f.body.iter().for_each(|s| crate::walk::stmt(s, &mut find));
             calls
         }).collect();

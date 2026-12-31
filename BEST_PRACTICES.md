@@ -35,7 +35,7 @@ Most of what goes wrong is about that, and an AI fills in what you leave out.
 | `CROSSES ACCOUNTS` | Each of these looks at the data of all people. Who gets to that page, and what does it show? |
 | `WHAT CAN BECOME WHAT` | Can something that is paid become unpaid again? |
 | `LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT` | Do these mails go to the address of that same account? |
-| `STARTS PROGRAMS` | Each of these can do on your server what its user there can. Who can get it started, and would you give those people that? |
+| `STARTS PROGRAMS` | Each of these can do on your server what its user there can. Who can get it started, and would you give those people that? If a job with `every` does, look at who can add the rows that it goes through |
 | `SENDS MAIL`, `OTHER SERVICES`, `SENDS PEOPLE TO OTHER SITES`, `COOKIES`, `JOBS` | Do you know what each of them is for? |
 | `FILES THAT ANYONE CAN OPEN` | Is something in there that is not for everyone? |
 

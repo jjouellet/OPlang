@@ -640,6 +640,67 @@ mod tests {
         })
     }
 
+    /// Signs in to a mail server that says all of this, whatever it hears, and sends it a message.
+    /// Gives whether that worked, and what it heard.
+    fn talk(says: &[u8]) -> (Result<(), String>, String) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (here, mut there) = tokio::io::duplex(1 << 20);
+            there.write_all(says).await.unwrap();
+            there.shutdown().await.unwrap();
+            let mut t = Talk(BufReader::new(Box::new(here)));
+            let done = async {
+                t.hear(STEP).await?;
+                let can = t.must("EHLO shop.example", "EHLO", 250).await?;
+                t.sign_in(&can, "ann", "hunter2").await?;
+                t.send("me@shop.example", "eve@example.com", "Hello\r\n").await
+            }.await.map_err(Failed::why);
+            drop(t);
+            let mut heard = String::new();
+            there.read_to_string(&mut heard).await.unwrap();
+            (done, heard)
+        })
+    }
+
+    #[test]
+    fn damaged_mail_servers() {
+        let good = "220 post.example\r\n250-post.example\r\n250-AUTH PLAIN LOGIN\r\n250 8BITMIME\r\n235 2.7.0 fine\r\n250 fine\r\n250 fine\r\n354 go on\r\n250 got it\r\n";
+        assert_eq!(talk(good.as_bytes()).0, Ok(()));
+        let pieces: [&[u8]; 14] = [b"\r\n", b"\n", b"250", b"250-", b"-", b" ", b"AUTH", b"550 5.1.1 ", b"421 ", b"\xff", b"\xc3\xa9", b"\0", b"334 ", b"99999"];
+        let mut chance = crate::noise::Chance::new(7);
+        let mut fine = 0;
+        for _ in 0..5_000 {
+            let says = chance.damage(good.as_bytes(), &pieces);
+            let (done, heard) = talk(&says);
+            fine += usize::from(done.is_ok());
+            // The password only goes to one that offers to take it, and is never a part of what is said.
+            let offers = String::from_utf8_lossy(&says).to_ascii_uppercase();
+            assert!(!heard.contains("AUTH") || offers.contains("AUTH"), "{offers}");
+            assert!(done.is_ok() || !done.unwrap_err().contains(&STANDARD.encode("hunter2")));
+        }
+        assert!((100..4_500).contains(&fine), "{fine}");
+        // It ends, however many lines come.
+        assert!(talk(&b"250-x\r\n".repeat(20_000)).0.is_err() && talk(&b"2".repeat(100_000)).0.is_err());
+    }
+
+    #[test]
+    fn damaged_markup_in_mail() {
+        let good = "<h1>Hi &amp; hello</h1><p>Your <a href=\"https://a.b/?x=1&amp;y=2\">order</a>\n is <br>ready.</p><ul><li>one</li></ul><img src=\"x\" alt=\"A cat\">";
+        let pieces = ["<", ">", "\"", "&amp;", "&lt;", "<a href=\"", "</a>", "\r\n.\r\n", "\u{e9}", "<br>", "\0", " alt=\""];
+        let from = Post { server: None, name: "Shop".into(), address: "hi@shop.example".into() };
+        let mut chance = crate::noise::Chance::new(8);
+        for _ in 0..5_000 {
+            let html = chance.damage_text(good, &pieces);
+            let m = message(&from, "ann@example.com", &html, &html, Time(0), 7);
+            // Nothing in it can end the message, or begin a line of its own.
+            assert!(m.split("\r\n").all(|l| l.len() <= 78 && !l.starts_with('.') && !l.contains(['\r', '\n'])), "{html:?}");
+            _ = (server(&chance.damage_text("smtps://ann:p%40ss@post.example:465", &["@", ":", "/", "%", "%00"])), sender(&chance.damage_text("Shop <hello@example.com>", &["<", ">", "@", "\"", "\n"])));
+        }
+        for (what, one) in [("openings", "<"), ("links", "<a href=\"x\">a</a>"), ("links without an end", "<a href=\"x\">"), ("ends", "</a>"), ("paragraphs", "<p>"), ("lines", "\n"), ("signs", "&amp;"), ("spaces", " ")] {
+            crate::noise::grows_evenly(what, 2_000, |n| one.repeat(n), |s| _ = plain(s));
+        }
+        crate::noise::grows_evenly("a subject", 2_000, |n| "\u{e9}".repeat(n), |s| _ = header(s));
+    }
+
     #[test]
     fn one_time_limit_for_an_answer() {
         let run = |f| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f);

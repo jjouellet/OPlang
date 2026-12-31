@@ -1,7 +1,7 @@
 """What programs do with databases that have something in them already: from an older version, or from
 another program. Every check has a database of its own. Usage: databases.py [build | run | names of checks]"""
 import base64, concurrent.futures, filecmp, hashlib, itertools, json, os, re, select, shutil, signal, socket, socketserver, ssl, struct, subprocess, sys, threading, time, traceback, urllib.parse as U
-from client import Holding, MYSQLS, PG, Server, check, finish, mysql, new_database, psql, ready, refuses, token, until, waiting
+from client import Holding, MYSQLS, SENDS, PG, Server, check, finish, mysql, new_database, psql, ready, refuses, token, until, waiting
 
 HOME = "/tmp/databases"
 Server.ports = itertools.count(19500)
@@ -947,7 +947,7 @@ def market(which):
     """Tables that another program has in a database that is not Postgres."""
     name, db = f"databases{next(numbers)}", database()
     mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, MARKET_SQL)
-    there = {"APP_MARKET_DB": f"mysql://root:test@{MYSQLS[which]}/{name}"}
+    there = {"APP_MARKET_DB": f"mysql://root:test@{MYSQLS[which]}/{name}{SENDS}"}
     def my(q): return mysql(which, name, q)
     def looks(): return "\n".join(re.sub(r" AUTO_INCREMENT=\d+", "", my(f"show create table {t}")) for t in ("customers", "bills", "words", "log", "busy"))
     before = looks(); said = migrate("market", db, **there)
@@ -1014,7 +1014,7 @@ def teams(which):
     """Who may do what with rows in another database, for people whose accounts are in ours."""
     name, db = f"databases{next(numbers)}", database()
     mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, TEAMS_SQL)
-    there = {"APP_TEAMS_DB": f"mysql://root:test@{MYSQLS[which]}/{name}"}
+    there = {"APP_TEAMS_DB": f"mysql://root:test@{MYSQLS[which]}/{name}{SENDS}"}
     said = migrate("teams", db, **there); s = Server(app("teams"), db=db, **there)
     def my(q): return mysql(which, name, q)
     def got(answer): status, text, _ = answer; return json.loads(text) if status == 200 else status
@@ -1047,13 +1047,23 @@ def reaching(which):
     right = "reads:p%40ss%2Fw%3Ard%25%3F%C3%A9"
     # A program with nothing else needs no database of its own.
     def tries(address, *how, program="words", **env): return either(program, "nowhere", *how, APP_MARKET_DB=address, DATABASE_URL="", **env)
-    def url(who=right, host=host, port=port, name=name, options=""): return f"mysql://{who}@{host}:{port}/{name}{options}"
+    def url(who=right, host=host, port=port, name=name, options=SENDS): return f"mysql://{who}@{host}:{port}/{name}{options}"
     def serves(address, **env):
         s = Server(app("words"), db="nowhere", APP_MARKET_DB=address, **{"DATABASE_URL": "", **env})
         got = s.ask("GET", "/words/theme")[1] if "Listening" in s.said() else s.said()
         s.stop(); return got
     fits = "The tables of other programs fit.\n"
+    # Nobody has signed in as this one yet, so MySQL wants the password itself.
+    near, wants = url(options=""), "it wants the password itself, and nothing on the way to it is encrypted"
+    if which == "mysql":
+        said = [tries(near), serves(near)]
+        check(f"{which}: whoever answers without encryption does not get the password", all(wants in s and "`ssl-mode=required`" in s and "`send-password=yes`" in s and "APP_MARKET_DB" in s and "ss/w" not in s for s in said), said)
+    else: check(f"{which}: it never needs the password itself", tries(near) == fits, tries(near))
     check(f"{which}: all kinds of signs in a password", tries(url()) == fits and serves(url()) == '"dark"', (tries(url()), serves(url())))
+    if which == "mysql":
+        # Now it remembers the password, until it starts again.
+        said = [tries(near), serves(near)]
+        check(f"{which}: who gets in for now hears what happens later", said[1] == '"dark"' and said[0].endswith(fits) and "[note]" in said[0] and "because it remembers the password" in said[0] and wants in said[0], said)
     said = [tries(""), serves("")]
     check(f"{which}: no address", all("APP_MARKET_DB is required. It says where the database of the other program is: mysql://" in s for s in said), said)
     for what, address, words in [("a wrong password", url("reads:wr0ng"), "Access denied"), ("one that is not there", url(name="nowhere_else"), "nowhere_else"), ("nobody answers", url(port=9), "refused"), ("another way to write it", f"postgres://{right}@{host}/x", "has to look like mysql://"),
@@ -1088,6 +1098,9 @@ def reaching(which):
         check(f"{which}: with a certificate that is known", serves(url(host=FAR), OP_CA=ca) == '"dark"', serves(url(host=FAR), OP_CA=ca))
         said = [tries(url(host=FAR), OP_CA=other[2]), tries(url(host="other.example.com"), OP_CA=ca)]
         check(f"{which}: not with the one of someone else, or for another address", "nobody known has signed" in said[0] and "it is for another address" in said[1], said)
+        said = [tries(url(host="other.example.com"), OP_CA=pem), tries(url(host="other.example.com", options=f"?ssl-ca={ca}"))]
+        check(f"{which}: its own certificate only counts for the address in it", all("it is for another address" in s and "`ssl-ca`" in s for s in said), said)
+        check(f"{which}: unless the address itself has it", [tries(url(host=h, options=f"?ssl-ca={pem}")) for h in ("other.example.com", host)] == [fits] * 2, tries(url(options=f"?ssl-ca={pem}")))
         # What MySQL 5.7 has.
         mysql(which, "", "set global ssl_cipher = 'DHE-RSA-AES256-GCM-SHA384', global tls_version = 'TLSv1.2'; alter instance reload tls")
         said = tries(url(host=FAR), OP_CA=ca)
@@ -1107,7 +1120,7 @@ def days(which):
     """Many programs there write zeros where there is no day."""
     name = f"databases{next(numbers)}"
     mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, DAYS_SQL)
-    there, db = {"APP_SITE_DB": f"mysql://root:test@{MYSQLS[which]}/{name}"}, database()
+    there, db = {"APP_SITE_DB": f"mysql://root:test@{MYSQLS[which]}/{name}{SENDS}"}, database()
     said = migrate("days", db, **there)
     check(f"{which}: a column that is never empty can have a day of zeros", said == "The tables of other programs fit.\n", said)
     s = Server(app("days"), db=db, **there)
@@ -1134,7 +1147,7 @@ class Way(socketserver.ThreadingTCPServer):
     def __init__(self, which, asked=lambda m: m, told=lambda m: m):
         host, port = MYSQLS[which].split(":"); self.to, self.asked, self.told = (host, int(port)), asked, told
         super().__init__(("127.0.0.1", 0), None); threading.Thread(target=self.serve_forever, daemon=True).start()
-    def url(self, name): return {"APP_DESK_DB": f"mysql://root:test@127.0.0.1:{self.server_address[1]}/{name}"}
+    def url(self, name): return {"APP_DESK_DB": f"mysql://root:test@127.0.0.1:{self.server_address[1]}/{name}{SENDS}"}
     def finish_request(self, here, _):
         there = socket.create_connection(self.to)
         def passes(a, b, change):
@@ -1190,7 +1203,7 @@ def desk(which):
 def misdesk(which):
     """What would go wrong with such tables later on, and what is said about it before that."""
     mysql(which, "", "drop database if exists misdesk; create database misdesk character set utf8mb4"); mysql(which, "misdesk", MISDESK_SQL)
-    said = refused("misdesk", "nowhere", DATABASE_URL="", APP_DESK_DB=f"mysql://root:test@{MYSQLS[which]}/misdesk")
+    said = refused("misdesk", "nowhere", DATABASE_URL="", APP_DESK_DB=f"mysql://root:test@{MYSQLS[which]}/misdesk{SENDS}")
     for part in ["orders and misdesk.orders are two names for the same table", "orders.state is an enum, and the program writes to it. There, a text like `2` is the second choice, so its type is an enum of `new`, `paid`",
                  "orders.kinds is a set, and the program writes to it", "pages.doc takes different texts for the same, like `A` and `a` (utf8mb4_general_ci), and docs.slug does not"]:
         check(f"{which}: says what would go wrong: {part[:60]}", said.startswith("exit 1") and part in said, said)
@@ -1217,7 +1230,7 @@ def isolation():
     mysql("mysql", "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql("mysql", name, DESK_SQL)
     for level in ("repeatable read", "serializable"):
         psql(db, f"alter database {db} set default_transaction_isolation = '{level}'")
-        there = {"APP_DESK_DB": f"mysql://root:test@{MYSQLS['mysql']}/{name}"}; migrate("desk", db, **there); s = Server(app("desk"), db=db, **there)
+        there = {"APP_DESK_DB": f"mysql://root:test@{MYSQLS['mysql']}/{name}{SENDS}"}; migrate("desk", db, **there); s = Server(app("desk"), db=db, **there)
         course = json.loads(s.ask("POST", "/course")[1])
         with concurrent.futures.ThreadPoolExecutor(20) as pool: all_ = list(pool.map(lambda _: s.ask("POST", "/seat", {"course": course})[0], range(40)))
         check(f"nobody gets more places than there are, with {level}", sorted(all_) == [200] * 5 + [400] * 35 and psql(db, f"select count(*) from seat where course = {course}") == "5", (all_, s.said()))
@@ -1235,7 +1248,7 @@ def there(which):
     """What such a database calls the same or cannot find quickly, although a program does not see it like that."""
     name, db = f"databases{next(numbers)}", database()
     mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, THERE_SQL)
-    env = {"APP_THERE_DB": f"mysql://root:test@{MYSQLS[which]}/{name}"}; said = migrate("there", db, **env)
+    env = {"APP_THERE_DB": f"mysql://root:test@{MYSQLS[which]}/{name}{SENDS}"}; said = migrate("there", db, **env)
     s = Server(app("there"), db=db, OP_THREADS=1, OP_PROXIES=1, **env)
     def my(q): return mysql(which, name, q)
     def got(answer): status, text, _ = answer; return json.loads(text) if status == 200 else status
@@ -1414,7 +1427,7 @@ def secret():
     port, long = os.environ["PGPORT"], "made-by-chance-7261"
     psql("postgres", "drop role if exists long_one"); psql("postgres", "drop role if exists short_one")
     psql("postgres", f"create role long_one superuser login password '{long}'"); psql("postgres", "create role short_one superuser login password 'short'")
-    db, trusting = database("select 1"), database("select 1")
+    db, trusting, asking = database("select 1"), database("select 1"), database("select 1")
     def url(user, host=FAR, options="", db=db, port=port): return {"DATABASE_URL": f"postgres://{user}@{host}:{port}/{db}{options}"}
     strong, weak = f"long_one:{long}", "short_one:short"
     def tries(*a, ca=None, **k): return either("column", None, **url(*a, **k), **({"OP_CA": ca} if ca else {}))
@@ -1430,7 +1443,7 @@ def secret():
     # From here on it encrypts, with a certificate that nobody known has signed.
     pem, key, ca = signed(f"{HOME}/tls", "Tests", FAR); other = signed(f"{HOME}/tls", "Others", "someone.example.com")
     for file, name in ((pem, "far.crt"), (key, "far.key")): psql("postgres", f"copy (select unnest(string_to_array(trim(both E'\\n' from $${open(file).read()}$$), E'\\n'))) to program 'cat >{name} && chmod 600 {name}'")
-    rules = f"hostssl {db} all all scram-sha-256\\nhostnossl {db} postgres all trust\\nhostnossl {db} all all reject\\nhostssl {trusting} all all trust\\n"
+    rules = f"host {asking} all all password\\nhostssl {db} all all scram-sha-256\\nhostnossl {db} postgres all trust\\nhostnossl {db} all all reject\\nhostssl {trusting} all all trust\\n"
     psql("postgres", f"copy (select 1) to program 'printf \"{rules}\" | cat - pg_hba.conf >hba.new && cat hba.new >pg_hba.conf'")
     for line in ("ssl_cert_file = 'far.crt'", "ssl_key_file = 'far.key'", "ssl = on"): psql("postgres", f"alter system set {line}")
     psql("postgres", "select pg_reload_conf()"); until(lambda: psql("postgres", "show ssl") == "on" and "far.crt" in psql("postgres", "show ssl_cert_file"))
@@ -1443,7 +1456,12 @@ def secret():
     said = tries(f"long_one:{long}", db=trusting)
     check("nor a database that asks nobody for a password", said.startswith("exit 1") and "nobody known has signed its certificate, and it does not show with the password who it is either" in said and tries(strong, db=trusting, ca=ca) == "", said)
     said = tries(weak, host="other.example.com", ca=ca)
-    check("a certificate for another address", "it is for another address" in said and tries(weak, host="other.example.com", ca=pem) == "", said)
+    check("a certificate for another address", "it is for another address" in said and "`sslrootcert`" in said, said)
+    said = tries(weak, host="other.example.com", ca=pem)
+    check("the one of the database itself only counts for the address in it", "it is for another address" in said and tries(weak, ca=pem) == "", said)
+    check("unless DATABASE_URL has it", tries(weak, host="other.example.com", options=f"?sslrootcert={pem}") == "", tries(weak, host="other.example.com", options=f"?sslrootcert={pem}"))
+    said = [tries(strong, options=o) for o in ("?sslmode=verify-full", "?sslmode=verify-ca", "?sslrootcert=system", f"?sslrootcert={other[2]}")]
+    check("whoever wants the certificate looked at gets nothing else", all(s.startswith("exit 1") and "nobody known has signed it" in s for s in said) and tries(strong, options="?sslmode=require") == "" and tries(strong, options=f"?sslmode=verify-full&sslrootcert={ca}") == "", said)
     old = {"ssl_ciphers": "DHE-RSA-AES256-GCM-SHA384", "ssl_max_protocol_version": "TLSv1.2"}
     def takes(**how):
         for name, value in how.items(): psql("postgres", f"alter system set {name} = '{value}'")
@@ -1451,6 +1469,9 @@ def secret():
     before = {name: psql("postgres", f"show {name}") for name in old}
     takes(**old); said = tries(weak, ca=ca); takes(**before)
     check("old ways to encrypt", said.startswith("exit 1") and "it only knows old ways to encrypt" in said and "sslmode=disable" in said and tries(weak, ca=ca) == "", said)
+    said = tries(weak, host="127.0.0.1", db=asking)
+    check("one that wants the password itself does not get it without encryption", said.startswith("exit 1") and "it wants the password itself" in said and "`send_password=yes`" in said and "scram-sha-256" in said, said)
+    check("unless the address says so, or it is encrypted", [tries(weak, host="127.0.0.1", db=asking, options="?send_password=yes"), tries(weak, db=asking, ca=ca)] == ["", ""], tries(weak, host="127.0.0.1", db=asking, options="?send_password=yes"))
     near = tries(strong, host="127.0.0.1")
     check("near by, only when it says so", "add `sslmode=require`" in near and tries(strong, host="127.0.0.1", options="?sslmode=require") == "", near)
     # Someone in between who passes everything on. Whoever does not look at that gets in, and they read all of it.

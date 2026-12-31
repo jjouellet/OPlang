@@ -63,6 +63,8 @@ The full list, with the smaller ones, is in [SPEC.md](SPEC.md#known-gaps).
 - **Random programs:** they have to be accepted by the compiler, by Rust and by Postgres.
 - **What programs calculate:** random calculations, queries and totals, on Postgres, MariaDB and MySQL, and people who sign up, in and out in a random order. Plain Python works out a second time what has to come out, only from what the guide says. That is about the common part of the language: not about pages, mail, jobs or files.
 - **The tests themselves:** a script puts small mistakes into the code, one at a time, like a condition the wrong way around, and lists those that no test notices (`tests/mistakes.sh`). On 2026-12-29, in the compiler 71 of 340 went unnoticed, and in the web server 25 of 60. Those that we looked at changed the wording of a message, a shortcut, what gets written to the log, or when memory is given back. **So a mistake of that size can get past the tests.** Not all tests took part: those with several databases, with little memory, in browsers and on servers would find some more. It is not done for each change.
+- **Damaged input:** forms, JSON, files, what MySQL and a mail server say, and markup, each thousands of times with random damage, always the same. Long input of the worst kinds has to take about as much more work as it is longer. That is no proof that nothing can crash it.
+- **Pages that the server keeps:** the same random requests of several people go to a server that keeps its answers and to one that does not, and both have to say the same.
 - **Known holes in packages:** looked up for every change, and once a week.
 
 What would tell more is in [TODO.md](TODO.md): a review by someone from outside, and a proof that what visitors send cannot crash it.

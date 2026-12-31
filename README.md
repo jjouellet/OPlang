@@ -129,6 +129,8 @@ While you try a site out, `oplang demo` starts it again after every change to a 
 
 `oplang run` does the same with a database of your own, so what is saved stays. `oplang stop` stops that too. With Docker Desktop, that needs a setting: Settings → Resources → Network → **Enable host networking**. In `oplang demo`, a site gets to a database on your own computer at `host.docker.internal` there, not at `localhost`.
 
+Both only answer to `localhost` and to numbers like `192.168.1.5`, so that no other site can get at yours through a name that leads to your computer. To open it by another name, as through a tunnel, set `OP_URL` to that address, such as `OP_URL=https://my-tunnel.example.com`.
+
 ## Move an app you have
 
 An app in another language or framework has to be written again, page by page. OPlang runs none of its code, but the old app tells the AI what you want. What people have saved can stay where it is, if that is Postgres, MySQL or MariaDB, and they can often keep their passwords.

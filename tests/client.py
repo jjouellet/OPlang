@@ -41,6 +41,8 @@ def new_database(name):
     psql("postgres", f"drop database if exists {name} with (force)"); psql("postgres", f"create database {name}")
 # Two more servers, with tables that another program takes care of.
 MYSQLS = {"mariadb": os.environ.get("MARIADB", "127.0.0.1:19441"), "mysql": os.environ.get("MYSQL", "127.0.0.1:19442")}
+# They encrypt nothing here, and the one in between is this computer. So MySQL may have the password itself.
+SENDS = "?send-password=yes"
 # How the runtime sets up each connection there.
 SQL_MODE = "ANSI_QUOTES,STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_UNSIGNED_SUBTRACTION,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
 def mysql(which, db, q, *more):

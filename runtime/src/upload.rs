@@ -453,6 +453,48 @@ mod tests {
     }
 
     #[test]
+    fn damaged_uploads() {
+        let good = b"--b-1\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nCaf\xc3\xa9\r\n--b-1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\0\xff\r\n--b-1\r\nContent-Disposition: form-data; name=g; filename*=utf-8''caf%C3%A9.txt\r\n\r\nabc\r\n--b-1--\r\n";
+        let pieces: [&[u8]; 14] = [b"\r\n", b"--b-1", b"--b-1--", b"\r\n\r\n", b"\"", b";", b"=", b"filename=", b"name=", b"%ff", b"../", b"\xe2\x80\xae", b"\0", b"form-data"];
+        let mut chance = crate::noise::Chance::new(6);
+        let mut fine = 0;
+        for _ in 0..20_000 {
+            let body = chance.damage(good, &pieces);
+            testing(|cx| {
+                let body = cx.arena.alloc_slice_copy(&body);
+                let Ok((fields, files)) = cx.form_of(body, "b-1") else { return };
+                fine += 1;
+                assert!(fields.iter().map(|f| f.1.len()).chain(files.iter().map(|f| f.1.data.len())).sum::<usize>() < body.len());
+                // The mark ends a part, so it is never in one.
+                assert!(files.iter().all(|f| memmem::find(f.1.data, b"\r\n--b-1").is_none()));
+                for (_, f) in files {
+                    let name = f.name();
+                    assert!((1..=200).contains(&name.chars().count()) && !name.contains(['/', '\\', '\0', '\r', '\n', '\u{202e}']), "{name:?}");
+                    _ = (f.text(), in_image(*f), check_size(*f, 1, 5));
+                }
+            });
+            let kind = chance.damage_text("multipart/form-data; charset=utf-8; boundary=\"b-1\"", &[";", "=", "\"", "boundary=", " "]);
+            assert!(boundary(&kind).is_none_or(|b| (1..=70).contains(&b.len())));
+        }
+        assert!((1_000..15_000).contains(&fine), "{fine}");
+    }
+
+    #[test]
+    fn long_uploads() {
+        let mark = format!("x{}", "-".repeat(69));
+        let form = |head: &str, data: &str| format!("--{mark}\r\nContent-Disposition: form-data; name=a{head}\r\n\r\n{data}\r\n--{mark}--");
+        // What looks like the mark until its last letter.
+        let almost = format!("\r\n--{}", &mark[..69]);
+        for (what, one) in [("dashes", "-"), ("line breaks", "\r\n"), ("nearly the mark", almost.as_str())] {
+            crate::noise::grows_evenly(what, 40_000 / one.len(), |n| form("", &one.repeat(n)), |s| assert!(parts(s.as_bytes(), &mark).is_some()));
+        }
+        for (what, one) in [("parts of a head", ";a=b"), ("quotes", ";a=\"\""), ("signs", "="), ("names", "; name=a")] {
+            crate::noise::grows_evenly(what, 100, |n| form(&one.repeat(n), "x"), |s| testing(|cx| _ = cx.form_of(cx.arena.alloc_str(s).as_bytes(), &mark)));
+        }
+        crate::noise::grows_evenly("many parts", 100, |n| format!("{}--{mark}--", format!("--{mark}\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n").repeat(n)), |s| testing(|cx| assert!(cx.form_of(cx.arena.alloc_str(s).as_bytes(), &mark).is_ok())));
+    }
+
+    #[test]
     fn kinds() {
         for (start, want) in [
             (&b"\x89PNG\r\n\x1a\n...."[..], "image/png"),

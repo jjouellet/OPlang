@@ -7,7 +7,7 @@ use crate::limits::{local, Held, Place, Places, PROXIES};
 use crate::parse;
 use crate::schema::{looser, names_in, sql_name, Table};
 use crate::tls::{certificate_in, too_old, TOO_OLD};
-use crate::{parse_decimal, Bad, Buf, Col, Ctx, Date, Decimal, Json, List, Put, SecretKey, Stop, Time, TimeOfDay};
+use crate::{one_line, parse_decimal, Bad, Buf, Col, Ctx, Date, Decimal, Json, List, Put, SecretKey, Stop, Time, TimeOfDay};
 use aws_lc_rs::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY as SHA1, SHA256};
 use aws_lc_rs::rsa::{OaepPublicEncryptingKey, PublicEncryptingKey, OAEP_SHA1_MGF1SHA1};
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -421,11 +421,13 @@ struct Address {
     name: String,
     /// How to encrypt the way to it, unless nobody else can read along.
     how: Option<Arc<ClientConfig>>,
+    /// Whether it may have the password itself where nothing is encrypted.
+    sends: bool,
 }
 /// Options that others know and we do not need. Only these are named when something
 /// is wrong with them: any other could be a piece of a password.
-const OTHERS: [&str; 20] = [
-    "ssl-ca", "ssl_ca", "sslca", "ssl-cert", "ssl-key", "sslcert", "sslaccept", "usessl", "requiressl", "allowpublickeyretrieval", "servertimezone", "timezone", "connect_timeout", "connecttimeout",
+const OTHERS: [&str; 17] = [
+    "ssl-cert", "ssl-key", "sslcert", "sslaccept", "usessl", "requiressl", "allowpublickeyretrieval", "servertimezone", "timezone", "connect_timeout", "connecttimeout",
     "autoreconnect", "reconnect", "pool", "connection_limit", "serverversion", "strict",
 ];
 impl Address {
@@ -444,14 +446,17 @@ impl Address {
         let (host, port) = at.split_at(at[end..].find(':').map_or(at.len(), |n| end + n));
         let port = if port.is_empty() { 3306 } else { port[1..].parse().ok().filter(|p| *p > 0).ok_or_else(form)? };
         let host = plain(host.trim_start_matches('[').trim_end_matches(']'))?;
-        let (mut mode, mut socket) = (None, None);
+        let (mut mode, mut socket, mut ca, mut sends) = (None, None, None, false);
         for (key, value) in options.split('&').filter(|o| !o.is_empty()).map(|o| o.split_once('=').unwrap_or((o, ""))) {
             match key.to_ascii_lowercase().as_str() {
                 "ssl-mode" | "ssl_mode" | "sslmode" => mode = Some(value.to_ascii_lowercase().replace('_', "-")),
+                "ssl-ca" | "ssl_ca" | "sslca" => ca = Some(plain(value)?).filter(|f| !f.is_empty()),
+                "send-password" | "send_password" if value == "yes" => sends = true,
+                "send-password" | "send_password" => return Err("has a `send-password` that can only be `yes`".into()),
                 "socket" | "unix_socket" => socket = Some(plain(value)?),
                 "charset" | "encoding" if value.to_ascii_lowercase().starts_with("utf8") => {}
                 k if OTHERS.contains(&k) => return Err(format!("has the option `{k}`, which this program does not know. Take it out")),
-                _ => return Err("has an option that this program does not know. It knows `ssl-mode` and `socket`".into()),
+                _ => return Err("has an option that this program does not know. It knows `ssl-mode`, `ssl-ca`, `send-password` and `socket`".into()),
             }
         }
         let (user, password, name) = (plain(user)?, plain(password)?, plain(rest)?);
@@ -459,12 +464,22 @@ impl Address {
             return Err(form());
         }
         let secret = match mode.as_deref() {
-            None | Some("prefer" | "preferred" | "allow") => socket.is_none() && !crate::tls::at_home(&host),
+            // Whoever names a certificate wants to have it looked at.
+            None | Some("prefer" | "preferred" | "allow") => socket.is_none() && (ca.is_some() || !crate::tls::at_home(&host)),
             Some("disable" | "disabled") => false,
             Some("require" | "required" | "verify-ca" | "verify-full" | "verify-identity") => socket.is_none(),
             Some(_) => return Err("has an `ssl-mode` that can be `disabled` or `required`. With `required`, the database always has to show who it is".into()),
         };
-        Ok(Address { host, port, socket, user, password, name, how: if secret { Some(crate::tls::services()?) } else { None } })
+        let how = match ca.filter(|_| secret) {
+            Some(file) => Some(crate::tls::only(&file).map_err(|e| format!("has an `ssl-ca` that has to be a file with certificates in the form of PEM: {e}"))?),
+            None if secret => Some(crate::tls::services()?),
+            None => None,
+        };
+        Ok(Address { host, port, socket, user, password, name, how, sends })
+    }
+    /// Whether nobody else can read what goes there. A file is on this same computer.
+    fn private(&self) -> bool {
+        self.how.is_some() || self.socket.is_some()
     }
 }
 
@@ -494,7 +509,7 @@ fn said(message: &[u8]) -> Fault {
     let code = b.number(2).unwrap_or(0) as u16;
     // Before its words come a `#` and five letters, which say less than the number.
     let words = if b.0.first() == Some(&b'#') { b.0.get(6..).unwrap_or(&[]) } else { b.0 };
-    Fault::Said(code, String::from_utf8_lossy(words).chars().take(500).collect())
+    Fault::Said(code, one_line(&String::from_utf8_lossy(words)).chars().take(500).collect())
 }
 impl Fault {
     /// For the log. What is in some row does not go in there, and with these errors
@@ -581,6 +596,8 @@ struct Conn {
     alone: bool,
     /// Whether what comes next is for a request that has to go on.
     sure: bool,
+    /// Whether it let us in because it still knows the password from before.
+    remembered: bool,
 }
 /// A query that the database remembers: its number for that, how many values it takes,
 /// and which one of this connection it was the last time.
@@ -615,7 +632,7 @@ const SHA2: &str = "caching_sha2_password";
 
 impl Conn {
     fn new(line: Box<dyn Stream>) -> Conn {
-        Conn { line, got: BytesMut::new(), out: vec![], turn: 0, asked: HashMap::new(), most: REMEMBERED.0, count: 0, since: Instant::now(), spent: false, alone: false, sure: false }
+        Conn { line, got: BytesMut::new(), out: vec![], turn: 0, asked: HashMap::new(), most: REMEMBERED.0, count: 0, since: Instant::now(), spent: false, alone: false, sure: false, remembered: false }
     }
     async fn fill(&mut self, n: usize) -> Result<(), Fault> {
         while self.got.len() < n {
@@ -928,8 +945,10 @@ impl Arg<'_> {
 
 // ---- signing in --------------------------------------------------------------------
 
-/// What shows that we know the password. `salt` is new for every connection, so
-/// nobody can use it again. `None` for a method that we do not know.
+/// What shows that we know the password, without what it is. A database chooses a new `salt`
+/// for every connection, so this is of no use for another one. Someone who only says that
+/// they are the database can still try on it whether a password is the right one. `None` for
+/// a method that we do not know.
 fn proof(method: &str, password: &str, salt: &[u8]) -> Option<Vec<u8>> {
     let mix = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a ^ b).collect();
     Some(match method {
@@ -948,7 +967,7 @@ fn proof(method: &str, password: &str, salt: &[u8]) -> Option<Vec<u8>> {
     })
 }
 /// The password itself, in a way that only whoever has the other half of this key
-/// can read.
+/// can read. That is whoever answers there, and nothing shows that it is the database.
 fn sealed(password: &str, salt: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     let lines = std::str::from_utf8(key).ok()?.trim_matches('\0').lines().filter(|l| !l.starts_with("-----")).collect::<String>();
     let key = PublicEncryptingKey::from_der(&BASE64_STANDARD.decode(lines).ok()?).ok()?;
@@ -957,6 +976,11 @@ fn sealed(password: &str, salt: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0; key.ciphertext_size()];
     key.encrypt(&OAEP_SHA1_MGF1SHA1, &mixed, &mut out, None).ok().map(|sealed| sealed.to_vec())
 }
+
+/// Why nobody gets the password itself over a connection that others could read, and what to
+/// do about that.
+const WHOLE: &str = "it wants the password itself, and nothing on the way to it is encrypted, so whoever answers there could read it";
+const INSTEAD: &str = "Add `ssl-mode=required` to the options in the address, and `ssl-ca=` with the name of a file that has its certificate if nobody known has signed that. If nobody else can answer there, `send-password=yes` lets it have the password";
 
 impl Address {
     /// Connects and signs in, or gives up after a while.
@@ -973,7 +997,9 @@ impl Address {
                 Box::new(line)
             }
         };
-        let mut conn = Conn::new(line);
+        self.sign_in(Conn::new(line)).await
+    }
+    async fn sign_in(&self, mut conn: Conn) -> Result<Conn, Fault> {
         let hello = conn.hear().await?;
         let mut b = Bits(&hello);
         match b.number(1) {
@@ -1023,7 +1049,8 @@ impl Address {
             }
             let name = ServerName::try_from(self.host.clone()).map_err(|e| Fault::Lost(e.to_string()))?;
             let secret = tokio_rustls::TlsConnector::from(how.clone()).connect(name, conn.line).await;
-            let secret = secret.map_err(|e| Fault::Lost(match certificate_in(&e) {
+            let named = "Use that address, or put the certificate itself into the option `ssl-ca` of the address, as the name of a file.";
+            let secret = secret.map_err(|e| Fault::Lost(match certificate_in(&e, named) {
                 Some((what, more)) => format!("its certificate does not show who it is: {what}. {more}"),
                 None if too_old(&e) => format!("{TOO_OLD}. If the way to it is inside of a network of your own, add `?ssl-mode=disabled` to the address"),
                 None => e.to_string(),
@@ -1052,12 +1079,16 @@ impl Address {
                     method = String::from_utf8_lossy(b.line()).into_owned();
                     salt = b.line().to_vec();
                     let method = if method.is_empty() { "mysql_old_password" } else { &method };
-                    let unknown = || format!("this user signs in with `{method}`, which this program does not know. Make one that signs in with `{SHA2}` or `{NATIVE}`");
+                    let unknown = || format!("this user signs in with `{}`, which this program does not know. Make one that signs in with `{SHA2}` or `{NATIVE}`", method.escape_debug());
                     conn.out.extend(proof(method, &self.password, &salt).ok_or_else(|| Fault::Lost(unknown()))?);
                 }
                 // It remembers this password. What comes next is that we are in.
-                (1, [3]) => continue,
-                (1, [4]) if self.how.is_some() || self.socket.is_some() => conn.out.extend(self.password.bytes().chain([0])),
+                (1, [3]) => {
+                    conn.remembered = true;
+                    continue;
+                }
+                (1, [4]) if self.private() => conn.out.extend(self.password.bytes().chain([0])),
+                (1, _) if !self.sends => return Err(Fault::Lost(format!("{WHOLE}. {INSTEAD}"))),
                 // It wants all of it, so this asks for the key to encrypt that with.
                 (1, [4]) => conn.out.push(2),
                 (1, key) if method == SHA2 => conn.out.extend(sealed(&self.password, &salt, key).ok_or_else(odd)?),
@@ -1123,6 +1154,10 @@ async fn first(away: &Away, key: Option<SecretKey<'_>>) -> Result<(Database, Con
     });
     let mut conn = to.enter(FIRST_TIME).await.map_err(|f| trouble(&f))?;
     conn.alone = true;
+    // It forgets the password when it starts again, and then this program would not get in any more.
+    if conn.remembered && !to.private() && !to.sends {
+        log!("[note] The database `{}` let this program in because it remembers the password. When it has started again, {WHOLE}, and it does not get that. {INSTEAD}. The address is in {}.", away.name, away.setting);
+    }
     let trouble = |f: &Fault| cannot_look(away, f);
     let sql = "SHOW VARIABLES WHERE Variable_name IN ('max_connections', 'max_user_connections', 'max_prepared_stmt_count', 'max_execution_time', 'max_statement_time', 'transaction_isolation', 'tx_isolation', 'log_bin', 'binlog_format')";
     let all = conn.once(sql, &[]).await.map_err(|f| trouble(&f))?;
@@ -1670,7 +1705,9 @@ async fn compare(conn: &mut Conn, away: &Away, by_words: bool) -> Result<(Vec<St
             known => _ = known?,
         }
     }
-    Ok((problems, notes))
+    // There are names in it that someone else chose.
+    let lines = |all: Vec<String>| all.iter().map(|l| one_line(l)).collect();
+    Ok((lines(problems), lines(notes)))
 }
 fn judge(t: &Table, all: &[Found], indexes: &[(String, bool, Vec<String>)], kind: &[String], problems: &mut Vec<String>, notes: &mut Vec<String>) {
     let table = t.name;
@@ -1870,9 +1907,16 @@ mod tests {
         assert_eq!(read("mysql://ann:x@db.example.com/shop"), at("ann", "x", "db.example.com", 3306, "shop", None, true));
         assert_eq!(read("mysql://ann:x@db.example.com/shop?ssl-mode=DISABLED"), at("ann", "x", "db.example.com", 3306, "shop", None, false));
         assert_eq!(read("mysql://ann:x@localhost/shop?sslmode=verify_identity"), at("ann", "x", "localhost", 3306, "shop", None, true));
+        let own = std::env::temp_dir().join(format!("oplang-ca-{}", std::process::id()));
+        std::fs::write(&own, "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n").unwrap();
+        assert_eq!(read(&format!("mysql://ann:x@localhost/shop?ssl-ca={}", own.display())), at("ann", "x", "localhost", 3306, "shop", None, true));
+        assert_eq!(read(&format!("mysql://ann:x@localhost/shop?ssl-ca={}&ssl-mode=disabled", own.display())), at("ann", "x", "localhost", 3306, "shop", None, false));
+        std::fs::remove_file(&own).unwrap();
+        assert!([("mysql://ann:x@h/shop", false), ("mysql://ann:x@h/shop?send-password=yes", true), ("mysql://ann:x@h/shop?ssl-mode=disabled", false)].iter().all(|(url, sends)| Address::read(url).unwrap().sends == *sends));
         for (url, why) in [("postgres://ann:hunter2@h/shop", "mysql://user"), ("mysql://hunter2", "mysql://user"), ("mysql://ann:hunter2@h", "mysql://user"), ("mysql://ann:hunter2@h/", "mysql://user"), ("mysql://:hunter2@h/shop", "mysql://user"),
             ("mysql://ann:hunter2%@h/shop", "mysql://user"), ("mysql://ann:hunter2%00@h/shop", "mysql://user"), ("mysql://ann:hunter2@h:0/shop", "mysql://user"), ("mysql://ann:hunter2@h:99999/shop", "mysql://user"), ("mysql://ann:hun/ter2@h/shop", "mysql://user"),
-            ("mysql://ann:hunter2@h/shop?useSSL=true", "`usessl`"), ("mysql://ann:x@h/shop?hunter2", "an option"), ("mysql://ann:hunter2@h/shop?ssl-mode=hunter2", "`disabled` or `required`")] {
+            ("mysql://ann:hunter2@h/shop?useSSL=true", "`usessl`"), ("mysql://ann:x@h/shop?hunter2", "an option"), ("mysql://ann:hunter2@h/shop?ssl-mode=hunter2", "`disabled` or `required`"),
+            ("mysql://ann:hunter2@h/shop?send-password=hunter2", "only be `yes`"), ("mysql://ann:hunter2@h/shop?ssl-ca=/nowhere", "`ssl-ca`")] {
             let said = read(url).unwrap_err();
             assert!(said.contains(why) && !said.contains("hunter2") && !said.contains("ter2"), "{url}: {said}");
         }
@@ -1983,6 +2027,120 @@ mod tests {
         // This one would send it as it is.
         assert!(proof("mysql_clear_password", "x", &salt).is_none());
         assert!(sealed("x", &salt, b"no key").is_none());
+    }
+
+    /// What a database says, in messages that each side counts.
+    fn framed(all: &[Vec<u8>], first: u8) -> Vec<u8> {
+        all.iter().enumerate().flat_map(|(i, m)| [&(m.len() as u32 | u32::from(first.wrapping_add(i as u8)) << 24).to_le_bytes()[..], m].concat()).collect()
+    }
+    fn hello(method: &str) -> Vec<u8> {
+        let can = (WE_CAN | 0x8_0000).to_le_bytes();
+        [&[10][..], b"8.4.0\0", &[7, 0, 0, 0], &[b's'; 8], &[0], &can[..2], &[45, 2, 0], &can[2..], &[21], &[0; 10], &[b't'; 12], &[0], method.as_bytes(), &[0]].concat()
+    }
+    /// Signs in to someone who says all of this, whatever they hear. Gives what they got.
+    fn talk(url: &str, says: &[u8], more: bool) -> (Result<bool, String>, Vec<u8>) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (here, mut there) = tokio::io::duplex(1 << 20);
+            there.write_all(says).await.unwrap();
+            there.shutdown().await.unwrap();
+            let done = async {
+                let mut conn = Address::read(url).unwrap().sign_in(Conn::new(Box::new(here))).await?;
+                if more {
+                    let all = conn.once("SELECT ?", &[Arg::Int(1)]).await?;
+                    (0..all.rows.len()).for_each(|i| _ = all.row(i).map(|r| r.text(0)));
+                }
+                Ok(conn.remembered)
+            }.await.map_err(|f: Fault| f.why());
+            let mut got = vec![];
+            there.read_to_end(&mut got).await.unwrap();
+            (done, got)
+        })
+    }
+    const KEY: &[u8] = b"\x01-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5C7IStyjATaO+g04ahXdWuDLVz82PrVNICvGkANfX0SBZAM+1YDCSisOgkRdXEcdnEMM1yswJhFvHcaglVfL2+02M6a78ksQpcGhLQZpE1FfBxEH5U004rY/3Lyna3tCZD7OI4lYZNyd+OuBmb3YS+YWktgKOPzvU0VBI/7Mx4/jQR3CrUJ/tVdlzbshmJgJrdu2R6KkMgcIHW/Pff8efY0H0DTEIkZziPnSC8PZchNc1X7L/p2Ny4ut4Sk9ECVb1SZw30j4YAzPQxVK43RUyZmxCEOfsGlb+fKwUfnfaD1w1xNWofmpMWhzS3mkqlfZt8dvCCWJHn1qOG6yZEqARwIDAQAB\n-----END PUBLIC KEY-----\n";
+
+    /// Whoever answers without encryption does not get the password, whatever they ask for.
+    #[test]
+    fn a_password_that_nobody_gets() {
+        let (near, sends) = ("mysql://ann:hunter2hunter2@localhost/shop", "mysql://ann:hunter2hunter2@localhost/shop?send-password=yes");
+        let ok = vec![0, 0, 0, 2, 0, 0, 0];
+        let switch = |method: &str| [&[0xfe][..], method.as_bytes(), &[0], &[b'u'; 20], &[0]].concat();
+        let try_all = |url, first: &str, then: &[Vec<u8>]| {
+            // Ours come in between, so the numbers of theirs go up by two.
+            let says = [vec![hello(first)], then.to_vec()].concat().iter().enumerate().flat_map(|(i, m)| framed(std::slice::from_ref(m), 2 * i as u8)).collect::<Vec<_>>();
+            let (done, got) = talk(url, &says, false);
+            assert!(!got.windows(7).any(|w| w == b"hunter2"));
+            // The last message is the longest one if there is a sealed password in it.
+            (done, got.len() > 256)
+        };
+        for then in [vec![vec![1, 4]], vec![vec![1, 4], KEY.to_vec()], vec![KEY.to_vec()], vec![switch(SHA2), vec![1, 4], KEY.to_vec()]] {
+            let (done, sent) = try_all(near, SHA2, &then);
+            let said = done.unwrap_err();
+            assert!(said.contains("wants the password itself") && said.contains("ssl-mode=required") && said.contains("send-password=yes") && !sent, "{said}");
+        }
+        assert!(try_all(near, NATIVE, &[switch("mysql_clear_password")]).0.unwrap_err().contains("does not know"));
+        // Whoever says that this is fine gets in, and so does everyone who need not send it.
+        let (done, sent) = try_all(sends, SHA2, &[vec![1, 4], KEY.to_vec(), ok.clone()]);
+        assert_eq!((done, sent), (Ok(false), true));
+        assert_eq!(try_all(near, NATIVE, std::slice::from_ref(&ok)).0, Ok(false));
+        assert_eq!(try_all(near, SHA2, &[switch(NATIVE), ok.clone()]).0, Ok(false));
+        // There, two messages come one after the other.
+        let says = [framed(&[hello(SHA2)], 0), framed(&[vec![1, 3], ok], 2)].concat();
+        assert_eq!(talk(near, &says, false).0, Ok(true));
+    }
+
+    /// What it says for a query with one row, with the numbers of the messages in between.
+    fn answers() -> Vec<(u8, Vec<Vec<u8>>)> {
+        let ok = vec![0, 0, 0, 2, 0, 0, 0];
+        let column = |code: u8| [&[3][..], b"def", &[0; 4], &[1, b'x', 0x0c, 45, 0, 9, 0, 0, 0, code, 0, 0, 0, 0, 0]].concat();
+        let end = vec![0xfe, 0, 0, 2, 0];
+        let row = [&[0, 0, 2][..], b"abc", &[7, 0xea, 7, 3, 1, 5, 6, 7], &[4, 0xea, 7, 3, 1], &5i64.to_le_bytes()].concat();
+        vec![
+            (0, vec![hello(SHA2)]), (2, vec![vec![1, 3], ok.clone()]),
+            (1, vec![[&[0][..], &1u32.to_le_bytes(), &4u16.to_le_bytes(), &1u16.to_le_bytes(), &[0; 3]].concat(), column(253), end.clone(), column(253), column(12), column(10), column(8), end.clone()]),
+            (1, vec![vec![4], column(253), column(12), column(10), column(8), end.clone(), row.clone(), row, end]),
+        ]
+    }
+
+    #[test]
+    fn damaged_answers() {
+        let url = "mysql://ann:hunter2hunter2@localhost/shop";
+        let whole = |all: &[(u8, Vec<Vec<u8>>)]| all.iter().flat_map(|(first, m)| framed(m, *first)).collect::<Vec<_>>();
+        assert_eq!(talk(url, &whole(&answers()), true).0, Ok(true));
+        let mut chance = crate::noise::Chance::new(1);
+        let pieces: [&[u8]; 10] = [&[0xfe], &[0xff], &[0xfc, 0xff, 0xff], &[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], &[1, 4], &[0xff, 0x15, 4], b"\0", KEY, NATIVE.as_bytes(), &[0xfb]];
+        let mut fine = 0;
+        for n in 0..6000 {
+            let mut all = answers();
+            let says = if n % 4 == 0 {
+                // Also what says how long each message is.
+                chance.damage(&whole(&all), &pieces)
+            } else {
+                let i = chance.below(all.len());
+                let some = &mut all[i].1;
+                let j = chance.below(some.len());
+                some[j] = chance.damage(&some[j], &pieces);
+                whole(&all)
+            };
+            let (done, got) = talk(url, &says, true);
+            fine += usize::from(done.is_ok());
+            assert!(!got.windows(7).any(|w| w == b"hunter2") && got.len() < 4000, "{says:?}");
+        }
+        // Some damage changes nothing that counts, and most of it does.
+        assert!((100..5000).contains(&fine), "{fine}");
+    }
+
+    #[test]
+    fn long_answers() {
+        let url = "mysql://ann:x@localhost/shop";
+        let says = |rows: usize| {
+            let mut all = answers();
+            let (end, row) = (all[3].1.pop().unwrap(), all[3].1.pop().unwrap());
+            all[3].1.extend(std::iter::repeat_n(row, rows));
+            all[3].1.push(end);
+            all.iter().flat_map(|(first, m)| framed(m, *first)).collect::<Vec<_>>()
+        };
+        crate::noise::grows_evenly("rows of a database", 200, says, |s| assert!(talk(url, s, true).0.is_ok()));
+        crate::noise::grows_evenly("an error of a database", 20_000, |n| [&[0xff, 1, 1][..], &b"\xff\n".repeat(n)].concat(), |m| _ = said(m));
     }
 
     #[test]

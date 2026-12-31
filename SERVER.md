@@ -69,10 +69,11 @@ As root on the server:
 | | |
 | --- | --- |
 | Read the log | `journalctl -u 'oplang-example.com@*'` |
+| Read what starts its programs says, if it has any | `journalctl -u 'oplang-work_example.com@*'` |
 | Read what its backups say | `journalctl -u oplang-backup-example.com` |
 | Look into the database | `cd / && runuser -u op_example_com -- psql` |
 | Make someone the first admin, if the app has them | `cd / && runuser -u op_example_com -- psql -c "update \"user\" set admin = true where email = 'ann@example.com'"` |
-| Take the site offline, but keep its data. Another `deploy` brings it back | `systemctl disable --now oplang-example.com@{a,b}.{socket,service}`, then `rm /etc/caddy/oplang/example.com` and `systemctl reload caddy` |
+| Take the site offline, but keep its data. Another `deploy` brings it back | `systemctl disable --now oplang-example.com@{a,b}.{socket,service}`, then `rm /etc/caddy/oplang/example.com` and `systemctl reload caddy`. If it starts programs, also `systemctl disable --now oplang-work_example.com@{a,b}.service` |
 
 ## Pages that change by themselves
 
@@ -109,6 +110,15 @@ Without `deploy`, the program that `build` makes is all a server needs, next to 
 | `OP_KEEP_SECONDS` | How old an answer may get that the server keeps for everyone who asks the same, normally 10 and at most 60. What the app itself changes shows up at once. This is for what it does not hear of, like a change by hand in the database, or by another program. With `0`, nothing is kept |
 | `OP_MEMORY_MB` | How much memory to count on, at least 128. Normally all there is, or the limit of the container |
 
-An app that starts programs of the server (`program` in its code) needs a second process next to `serve`, with the same settings: `./app work`. `serve` never starts one itself. It runs on the computer that has those programs, and can run on more than one. Told to stop, it ends the programs that it runs and says of each that the server stopped, within about 30 seconds. `./oplang deploy` cannot do this yet, and says so. With systemd, that is a second service with `ExecStart=/srv/app/app work` and `Restart=always`. Give it a user of its own that can do little, because a program can do all that its user can. Leave `KillMode` as it is, so that nothing stays when the service stops.
+An app that starts programs of the server (`program` in its code) needs a second process next to `serve`, with the same settings: `./app work`. `serve` never starts one itself. It runs on the computer that has those programs, and can run on more than one. Told to stop, it ends the programs that it runs and says of each that the server stopped, within about 30 seconds. With the signal `USR1` it starts nothing more, and ends when all that it runs has ended.
+
+`oplang deploy` sets that up, with a user of its own for those programs, such as `opw_example_com`:
+
+- **The programs themselves are up to you:** install them on the server, where everyone can run them, such as in `/usr/local/bin`. Not in `/home` or `/root`, which they do not see. `deploy` says which ones are not there.
+- **They have one place that stays:** `/var/lib/oplang/example.com`. For one that keeps something there, such as its settings, write `"HOME": "/var/lib/oplang/example.com"` behind the program. To set one up by hand: `runuser -u opw_example_com -- env HOME=/var/lib/oplang/example.com /usr/local/bin/agent`. No backup has it, and `move` does not take it along. `remove` takes it away.
+- **They get at neither the settings of the site nor its database.** They can use the network, and read what everyone on the server can read. All of them together get at most half of the memory.
+- **An update does not end what runs.** The old version waits for it, and the new one starts what comes after that. The next update ends it, if it still runs by then. So do `restore`, `move` and a restart of the server, and then the run says that the server stopped.
+
+Without `deploy`, make a second service of systemd with `ExecStart=/srv/app/app work`, `Restart=on-failure` and a user of its own that can do little, because a program can do all that its user can. With `Delegate=yes`, each program gets the `memory` and `processors` that the app says. Leave `KillMode` as it is, so that nothing stays when the service stops.
 
 Told to stop, `serve` answers the requests that have arrived and finishes what it is doing, within 8 seconds. Only when someone has just paid it takes longer, at most 78 seconds. A job that needs more than that is undone, and runs again when a server is there. Docker ends it after 10 seconds, unless it was started with `--stop-timeout 80`.

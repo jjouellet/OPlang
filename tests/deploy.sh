@@ -3,7 +3,7 @@
 # is new, the others have Postgres and Caddy already, and from one of those a site
 # moves to another.
 # Usage: tests/deploy.sh [system] [part]    such as debian:12, ubuntu:24.04,
-#        almalinux:10 or fedora:43, and new, used, backups or move.
+#        almalinux:10 or fedora:43, and new, used, backups, move or programs.
 #        Without a system, it takes debian:13, ubuntu:26.04 and almalinux:9. GitHub
 #        has all 13.
 #        'almalinux:10 and SELinux' takes virtual machines, because a container has the
@@ -21,7 +21,7 @@ fi
 system=${1% and SELinux} machine= tmp=$(mktemp -d)
 [ "$system" = "$1" ] || machine=yes
 name=oplang-test-server-${system//[:.\/]/-}${machine:+-selinux}
-trap 'docker rm -f $name-{new,used,backups,move,second,made}{,-net,-test} >/dev/null 2>&1 || true; rm -rf "${tmp:?}"' EXIT
+trap 'docker rm -f $name-{new,used,backups,move,second,programs,third,made}{,-net,-test} >/dev/null 2>&1 || true; rm -rf "${tmp:?}"' EXIT
 docker build -q --target dev -t oplang-dev . >/dev/null
 # Docker refuses to give more processors than there are.
 cpus=$(docker info -f '{{.NCPU}}'); [ $cpus -lt 4 ] || cpus=4
@@ -66,11 +66,12 @@ server() {
 }
 part() {
   local address second=
-  case $1 in move) address=$(server move used); second=$(server second used) ;; new) address=$(server new new) ;; *) address=$(server $1 used) ;; esac
+  case $1 in move) address=$(server move used); second=$(server second used) ;; programs) address=$(server programs used); second=$(server third used) ;;
+    new) address=$(server new new) ;; *) address=$(server $1 used) ;; esac
   docker run --rm --name $name-$1-test --init --network host --cpus $cpus -m 4g --tmpfs /small:size=16k -v "$PWD":/w:ro -v oplang-target:/t -v "$tmp":/k:ro -w /w \
     -e SERVER="$address" -e SECOND="$second" -e SELINUX=$machine -e CARGO_TARGET_DIR=/t/deploy oplang-dev python3 tests/deploy.py $1
 }
 all=() ok=0
-for each in ${2:-new used backups move}; do part $each & all+=($!); done
+for each in ${2:-new used backups move programs}; do part $each & all+=($!); done
 for each in "${all[@]}"; do wait $each || ok=1; done
 exit $ok

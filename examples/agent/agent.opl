@@ -135,3 +135,30 @@ test "a run is only for who started it" {
   as ann post "/runs/{run.id}/stop"
   assert status == 404
 }
+
+// No test starts the agent. These lines say what it would have said.
+test "what the agent says is on the page, and how it ended" {
+  let hash = password.hash("a long password")
+  db.insert(User { email: "ann@example.com", password: hash, may_run: true })?
+  as ann post "/login" { email: "ann@example.com", password: "a long password", new: "no" }
+  as ann post "/runs" { question: "What is new?", model: "Small" }
+  as agent say ["Let me see.", "<b>Nothing</b>"]
+  as ann get "/runs/1"
+  assert text contains "Working" and text contains "Let me see. <b>Nothing</b>"
+  as agent say ["At all."]
+  as agent end 1 { errors: "no money left" }
+  as ann get "/runs/1"
+  assert text contains "At all." and text contains "Failed" and text contains "no money left"
+}
+
+test "a run that someone stops" {
+  let hash = password.hash("a long password")
+  db.insert(User { email: "ann@example.com", password: hash, may_run: true })?
+  as ann post "/login" { email: "ann@example.com", password: "a long password", new: "no" }
+  as ann post "/runs" { question: "What is new?", model: "Small" }
+  as agent say ["Let me see."]
+  as ann post "/runs/1/stop"
+  as agent end 0
+  as ann get "/runs/1"
+  assert text contains "it was stopped"
+}

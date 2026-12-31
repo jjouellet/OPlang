@@ -1,0 +1,9 @@
+// What tests/deploy.py puts on a server that also starts programs.
+settings { word: SecretKey }
+program tool "/usr/local/bin/tool" { "TOOL_KEY": "{settings.word}", "HOME": "/var/lib/oplang/tools.internal", "PATH": "/usr/bin:/bin" } memory 64 MB processors 1
+program lacking "/usr/local/bin/there-is-none"
+table Run { which: Text, said: Text = "", why: Text = "" }
+job begin(id: Id<Run>, which: Text) uses programs { if which == "none" { lacking.start(id, [], heard, ended) } else { tool.start(id, ["--", which], heard, ended) } }
+job heard(id: Id<Run>, part: Int, lines: [Text]) uses db.write { db.update(Run where .id == id set .said = "{part} {lines.join(" ")}") }
+job ended(id: Id<Run>, how: Ended) uses db.write { db.update(Run where .id == id set .why = how.why()) }
+route GET "/" access public uses db.read { return plain_text(["{r.which}: {r.said}, {r.why}" for r in db.all(Run order .id limit 99)].join("\n")) }

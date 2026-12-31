@@ -1155,7 +1155,11 @@ fn run<A: App>() -> Result<(), String> {
     // Before anything else, because it has none of our settings.
     #[cfg(feature = "programs")]
     if command == "hold" {
-        return crate::programs::hold();
+        return crate::hold::hold();
+    }
+    #[cfg(feature = "programs")]
+    if command == "seat" {
+        return crate::hold::seat();
     }
     // The programs that `work` starts are of the same user, and would find our keys here,
     // also while this only runs `migrate` or `check`.
@@ -1173,7 +1177,7 @@ fn run<A: App>() -> Result<(), String> {
         say!("{}", if more.is_some() { "The tables of other programs fit." } else { "This program has no tables, so there is nothing to do." });
         return Ok(());
     }
-    if ["serve", "check", "work"].contains(&&*command) {
+    if ["serve", "check", "work", "due"].contains(&&*command) {
         let all = Settings::new(std::env::vars_os());
         A::settings(&all);
         all.done()?;
@@ -1247,6 +1251,12 @@ fn run<A: App>() -> Result<(), String> {
     #[cfg(feature = "programs")]
     if command == "work" && !A::PROGRAMS.is_empty() {
         return crate::programs::work::<A>(main, database, number("OP_PROGRAMS", 4)?);
+    }
+    // Only for tests, see `steps.rs`.
+    #[cfg(feature = "programs")]
+    if command == "due" && cfg!(debug_assertions) {
+        let pool = Pool::new(longer, 1, 0, 1, 0);
+        return tokio::task::LocalSet::new().block_on(&main, crate::jobs::due::<A>(database, pool));
     }
     if command == "work" {
         return Err("this program starts no other programs, so `work` has nothing to do. Its jobs run in `serve`".into());

@@ -67,21 +67,25 @@ table Sheet owned by who { who: Id<User> cascade title: Text max 900 secret: Tex
   read .title, .n by signed_in where .n > 2 read .title, .secret, .n by .see read, change .title, .n, delete by .edit read, change .title, .secret, .n, delete by User where .admin and not (.points < 3) }
 table Row owned by sheet { sheet: Id<Sheet> cascade who: Id<User>? text: Text max 900 n: Int = 0 read by .sheet to read .title, .n add, change .text by .sheet to change .title add by .sheet to read read by .who where .n > 1 }
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
-program tool "/usr/bin/tool" { "NAME": "{settings.mail}" } max 2 hours silent 1 minute
+program tool "/usr/bin/tool" { "NAME": "{settings.mail}" } max 2 hours input gives "out.txt" max 900, "b-2" max 1 silent 1 minute memory 1 GB terminal processors 2
 service near "http://localhost:8080/api/"
+type Access { token: SecretKey as "access-token" more: SecretKey? n: Int? }
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
 type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
 type PerWord { text: Text n: Int }
 type PerWho { who: Id<User> n: Int }
 settings {
   size: Int max 9 = 3 share: Float min 0 max 1 = 0.5 shop: Text max 90 = "x" fee: Decimal<2> = -1.5 since: Date = date("2026-01-31") noon: TimeOfDay = time_of_day("12:00")
-  hub_url: Text = "https://example.com/v1" home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32 far_db: SecretKey
+  hub_url: Text = "https://example.com/v1" home: Zone = zone("UTC") speaks: Language = language("nl") main: Color = Color.Blue open: Bool = false mail: Email last: Date? motto: Text? max 9 link_key: SecretKey job_key: SecretKey min 32 far_db: SecretKey app_key: PrivateKey
 }
 route GET "/find" access public query Find { return json(query) }
 route GET "/docs/{path: [Text]}" access public { return json(path) }
 route GET "/docs/{n: Int min -5 max 9_999}" access public { return json(n) }
 route POST "/sheets" access signed_in(user) uses db.write, random { return json(db.insert(Sheet { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
 route POST "/boxes/{id: Id<Box>}/begin" access public uses db.write { return json(db.update(Box where .id == id and .later == none set .later = Stage.Fresh, .stage = Stage.Old)) }
+type Parcel { a: Text max 900 b: Decimal<2> min 0 max 9 c: [Color] max 3 d: Date? }
+type Sent { mail: Email as "e-mail" parcel: Parcel all: [Int] max 9 k: Color note: Text? max 9 }
+route POST "/sent" access signed_by("x-sig", "x-time", settings.link_key) body Sent { return json(body) }
 route POST "/clubs" access signed_in(user) uses db.write, random { return json(db.insert(Club { who: user.id, title: "x", see: random.token(), edit: random.token() }) == none) }
 job tidy_up every hour uses db.write { db.delete(Part where .name == "") }
 type Bar { label: Text value: Decimal<2> line: Text? }
@@ -637,14 +641,17 @@ class Writer:
             return free() if after and r.random() < .6 else r.choice(sure)()
         def begin():
             some = [argument(False) for _ in range(r.randrange(4))] + (['"--"'] + [argument(True) for _ in range(r.randrange(4))]) * (r.random() < .7)
-            start = f"tool.start(id, [{', '.join(some)}], heard{n}, ended{n})"
-            return [r.choice([start, f"if {s.condition(1)} {{ {start} }} else {{ tool.stop(id) }}"])]
-        def ended(): return [f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(['how.ok()', 'how.stopped()', 'how.lost()', 'how.code() == none', 'how.parts() > 0'], 3))}]"]
+            files = r.choice(["", "", ', { "in.txt": kept.file }', ', { "in.txt": kept.more?, "b_2": kept.file }'])
+            start = f"tool.start(id, [{', '.join(some)}], heard{n}, ended{n}{files})"
+            more = r.sample([f"tool.tell(id, {s.e('Text', 1)})", f"if {s.condition(1)} {{ tool.close(id) }}"], r.randrange(3))
+            return [r.choice([start, f"if {s.condition(1)} {{ {start} }} else {{ tool.stop(id) }}"]), *more]
+        ends = ["how.ok()", "how.stopped()", "how.lost()", "how.code() == none", "how.parts() > 0", 'how.file("out.txt") == none']
+        def ended(): return [f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(ends, 3))}]"]
         nl = "\n  "
-        return f"""job begin{n}(id: Id<Item>, t: Text, k: Int, o: Text?) uses programs {{\n  {nl.join(s.within(there, begin))}\n}}
+        return f"""job begin{n}(id: Id<Item>, t: Text, k: Int, o: Text?, f: Id<Kept>?) uses db.read, programs {{\n  let kept = db.one(Kept where .id == f?)?\n  {nl.join(s.within(there, begin))}\n}}
 job heard{n}(id: Id<Item>, part: Int, lines: [Text]) uses log {{ log.info("{{id}} {{part}} {{lines.len()}}") }}
 job ended{n}(id: Id<Item>, how: Ended) uses log {{\n  {nl.join(ended())}\n}}
-route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 60 }} uses jobs {{ jobs.start(begin{n}(id, form.t, 1, none)) return json(1) }}"""
+route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 60 }} uses jobs {{ jobs.start(begin{n}(id, form.t, 1, none, none)) return json(1) }}"""
 
     # ---- whole programs
     # The statements of a function that returns a t.
@@ -724,7 +731,14 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
         """What is not in the program itself: services, mail, files, and what a browser says."""
         r, t = s.r, lambda: s.e("Text", 1)
         path = lambda: r.choice([f'"/a/{{{t()}}}/b?n={{{s.e("Int", 1)}}}&q={{{t()}}}"', f'"/x-{{{s.e("Int", 1)}}}"', '"/a"'])
-        ask = lambda: r.choice(["hub", "near"]) + s.pick(lambda: f".get({path()})", lambda: f".delete({path()})", lambda: f".{r.choice(['post', 'put', 'patch'])}({path()}, {s.e(r.choice(TYPES), 1)})", lambda: f".post_form({path()}, {s.e('Map<Text, Text>', 1)})")
+        key = lambda: r.choice(["settings.link_key", "settings.job_key", *(f"({a} ?? settings.link_key)" for a in s.having("SecretKey?")), *s.having("SecretKey"),
+            f'settings.app_key.token({{"iss": {t()}, "a/b": {s.e(r.choice([k for k in TYPES if k != "Time"]), 1)}}}, {r.randrange(1, 60)})'])
+        ones = lambda: {"authorization": f'"Bearer {{{key()}}}"', "x-api-key": key(), "x-a": f"{t()}.trim()", "x-b-1": f'"n {{{s.e("Int", 1)}}} of {{{t()}}}"', "idempotency-key": f"{t()}.trim()", "x-none": '""'}
+        own = lambda: ", {" + ", ".join(f'"{k}": {v}' for k, v in r.sample(sorted((k, v) for k, v in ones().items() if k != "authorization" or not hubs[-1]), r.randrange(4))) + "}" if r.random() < .5 else ""
+        hubs = []
+        def ask():
+            hubs.append(r.random() < .5)  # `hub` says who asks in every call
+            return ("hub" if hubs[-1] else "near") + s.pick(lambda: f".get({path()}{own()})", lambda: f".delete({path()}{own()})", lambda: f".{r.choice(['post', 'put', 'patch'])}({path()}, {s.e(r.choice(TYPES), 1)}{own()})", lambda: f".post_form({path()}, {s.e('Map<Text, Text>', 1)}{own()})")
         files = r.sample(["one: Image max 5_000_000", "two: Upload? min 1 max 9", "all: [Image max 1000] max 9"], r.randrange(1, 4)) if r.random() < .5 else []
         mail = lambda: r.choice(["settings.mail", "form.o", *s.having("Email")])
         def body():
@@ -736,6 +750,7 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
                     lambda: out.append(f'mail.send({mail()}, {t()}, <><p title={{{t()}}}>{{{t()}}}</p><a href="/find?q={{{t()}}}">x</a></>)'), lambda: new("Bool", f'mail.send({mail()}, {t()}, <p>x</p>)')]
             if answers or r.random() < .7: called()
             for _ in range(r.randrange(5)): r.choice(ways)()
+            if answers and r.random() < .5: v = s.name(); out.append(f"let {v} = {answers[0]}.read(Access)?.token"); s.scope.append((v, "SecretKey")); called()
             for a in answers:
                 kind, read = r.choice([("Line", f"{a}.read(Line)"), ("[Line]", f"{a}.read([Line])"), ("Line", f"{a}.read_error(Line)"), ("Text", f"{a}.text()"), ("Int", f"[{a}.status()].first()"), ("Bool", f"[{a}.ok()].first()")])
                 v = s.name(); out.append(f"if let {v} = {read} {{ return {s.within([(v, kind)], lambda: f'json({s.e(r.choice(TYPES), 1)})')} }}")
@@ -749,8 +764,9 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
             return "\n  ".join(out)
         text = s.within([("form.o", "Email"), ("form.b", "Text")], body)
         uses = [e for e, words in {"db.read": ["db.one(", "file("], "db.write": ["db.insert(", "db.update("], "http.read": ["hub.get(", "near.get("], "http.write": [f"{h}.{m}(" for h in ("hub", "near") for m in ("post", "post_form", "put", "patch", "delete")],
-                                   "mail": ["mail.send("], "request": ["request.", "cookie.get("], "cookies": ["cookie.set(", "cookie.remove("], "secrets": ["_key.equals("]}.items() if any(re.search(r"(?<![\w.])" + re.escape(w) if w == "file(" else re.escape(w), text) for w in words)]
-        access = "public" if files or r.random() < .5 else f'signed_by({r.choice(["stripe", "slack", "standard", chr(34) + "x-sig" + chr(34)])}, settings.{r.choice(["link_key", "job_key"])})'
+                                   "mail": ["mail.send("], "request": ["request.", "cookie.get("], "cookies": ["cookie.set(", "cookie.remove("], "secrets": ["_key.equals(", "settings.link_key", "settings.job_key", "settings.app_key"]}.items() if any(re.search(r"(?<![\w.])" + re.escape(w) if w == "file(" else re.escape(w), text) for w in words)]
+        ways = ["stripe", "slack", "standard", '"x-sig"', '"x-sig", "x-time"']
+        access = "public" if files or r.random() < .5 else f'signed_by({r.choice(ways)}, settings.{r.choice(["link_key", "job_key"])})'
         takes, name = "{ " + ", ".join(['o: Email as "e-mail"', "b: Text max 9", *files]) + " }", f"Outside{n}"
         text = s.every("form", ["o", "b", *[f.split(":")[0] for f in files]], text)
         kind, takes = (f"type {name} {takes}\n", name) if r.random() < .5 else ("", takes)
@@ -813,7 +829,8 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
         """A test that opens pages. Only the compiler looks at these."""
         def step():
             who = s.r.choice(["ann", "bob"])
-            return f"as {who} " + s.pick(lambda: "get leads_to", lambda: f'get "/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}"', lambda: f'post "/signed" {{ x: {s.e("Text", 1)} }}')
+            return f"as {who} " + s.pick(lambda: "get leads_to", lambda: f'get "/find?q={{{s.e("Text", 1)}}}&n={{{s.e("Int", 1)}}}"', lambda: f'post "/signed" {{ x: {s.e("Text", 1)} }}',
+                lambda: f'post "/sent" {{ "e-mail": "a@example.com", parcel: Parcel {{ a: {s.e("Text", 1)}, b: {s.e("Decimal<2>", 1, True)}, c: {s.e("[Color]", 1, True)} }}, all: {s.e("[Int]", 1)}, k: {s.e("Color", 1)}{s.r.choice(["", ", note: none", ", note: " + s.e("Text", 1)])} }}')
         def line(): return s.r.choice(["assert status == 200", "assert text contains html", 'assert leads_to != "" or status < 400'])
         # What only a server sets has no value in a test, also not through a function.
         before, s.scope, all_of_them = s.scope, [], s.functions
@@ -927,7 +944,7 @@ def tables(code):
     # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
     out[:0] = [f"CREATE TABLE op_session (token bytea, user_id {person}, expires timestamptz, password bytea);", f"CREATE TABLE op_token (id bigint, hash bytea, user_id {person}, purpose text, expires timestamptz, account bytea);",
                 "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);",
-                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);", "CREATE TABLE op_program (id bigint, name text, whose text, args text[], heard text[], ended text[], starter text, UNIQUE (name, whose));"]
+                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);", "CREATE TABLE op_program (id bigint, name text, whose text, args text[], heard text[], ended text[], starter text, called text[], files bigint[], input text[], closed boolean, UNIQUE (name, whose));"]
     return out, later
 
 # What a table in MySQL or MariaDB can have where a program has this.

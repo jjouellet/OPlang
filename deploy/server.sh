@@ -172,10 +172,15 @@ name=op_$short
 # the old version during an update cannot look into the new one.
 [ ${#short} -le 28 ] || short=${short:0:19}_$hash
 user() { echo "op$1_$short"; }
-# Makes all three, unless they are there.
+# What starts the programs of the server that a site names is a service of its own, with a user of
+# its own. No domain has a _ in it, so no other site has a service with this name.
+worker=opw_$short works=oplang-work_$domain@
+# Whether the version in place $1 starts any.
+starts() { [ -n "$1" ] && [ -e "$home/$1/programs" ]; }
+# Makes all of them, unless they are there.
 accounts() {
   local each
-  for each in "$name" "$(user a)" "$(user b)"; do
+  for each in "$name" "$(user a)" "$(user b)" $([ ! -e programs ] || echo "$worker"); do
     id -u "$each" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$each"
   done
 }
@@ -251,6 +256,17 @@ heard() { journalctl --sync 2>/dev/null || true; journalctl -q -u "$1" --since "
 # Stops these for good. One by one, because an older systemd does nothing at all
 # when one of them is not there.
 off() { local each; for each; do systemctl -q disable --now "$each" 2>/dev/null || true; done; }
+# Lets the version in place $1 start programs, if it has any. What goes wrong is in $wrong.
+start_worker() {
+  starts "$1" || return 0
+  systemctl -q enable "$works$1.service"
+  if ! systemctl restart "$works$1.service" 2>/dev/null; then
+    heard "$works$1" | tail -n 15 >&2 || true
+    wrong="the site works, but what starts its programs does not, for the reason above"
+  else
+    heard "$works$1" | grep -E '^\[note\] (There is no program|Nothing keeps|The system does not let)' | sort -u >&2 || true
+  fi
+}
 # Starts the program in place $1. If its front page does not work, this says why.
 trouble() {
   local code
@@ -306,7 +322,7 @@ rewrite() { same "$2" "$1" || { cp -p "$1" "$1.oplang" && cat "$2" >"$1.oplang" 
 # Lets all users of this site in as the one who has its database. With `out`, there is
 # no such site any more.
 let_in() {
-  local each people rules all
+  local each people rules all workers
   people=$(sql 'show ident_file') rules=$(sql 'show hba_file')
   if [ "${1:-}" = out ]; then
     sed "/^oplang [^ ]* $name\$/d" "$people" >people
@@ -318,10 +334,14 @@ let_in() {
   # older versions, has to name a group. Before Postgres 15, a site could put anyone into
   # that, such as `postgres`, who then got in nowhere.
   all=$(sed -n 's/^oplang [^ ]* \(op_[^ ]*\)$/local \1,\1.new,\1.before \1 peer map=oplang/p' people | sort -u)
+  # What starts programs has a password. By its user, those programs would get in too, and with any
+  # database they could give it another password.
+  workers=$(sql "select format('local all %s scram-sha-256 # oplang', rolname) from pg_roles where rolname like 'opw\\_%' order by 1")
+  all+=${workers:+$'\n'$workers}
   # The first line that fits counts, so these have to be at the top.
   {
     [ -z "$all" ] || printf '# Made by `oplang deploy`: which users are which site is in %s.\n%s\n' "${people##*/}" "$all"
-    sed '/^# Made by `oplang deploy`: which users are which site is in /d; /^local .* peer map=oplang$/d' "$rules"
+    sed '/^# Made by `oplang deploy`: which users are which site is in /d; /^local .* peer map=oplang$/d; /^local .* scram-sha-256 # oplang$/d' "$rules"
   } >rules
   rewrite "$people" people
   rewrite "$rules" rules
@@ -370,19 +390,24 @@ load() {
   # Until it has looked at the new tables, Postgres takes long ways through them.
   own_sql "$next" <<<'set client_min_messages = error; analyze'
   # Whoever comes now waits until the program is back.
+  ! starts "$old" || systemctl stop "$works$old.service"
   systemctl stop "$unit$old".{socket,service}
-  swap "$next" "$before" || { systemctl start "$unit$old.service" || true; spoiled "someone keeps the database busy"; }
+  swap "$next" "$before" || { systemctl start "$unit$old.service" || true; again; spoiled "someone keeps the database busy"; }
   why=$(trouble "$old")
   if [ -n "$why" ]; then
     heard "$unit$old.*" | tail -n 15 >&2 || true
     systemctl stop "$unit$old".{socket,service}
     swap "$before" "$next"
     systemctl start "$unit$old.service" || true
+    again
     drop "$next"
     fail "with this backup, $why. So the site has the data again that it had before."
   fi
+  again
   [ ! -e "$home/coming" ] || drop "$before"
 }
+# The programs can start again too. While a site moves here, they only do so on the old server.
+again() { [ -e "$home/coming" ] || start_worker "$old"; }
 # Database $1 becomes the one of the site, and that one gets the name $2.
 swap() {
   sql "select count(pg_terminate_backend(pid)) from pg_stat_activity where datname in ('$name', '$1')" >/dev/null
@@ -589,6 +614,8 @@ back() {
 # there either, the timer still does it.
 goes_on() {
   systemctl start "$unit$old.service"
+  start_worker "$old"
+  [ -z "$wrong" ] || say "error: $wrong." >&2
   # An empty one is from an older version, when the disk was full.
   [ ! -s "$home/site" ] || sh -c "$(back)"
   reread
@@ -599,7 +626,7 @@ shut() {
   settled
   [ ! -e "${sites:?}/${domain:?}" ] || { rm "${sites:?}/${domain:?}"; reread; }
   systemctl stop "$opener.service" "$daily.service" 2>/dev/null || true
-  off "$daily.timer" "$unit"{a,b}.{socket,service}
+  off "$daily.timer" "$works"{a,b}.service "$unit"{a,b}.{socket,service}
 }
 
 # ---- everything but putting it online ----
@@ -642,6 +669,7 @@ case $does in
     stored || fail "the database of $domain is not on this server, because it has a DATABASE_URL, or no tables. If it is somewhere else, put the backup back there."
     [ -z "$id" ] || { say "Fetching it..."; (umask 077; keep get "$id" | gzip -1 >saved); }
     load
+    [ -z "$wrong" ] || say "error: $wrong." >&2
     exit
     ;;
   forget) drop "$name.before"; exit ;;
@@ -652,22 +680,23 @@ case $does in
     say "Taking it off..."
     shut
     certificates $storage | while read -r each; do rm -rf "${storage:?}/${each:?}"; done
-    rm -f "${units:?}/${unit:?}".{socket,service} "${units:?}/${daily:?}".{service,timer}
+    rm -f "${units:?}/${works:?}.service" "${units:?}/${unit:?}".{socket,service} "${units:?}/${daily:?}".{service,timer}
     systemctl daemon-reload
-    systemctl reset-failed "$daily.service" "$unit"{a,b}.{socket,service} 2>/dev/null || true
+    systemctl reset-failed "$daily.service" "$works"{a,b}.service "$unit"{a,b}.{socket,service} 2>/dev/null || true
     # This can stop anywhere, and is done again then. So each step only needs what is
     # still there after the ones before it.
     if postgres; then
       # What it had before its last restore is not among these. If that is here after all,
       # nobody has it, and then the role cannot go either.
       for each in "$name"{,.new}; do drop "$each"; done
+      sql "drop role if exists \"$worker\""
       sql "drop role if exists \"$name\""
       let_in out
     fi
     # From here on there is no program.
     rm -f "${home:?}/current"
-    rm -rf "/var/cache/oplang/${domain:?}" "/opt/oplang/${domain:?}"
-    for each in "$name" "$(user a)" "$(user b)"; do
+    rm -rf "/var/cache/oplang/${domain:?}" "/var/lib/oplang/${domain:?}" "/opt/oplang/${domain:?}"
+    for each in "$name" "$(user a)" "$(user b)" "$worker"; do
       id -u "$each" >/dev/null 2>&1 || continue
       # Such as a `psql` that someone still has open, now without a database.
       for _ in $(seq 20); do pkill -KILL -u "$each" 2>/dev/null || break; sleep 0.1; done
@@ -711,7 +740,7 @@ Description=$domain, which goes on here if its move does not get to an end
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/bin/flock /run/oplang-deploy.lock /bin/sh -c "[ -e '$home/moved' ] || [ ! -s '$home/site' ] || { $(back); systemctl start '$unit$old.service' caddy; systemctl reload-or-restart caddy; }"
+ExecStart=/usr/bin/flock /run/oplang-deploy.lock /bin/sh -c "[ -e '$home/moved' ] || [ ! -s '$home/site' ] || { $(back); systemctl start '$unit$old.service' caddy$(! starts "$old" || echo " '$works$old.service'"); systemctl reload-or-restart caddy; }"
 END
     printf '# Made by `oplang move`.\n[Unit]\nDescription=%s, when it goes on here\n\n[Timer]\nOnActiveSec=%s\nAccuracySec=1\n\n[Install]\nWantedBy=timers.target\n' "$domain" "$3" >timer
     for each in service timer; do place $each "$units/$opener.$each"; done
@@ -719,6 +748,8 @@ END
     systemctl -q enable --now "$opener.timer"
     { others "$home/site"; closed; } >page
     tell page || { rm "${home:?}/site"; settled; fail "Caddy does not take the page that says so. So $domain goes on here."; }
+    # First, because how its programs ended has to come along too.
+    ! starts "$old" || systemctl stop "$works$old.service"
     systemctl stop "$unit$old".{socket,service}
     exit
     ;;
@@ -746,7 +777,7 @@ END
     fi
     echo "$3" >to
     place to "$home/moved"
-    off "$daily.timer" "$unit$old".{socket,service}
+    off "$daily.timer" "$works"{a,b}.service "$unit$old".{socket,service}
     rm "${home:?}/site"
     settled
     exit
@@ -767,6 +798,7 @@ END
     rm -f "${home:?}/coming"
     systemctl kill -s USR1 "$unit$old.service" || true
     why=$(trouble "$old")
+    start_worker "$old"
     [ -z "$why" ] || { heard "$unit$old.*" | tail -n 15 >&2 || true; wrong="$domain has moved here, but $why"; }
     backups "$old"
     # If its database is somewhere else, the old server had the same one. Up to here, that
@@ -803,6 +835,9 @@ accounts
 # An older `deploy` had one user for both places.
 [ -z "$old" ] || chgrp "$(user "$old")" "$home/$old/app"
 mkdir -p "$to"
+# What the version before the old one has started can still run. This ends that.
+[ ! -e "$units/$works.service" ] || off "$works$new.service"
+if [ -e programs ]; then : >"$to/programs"; else rm -f "${to:?}/programs"; fi
 # Until a move is done, the old server still does all jobs. Here, each would run twice.
 if [ -n "$moving" ]; then echo OP_JOBS_LATER=1 >"$home/coming"; else rm -f "${home:?}/coming"; fi
 # Only its own user has to run it.
@@ -947,6 +982,14 @@ fi
 if [ -n "$ours" ]; then
   [ -n "$(sql "select 1 from pg_roles where rolname = '$name'")" ] || sql "create role \"$name\" login"
   exists "$name" || database "$name"
+  if [ -e programs ]; then
+    [ -s "$home/worker.word" ] || od -An -N24 -tx1 /dev/urandom | tr -d ' \n' | secret "$home/worker.word"
+    [ -n "$(sql "select 1 from pg_roles where rolname = '$worker'")" ] || sql "create role \"$worker\" login in role \"$name\""
+    # Not as an argument, because others on the server could see that. All that it makes is of the
+    # one who has the database.
+    (cd / && runuser -u postgres -- psql -qtAX -v ON_ERROR_STOP=1 >/dev/null) <<<"set password_encryption = 'scram-sha-256'; alter role \"$worker\" password '$(<"$home/worker.word")'; alter role \"$worker\" set role = '$name'"
+    address "$name" | sed "s|//$name@|//$worker:$(<"$home/worker.word")@|" | secret "$home/worker"
+  fi
   let_in
   # The others still need some, whatever this one does.
   sql "alter role \"$name\" connection limit $(($(sql 'show max_connections') * 3 / 4))"
@@ -1020,6 +1063,52 @@ $safe
 WantedBy=multi-user.target
 END
 for kind in socket service; do place $kind "$units/$unit.$kind"; done
+if [ -e programs ]; then
+  # Programs need more than a site does, such as code that they make while they run, and a place for
+  # their own files. But they do not get at the settings of the site or into its database: what
+  # starts them has both, and does not show them.
+  cat >service <<END
+# Made by \`oplang deploy\`, which writes it again each time.
+[Unit]
+Description=$domain, what starts its programs (%i)
+After=network-online.target postgresql.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=$worker
+# For the app itself, which is of this group.
+SupplementaryGroups=$(user %i)
+EnvironmentFile=$home/%i/settings
+EnvironmentFile=$home/%i/own
+$([ -z "$ours" ] || echo "EnvironmentFile=$home/worker")
+# After a crash, only the version that is online starts again.
+ExecCondition=+/bin/sh -c '[ "\$\$(readlink $home/current)" = %i ]'
+ExecStart=$home/%i/app work
+StandardOutput=journal
+Type=notify
+TimeoutStartSec=40
+# After an update, the one before ends by itself, once all that it has started has.
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=40
+# Each program gets a group with limits of its own. One that needs too much ends alone.
+Delegate=yes
+OOMPolicy=continue
+MemoryMax=50%
+$safe
+ProtectControlGroups=no
+MemoryDenyWriteExecute=no
+RestrictAddressFamilies=AF_NETLINK
+# The only place that is theirs, and that stays: /var/lib/oplang/$domain
+StateDirectory=oplang/$domain
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
+END
+  place service "$units/$works.service"
+fi
 systemctl daemon-reload
 say "Starting it..."
 began=$(date +%s)
@@ -1077,7 +1166,13 @@ if [ -n "$old" ]; then
   # Until the last request on the way to it has arrived. It finishes them all.
   sleep 1
   systemctl stop --no-block "$unit$old".{socket,service}
+  # What it has started goes on to its end.
+  if starts "$old"; then
+    systemctl -q disable "$works$old.service"
+    systemctl kill --kill-who=main -s USR1 "$works$old.service" 2>/dev/null || true
+  fi
 fi
+[ -n "$moving" ] || start_worker $new
 same backups "$home/backup" || secret "$home/backup" "$name" <backups
 [ ! -e backup.key ] || { secret "$home/backup.key" "$name" <backup.key; place backup.key.pub "$home/backup.key.pub"; }
 [ -z "$left" ] || fail "the new version is online, but the database still has rules that only the old one needed, for the reason above. They can refuse what the new one allows. Run this again."

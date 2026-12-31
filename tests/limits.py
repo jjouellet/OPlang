@@ -363,6 +363,11 @@ def few_database_connections():
         return {x: seen.count(x) for x in set(seen)}, (done, soon), "".join(s.said() for s in all)
     seen, done, said = rush(2)
     check("during an update, both versions have enough connections, also for jobs", set(seen) == {200} and done[0] and said.count("with 2 threads") == 2 and "[later]" not in said and "did not work" not in said, (seen, done, said))
+    # One that was just closed still counts for a moment, and here others hold all of them.
+    held = [subprocess.Popen(["psql", "-qc", "select pg_sleep(1.5)", f"postgres://few:few@{PG}/few"], stdout=subprocess.DEVNULL) for _ in range(14)]
+    full = until(lambda: psql("postgres", "select count(*) from pg_stat_activity where usename = 'few' and state = 'active'") == "14", 5)
+    s = Server(FEATURES, user="few:few", db="few"); seen = s.ask("GET", "/items/all")[0]; s.stop()
+    check("a program waits a moment for a connection that is not free yet", full and seen == 200 and "53300" not in s.said() and [h.wait(9) for h in held] == [0] * 14, (full, seen, s.said()))
     seen, done, said = rush(1, OP_THREADS=9)
     check("too few connections is busy, not broken", 200 in seen and set(seen) <= {200, 503} and done[1] and "database allows 14" in said, (seen, done, said))
 

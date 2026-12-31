@@ -2,13 +2,13 @@
 //! visitors who each have their own cookies.
 use crate::server::App;
 use crate::tls::Database;
-use crate::{Bump, Ctx, Pool, Req, Stop};
+use crate::{Bump, Ctx, Pool, Req, SecretKey, Signer, Stop};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,17 @@ pub struct World {
     all: BTreeMap<&'static str, BTreeMap<String, String>>,
     database: Option<(String, String)>,
     log: PathBuf,
+    own: PathBuf,
+    /// The settings that its server has.
+    made_up: &'static [(&'static str, &'static str)],
 }
+/// What someone sends: the fields of a form, or of an object in JSON, without its braces.
+pub enum Sends<'a> {
+    Form(&'a [(&'a str, &'a str)]),
+    Json(&'a str),
+}
+/// How a service signs that, and the setting with its key.
+type Signed = Option<(Signer, &'static str)>;
 /// What came back.
 pub struct Seen<'a> {
     pub status: i64,
@@ -89,6 +99,19 @@ pub fn untrue() -> Stop {
 pub fn nothing() -> Stop {
     Stop::Internal("there is nothing before the `?`".into())
 }
+/// This program with what only a test gives it: nothing of a real site, so that a test says
+/// the same everywhere.
+fn command<A: App>(own: &Path, what: &str, port: u16, database: Option<&(String, String)>) -> Command {
+    let mut c = Command::new(own);
+    c.arg(what).env_clear().envs(A::MADE_UP.iter().copied());
+    // A job would run at some moment, and a test would not always say the same.
+    c.envs([("HOST", "127.0.0.1"), ("OP_THREADS", "1"), ("OP_MAIL", "log"), ("OP_JOBS", "0")]).env("PORT", port.to_string()).env("OP_URL", format!("http://127.0.0.1:{port}"));
+    if let Some((url, _)) = database {
+        c.env("DATABASE_URL", url);
+    }
+    c.stdin(Stdio::null());
+    c
+}
 /// Which line ended a test, and why.
 pub fn ended(at: &str, why: Stop) -> String {
     let why = match why {
@@ -133,24 +156,18 @@ impl World {
             database = Some((within(&place, &name).ok_or_else(|| format!("{PLACE} is not an address of a database"))?, place));
         }
         let own = std::env::current_exe().map_err(|e| e.to_string())?;
-        let command = |what: &str| -> Result<Command, String> {
+        let to_log = |what: &str| -> Result<Command, String> {
             let out = to.try_clone().map_err(|e| e.to_string())?;
-            let mut c = Command::new(&own);
-            // Nothing of a real site, so that a test says the same everywhere.
-            c.arg(what).env_clear().envs(A::MADE_UP.iter().copied());
-            c.envs([("HOST", "127.0.0.1"), ("OP_THREADS", "1"), ("OP_MAIL", "log")]).env("PORT", port.to_string()).env("OP_URL", format!("http://127.0.0.1:{port}"));
-            if let Some((url, _)) = &database {
-                c.env("DATABASE_URL", url);
-            }
-            c.stdin(Stdio::null()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+            let mut c = command::<A>(&own, what, port, database.as_ref());
+            c.stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
             Ok(c)
         };
         let said = || std::fs::read_to_string(&log).unwrap_or_default().trim().to_string();
         let ready = || -> Result<Child, String> {
-            if database.is_some() && !command("migrate")?.status().map_err(|e| e.to_string())?.success() {
+            if database.is_some() && !to_log("migrate")?.status().map_err(|e| e.to_string())?.success() {
                 return Err(said());
             }
-            let mut server = command("serve")?.spawn().map_err(|e| e.to_string())?;
+            let mut server = to_log("serve")?.spawn().map_err(|e| e.to_string())?;
             let end = Instant::now() + WAIT;
             // Whatever answers there could also be something else.
             while !said().lines().any(|l| l.starts_with("Listening on ")) {
@@ -164,7 +181,7 @@ impl World {
             Ok(server)
         };
         match ready() {
-            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log }),
+            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log, own, made_up: A::MADE_UP }),
             Err(why) => {
                 clear(&database, &log);
                 Err(format!("the program does not start: {why}"))
@@ -173,15 +190,49 @@ impl World {
     }
 
     /// Someone asks for a page, or sends a form.
-    pub async fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, Stop> {
+    pub async fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, sends: Sends<'_>, signed: Signed) -> Result<Seen<'a>, Stop> {
         // The server only sees rows once they are saved.
         cx.end(true, WAIT).await?;
-        let seen = self.ask(cx, who, method, to, fields).map_err(Stop::Internal);
+        let seen = self.ask(cx, who, method, to, sends, signed).map_err(Stop::Internal);
         // That was waiting too, and all in one turn.
         cx.paused();
         seen
     }
-    fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, String> {
+    /// Lets a program say something, or end. The jobs that wait run before that, because one of
+    /// them can start it, and those that hear of it run after that.
+    #[cfg(feature = "programs")]
+    async fn play<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, what: crate::programs::Play<'_>) -> Result<(), Stop> {
+        cx.end(true, WAIT).await?;
+        let done = async {
+            self.due::<A>()?;
+            let (url, _) = self.database.as_ref().ok_or("there is no database")?;
+            let db = crate::connect(&Database::new(url)?).await?;
+            crate::programs::play(&db, p, what).await?;
+            self.due::<A>()
+        };
+        let done = done.await.map_err(Stop::Internal);
+        cx.paused();
+        done
+    }
+    #[cfg(feature = "programs")]
+    fn due<A: App>(&self) -> Result<(), String> {
+        let done = command::<A>(&self.own, "due", self.port, self.database.as_ref()).output().map_err(|e| e.to_string())?;
+        let said = String::from_utf8_lossy(&done.stderr);
+        // It would run again later, which no test waits for.
+        for l in said.lines().filter(|l| l.starts_with("[job]")) {
+            say!("      {l}");
+        }
+        if done.status.success() { Ok(()) } else { Err(format!("its jobs do not run: {}", said.trim())) }
+    }
+    #[cfg(feature = "programs")]
+    pub async fn says<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, lines: &[&str]) -> Result<(), Stop> {
+        self.play::<A>(cx, p, crate::programs::Play::Says(lines)).await
+    }
+    #[cfg(feature = "programs")]
+    pub async fn ends<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, code: i64, errors: &str, files: &[(&str, &str)]) -> Result<(), Stop> {
+        self.play::<A>(cx, p, crate::programs::Play::Ends { code, errors, files }).await
+    }
+    fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, sends: Sends<'_>, signed: Signed) -> Result<Seen<'a>, String> {
         let to = to.split('#').next().unwrap_or("");
         let own = format!("http://127.0.0.1:{}", self.port);
         let to = to.strip_prefix(&own).unwrap_or(to);
@@ -189,14 +240,23 @@ impl World {
             return Err(format!("`{to}` is not an address of this site"));
         }
         let mut form = crate::Buf::new_in(cx.arena);
-        for (name, value) in fields {
-            if !form.is_empty() {
-                form.push('&');
+        let kind = match sends {
+            Sends::Form(fields) => {
+                for (name, value) in fields {
+                    if !form.is_empty() {
+                        form.push('&');
+                    }
+                    crate::value::percent(&mut form, name);
+                    form.push('=');
+                    crate::value::percent(&mut form, value);
+                }
+                "application/x-www-form-urlencoded"
             }
-            crate::value::percent(&mut form, name);
-            form.push('=');
-            crate::value::percent(&mut form, value);
-        }
+            Sends::Json(fields) => {
+                form.extend(["{", fields, "}"]);
+                "application/json"
+            }
+        };
         let mine = self.all.entry(who).or_default();
         let cookies: Vec<String> = mine.iter().map(|(n, v)| format!("{n}={v}")).collect();
         let mut ask = format!("{method} {to} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: text/html\r\n", self.port);
@@ -204,7 +264,11 @@ impl World {
             ask += &format!("Cookie: {}\r\n", cookies.join("; "));
         }
         if method != "GET" {
-            ask += &format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len());
+            ask += &format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", form.len());
+        }
+        if let Some((by, key)) = signed {
+            let key = self.made_up.iter().find(|s| s.0 == key).ok_or_else(|| format!("{key} has no value in a test"))?.1;
+            by.sign(SecretKey(key), form.as_bytes()).iter().for_each(|(name, value)| ask += &format!("{name}: {value}\r\n"));
         }
         let send = |work: &str| {
             let ask = format!("{ask}{work}\r\n{form}");
@@ -319,11 +383,11 @@ mod tests {
             one.write_all(b"HTTP/1.1 200 OK\r\n\r\nslow").unwrap();
         });
         let log = std::env::temp_dir().join(format!("op_slow_{port}"));
-        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log };
+        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log, own: PathBuf::new(), made_up: &[] };
         crate::testing(|cx| {
             rt.block_on(waiting(cx, async {
                 cx.tick();
-                let seen = w.step(cx, "ann", "GET", "/", &[]).await.unwrap_or_else(|why| panic!("{}", ended("", why)));
+                let seen = w.step(cx, "ann", "GET", "/", Sends::Form(&[]), None).await.unwrap_or_else(|why| panic!("{}", ended("", why)));
                 assert_eq!((seen.status, seen.text), (200, "slow"));
                 cx.tick();
             }));

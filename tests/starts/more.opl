@@ -5,14 +5,43 @@ program brief settings.agent_path max 1 minutes
 program quiet settings.agent_path { "PLAIN": "a {settings.plain}" } max 1 hour silent 1 minute
 program missing "/usr/local/bin/there-is-no-such-program"
 program quick settings.quick_path
+program asks settings.agent_path input
+program screen settings.agent_path terminal input silent 5 minutes
+program tight settings.agent_path memory 64 MB processors 1
+program maker settings.agent_path gives "out.txt" max 1_000, "more.bin" max 10
+table Paper owned by run { run: Id<Run> cascade, file: File, made: Bool = false, index .run, .id }
 
-job more(id: Id<Run>, which: Text, again: Bool) uses db.read, programs {
+job more(id: Id<Run>, which: Text, again: Bool) uses db.read, db.write, programs {
   let r = db.one(Run any_owner where .id == id)?
   if which == "brief" { brief.start(r.id, ["--", r.question], heard, ended) }
   if which == "quiet" { quiet.start(r.id, ["--", r.question], heard, ended) }
   if which == "missing" { missing.start(r.id, [], heard, ended) }
   if which == "quick" { quick.start(r.id, ["{r.id}", "--model={r.question}", "page {r.question}", r.model, if r.why == "" { "--none" } else { "--some" }, "--", r.question, "-{r.question}"], heard, ended) }
+  if which == "asks" { asks.start(r.id, ["--", r.question], heard, ended) }
+  if which == "screen" { screen.start(r.id, ["--", r.question], heard, ended) }
+  if which == "tight" { tight.start(r.id, ["--", r.question], heard, ended) }
+  if which == "maker" {
+    let paper = db.insert(Paper any_owner { run: r.id, file: db.one(Paper any_owner where .made == false order .id desc)?.file, made: true })
+    maker.start(r.id, ["--", r.question], heard, kept, { "in.txt": paper.file })
+  }
   if again { quiet.start(r.id, ["--", "again"], heard, ended) }
+}
+job kept(id: Id<Run>, how: Ended) uses db.write {
+  if let f = how.file("out.txt") { db.insert(Paper any_owner { run: id, file: f, made: true }) }
+  if let f = how.file("more.bin") { db.insert(Paper any_owner { run: id, file: f, made: true }) }
+  db.update(Run any_owner where .id == id and .state == RunState.Working set .state = if how.ok() { RunState.Done } else { RunState.Failed }, .why = if how.errors() == "" { how.why() } else { "{how.why()}\n{how.errors()}" })
+}
+job answer(id: Id<Run>, which: Text, line: Text?) uses programs {
+  if let l = line {
+    if which == "asks" { asks.tell(id, l) } else { screen.tell(id, l) }
+  } else {
+    if which == "asks" { asks.close(id) } else { screen.close(id) }
+  }
+}
+route POST "/runs/{id: Id<Run>}/answer" access signed_in(user) form { which: Text max 20, line: Text? max 200_000 } uses db.read, jobs {
+  let r = db.one(Run where .id == id and .person == user.id)?
+  jobs.start(answer(r.id, form.which, form.line))
+  return redirect("/runs/{r.id}")
 }
 route POST "/more" access signed_in(user) form { which: Text max 20, question: Text max 1_000, again: Bool } uses db.write, jobs {
   let r = db.insert(Run { person: user.id, model: Model.Small, question: form.question, state: RunState.Waiting })

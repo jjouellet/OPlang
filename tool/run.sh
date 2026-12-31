@@ -168,7 +168,48 @@ opens_pages() {
   local end=$'\001' gap
   gap="([[:space:]$end]|//[^$end]*$end)"
   { find "$at" -name '*.opl' -type f -exec cat {} + 2>/dev/null || true; } | LC_ALL=C tr '\n' '\001' |
-    LC_ALL=C grep -aE "(^|[^a-zA-Z0-9_])as$gap+[a-z][a-z0-9_]*$gap+(get|post|put|patch|delete)([^a-zA-Z0-9_]|\$)" >/dev/null
+    LC_ALL=C grep -aE "(^|[^a-zA-Z0-9_])as$gap+[a-z][a-z0-9_]*$gap+(get|post|put|patch|delete|say|end)([^a-zA-Z0-9_]|\$)" >/dev/null
+}
+# Starts the programs that an app names, outside of the container that builds it: only here are they.
+# For each version of the app, the container leaves in $share the app itself, which is its worker,
+# and its settings. What a worker before that has started still goes on to its end.
+beside() {
+  local seen= n= line= all=() each over= gone=1
+  # What ends the app, or closes its terminal, comes here too. This is what cleans up after that.
+  trap '' INT HUP; trap 'over=yes' TERM
+  # Whoever started this can be gone without a word.
+  while [ -z "$over" ] && kill -0 $$ 2>/dev/null; do
+    n=$(cat "$share/now" 2>/dev/null) || true
+    if [ -n "$n" ] && [ "$n" != "$seen" ]; then
+      for each in ${all[@]+"${all[@]}"}; do kill -USR1 "$each" 2>/dev/null || true; done
+      (
+        trap - TERM
+        # Not as arguments of anything, because everyone on this computer can see those.
+        while IFS= read -r -d '' line; do export "$line"; done <"$share/settings-$n"
+        rm -f "$share/settings-$n"
+        OP_WRITING=1 exec "$share/app-$n" work <"$share/alive"
+      ) &
+      all+=($!) seen=$n
+      # Each is a whole app. One that still runs does not need its file any more.
+      while [ $gone -lt "$n" ]; do rm -f "$share/app-$gone" "$share/settings-$gone"; gone=$((gone + 1)); done
+    fi
+    sleep 0.3
+  done
+  for each in ${all[@]+"${all[@]}"}; do kill "$each" 2>/dev/null || true; done
+  for each in ${all[@]+"${all[@]}"}; do wait "$each" 2>/dev/null || true; done
+  rm -rf "$share"
+}
+# Runs the app, with `beside` next to it.
+with_programs() {
+  local code=0
+  # Not `local`, because the end of all this needs it.
+  worker=; share=$(new_folder)
+  # Whatever ends this, a worker ends too, because then nobody holds this open any more.
+  mkfifo -m 600 "$share/alive"; exec 8<>"$share/alive"
+  trap 'kill $worker 2>/dev/null || true; wait $worker 2>/dev/null || true' EXIT
+  beside 8>&- & worker=$!
+  "${run[@]}" -v "$share":/programs -e OPLANG_PROGRAMS=/programs "$toolchain" "$@" 8>&- || code=$?
+  return $code
 }
 # The database for tests and demos, exactly this build of it.
 postgres=postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
@@ -195,6 +236,8 @@ with_db() {
 host_for_docker() { case ${HOST:-} in \[*) echo "$HOST" ;; *:*) echo "[$HOST]" ;; *) echo "${HOST:-127.0.0.1}" ;; esac; }
 # Runs a program with a throwaway database of its own.
 demo() {
+  local more=
+  for a; do case $a in --programs) more=$a ;; -*) stop "Usage: $me demo [folder] [--programs]" ;; esac; done
   folder "$@"; [ -d "$at" ] || stop "there is no folder $at."
   # From inside the folder, because the program is in the one where Docker starts.
   cd "$at"
@@ -230,7 +273,7 @@ demo() {
   done
   export DATABASE_URL=postgres://postgres:$word@${db:-$(docker port $demo 5432 | head -1)}/postgres
   echo "Open http://localhost:$PORT once it says Listening. Ctrl+C or \`$me stop\` stops it and deletes the demo data."
-  "${again[@]}" run
+  "${again[@]}" run $more
 }
 case ${1:-} in
   # The only one of these that needs neither Docker nor ssh.
@@ -246,6 +289,7 @@ case ${1:-} in
   demo) demo "$@"; exit ;;
   run)
     folder "$@"; kept_out_of_git "$at/.env"
+    programs=; for each; do [ "$each" != --programs ] || programs=yes; done
     run+=(--label "$ours_in_docker" --label "oplang-folder=$(real_folder "$at")")
     # The network of "host" is another one than that of this computer.
     if [ -n "${OPLANG_NETWORK:-}" ]; then :; elif [ -n "$apart" ]; then
@@ -256,6 +300,14 @@ case ${1:-} in
       echo "Note: Docker has a network of its own here. So for the app, localhost is not this computer, and it gets to no database there. \`$me demo\` brings a database of its own." >&2
     elif [ "${like#Docker Desktop}" != "$like" ]; then
       echo "Note: with Docker Desktop, this only works once you switch on Settings, Resources, Network, Enable host networking. Without that, no browser gets to the app, and the app gets to no database on this computer. \`$me demo\` works without it, and brings a database of its own." >&2
+    fi
+    if [ -n "$programs" ]; then
+      # Where Docker has a machine of its own, or a network, what runs here cannot be next to the app.
+      case $(uname)$apart$like in
+        *'Docker Desktop'* | *OrbStack* | Darwin* | Linuxyes*)
+          echo "Note: Docker does not share this computer with the app here. So \`--programs\` starts what is in its container, and nothing that is only on this computer." >&2 ;;
+        *) with_programs "$@"; exit ;;
+      esac
     fi ;;
   test) folder "$@"; if opens_pages; then trap no_db EXIT; with_db "$@"; exit; fi ;;
 esac

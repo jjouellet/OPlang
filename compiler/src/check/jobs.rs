@@ -37,7 +37,7 @@ fn always_starts(f: &Func) -> Vec<&str> {
     let started = |s| match s {
         &Stmt::Ex(Expr { k: E::Call(ref on, ref args), .. }) => match (&on.k, &args[..]) {
             (E::Field(on, m, _), [Expr { k: E::Call(job, _), .. }]) if m == "start" && matches!(&on.k, E::Name(n) if n == "jobs") => if let E::Name(n) = &job.k { Some(&n[..]) } else { None },
-            (E::Field(_, m, _), [_, _, _, Expr { k: E::Name(ended), .. }]) if m == "start" => Some(&ended[..]),
+            (E::Field(_, m, _), [_, _, _, Expr { k: E::Name(ended), .. }, ..]) if m == "start" => Some(&ended[..]),
             _ => None,
         },
         _ => None,

@@ -1473,8 +1473,7 @@ fn f(key: SecretKey) -> Text { return key.sign("x") }
 route POST "/x" access public form { a: Secret b: Text max 9 } { return json([f(form.a), f(form.b)]) }
 //# OP105 a key from a visitor as readable text
 route POST "/x" access public form { key: Text max 99 } uses secrets { return json(settings.link_key.equals(form.key)) }
-//# OP103 OP103 OP103 a key in a record, a table and a form
-type Box { key: SecretKey }
+//# OP103 OP103 a key in a table and in a form
 table Safe { keys: [SecretKey] }
 route POST "/x" access public form { key: SecretKey } { let _key = form.key return not_found() }
 //# OP101 what a key cannot do
@@ -1510,7 +1509,7 @@ settings { a_key: SecretKey min 16 max 16 b_key: SecretKey min 200 c_key: Secret
 route POST "/x" access public form { pin: Secret min 200 } { let _pin = form.pin return not_found() }
 //# OP103 a setting as the default of a column
 table Spot { name: Text max 99 = settings.shop_name }
-//# OP103 OP103 OP103 OP103 a key deep in a record
+//# OP103 OP103 OP103 a key deep in a record
 type Box { a: Map<Text, SecretKey> b: [[SecretKey]] c: [SecretKey?] d: SecretKey? }
 //# OP103 OP103 limits that leave no room
 settings { a_key: SecretKey min 201 }
@@ -1554,6 +1553,13 @@ route GET "/x" access signed_by(stripe, settings.link_key) { return not_found() 
 route POST "/x" access signed_by(stripe, settings.link_key) form { f: Upload max 9 } { return json(form.f.name()) }
 //# OP001 a rule without a key
 route POST "/x" access signed_by(stripe) { return not_found() }
+//# ok the time in a header of its own
+route POST "/x" access signed_by("x-signature", "x-timestamp", settings.link_key) body { a: Text max 9 } { return json(body.a) }
+//# OP300 OP300 the same header for both, and one in capitals
+route POST "/x" access signed_by("x-signature", "x-signature", settings.link_key) { return not_found() }
+route POST "/y" access signed_by("x-signature", "X-Timestamp", settings.link_key) { return not_found() }
+//# OP001 a way that has its headers already
+route POST "/x" access signed_by(stripe, "x-timestamp", settings.link_key) { return not_found() }
 
 // ---- names of others ----
 //# ok names in JSON, forms and addresses
@@ -1894,6 +1900,71 @@ program tool "/bin/tool" max 25 hours
 program tool "/bin/tool"
 fn f(id: Id<Note>) uses programs { tool.stop(id) }
 test "x" { f(db.insert(Note { owner: db.insert(User { email: "a@b.cd", password: password.hash("a long password"), name: "a" })?.id, title: "x" }).id) as ann get "/login" }
+//# ok a program that reads, gets files and gives some, with limits
+table Clip owned by person { person: Id<User> original: File small: File? }
+settings { word: Text }
+program agent "/bin/agent" { "WORD": "{settings.word}" } silent 5 minutes input terminal processors 2 max 1 hour memory 512 MB
+program video "/bin/video" gives "out.mp4" max 20_000_000, "sound_2.ogg" max 1 memory 2 GB
+job begin(id: Id<Clip>, first: Text) uses db.read, programs {
+  let c = db.one(Clip any_owner where .id == id)?
+  video.start(c.id, ["-i", "in.mov", "out.mp4"], heard, ended, { "in.mov": c.original, "in-2.mov": c.small? })
+  agent.start(c.id, [], heard, ended)
+  agent.tell(c.id, "about {first}")
+  agent.close(c.id)
+}
+job heard(id: Id<Clip>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Clip>, how: Ended) uses db.write { if let f = how.file("out.mp4") { db.update(Clip any_owner where .id == id set .small = f) } }
+test "it says something" {
+  let word = "two"
+  as agent say ["one", word]
+  as agent end 1 { errors: "no {word}" }
+  as video end 0 { "out.mp4": "not a film", "sound_2.ogg": "" }
+  as ann get "/login"
+  assert status == 200
+}
+//# OP510 OP510 a program that does not read
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.tell(id, "x") tool.close(id) }
+//# OP510 a visitor who tells a program something, without a job
+program tool "/bin/tool" input
+route POST "/x" access signed_in(user) uses programs { tool.tell(user.id, "x") return json(1) }
+//# OP510 a route for everyone that tells one something
+program tool "/bin/tool" input
+job answer(id: Id<Note>, line: Text) uses programs { tool.tell(id, line) }
+route POST "/x/{id: Id<Note>}" access public(visitor) limit 5 per hour uses jobs { let _v = visitor jobs.start(answer(id, "x")) return json(1) }
+//# OP105 OP105 OP102 OP510 OP105 OP105 files for a program that do not fit
+program tool "/bin/tool"
+table Clip { file: File }
+job begin(id: Id<Note>, name: Text, clip: Id<Clip>) uses programs, db.read {
+  let c = db.one(Clip where .id == clip)?
+  tool.start(id, [], heard, ended, { "../x": c.file, "-x": c.file, "a": c.file, "a": c.file, "{name}": c.file })
+  tool.start(id, [], heard, ended, { "a": "text" })
+  tool.start(id, [], heard, ended, ["a"])
+}
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP510 OP510 a file that no program makes
+program tool "/bin/tool" gives "a.txt" max 10
+job ended(id: Id<Note>, how: Ended) uses log { let _all = [how.file("b.txt") == none, how.file("{id}") == none] log.info("{id}") }
+//# OP105 OP102 OP306 files that a program cannot give
+program tool "/bin/tool" gives "a/b" max 10, "c" max 10, "c" max 10, "d" max 30_000_000
+//# OP306 more than all files of a program can have together
+program tool "/bin/tool" gives "a" max 25_000_000, "b" max 25_000_000, "c" max 25_000_000, "d" max 25_000_000, "e" max 1
+//# ok as much as they can have
+program tool "/bin/tool" gives "a" max 25_000_000, "b" max 25_000_000, "c" max 25_000_000, "d" max 25_000_000
+//# OP001 the same twice behind a program
+program tool "/bin/tool" input max 5 minutes input
+//# OP001 no memory at all
+program tool "/bin/tool" memory 0 MB
+//# OP001 memory without a unit
+program tool "/bin/tool" memory 512
+//# OP001 no processors
+program tool "/bin/tool" processors 0
+//# OP101 OP101 a visitor who says something in a test
+test "x" { as ann say ["x"] as ann end 0 as ann get "/login" assert status == 200 }
+//# OP510 OP105 OP105 what a program cannot have done in a test
+program tool "/bin/tool" gives "a.txt" max 10
+test "x" { as tool end 0 { "b.txt": "x" } as tool say "x" as tool end "x" as ann get "/login" assert status == 200 }
 //# ok a type of the program's own with that name
 type Ended { at: Int }
 fn f(e: Ended) -> Int { return e.at }
@@ -1948,6 +2019,82 @@ service b "https://b.example.com" { "authorization": settings.hub, "x-auth": "ab
 settings { public_a_key: Text = "abc" public_user: Text = "me" b_key: SecretKey user: Text = "me" }
 service a "https://a.example.com" { "x-api-key": settings.public_a_key, "x-key-kind": "abc", "x-tokens": "1", "authorization": basic("{settings.public_user}:none") }
 service b "https://b.example.com" { "x-api-key": settings.b_key, "authorization": basic("{settings.user}:{settings.b_key}"), "x-auth-email": settings.user }
+//# ok headers for one call
+settings { hub_key: SecretKey public_hub_key: Text = "a" }
+service hub "https://api.example.com" { "x-a": "1" }
+type Access { token: SecretKey as "access_token" more: SecretKey? n: Int? }
+fn enter() -> Access? uses http.write, secrets { return hub.post("/token", {"a": "b"}, {"authorization": "Bearer {settings.hub_key}"}).read(Access) }
+fn f(n: Int, who: Text) -> [Int] uses http.read, http.write, secrets {
+  let a = enter() ?? Access { token: settings.hub_key }
+  return [hub.get("/x", {"authorization": "token {a.token}", "x-b": who, "accept": "text/{who}"}).status(), hub.delete("/x", {"x-n": n}).status(), hub.put("/x", n, {"idempotency-key": "order-{n}"}).status(),
+    hub.post_form("/x", {"a": who}, {"x-api-key": a.more ?? settings.hub_key}).status(), hub.patch("/x", [who], {"x-api-key": settings.public_hub_key}).status(), hub.get("/x", {}).status(), a.n ?? 0]
+}
+//# OP302 OP302 OP302 OP302 a value from someone where a key goes
+settings { hub_key: SecretKey }
+service hub "https://api.example.com"
+fn f(who: Text) -> [Int] uses http.read, secrets {
+  return [hub.get("/x", {"authorization": "Bearer {who}"}).status(), hub.get("/x", {"x-api-key": who}).status(), hub.get("/x", {"cookie": "session=abc"}).status(), hub.get("/x", {"authorization": "{who} {settings.hub_key}"}).status()]
+}
+//# OP105 OP105 OP105 OP102 OP102 OP105 OP105 headers of one call that are not right
+service hub "https://api.example.com" { "x-a": "1" }
+fn f(n: Text, own: Map<Text, Text>) -> [Int] uses http.read {
+  return [hub.get("/x", {"X-B": n, "host": n, "x-c": "é"}).status(), hub.get("/x", {"x-b": n, "x-b": n, "x-a": n}).status(), hub.get("/x", {n: n}).status(), hub.get("/x", own).status()]
+}
+//# OP105 OP105 OP105 too much for a call, and values that a header cannot have
+service hub "https://api.example.com"
+fn f(n: Text?) -> [Int] uses http.read { return [hub.get("/x", {}, {}).status(), hub.get("/x", {"x-a": n}).status(), hub.get("/x", {"x-a": [1]}).status()] }
+//# OP302 OP302 a key out of an answer, on a page and in JSON
+service hub "https://api.example.com"
+type Access { token: SecretKey }
+route GET "/x" access public uses http.read { return page("x", <p>{hub.get("/x").read(Access)?.token}</p>) }
+route GET "/y" access public uses http.read { return json(hub.get("/x").read(Access)?) }
+//# OP103 OP103 OP103 OP103 a key that a visitor sends, that waits for a job, that a column keeps, and a list of them
+type A { token: SecretKey }
+type B { inner: A }
+type C { tokens: [SecretKey] }
+type D { token: SecretKey }
+type E { token: SecretKey }
+table Kept { n: Int d: D }
+job later(e: E) uses log { let _e = e.token log.info("x") }
+route POST "/x" access public body { b: B } uses jobs, secrets { let _t = body.b.inner.token jobs.start(later(E { token: settings.link_key })) return json(1) }
+//# OP103 OP103 a key in a form, and one with a length
+type A { token: SecretKey }
+type B { token: SecretKey min 20 }
+route POST "/x" access public form A { let _t = form.token return json(1) }
+//# OP105 a text that should be a key
+type A { token: SecretKey }
+fn f(t: Text) -> A { return A { token: t } }
+
+// ---- tokens that are signed ----
+//# ok a token for another service
+settings { app_key: PrivateKey app_id: Text = "7" }
+service github "https://api.github.com"
+type Access { token: SecretKey }
+fn pass(key: PrivateKey) -> SecretKey { return key.token({"iss": settings.app_id, "n": 5, "may": ["a", "b"], "https://a.example/b": true}, 9) }
+fn enter() -> SecretKey? uses http.write, secrets { return github.post("/app/access_tokens", {"a": 1}, {"authorization": "Bearer {pass(settings.app_key)}"}).read(Access)?.token }
+//# ok a type of that name
+type PrivateKey { a: Int }
+fn f(k: PrivateKey) -> Int { return k.a }
+//# OP103 OP302 OP103 OP103 private keys that may be missing, are written down, in a table and in a type
+settings { a: PrivateKey? b: PrivateKey = "x" }
+table Keep { k: PrivateKey }
+type Hold { k: PrivateKey }
+//# OP302 OP101 OP105 OP302 what a private key cannot do
+settings { app_key: PrivateKey }
+fn f() -> Text uses secrets { return "{settings.app_key}" }
+fn g() -> Text uses secrets { return settings.app_key.sign("a {1}") }
+fn h() -> SecretKey uses secrets { return settings.app_key }
+fn i() -> Text uses secrets { return "{settings.app_key.token({"a": 1}, 5)}" }
+//# OP202 a private key without saying so
+settings { app_key: PrivateKey }
+fn f() -> SecretKey { return settings.app_key.token({"iss": "a"}, 5) }
+//# OP105 OP105 OP105 OP105 OP105 OP102 OP302 tokens that are not right
+settings { app_key: PrivateKey }
+fn f(n: Int, t: Text) -> [Bool] uses secrets {
+  let k = settings.app_key
+  let _a = [k.token({"a": 1}, n), k.token({"a": 1}, 60), k.token({"exp": 1}, 5), k.token({t: 1}, 5), k.token("a", 5), k.token({"a": 1, "a": 2}, 5), k.token({"a": settings.link_key}, 5)]
+  return []
+}
 //# OP105 what every call says is fixed
 service hub "https://api.example.com" { "x-a": "{hub}" }
 //# OP102 OP102 OP102 names of services, and names that they take
@@ -6054,6 +6201,29 @@ test "pages" { as ann get "/notes/first" }
 test "pages" { as ann post "/save" { title: "a" } }
 //# OP506 a test that sends too much
 test "pages" { as ann post "/save" { title: "a", pin: "b", more: 1 } }
+//# ok JSON to a page, and names of others in quotes
+type Line { sku: Text max 9 n: Int min 1 max 9 }
+type Order { kind: Text max 9 as "the type" mail: Email key: Secret lines: [Line] max 9 note: Text? max 9 at: Time day: Date? }
+route POST "/orders" access public body Order { let _all = [body.mail, body.note ?? "", "{body.day ?? date("2026-01-01")}"] let _key = body.key let _at = body.at return json([l.sku for l in body.lines if l.n > 1 and body.kind == ""]) }
+route POST "/hook" access signed_by("x-sig", "x-time", settings.link_key) body { lines: [Line] max 9 } { return json([l.sku for l in body.lines if l.n > 1]) }
+route POST "/form" access signed_by(slack, settings.link_key) form { kind: Text max 9 as "type" } { return json(form.kind) }
+test "pages" {
+  let at = time.now()
+  as ann post "/orders" { "the type": "a", mail: "ann@example.com", key: "x", lines: [Line { sku: "a", n: 1 }], at: at }
+  as shop post "/hook" { lines: [] }
+  as shop post "/form" { "type": "a" }
+  assert status == 200
+}
+//# OP506 OP506 OP506 OP105 OP105 OP105 JSON that does not fit
+type Line { sku: Text max 9 }
+route POST "/x" access public body { n: Int min 1 max 9 lines: [Line] max 9 } { return json([l.sku for l in body.lines if body.n > 1]) }
+test "pages" {
+  as ann post "/x" { n: 1 }
+  as ann post "/x" { n: 1, n: 2, lines: [] }
+  as ann post "/x" { n: 1, lines: [], more: 1 }
+  as ann post "/x" { n: "1", lines: [Line { sku: 5 }] }
+  as ann post "/x" { n: none, lines: [] }
+}
 //# OP001 a test that does something else
 test "pages" { as ann look "/login" }
 //# OP101 what a page says, before one is open

@@ -28,9 +28,11 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang check [path] [--json] [--fix]   find problems (--fix repairs the mechanical ones)
   oplang test [path]                     check, then run the program's tests
   oplang build [path] [-o file]          make one native program, tuned for speed
-  oplang run [path]                      quick build, update the database, serve, and
+  oplang run [path] [--programs]         quick build, update the database, serve, and
                                          again after every change
-                                         (with the settings in the file .env there)
+                                         (with the settings in the file .env there;
+                                         --programs also starts the programs of this
+                                         computer that it names)
   oplang deploy you@server yourdomain.com [path]
                                          put it on a server, or update it there
                                          (with the settings in .env.yourdomain.com)
@@ -48,7 +50,7 @@ const HELP: &str = "oplang: a language and web framework for AI to write
                                          the last commit, and the other way around
   oplang notices [path] [-o file]        write down the licenses of all that is built into
                                          the program, for when you give it to others
-  oplang demo [path]                     run it with a throwaway database of its own
+  oplang demo [path] [--programs]        run it with a throwaway database of its own
   oplang stop [path]                     stop what run or demo has started there
   oplang guide                           print the language guide
   oplang practices                       print what compiles and can still be wrong
@@ -60,7 +62,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 50] = [
+const RUNTIME: [(&str, &str); 52] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -76,6 +78,7 @@ const RUNTIME: [(&str, &str); 50] = [
     ("src/worker.js", include_str!("../../runtime/src/worker.js")),
     ("src/visits.rs", include_str!("../../runtime/src/visits.rs")),
     ("src/work.rs", include_str!("../../runtime/src/work.rs")),
+    ("src/hold.rs", include_str!("../../runtime/src/hold.rs")),
     ("src/programs.rs", include_str!("../../runtime/src/programs.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
@@ -98,6 +101,7 @@ const RUNTIME: [(&str, &str); 50] = [
     ("src/parse.rs", include_str!("../../runtime/src/parse.rs")),
     ("src/password.rs", include_str!("../../runtime/src/password.rs")),
     ("src/pattern.rs", include_str!("../../runtime/src/pattern.rs")),
+    ("src/rsa.rs", include_str!("../../runtime/src/rsa.rs")),
     ("src/reload.js", include_str!("../../runtime/src/reload.js")),
     ("src/reload.print", include_str!("../../runtime/src/reload.print")),
     ("src/reply.rs", include_str!("../../runtime/src/reply.rs")),
@@ -607,7 +611,7 @@ fn write(s: &Source, made: &Made) -> Result<(PathBuf, PathBuf), String> {
     put(dir.join(".gitignore"), "*\n")?;
     // The parts of the runtime that only some programs need.
     let kept = |k| made.kept == Some(k);
-    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (made.programs, "programs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    let parts: Vec<_> = [(made.patterns, "patterns"), (made.signs, "rs256"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (made.programs, "programs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
     put(dir.join("Cargo.toml"), &MANIFEST.replace("path = \"rt\" }", &format!("path = \"rt\", features = {parts:?} }}")))?;
     put(dir.join("Cargo.lock"), LOCK)?;
     // For cargo all of our programs have the same name. After another one in this
@@ -767,6 +771,7 @@ fn fits(command: &str, options: &[String]) -> Result<(), String> {
         "check" => &["--json", "--fix"],
         "build" | "notices" => &["-o"],
         "deploy" => &["-o", "--site", "--for"],
+        "run" => &["--programs"],
         _ => &[],
     };
     match options.iter().find(|o| !has.contains(&o.as_str())) {
@@ -796,7 +801,7 @@ fn state(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
 }
 /// Builds a program and brings its database up to date. Gives what starts it, or `None`
 /// if the database says no.
-fn ready(s: &Source, made: &Made) -> Result<Option<Command>, String> {
+fn ready(s: &Source, made: &Made, programs: bool) -> Result<Option<Ready>, String> {
     // For a program, an empty setting is one that is not there.
     let local = settings_here(&s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
     let app = build(s, made, false, None)?;
@@ -812,19 +817,57 @@ fn ready(s: &Source, made: &Made) -> Result<Option<Command>, String> {
     if (made.stores || made.away) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
         return Ok(None);
     }
-    Ok(Some(command("serve")))
+    let work = match std::env::var_os("OPLANG_PROGRAMS").map(PathBuf::from) {
+        _ if !programs || !made.programs => None,
+        Some(dir) => {
+            hand_over(&own, &local, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            None
+        }
+        None => Some(command("work")),
+    };
+    Ok(Some(Ready { serve: command("serve"), work }))
+}
+/// What starts a program that is built.
+struct Ready {
+    serve: Command,
+    /// What starts the programs of the server, if that happens in here.
+    work: Option<Command>,
+}
+/// Puts the app with its settings into a folder for `tool/run.sh`, which starts `work` outside
+/// of the container. Only there are the programs of this computer.
+fn hand_over(app: &Path, local: &[(String, String)], dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let n = fs::read_to_string(dir.join("now")).ok().and_then(|n| n.trim().parse::<u32>().ok()).map_or(1, |n| n + 1);
+    fs::copy(app, dir.join(format!("app-{n}")))?;
+    let ours = |n: &str| ["APP_", "OP_"].iter().any(|s| n.starts_with(s)) || n == "DATABASE_URL";
+    let given = std::env::vars_os().filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?))).filter(|(n, v)| ours(n) && !v.is_empty());
+    let settings = dir.join(format!("settings-{n}"));
+    // From a time before this, when it did not get to its end.
+    let _ = fs::remove_file(&settings);
+    let mut to = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(settings)?;
+    for (n, v) in given.chain(local.iter().filter(|(n, _)| ours(n)).cloned()) {
+        write!(to, "{n}={v}\0")?;
+    }
+    // Only once all of it is there.
+    fs::write(dir.join("next"), format!("{n}\n"))?;
+    fs::rename(dir.join("next"), dir.join("now"))
 }
 /// Runs a program, and a new version of it whenever a file changes. One with a mistake
 /// in it changes nothing: the version before goes on.
-fn watch(path: &Path, s: Source, made: Made) -> Result<bool, String> {
+fn watch(path: &Path, s: Source, made: Made, programs: bool) -> Result<bool, String> {
     let root = s.root.clone();
     let mut seen = state(&root);
-    let Some(first) = ready(&s, &made)? else { return Ok(false) };
+    let Some(first) = ready(&s, &made, programs)? else { return Ok(false) };
     // It ends when nobody holds the other end of its input any more, so also with us.
     let start = |mut c: Command| c.env("OP_WRITING", "1").stdin(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string());
-    let mut app = start(first)?;
+    let mut app = start(first.serve)?;
+    let mut workers = vec![];
+    if let Some(w) = first.work {
+        workers.push(start(w)?);
+    }
     loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
+        workers.retain_mut(|w| matches!(w.try_wait(), Ok(None)));
         if let Some(end) = app.try_wait().map_err(|e| e.to_string())? {
             return Ok(end.success());
         }
@@ -841,13 +884,20 @@ fn watch(path: &Path, s: Source, made: Made) -> Result<bool, String> {
         let next = load(path).and_then(|s| {
             let (_, made, diags) = analyze(&s);
             diags.iter().take(SHOWN).for_each(|d| eprintln!("{}", s.show(d)));
-            if diags.is_empty() { ready(&s, &made) } else { Ok(None) }
+            if diags.is_empty() { ready(&s, &made, programs) } else { Ok(None) }
         });
         match next {
             Ok(Some(new)) => {
                 drop(app.stdin.take());
                 app.wait().map_err(|e| e.to_string())?;
-                app = start(new)?;
+                app = start(new.serve)?;
+                // The ones before only wait for what they have started.
+                for to in workers.iter_mut().filter_map(|w| w.stdin.as_mut()) {
+                    let _ = to.write_all(b"\n");
+                }
+                if let Some(w) = new.work {
+                    workers.push(start(w)?);
+                }
             }
             Ok(None) => eprintln!("The version before this change goes on."),
             Err(e) => eprintln!("error: {e}\nThe version before this change goes on."),
@@ -867,7 +917,7 @@ fn run() -> Result<bool, String> {
         print!("{}", notices::own(Path::new(&std::env::args().nth(3).ok_or("Usage: oplang notices --own folder")?))?);
         return Ok(true);
     }
-    let (mut json, mut fix, mut output, mut site, mut processor, mut paths) = (false, false, None, None, None, vec![]);
+    let (mut json, mut fix, mut programs, mut output, mut site, mut processor, mut paths) = (false, false, false, None, None, None, vec![]);
     let mut options = vec![];
     while let Some(a) = args.next() {
         if a.starts_with('-') {
@@ -876,6 +926,7 @@ fn run() -> Result<bool, String> {
         match a.as_str() {
             "--json" => json = true,
             "--fix" => fix = true,
+            "--programs" => programs = true,
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o needs a file name")?)),
             // For tool/run.sh, whose other half needs ssh.
             "--site" => site = args.next(),
@@ -985,9 +1036,6 @@ fn run() -> Result<bool, String> {
         }
         // Everything that the server gets, in one folder.
         "deploy" => {
-            if let Some(v) = p.programs.first() {
-                return Err(format!("this site starts a program, `{}`, and `deploy` cannot put such a site on a server yet. Build it with `oplang build -o app`, and start `./app migrate`, `./app serve` and `./app work` there yourself", v.name));
-            }
             let (file, to) = (format!(".env.{}", site.unwrap_or_default()), output.unwrap_or_default());
             let ours = |n: &str| DEPLOYED.contains(&n);
             let settings = settings_in(&file, &s.root, |n| {
@@ -1023,12 +1071,16 @@ fn run() -> Result<bool, String> {
             } else if made.away {
                 fs::write(to.join("elsewhere"), "").map_err(wrong)?;
             }
+            // Whether something there starts the programs that it names.
+            if made.programs {
+                fs::write(to.join("programs"), "").map_err(wrong)?;
+            }
         }
         "run" => {
-            if let Some(v) = p.programs.first() {
-                eprintln!("Note: in here is no program `{}`, so this starts none. What a job starts waits until `./app work` runs, on a computer that has the program: `oplang build -o app` makes that, and it takes the same DATABASE_URL and settings.", v.name);
+            if let (Some(v), false) = (p.programs.first(), programs) {
+                eprintln!("Note: this app starts a program of this computer, `{}`. Because it can do all that you can, `run` only starts it when you say so: `oplang run --programs`. Until then, what a job starts waits.", v.name);
             }
-            return watch(&path, s, made);
+            return watch(&path, s, made, programs);
         }
         _ => {}
     }
@@ -1065,6 +1117,7 @@ mod tests {
         for command in ["test", "build", "run", "explain", "changes", "deploy"] {
             assert!(fits(command, &[]) && !fits(command, &["--json"]) && !fits(command, &["--fix"]), "{command}");
         }
+        assert!(fits("run", &["--programs"]) && !fits("test", &["--programs"]));
         assert!(fits("notices", &["-o"]) && !fits("notices", &["--json"]));
         assert!(!fits("check", &["--json", "-o"]) && !fits("build", &["-o", "--site"]));
     }
@@ -2820,14 +2873,16 @@ fn f0(m: Member) -> Bool { return m.role == Role.Owner }
             text += &format!("route GET \"/t{n}/{{id: Id<Team>}}\" access signed_in(user) uses db.read {{ let m = db.one(Member for user where .team == id and .person == user.id)? return json(f3_{n}(m)) }}\n");
         }
         let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
-        let before = check::rights::given::LOOKED.get();
+        let before = (check::rights::given::LOOKED.get(), check::picked::WENT.get());
         let (p, _, wrong) = analyze(&s);
         assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
         let said = s.explain(&p).to_string();
         assert_eq!(said.matches("people can give that who may not have it themselves").count(), EACH, "{said}");
         // For each route every function at most once, or again from a place with more room.
-        let looked = check::rights::given::LOOKED.get() - before;
+        let looked = check::rights::given::LOOKED.get() - before.0;
         assert!((1..=EACH * 3 * (3 * EACH + 1)).contains(&looked), "{looked}");
+        // None of them does anything to an account.
+        assert_eq!(check::picked::WENT.get() - before.1, 0);
     }
     /// What an answer gives away about a column that someone may not read, and an option that
     /// takes what comes after it.
@@ -2967,7 +3022,7 @@ CROSSES ACCOUNTS (worth a human look)
     /// Who else a program talks to, and who else can talk to it.
     #[test]
     fn explains_the_outside() {
-        let text = "settings { hub_url: Text = \"https://hub.example\" hub_key: SecretKey hook_key: SecretKey }
+        let text = "settings { hub_url: Text = \"https://hub.example\" hub_key: SecretKey hook_key: SecretKey app_key: PrivateKey }
 service hub settings.hub_url { \"authorization\": \"Bearer {settings.hub_key}\" }
 service rates \"https://rates.example/v1\"
 type Event { kind: Text max 50 as \"type\" }
@@ -2976,6 +3031,9 @@ fn rate() -> Text? uses http.read { return rates.get(\"/usd\").text() }
 route GET \"/\" access public uses http.read, request { return json([rate() ?? \"\", request.header(\"user-agent\") ?? \"\"]) }
 route POST \"/stripe\" access signed_by(stripe, settings.hook_key) body Event { return json(body.kind) }
 route POST \"/other\" access signed_by(\"x-sig\", settings.hook_key) body Event uses cookies { cookie.set(\"a\", \"b\", 1) return json(body.kind) }
+route POST \"/timed\" access signed_by(\"x-sig\", \"x-time\", settings.hook_key) body Event { return json(body.kind) }
+fn key() -> SecretKey uses secrets { return settings.app_key.token({\"iss\": \"a\"}, 9) }
+fn first() -> Int uses http.read, secrets { return rates.get(\"/a\", {\"authorization\": \"Bearer {key()}\"}).status() }
 route POST \"/photos\" access public form { file: Image max 1000, to: Email } uses db.write, mail, http.write {
   db.insert(Photo { file: form.file })
   mail.send(form.to, \"Hi\", <p>There // you
@@ -3012,6 +3070,10 @@ PAGES AND ACTIONS
     who:   whoever signs it with APP_HOOK_KEY, in the header x-sig
     does:  sets cookies
     takes: type (Text)
+  POST /timed
+    who:   whoever signs it with APP_HOOK_KEY, in the header x-sig, with the time in x-time
+    does:  only shows a page
+    takes: type (Text)
   POST /photos
     who:   anyone
     does:  adds Photo, sends mail (at most 10 times for each visitor in 5 minutes, and 10 to each address), sends to other services
@@ -3032,29 +3094,33 @@ SETTINGS OF THE SERVER
   APP_HUB_KEY: SecretKey, required
     used by service hub, which it is sent to
   APP_HOOK_KEY: SecretKey, required
-    used by POST /stripe, POST /other
+    used by POST /stripe, POST /other, POST /timed
+  APP_APP_KEY: PrivateKey, required
+    used by function key
 
 OTHER SERVICES
   hub: APP_HUB_URL
     every call says authorization: \"Bearer {settings.hub_key}\"
-    POST /photos (a.opl:14)
+    POST /photos (a.opl:17)
       hub.post(\"/new\", {\"to\": form.to})
   rates: \"https://rates.example/v1\"
     function rate (a.opl:6)
       rates.get(\"/usd\")
+    function first (a.opl:12)
+      rates.get(\"/a\", {\"authorization\": \"Bearer {key()}\"})
 
 COOKIES (kept in the browser of a visitor)
   __Host-a
     POST /other (a.opl:9): for 1 day
 
 SENDS MAIL
-  POST /photos (a.opl:12)
+  POST /photos (a.opl:15)
     mail.send(form.to, \"Hi\", <p>There // you are</p>)
-  function invite (a.opl:20)
+  function invite (a.opl:23)
     mail.send(u.email, \"Join\", <p>{t}</p>)
 
 LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)
-  function invite (a.opl:19)
+  function invite (a.opl:22)
     auth.token(u.id, \"join\", 60)
 
 CROSSES ACCOUNTS (worth a human look)
@@ -4138,7 +4204,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         for text in [
             format!("sk_live_{}", &a[..15]), format!("ghp_{}", &a[..35]), format!("task_live_{}", &a[..24]), format!("pk_live_{}", &a[..24]), "-----BEGIN PUBLIC KEY-----".into(), "It starts with -----BEGIN PRIVATE KEY-----".into(),
             "sk-ant-colony-photo-gallery-wide-2".into(), "sk-proj-overview-header-title-2 sk-proj-a-name-that-is-really-very-long-for-a-style".into(), "sk-ant-col12-that-is-really-very-long-for-a-style".into(),
-            "ASIAPACIFICLEADERSHIPSUMMIT2027 ASIAPACIFICLEADERSHI".into(), format!("SK{h}"), format!("hf_{}", letters.to_lowercase()), format!("{begin}\\n{}", "x".repeat(64)),
+            format!("{0}PACIFICLEADERSHIPSUMMIT2027 {0}PACIFICLEADERSHI", "ASIA"), format!("SK{h}"), format!("hf_{}", letters.to_lowercase()), format!("{begin}\\n{}", "x".repeat(64)),
         ] {
             assert_eq!(codes(format!("fn f() -> Text {{ return \"{text}\" }}")), Vec::<String>::new());
         }

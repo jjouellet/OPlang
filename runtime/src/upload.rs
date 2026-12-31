@@ -62,7 +62,7 @@ impl Given for Upload<'_> {
 
 /// A file that the database has.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FileId(i64);
+pub struct FileId(pub(crate) i64);
 impl FileId {
     pub(crate) const NONE: FileId = FileId(0);
 }
@@ -79,7 +79,7 @@ impl<'a> Col<'a> for FileId {
 
 /// What a file is, by how it starts. What its name or the browser says about
 /// that can be anything.
-fn kind(d: &[u8]) -> &'static str {
+pub(crate) fn kind(d: &[u8]) -> &'static str {
     let at = |n: usize, s: &[u8]| d.get(n..).is_some_and(|d| d.starts_with(s));
     let brand = |all: &[&[u8; 4]]| at(4, b"ftyp") && all.iter().any(|b| at(8, &b[..]));
     let all = [

@@ -119,6 +119,9 @@ struct Parts<'p> {
     /// is one of the first kind.
     codes: Cols<'p>,
     others: Cols<'p>,
+    /// The functions that do something to accounts, or send a mail, also through others that
+    /// they call. Only those have to be looked at once for each way to them.
+    acts: HashSet<&'p str>,
 }
 impl<'p> Parts<'p> {
     fn new(p: &'p Program) -> Rc<Self> {
@@ -129,6 +132,7 @@ impl<'p> Parts<'p> {
                 tables: p.tables.iter().rev().filter(|t| t.stored).map(|t| (t.name.as_str(), t)).collect(),
                 codes,
                 others,
+                acts: acts(p),
             })
         };
         let random = |uses: &Uses| uses.names.iter().any(|u| u.0 == "random");
@@ -200,6 +204,34 @@ fn called<'p>(e: &'p Expr, ns: &str, name: &str) -> Option<&'p [Expr]> {
         E::Call(f, args) if matches!(&f.k, E::Field(b, m, _) if m == name && matches!(&b.k, E::Name(n) if n == ns)) => Some(args),
         _ => None,
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// How many calls `Picks` followed, for a test.
+    pub(crate) static WENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// The functions in which something is that `Picks` looks for, or that call one of those.
+fn acts(p: &Program) -> HashSet<&str> {
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut next = vec![];
+    for f in &p.funcs {
+        f.body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| match &e.k {
+            E::Db(op, q) if q.table == "User" && (op == "insert" || op == "update") => next.push(&f.name[..]),
+            E::Call(to, _) => match &to.k {
+                E::Name(n) => callers.entry(n).or_default().push(&f.name),
+                _ if [("auth", "token"), ("auth", "sign_in"), ("mail", "send")].iter().any(|(ns, n)| called(e, ns, n).is_some()) => next.push(&f.name),
+                _ => {}
+            },
+            _ => {}
+        }));
+    }
+    let mut all = HashSet::new();
+    while let Some(f) = next.pop() {
+        if all.insert(f) {
+            next.extend(callers.get(f).into_iter().flatten());
+        }
+    }
+    all
 }
 /// The text that this server signs or checks with a key of its own.
 fn signs<'p>(e: &'p Expr, name: &str) -> Option<&'p [Part]> {
@@ -1074,7 +1106,11 @@ impl<'p> Does<'p> {
         match &e.k {
             E::Db(op, q) if q.table == "User" && (op == "insert" || op == "update") => Some(Does::Saves { adds: op == "insert", q }),
             E::Call(f, args) => match &f.k {
-                E::Name(n) => all.funcs.get(n.as_str()).map(|f| Does::Calls(f, args)),
+                E::Name(n) => all.funcs.get(n.as_str()).filter(|_| all.acts.contains(n.as_str())).map(|f| {
+                    #[cfg(test)]
+                    WENT.set(WENT.get() + 1);
+                    Does::Calls(f, args)
+                }),
                 _ => None,
             },
             _ => None,

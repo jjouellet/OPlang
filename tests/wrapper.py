@@ -86,7 +86,7 @@ def asked_for(*args, **env):
     _, given, asked = oplang(*args, **env)
     db, gone = (open(f"{W}/{n}").read().split("\0")[:-1] if os.path.exists(f"{W}/{n}") else None for n in ("started", "rm"))
     return given, asked and asked[asked.index("--network") + 1], db, gone, asked
-for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as ann get("/") }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('test "a" { as ann // someone, "//"\n    // and now\n get "/" }', True), ('test "http://x" {as // who\n ann get "/" }', True), ('settings { a: Text as "get" }', False), ('test "a" { let has = ann let get = 1 }', False)]:
+for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as ann post"/x" }', True), ('test "a" { as ann get("/") }', True), ('test "a" { as\n  ann_2\n  delete leads_to }', True), ('test "a" { assert b(1) }', False), ('test "a" { as ann // someone, "//"\n    // and now\n get "/" }', True), ('test "http://x" {as // who\n ann get "/" }', True), ('test "a" { as agent say ["x"] }', True), ('test "a" { as\n agent end 0 }', True), ('settings { a: Text as "get" }', False), ('test "a" { let has = ann let get = 1 }', False)]:
     put(f"{WORK}/pages/a.opl", text)
     given, network, db, gone, asked = asked_for("test", "pages", DATABASE_URL="postgres://real")
     name = db and db[db.index("--name") + 1]
@@ -135,6 +135,10 @@ r, asked, where = demo(SYSTEM="Docker Desktop", PORT="8123"); others = demo(SYST
 check("with Docker Desktop in that of its database, and only its port leads out", r.returncode == 0 and where == ("container:its database", "127.0.0.1:8123:8123", "0.0.0.0 postgres://postgres:its password@127.0.0.1/postgres") and others[1] == "192.0.2.7:8080:8080", (r, where, others))
 said = [oplang(*a, SYSTEM=s)[0] for *a, s in (("run", "plain", "Docker Desktop"), ("run", "plain", "Ubuntu 26.04"), ("check", "plain", "Docker Desktop"))] + [r.stderr]
 check("where ./oplang run says what to switch on", ["Enable host networking" in s for s in said] == [True, False, False, False], said)
+said, _, asked = oplang("run", "--programs", "plain", SYSTEM="Ubuntu 26.04"); far, _, apart = oplang("run", "plain", "--programs", SYSTEM="Docker Desktop"); shares = lambda asked: [b for a, b in zip(asked, asked[1:]) if a == "-v" and b.endswith(":/programs")]
+check("with --programs, a folder of its own is between the app and what starts them", len(at := shares(asked)) == 1 and asked[-3:] == ["run", "--programs", "plain"] and not os.path.exists(at[0].split(":")[0]) and "--programs" not in said, (said, asked))
+check("where Docker is apart, they start in there, and it says so", shares(apart) == [] and "starts what is in its container" in far and "--programs" in apart, (far, apart))
+check("and not without it", shares(oplang("run", "plain", SYSTEM="Ubuntu 26.04")[2]) == [])
 
 # ---- without root, and on a Mac ----
 put(f"{BIN}/uname", """#!/bin/bash

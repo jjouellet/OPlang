@@ -38,8 +38,10 @@ pub enum Ty {
     Reply,
     /// What a visitor types that nobody may see, like a password.
     Secret,
-    /// A key that only the server knows. Only a setting is one.
+    /// A key that only the server knows: a setting, or what a service answered.
     SecretKey,
+    /// A private RSA key that only the server knows. It can only sign.
+    PrivateKey,
     Password,
     /// What `auth.token` gives: whoever has it gets into that account. A program
     /// cannot name this type.
@@ -78,6 +80,10 @@ pub enum Check {
     Assert(Expr),
     /// `as ann post "/notes" { title: "A" }`
     Step { who: String, method: &'static str, to: Expr, fields: Vec<(String, Span, Expr)>, s: Span },
+    /// `as agent say ["Hello"]`, for a program that no test really starts.
+    Say { who: String, lines: Expr, s: Span },
+    /// `as agent end 0 { errors: "", "out.txt": "what is in it" }`. The errors have no name here.
+    End { who: String, code: Expr, with: Vec<(Option<String>, Span, Expr)>, s: Span },
     /// Something that comes before that, like `db.insert(Note { ... })`.
     Do(Stmt, Span),
 }
@@ -385,7 +391,8 @@ pub enum Access {
     SignedIn(String, Span, Option<Expr>),
     /// How a service signs what it sends, or the header that has the signature,
     /// and the key.
-    SignedBy { how: String, header: bool, s: Span, key: Expr },
+    /// `time` is the header with the time that is signed too.
+    SignedBy { how: String, header: bool, time: Option<String>, s: Span, key: Expr },
 }
 /// A database of another program: `database shop mysql settings.shop_db`.
 #[derive(Debug, Clone)]
@@ -415,6 +422,14 @@ pub struct Runs {
     /// How many minutes it may take, and how many it may say nothing.
     pub most: i64,
     pub silent: i64,
+    /// Whether it gets something to read, and whether it has a terminal.
+    pub input: bool,
+    pub terminal: bool,
+    /// Megabytes and processors, or 0 for no limit.
+    pub memory: i64,
+    pub processors: i64,
+    /// The files that it makes, and how many bytes each can have.
+    pub gives: Vec<(String, Span, i64)>,
 }
 /// What a program gets if it does not say so.
 pub const MOST_MINUTES: i64 = 60;
@@ -1146,9 +1161,42 @@ impl<'s> Parser<'s> {
                         self.eat(",");
                     }
                 }
-                let most = if self.eat("max") { self.minutes()? } else { MOST_MINUTES };
-                let silent = if self.eat("silent") { self.minutes()? } else { SILENT_MINUTES.min(most) };
-                p.programs.push(Runs { name, s, path, env, most, silent });
+                let mut v = Runs { name, s, path, env, most: MOST_MINUTES, silent: 0, input: false, terminal: false, memory: 0, processors: 0, gives: vec![] };
+                let mut had = vec![];
+                while let Some(word) = ["max", "silent", "input", "terminal", "memory", "processors", "gives"].into_iter().find(|w| self.is(w)) {
+                    if had.contains(&word) {
+                        return self.fail(format!("`{word}` is there twice."));
+                    }
+                    had.push(word);
+                    self.next();
+                    match word {
+                        "max" => v.most = self.minutes()?,
+                        "silent" => v.silent = self.minutes()?,
+                        "input" => v.input = true,
+                        "terminal" => v.terminal = true,
+                        "memory" => v.memory = self.megabytes()?,
+                        "processors" => {
+                            let T::Int(n @ 1..=1024) = self.tok else { return self.fail("Expected how many processors it can keep busy, from 1 to 1024, like `processors 2`.") };
+                            self.next();
+                            v.processors = n;
+                        }
+                        _ => loop {
+                            let at = self.at;
+                            let name = self.plain("the name of a file that it makes")?;
+                            self.expect("max")?;
+                            let T::Int(n @ 1..) = self.tok else { return self.fail("Expected how many bytes this file can have, like `gives \"out.mp4\" max 5_000_000`.") };
+                            self.next();
+                            v.gives.push((name, at, n));
+                            if !self.eat(",") {
+                                break;
+                            }
+                        },
+                    }
+                }
+                if v.silent == 0 {
+                    v.silent = SILENT_MINUTES.min(v.most);
+                }
+                p.programs.push(v);
             }
             "visits" => {
                 let (table, s) = self.cased(true, "the table that they are counted in")?;
@@ -1268,14 +1316,34 @@ impl<'s> Parser<'s> {
                     }
                     let (who, _) = self.cased(false, "a name for a visitor")?;
                     let s = self.at;
+                    if self.eat("say") {
+                        asserts.push(Check::Say { who, lines: self.expr()?, s });
+                        continue;
+                    }
+                    if self.eat("end") {
+                        let (code, mut with) = (self.expr()?, vec![]);
+                        if self.eat("{") {
+                            while !self.eat("}") {
+                                let at = self.at;
+                                let name = if self.eat("errors") { None } else { Some(self.plain("`errors`, or the name of a file that it made")?) };
+                                self.expect(":")?;
+                                with.push((name, at, self.expr()?));
+                                self.eat(",");
+                            }
+                        }
+                        asserts.push(Check::End { who, code, with, s });
+                        continue;
+                    }
                     let method = ["get", "post", "put", "patch", "delete"].into_iter().find(|m| self.eat(m));
                     let Some(method) = method else {
-                        return self.fail("Expected `get`, `post`, `put`, `patch` or `delete`.");
+                        return self.fail("Expected `get`, `post`, `put`, `patch` or `delete`, or for a program `say` or `end`.");
                     };
                     let (to, mut fields) = (self.expr()?, vec![]);
                     if self.eat("{") {
                         while !self.eat("}") {
-                            let (name, s) = self.cased(false, "the name of a field")?;
+                            // One that comes from someone else, like `type`, goes in quotes.
+                            let at = self.at;
+                            let (name, s) = if self.tok == T::Quote { (self.plain("the name of a field")?, at) } else { self.cased(false, "the name of a field")? };
                             self.expect(":")?;
                             fields.push((name, s, self.expr()?));
                             self.eat(",");
@@ -1330,6 +1398,14 @@ impl<'s> Parser<'s> {
         self.next();
         let n = if self.eat("hours") || n == 1 && self.eat("hour") { n.saturating_mul(60) } else if self.eat("minutes") || n == 1 && self.eat("minute") { n } else { return self.fail(LIKE) };
         if (1..=24 * 60).contains(&n) { Ok(n) } else { self.fail(LIKE) }
+    }
+    /// How much memory a program can have: `512 MB` or `2 GB`.
+    fn megabytes(&mut self) -> P<i64> {
+        const LIKE: &str = "Expected how much memory it can have, from 16 MB to 1024 GB, like `memory 512 MB` or `memory 2 GB`.";
+        let T::Int(n) = self.tok else { return self.fail(LIKE) };
+        self.next();
+        let n = if self.eat("GB") { n.saturating_mul(1024) } else if self.eat("MB") { n } else { return self.fail(LIKE) };
+        if (16..=1024 * 1024).contains(&n) { Ok(n) } else { self.fail(LIKE) }
     }
     /// `every 10 minutes`, or `every monday at time_of_day("07:00") in zone("Europe/Paris")`.
     fn every(&mut self) -> P<Every> {
@@ -1755,6 +1831,8 @@ impl<'s> Parser<'s> {
                     "Reply" => Ty::Reply,
                     "Secret" => Ty::Secret,
                     "SecretKey" => Ty::SecretKey,
+                    // Without such a key, this can be a type of its own.
+                    "PrivateKey" if !p.declares("PrivateKey") => Ty::PrivateKey,
                     "Password" => Ty::Password,
                     "Upload" => Ty::Upload,
                     "Image" => Ty::Image,
@@ -1980,7 +2058,12 @@ impl<'s> Parser<'s> {
                     let header = self.tok == T::Quote;
                     let how = if header { self.plain("a header")? } else { self.ident("how it is signed")?.0 };
                     self.expect(",")?;
-                    access = Some(Access::SignedBy { how, header, s, key: self.expr()? });
+                    let mut time = None;
+                    if header && self.tok == T::Quote {
+                        time = Some(self.plain("a header")?);
+                        self.expect(",")?;
+                    }
+                    access = Some(Access::SignedBy { how, header, time, s, key: self.expr()? });
                     self.expect(")")?;
                 } else {
                     return self.fail("Expected `public`, `public(visitor)`, `signed_in(user)` or `signed_by(stripe, settings.hook_key)`.");

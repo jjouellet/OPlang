@@ -33,8 +33,8 @@ pub fn names(e: &Expr) -> Vec<(&str, Span)> {
     let E::Call(f, args) = &e.k else { return vec![] };
     match (&f.k, &args[..]) {
         (E::Name(n), _) => vec![(n, e.s)],
-        (E::Field(on, m, _), [_, _, told @ ..]) if m == "start" && told.len() == 2 && matches!(on.k, E::Name(_)) => {
-            told.iter().filter_map(|a| if let E::Name(n) = &a.k { Some((&n[..], a.s)) } else { None }).collect()
+        (E::Field(on, m, _), [_, _, told @ ..]) if m == "start" && told.len() >= 2 && matches!(on.k, E::Name(_)) => {
+            told[..2].iter().filter_map(|a| if let E::Name(n) = &a.k { Some((&n[..], a.s)) } else { None }).collect()
         }
         _ => vec![],
     }
@@ -45,6 +45,8 @@ pub fn check<'p>(c: &'p Check, f: &mut dyn FnMut(&'p Expr)) {
     match c {
         Check::Assert(e) => expr(e, f),
         Check::Step { to, fields, .. } => [to].into_iter().chain(fields.iter().map(|x| &x.2)).for_each(|e| expr(e, f)),
+        Check::Say { lines, .. } => expr(lines, f),
+        Check::End { code, with, .. } => [code].into_iter().chain(with.iter().map(|x| &x.2)).for_each(|e| expr(e, f)),
         Check::Do(s, _) => stmt(s, f),
     }
 }

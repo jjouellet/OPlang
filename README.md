@@ -129,6 +129,8 @@ While you try a site out, `oplang demo` starts it again after every change to a 
 
 `oplang run` does the same with a database of your own, so what is saved stays. `oplang stop` stops that too. With Docker Desktop, that needs a setting: Settings → Resources → Network → **Enable host networking**. In `oplang demo`, a site gets to a database on your own computer at `host.docker.internal` there, not at `localhost`.
 
+When an app starts programs, such as an agent or `ffmpeg`, `oplang run --programs` and `oplang demo --programs` start those of your own computer, as you. Without the option they do not, because such a program can do all that you can. `oplang deploy` starts them on the server, as a user that can do little: see [SERVER.md](SERVER.md#settings-of-a-server).
+
 Both only answer to `localhost` and to numbers like `192.168.1.5`, so that no other site can get at yours through a name that leads to your computer. To open it by another name, as through a tunnel, set `OP_URL` to that address, such as `OP_URL=https://my-tunnel.example.com`.
 
 ## Move an app you have
@@ -227,7 +229,6 @@ Read this with care. These are three small read-only pages, measured by the auth
 - **Other databases.** Its own tables are always in Postgres. It works with tables of other programs in MySQL and MariaDB too, but not in SQL Server, Oracle or SQLite.
 - **Mobile and desktop apps.** It can be the server for one, with a JSON API.
 - **More than one server for a site.** Several can share a database, but `deploy` only looks after one.
-- **Programs of the server with `deploy`.** An app that starts some needs a second process next to it, which `deploy`, `run` and `demo` do not start yet. [SERVER.md](SERVER.md#settings-of-a-server) says how to do it yourself.
 - **Editors.** None of them knows OPlang yet, and there is no command that formats the code.
 
 [TODO.md](TODO.md) says which of these come next, and [SPEC.md](SPEC.md#known-gaps) what OPlang does not protect against.

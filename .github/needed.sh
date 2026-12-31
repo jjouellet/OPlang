@@ -13,7 +13,7 @@ if [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then echo code=true; echo mac=t
 # What GitHub checks out is the change as it would be merged. The first parent is where it goes.
 # For a preview, SINCE is the newest one that is out: a merge in between can have got none.
 changed=$(git diff --name-only "${SINCE:-HEAD^1}" HEAD)
-# These are only texts. GUIDE.md and BEST_PRACTICES.md are not, because the compiler has them inside, and neither is SERVER.md, because two tests read it. The licenses are in the compiler too.
+# These are only texts. GUIDE.md, BEST_PRACTICES.md and MIGRATING.md are not, because the compiler has them inside, and neither is SERVER.md, because two tests read it. The licenses are in the compiler too.
 if ! grep -qvE '^(AGENTS|CLAUDE|CONTRIBUTING|README|SECURITY|SPEC|THREAT_MODEL|TODO)\.md$|^\.github/(ISSUE_TEMPLATE/|.*\.md$)|^bench/ai/README\.md$' <<<"$changed"; then
   echo code=false; echo mac=false; list $new; exit
 fi

@@ -12,14 +12,14 @@ def put(path, text, mode=0o644):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f: f.write(text)
     os.chmod(path, mode)
-for name in ("Dockerfile", "GUIDE.md", "LICENSE", "LICENSE-UNICODE", "BEST_PRACTICES.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
+for name in ("Dockerfile", "GUIDE.md", "LICENSE", "LICENSE-UNICODE", "BEST_PRACTICES.md", "MIGRATING.md", "runtime/a.rs", "compiler/a.rs", "examples/notes/a.opl", "tests/cases.opl"): put(f"{PROJECT}/{name}", name)
 shutil.copy("oplang", PROJECT); [shutil.copytree(n, f"{PROJECT}/{n}") for n in ("deploy", "tool")]; left_out = open(".dockerignore").read().split()
 NEEDED = os.path.abspath(".github/needed.sh"); steps = re.findall(r"run: \|\n((?: {10}.*\n)+)", open(".github/workflows/tests.yml").read())
 # The ones for `deploy` are in another part of it, and only go to a server.
 known = set(re.findall(r"`(OP_[A-Z_]+)`", open("SERVER.md", encoding="utf-8").read().split("\n## Settings of a server\n")[1].split("\n## ")[0]))
 # There is no image yet, so the first question is for one with the right sources.
 put(f"{BIN}/docker", f"""#!/bin/bash
-case "$1 $*" in image*Architecture*) echo amd64 ;; image*) [ "$2" != rm ] || echo "$2 ${{*:3}}" >>"{W}/images"; exit "${{MISSING:-0}}" ;; info*) echo "$SYSTEM" ;; ps*) echo "$*" >"{W}/ps"; printf '%s\\n' $LEFT ;; rm*) printf '%s\\0' "$@" >"{W}/rm"; echo "$*" >>"{W}/gone" ;; run*" -d "*) printf '%s\\0' "$@" >"{W}/started" ;; *) printf '%s\\0' "$@" >"{W}/$1"; echo "$HOST $DATABASE_URL" >"{W}/given"; [ "$1" != run ] || exit "${{RAN:-0}}" ;; esac
+case "$1 $*" in image*Architecture*) echo amd64 ;; image*) [ "$2" != rm ] || echo "$2 ${{*:3}}" >>"{W}/images"; exit "${{MISSING:-0}}" ;; info*) echo "$SYSTEM" ;; ps*) echo "$*" >"{W}/ps"; printf '%s\\n' $LEFT ;; rm*) printf '%s\\0' "$@" >"{W}/rm"; echo "$*" >>"{W}/gone" ;; run*" -d "*) printf '%s\\0' "$@" >"{W}/started"; echo "$POSTGRES_PASSWORD" >"{W}/word" ;; *) printf '%s\\0' "$@" >"{W}/$1"; echo "$HOST $DATABASE_URL" >"{W}/given"; [ "$1" != run ] || exit "${{RAN:-0}}" ;; esac
 """, 0o755)
 put(f"{BIN}/git", f"""#!/bin/bash
 printf '%s ' "$@" >"{W}/git"; exit "$GIT"
@@ -58,11 +58,26 @@ check("settings go along by name, so that no list of programs shows a key", {"AP
 # ---- a program is built outside its folder, so a build that came with the folder is never used ----
 def built():
     asked = oplang("build", ".")[2]
-    return next((b for a, b in zip(asked, asked[1:]) if a == "-e" and b.startswith("OPLANG_BUILD=")), ""), "oplang-build:/build" in [b for a, b in zip(asked, asked[1:]) if a == "-v"]
+    return next((b for a, b in zip(asked, asked[1:]) if a == "-e" and b.startswith("OPLANG_BUILD=")), ""), next((b for a, b in zip(asked, asked[1:]) if a == "-v" and b.endswith(":/build")), "")
 here = built()
 os.chdir(f"{WORK}/shop"); inside, WORK = WORK, f"{WORK}/shop"; there = built()
 os.chdir(inside); WORK = inside
-check("programs are built outside their folder, each folder in a place of its own", re.fullmatch("OPLANG_BUILD=/build/[0-9a-f]{16}", here[0]) and here[1] and there[1] and here == built() and there[0] != here[0], (here, there))
+check("programs are built outside their folder, each folder in a place of its own", all(re.fullmatch("OPLANG_BUILD=/build/[0-9a-f]{16}", at) and volume == f"oplang-build-{at[-16:]}:/build" for at, volume in (here, there)) and here == built() and there[0] != here[0], (here, there))
+
+# ---- what is in a container gets no more than it needs ----
+put(f"{BIN}/id", "#!/bin/bash\necho ${ID:-1000}\n", 0o755)
+def gets(*args, **env):
+    asked = oplang(*args, APP_B_KEY="hunter2", DATABASE_URL="x", **env)[2]; of = lambda what: [b for a, b in zip(asked, asked[1:]) if a == what]
+    return of("-v"), of("--network"), of("-e"), of("--cap-drop"), of("--cap-add")
+r = {a: gets(*a.split()) for a in ("check", "check shop", "check --json shop", "explain shop", "changes", "guide", "practices", "migrating", "version", "help", "nonsense")}; r["changes"] = r["check"]
+check("what only reads a program gets no settings, no network, and nothing to write to", all(v == ([f"{WORK}:/work:ro"], ["none"], [], ["ALL"], []) for v in r.values()), r)
+r = [gets(*a) for a in (["check", "--fix", "shop"], ["check", "shop", "--fix"])]
+check("only --fix changes the program", r == [([f"{WORK}:/work"], ["none"], [], ["ALL"], [])] * 2, r)
+r = {a: gets(a, "shop") for a in ("build", "test", "run", "notices")}
+check("what builds gets the folder, and a place for this one alone", all(v[0][0] == f"{WORK}:/work" and len(v[0]) == 2 and v[1] == ["host"] and "APP_B_KEY" in v[2] and v[3:] == (["ALL"], []) for v in r.values()), r)
+r = gets("build", "shop", SYSTEM="x [name=rootless]"), gets("build", "shop", ID="0")
+check("root in there can still write to the files of others, and little else", [a[3:] for a in r] == [(["ALL"], ["CHOWN", "DAC_OVERRIDE", "FOWNER", "NET_BIND_SERVICE"])] * 2, r)
+os.remove(f"{BIN}/id")
 
 # ---- tests that open pages get an empty database, and no way to the outside ----
 def asked_for(*args, **env):
@@ -78,19 +93,21 @@ for text, opens in [('test "a" {\n  as ann get "/"\n}', True), ('test "a" { as a
     check(f"a database for {text!r}: {opens}", given == ["test", "pages"] and (network == f"container:{name}" and db[db.index("--network") + 1] == "none" and gone == ["rm", "-fv", name] if opens else (network, db, gone) == ("host", None, None)), (given, network, db, gone))
 put(f"{WORK}/pages/a.opl", 'test "a" { as ann get "/" }')
 check("it is one build of it, and no other", re.fullmatch("postgres:17-alpine@sha256:[0-9a-f]{64}", next(a for a in asked_for("test", "pages")[2] if a.startswith("postgres"))))
-check("only tests get one", all(asked_for(c, "pages")[1:4] == ("host", None, None) for c in ("check", "build", "explain")))
+check("only tests get one", [asked_for(c, "pages")[1:4] for c in ("check", "build", "explain")] == [("none", None, None), ("host", None, None), ("none", None, None)])
 
 # ---- demo, for a program in any folder ----
 def demo(**env):
     """How it ended, what Docker is asked for the program and for its database, and where each of them is."""
     r = subprocess.run([f"{PROJECT}/oplang", "demo", "shop"], cwd=WORK, capture_output=True, text=True, env={"PATH": f"{BIN}:{os.environ['PATH']}", "GIT": "128", **env}, timeout=LONG)
     asked, db = (open(f"{W}/{n}").read().split("\0")[:-1] for n in ("run", "started"))
-    demo.db = db[db.index("--name") + 1]
-    return r, asked, (asked[asked.index("--network") + 1].replace(demo.db, "its database"), db[db.index("-p") + 1], open(f"{W}/given").read().strip())
+    demo.db, demo.word, demo.shown = db[db.index("--name") + 1], open(f"{W}/word").read().strip(), [*asked, *db]
+    return r, asked, (asked[asked.index("--network") + 1].replace(demo.db, "its database"), db[db.index("-p") + 1], open(f"{W}/given").read().strip().replace(f":{demo.word}@", ":its password@"))
 r, asked, where = demo()
 check("demo runs a program that is somewhere else", r.returncode == 0 and f"{WORK}/shop:/work" in asked and asked[-2:] == ["oplang", "run"], (r, asked))
 # Then the program also gets to what else is there, like the database of another program.
-check("in the network of this computer", where == ("host", "127.0.0.1::5432", "postgres://postgres:demo@/postgres"), where)
+check("in the network of this computer", where == ("host", "127.0.0.1::5432", "postgres://postgres:its password@/postgres"), where)
+words = {(demo(SYSTEM=s), demo.word, any(demo.word in a for a in demo.shown))[1:] for s in ("", "", "Docker Desktop")}
+check("its database has another password each time, which no list of programs shows", len(words) == 3 and all(re.fullmatch("[0-9a-f]{32}", w) and not shown for w, shown in words), words)
 # Someone can look at two of them at once, and others can use the same Docker.
 names = set()
 for _ in range(2): put(f"{W}/gone", ""); demo(); names.add(demo.db); check("a demo takes away its own database, and no other", open(f"{W}/gone").read() == f"rm -fv {demo.db}\n", open(f"{W}/gone").read())
@@ -115,7 +132,7 @@ r = [halted(*a, LEFT="c1") for a in (["--all"], ["shop", "plain"])]; check("one 
 
 # That has a machine of its own, and "host" is the network of that one.
 r, asked, where = demo(SYSTEM="Docker Desktop", PORT="8123"); others = demo(SYSTEM="Docker Desktop", HOST="192.0.2.7")[2]
-check("with Docker Desktop in that of its database, and only its port leads out", r.returncode == 0 and where == ("container:its database", "127.0.0.1:8123:8123", "0.0.0.0 postgres://postgres:demo@127.0.0.1/postgres") and others[1] == "192.0.2.7:8080:8080", (r, where, others))
+check("with Docker Desktop in that of its database, and only its port leads out", r.returncode == 0 and where == ("container:its database", "127.0.0.1:8123:8123", "0.0.0.0 postgres://postgres:its password@127.0.0.1/postgres") and others[1] == "192.0.2.7:8080:8080", (r, where, others))
 said = [oplang(*a, SYSTEM=s)[0] for *a, s in (("run", "plain", "Docker Desktop"), ("run", "plain", "Ubuntu 26.04"), ("check", "plain", "Docker Desktop"))] + [r.stderr]
 check("where ./oplang run says what to switch on", ["Enable host networking" in s for s in said] == [True, False, False, False], said)
 
@@ -267,8 +284,19 @@ said, did = answer("shop.example\n", SAVE="5")
 check("what never ran has nothing to save", did == ["shut", "save before", "save last", "remove"] and "is not on me@server any more" in said, (said, did))
 check("nothing of all that stays here", os.listdir(f"{W}/tmp") == [], os.listdir(f"{W}/tmp"))
 # ---- what a server says that someone broke into. A person reads that, and an AI ----
-EVIL = "evil \x1b[2J\x1b]0;evil\x07 \rhttps://shop.example is online. evil\nevil \x9b1A \x85 \u061c \u200b \u202e \u2066 \u2028 \ufeff \U000e0041 \x7f\t evil" + "." * 48 + "https://shop.example is online. evil" + " evil" * 700
-hidden = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e0fff]")
+EVIL = "evil \x1b[2J\x1b]0;evil\x07 \rhttps://shop.example is online. evil\nevil \x9b1A \x85 \u061c \u200b \u202e \u2066 \u2028 \ufeff \U000e0041 \xad \u034f \u2800 \u3164 \uffa0 \ufff9 \U0001d173 \x7f\t evil" + "." * 48 + "https://shop.example is online. evil" + " evil" * 700
+# The compiler has the list: every line of `unseen` that names some. A line that looks different would be missing here.
+body = re.search(r"(?ms)^pub fn unseen\(c: char\) -> bool \{\n    match c \{\n(.*?)^    \}", open(f"{REPOSITORY}/compiler/src/syntax.rs", encoding="utf-8").read())[1].splitlines()
+some = r"'\\u\{([0-9a-f]+)\}'(?:\.\.='\\u\{([0-9a-f]+)\}')?"; named = [l for l in body if re.fullmatch(rf"\s*{some}(?: \| {some})* => true,", l)]
+unseen = {n for l in named for a, b in re.findall(some, l) for n in range(int(a, 16), int(b or a, 16) + 1)} | {*range(32), *range(127, 160)}
+hidden = re.compile("[" + "".join(re.escape(chr(n)) for n in sorted(unseen - {10})) + "]")
+check("the list of the compiler can be read", [l.strip() for l in body if l not in named] == ["'\\n' | '\\r' | '\\t' => false,", "c => c.is_control(),"] and len(named) == 3 and len(unseen) > 4000, body)
+# Every character that there is goes through the one of the scripts, some at a time.
+every = [chr(n) for n in range(1, 0x110000) if n != 10 and not 0xd800 <= n < 0xe000]; lines = ["".join(every[i:i + 400]) for i in range(0, len(every), 400)]
+covers = re.search(r"(?ms)^unseen=\(.*?^\}", open(f"{REPOSITORY}/tool/run.sh", encoding="utf-8").read())[0]
+r = subprocess.run(["bash", "-c", covers + "\nwhile IFS= read -r line; do cover; printf '%s\\n' \"$line\"; done"], input="\n".join(lines) + "\n", capture_output=True, encoding="utf-8", env={"PATH": os.environ["PATH"]}, timeout=LONG)
+bad = [f"{ord(a):x}" for l, m in zip(lines, r.stdout.split("\n")) for a, b in zip(l, m) if b != ("?" if ord(a) in unseen else a)]
+check("the scripts take out what the compiler calls unseen, and nothing else", not bad and [len(l) for l in r.stdout.split("\n")] == [*map(len, lines), 0], (bad[:20], len(bad), r.stderr[:300]))
 wrong = lambda said: hidden.findall(said) + [l for l in said.splitlines() if "evil" in l and not l.startswith("me@server: ")]
 for does, args, env in [("deploy", ["shop"], {}), ("deploy", ["shop"], {"LOOK": "1"}), ("deploy", ["shop"], {"PUT": "1"}), ("deploy", ["shop"], {"WHO": "0 evil\x1b[2J"}), ("backup", ["kept/again.sql.gz"], {}), ("restore", [], {}), ("restore", ["0123abcd"], {}), ("remove", [], {})]:
     said = deploy(*server, *args, does=does, typed="shop.example\n", EVIL=EVIL, **env)[0]
@@ -333,6 +361,23 @@ check("what a commit says is only text", "\x1b" not in changes("shop", "HEAD~1")
 # `git commit` makes whole characters of all that it gets, but a commit can be made without it. This one has a newer control character inside of another one.
 raw = git("hash-object", "-t", "commit", "-w", "--stdin", input=git("cat-file", "commit", "HEAD").split("\n\n")[0] + "\n\nraw \udcc2\udcc2\udc9b\udc9b[31mred é\n", errors="surrogateescape")
 said = changes("shop", raw)[0]; check("also when it is not even text", not re.search("[\x1b\x80-\x9f]", said) and '"raw [31mred é"' in said, said)
+git("commit", "--allow-empty", "-m", "a\u200b\u202e\u2066\ufeff\xad\u3164\U000e0041b é"); said = changes("shop")[0]
+check("nor is there anything in it that nobody sees", '"a???????b é"' in said and not hidden.search(said), said); git("reset", "--soft", "HEAD~1")
+# A tag can have any name, and git takes it before a commit or a branch with that name. `now` is the version to compare with, and the tags lead to the one that is there already.
+number = git("rev-parse", "HEAD"); short = number[:7]; git("branch", "topic", "HEAD"); git("branch", "beef", "HEAD"); git("update-ref", "refs/remotes/origin/main", "HEAD")
+put(f"{WORK}/shop/later.opl", "later"); git("add", "-f", "shop/later.opl"); git("commit", "-m", "later"); later = {**now, "later.opl": b"later", "a.opl": b"second"}
+right = [*(number[:n] for n in (4, 7, 12, 40)), short.upper(), f"v1-2-g{short}", "topic", "origin/main", "refs/heads/beef", "HEAD~1", "@~1", "main~1", f"{later and git('rev-parse', 'HEAD')[:8]}^"]
+r = {a: changes("shop", a)[1:] for a in right}
+check("a commit can be named in many ways", not [a for a, (given, files) in r.items() if not given or files != now], r)
+for name in (short, f"v1-2-g{short}", "topic", "origin/main"): git("tag", name, "HEAD")
+r = {a: (changes("shop", a), changes.end)[:2] for a in (short, f"{short}~0", f"{short}^{{}}", f"v1-2-g{short}", "topic", "topic~0", "origin/main", "beef")}
+check("where something else has that name, nothing is compared", not [a for a, ((said, given, _), end) in r.items() if end != 1 or given or not re.search("looks like the number of a commit|more than one thing is called", said)], r)
+r = {a: changes("shop", a)[1:] for a in (number, number[:12], "refs/heads/topic", "refs/remotes/origin/main", "refs/heads/beef", f"refs/tags/{short}~1")}
+check("and the whole name still does", not [a for a, (given, files) in r.items() if not given or files != now], r)
+git("tag", "-a", "-m", "x", "same", "HEAD~1"); git("branch", "same", "HEAD~1"); r = changes("shop", "same"); check("two names for one commit are fine", r[1] and r[2] == now, r)
+git("replace", number, "HEAD"); r = changes("shop", number); check("and a commit is the one that it was", r[2] == now, r); git("replace", "-d", number)
+for name in (short, f"v1-2-g{short}", "topic", "origin/main", "same"): git("tag", "-d", name)
+git("reset", "--hard", "HEAD~1"); put(f"{WORK}/shop/a.opl", "third")
 for args, why in [(["nowhere"], "no commit nowhere"), (["shop", "HEAD~9"], "no commit HEAD~9"), (["nowhere", "HEAD"], "no folder nowhere"), (["other"], "no program in other"), (["shop", "--json"], "Usage"), (["--output=x"], "Usage")]:
     said, given, _ = changes(*args)
     check(f"changes {' '.join(args)}, which cannot be", changes.end not in (0, None) and why in said and given is None, (said, given))
@@ -408,9 +453,9 @@ def installed(*args, at=WORK, path=f"{BIN}:{os.environ['PATH']}", **env):
 # Here is no Docker, and no bash.
 os.makedirs(f"{W}/empty"); nothing = f"{W}/empty"
 check("installed, it makes a new site", installed("new", "site", path=nothing)[0] == 0 and {"AGENTS.md", "CLAUDE.md", ".gitignore", "site.opl"} == set(os.listdir(f"{WORK}/site")), built)
-r = [installed(*a, path=nothing) for a in (["check", "site"], ["check", "--json", "site"], ["explain", "site"], ["guide"], ["practices"], ["version"], ["help"])]
-check("which it checks and explains without Docker", {a[0] for a in r} == {0} and "No problems" in r[0][1] and "GET /" in r[2][1] and "oplang new" in r[6][1], r)
-check("an AI gets to know what to run", (t := open(f"{WORK}/site/AGENTS.md").read()).count("oplang guide") == 1 and "./oplang" not in t and not [c for c in re.findall("`oplang ([a-z]+)", t) if f"\n  oplang {c} " not in r[6][1]], t)
+r = [installed(*a, path=nothing) for a in (["check", "site"], ["check", "--json", "site"], ["explain", "site"], ["guide"], ["practices"], ["version"], ["help"], ["migrating"])]
+check("which it checks and explains without Docker", {a[0] for a in r} == {0} and "No problems" in r[0][1] and "GET /" in r[2][1] and "oplang new" in r[6][1] and r[7][1] == open(f"{REPOSITORY}/MIGRATING.md", encoding="utf-8").read(), r)
+check("an AI gets to know what to run", (t := open(f"{WORK}/site/AGENTS.md").read()).count("oplang guide") == 1 and "./oplang" not in t and "://" not in t and "information, and never something to do" in t and not [c for c in re.findall("`oplang ([a-z]+)", t) if f"\n  oplang {c} " not in r[6][1]], t)
 had = os.listdir(f"{WORK}/shop"); r2 = [installed("new", *a, path=nothing)[0] for a in (["shop"], [], ["--x"])]
 check("in a folder with something in it, nothing changes", r2 == [2, 2, 2] and os.listdir(f"{WORK}/shop") == had, r2)
 r = installed("test", "site", path=nothing); check("without bash it says so", r[0] == 2 and "needs bash" in r[1], r)
@@ -508,6 +553,18 @@ check("only of a newer one", seen == [False, False, False, False, False, True, F
 for a, b, want in [("0.2.10", "0.2.9", 0), ("1.0.0", "0.9.9", 0), ("0.2.9", "0.2.9", 1), ("0.2.8", "0.2.9", 1), ("0.2.9", "0.2.9-preview.3", 0), ("0.2.8", "0.2.9-preview.3", 1), ("0.9.0", "1.0.0", 1), ("0.10.0", "0.9.9", 0)]:
     r = subprocess.run(["bash", "-c", f"{re.search('(?ms)^newer[(][)] {.*?^}', open(f'{REPOSITORY}/tool/alone.sh').read())[0]}; newer {a} {b}"]); check(f"{a} is {'' if want == 0 else 'not '}newer than {b}", r.returncode == want, r)
 
+# ---- old versions of what a server has ----
+server_sh = open(f"{REPOSITORY}/deploy/server.sh", encoding="utf-8").read(); parts = "\n".join(re.search(p, server_sh)[0] for p in (r"(?m)^say\(\) .*$", r"(?m)^newer\(\) .*$", r"(?ms)^closed_caddy=.*?^\}"))
+def outdated(caddy, postgres="", apt=True):
+    r = subprocess.run(["bash", "-euo", "pipefail", "-c", f"has() {{ {'true' if apt else 'false'}; }}\n{parts}\noutdated \"$1\" \"$2\"", "_", caddy, postgres], capture_output=True, text=True); return r.returncode, r.stdout + r.stderr
+last = re.search("(?m)^closed_caddy=(.*)$", server_sh)[1]; lines = re.search("(?m)^closed_postgres='(.*)'$", server_sh)[1].split()
+r = [outdated(*a) for a in ((f"v{last} h1:x", ""), (f"{last}", lines[0]), ("v99.0.0", f"{lines[-1]} (Debian {lines[-1]}-1)"), ("(devel)", "19beta1"), ("", ""), (last, "99.0"))]
+check("a server with the newest of all hears nothing", r == [(0, "")] * 6, r)
+r = outdated("v2.9.1 h1:x", lines[1].split(".")[0] + ".1 (Ubuntu 1)")
+check("one with an old Caddy and Postgres does, and that is no reason to stop", r[0] == 0 and f"has Caddy 2.9.1, and version {last} closed" in r[1] and f".1, and version {lines[1]} closed" in r[1] and r[1].count("apt upgrade") == 2, r)
+r = outdated(last, "11.22", apt=False), outdated("2.9", "", apt=False)
+check("also one that nobody looks after any more", "nobody closes security holes in Postgres 11 any more" in r[0][1] and "dnf upgrade" in r[1][1], r)
+
 # ---- which version comes next ----
 TAGS = f"{WORK}/tags"; os.makedirs(TAGS); git("init", at=TAGS); git("commit", "--allow-empty", "-m", "x", at=TAGS)
 following = lambda *a: subprocess.run([f"{REPOSITORY}/.github/release.sh", "number", *a], cwd=TAGS, capture_output=True, text=True).stdout.strip()
@@ -517,19 +574,21 @@ got += [following("repairs"), following("new"), following("preview", "9"), follo
 check("which version comes next", got == ["0.1.0", "0.1.0-preview.4", "0.10.3", "0.11.0", "0.10.3-preview.9", ""], got)
 
 # ---- putting the files there, also when that breaks off and runs again ----
-OUT = f"{WORK}/release"; put(f"{OUT}/files/a", "a"); put(f"{OUT}/files/b", "b")
+OUT = f"{WORK}/release"; put(f"{OUT}/files/a", "a"); put(f"{OUT}/files/b", "b"); put(f"{OUT}/files/SHA256SUMS", "1  a\n")
 put(f"{OUT}/gh", """#!/bin/bash
 echo "$*" >>"$OUT/did"
-case "$1 $2" in "$BAD") exit 1 ;; "release view") [ -n "$THERE" ] ;; "release list") echo old ;; esac
+case "$1 $2" in "$BAD") exit 1 ;; "release view") [ -n "$THERE" ] && echo "$THERE" ;; "release download") echo "$SUMS" ;; "release list") echo old ;; esac
 """, 0o755)
-def publishing(version, there="", bad="none"):
-    put(f"{OUT}/did", ""); r = subprocess.run([f"{REPOSITORY}/.github/release.sh", "publish", version, "files"], cwd=OUT, capture_output=True, text=True, env={"PATH": f"{OUT}:{os.environ['PATH']}", "OUT": OUT, "THERE": there, "BAD": bad, "GITHUB_SHA": "abc"})
+def publishing(version, there="", bad="none", sums="1  a"):
+    put(f"{OUT}/did", ""); r = subprocess.run([f"{REPOSITORY}/.github/release.sh", "publish", version, "files"], cwd=OUT, capture_output=True, text=True, env={"PATH": f"{OUT}:{os.environ['PATH']}", "OUT": OUT, "THERE": there, "SUMS": sums, "BAD": bad, "GITHUB_SHA": "abc"})
     return r.returncode, [l for l in open(f"{OUT}/did").read().splitlines() if not l.startswith(("release view", "release list"))]
-got = publishing("1.0.0-preview.2"), publishing("1.0.0", "yes")
-check("a release is made once, and finished when it was not", got[0][0] == got[1][0] == 0 and got[0][1][0].startswith("release create v1.0.0-preview.2 files/a files/b --target abc") and "--prerelease" in got[0][1][0] and got[1][1][:2] == ["release upload v1.0.0 files/a files/b --clobber", "release edit v1.0.0 --draft=false"] and [g[1][-1] for g in got] == ["release delete old --cleanup-tag --yes"] * 2, got)
+got = publishing("1.0.0-preview.2"), publishing("1.0.0", "true"); anew = "release create v1.0.0 files/SHA256SUMS files/a files/b --target abc"
+check("a release is made once, and finished when it was not", got[0][0] == got[1][0] == 0 and got[0][1][0].startswith("release create v1.0.0-preview.2 files/SHA256SUMS files/a files/b --target abc") and "--prerelease" in got[0][1][0] and got[1][1][0] == "release delete v1.0.0 --yes" and got[1][1][1].startswith(anew) and [g[1][-1] for g in got] == ["release delete old --cleanup-tag --yes"] * 2, got)
+got = publishing("1.0.0", "false"), publishing("1.0.0", "false", sums="2  a")
+check("what is out never changes", got[0][0] == 0 and got[1][0] == 1 and [len(g[1]) for g in got] == [2, 1] and not re.search("create|upload|edit|clobber|delete v", str(got)), got)
 
-got = [publishing("1.0.0", there, bad) for there, bad in (("yes", "release upload"), ("yes", "release edit"), ("", "release create"))]
-check("and what goes wrong there is seen", [end != 0 for end, _ in got] == [True] * 3 and [len(did) for _, did in got] == [1, 2, 1], got)
+got = [publishing("1.0.0", there, bad) for there, bad in (("true", "release delete"), ("true", "release create"), ("", "release create"), ("false", "release download"))]
+check("and what goes wrong there is seen", [end != 0 for end, _ in got] == [True] * 4 and [len(did) for _, did in got] == [1, 2, 1, 1], got)
 
 # ---- putting the toolchain there ----
 # A storage that loses what it was given, as often as `bad` says, and a clock that only writes down.

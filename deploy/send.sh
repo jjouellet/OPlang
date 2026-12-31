@@ -1,6 +1,6 @@
 # The half of `oplang deploy` that runs on your computer, and of backup, restore,
 # move and remove. tool/run.sh reads this file, and has `run`, `image`,
-# `folder`, `new_folder` and `kept_out_of_git` for it. The other half is server.sh. It needs ssh,
+# `folder`, `new_folder`, `cover` and `kept_out_of_git` for it. The other half is server.sh. It needs ssh,
 # so it is not in Docker: your keys stay out of there.
 set -o pipefail
 does=$1; shift
@@ -53,14 +53,7 @@ heard() {
   while IFS= read -r -n 2000 line || [ -n "$line" ]; do
     [ $((lines += 1)) -le 2000 ] || continue
     line=${line//$'\t'/ }
-    line=${line//[[:cntrl:]]/?}
-    # The same in UTF-8, and what goes from right to left or has no width.
-    line=${line//$'\xc2'[$'\x80'-$'\x9f']/?}
-    line=${line//$'\xd8\x9c'/?}
-    line=${line//$'\xe2\x80'[$'\x8b'-$'\x8f'$'\xa8'-$'\xae']/?}
-    line=${line//$'\xe2\x81'[$'\xa0'-$'\xaf']/?}
-    line=${line//$'\xef\xbb\xbf'/?}
-    line=${line//$'\xf3\xa0'[$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/?}
+    cover
     # The key for a server with backups is to copy, and has no place for anything else.
     ! fits "$line" '^restrict,command="internal-sftp" ssh-ed25519 [A-Za-z0-9+/=]{68} [a-z0-9.-]{1,200}$' || { printf '%s%s\n' "$name" "$line"; continue; }
     while [ ${#line} -gt $room ]; do

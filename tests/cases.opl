@@ -1788,6 +1788,116 @@ fn f() -> Html { return <form method="post" action="/save" enctype="multipart/fo
 table Photo { file: File? }
 route GET "/x/{id: Id<Photo>}" access public uses db.read { return file(db.one(Photo where .id == id)?.file) }
 
+// ---- programs of the server ----
+//# ok a program, and all that it takes and gives
+settings { agent_key: SecretKey tool_path: Text }
+program agent "/usr/local/bin/agent" { "AGENT_KEY": "{settings.agent_key}", "PATH": "/bin", "SHOP": settings.shop_name } max 2 hours silent 5 minutes
+program tool settings.tool_path
+table Run owned by person { person: Id<User> question: Text max 99 kind: Status = Status.Open n: Int = 1 }
+job begin(id: Id<Run>) uses db.read, programs {
+  let r = db.one(Run any_owner where .id == id)?
+  agent.start(r.id, ["-p", "--kind={r.question}", "about {r.question}", r.kind, "-{r.n}", "{r.id}", r.n, settings.shop_name, if r.n == 1 { "--one" } else { "--more" }, "--", r.question, "-{r.question}"], heard, ended)
+  more(id)
+}
+fn more(id: Id<Run>) uses programs { tool.start(id, [], heard, ended) tool.stop(id) }
+job heard(run: Id<Run>, n: Int, all: [Text]) uses log { log.info("{run} {n} {all.len()}") }
+job ended(run: Id<Run>, how: Ended) uses log {
+  if how.ok() or how.stopped() or how.lost() { return }
+  log.info("{run} {how.why()} {how.code() ?? 0} {how.errors()} {how.parts()}")
+}
+route POST "/x" access signed_in(user) form { question: Text max 99 } uses db.write, jobs {
+  let r = db.insert(Run { person: user.id, question: form.question })
+  jobs.start(begin(r.id))
+  return json(1)
+}
+//# OP510 OP510 OP510 OP510 OP510 a value from outside that can be an option
+program tool "/bin/tool"
+job begin(id: Id<Note>, t: Text, l: [Text]) uses programs {
+  tool.start(id, [t, "{t}x", "-{t}", if t == "" { "-a" } else { t }, "-a", "{id}", "--", t], heard, ended)
+  tool.start(id, l, heard, ended)
+}
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP510 OP510 OP510 a route that starts one itself, also with a function
+program tool "/bin/tool"
+fn end(id: Id<User>) uses programs { tool.stop(id) }
+route POST "/x" access signed_in(user) uses programs { tool.stop(user.id) return json(1) }
+route POST "/y" access signed_in(user) { tool.stop(user.id) return json(1) }
+route POST "/z" access signed_in(user) { end(user.id) return json(1) }
+//# OP510 a route for everyone that leads to one, through a job and a function
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+job later(id: Id<Note>) uses jobs { go(id) }
+fn go(id: Id<Note>) uses jobs { jobs.start(begin(id)) }
+route POST "/x/{id: Id<Note>}" access public(visitor) limit 5 per hour uses jobs { let _v = visitor jobs.start(later(id)) return json(1) }
+//# OP510 OP510 OP510 OP510 paths and an environment that someone else could decide
+program a "agent"
+program b "/usr/bin/agent -x{settings.shop_name}"
+program c "/usr/bin/"
+program d "/bin/d" { "A": "{1 + 1}" }
+//# OP105 OP105 OP102 OP302 names in an environment
+program a "/bin/a" { "A B": "x", "1": "x", "C": "x", "C": "y", "API_KEY": "x" }
+//# OP302 a key that is written there, next to one that is not
+settings { tool_key: SecretKey }
+program a "/bin/a" { "A_KEY": "{settings.tool_key}", "B_TOKEN": "not really a key" }
+//# OP104 a program that always starts again when it has ended
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log, programs { log.info("{id} {how.why()}") tool.start(id, [], heard, ended) }
+//# ok one that starts again only if there is a reason
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses programs { if how.lost() { tool.start(id, [], heard, ended) } }
+//# OP510 a route for everyone that leads to one at the end of another
+program tool "/bin/tool"
+program near "/bin/near"
+job begin(id: Id<Note>) uses programs { near.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+route POST "/x/{id: Id<Note>}" access public(visitor) limit 5 per hour uses jobs { let _v = visitor jobs.start(begin(id)) return json(1) }
+//# OP102 OP102 OP102 names of programs that are taken
+service near "https://api.example.com"
+program near "/bin/a"
+program far "/bin/a"
+program far "/bin/b"
+program db "/bin/b"
+//# OP105 OP105 OP105 OP105 jobs that do not fit
+program tool "/bin/tool"
+job begin(id: Id<Note>, tag: Id<Tag>) uses programs {
+  tool.start(id, [], heard(id), ended)
+  tool.start(tag, [], heard, ended)
+  tool.start(1, [], heard, ended)
+}
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP302 a key as an argument
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs, secrets { tool.start(id, ["--key={settings.link_key}"], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP105 a job for the end of a program that a route starts
+program tool "/bin/tool"
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+job other(id: Id<Note>, how: Ended) uses jobs { if how.ok() { jobs.start(ended(id, how)) } }
+//# OP101 the end of a program without a program
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP101 what a program cannot do
+program tool "/bin/tool"
+job begin(id: Id<Note>) { tool.run(id) }
+//# OP001 a time that is too long
+program tool "/bin/tool" max 25 hours
+//# OP204 a program in a test
+program tool "/bin/tool"
+fn f(id: Id<Note>) uses programs { tool.stop(id) }
+test "x" { f(db.insert(Note { owner: db.insert(User { email: "a@b.cd", password: password.hash("a long password"), name: "a" })?.id, title: "x" }).id) as ann get "/login" }
+//# ok a type of the program's own with that name
+type Ended { at: Int }
+fn f(e: Ended) -> Int { return e.at }
+
 // ---- other services ----
 //# ok a service
 settings { hub_key: SecretKey pay_url: Text }

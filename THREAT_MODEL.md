@@ -12,7 +12,7 @@ An AI wrote nearly all of OPlang, and nobody outside the project has reviewed it
 
 | Who | What OPlang does against it |
 | --- | --- |
-| **A visitor**, with or without an account, who sends anything at all | This is what most of it is for. They only see and change what the tables let them, cannot run code, and cannot take the whole server for themselves |
+| **A visitor**, with or without an account, who sends anything at all | This is what most of it is for. They only see and change what the tables let them, cannot run code, and cannot take the whole server for themselves. If the app starts a program of the server with `program`, whoever may start it can do what that program lets them, and that can be anything |
 | **Another site** that a visitor has open | It cannot send forms in their name, or show the site in a frame |
 | **A script of someone else**, such as a map | It runs in a cage. It gets what the program gives it and nothing else, and what it gets counts as given away |
 | **A service or a database** that sends nonsense | What comes in is checked like what a visitor sends |
@@ -31,6 +31,7 @@ A mistake in any of these can open a site, whatever the program says:
 - **The compiler.** It decides what is refused, and it writes the queries that ask whether someone may see a row. A small second part looks at the finished queries once more. It only sees whether each one asks for whom it is, and not whether it asks the right thing.
 - **The part that is in every program** (`runtime/`): the web server, signing in, forms and files, and the connection to the database. It has no `unsafe` code of its own, but the packages that it uses do.
 - **About 120 packages of others**, the Rust compiler, and Postgres, or MySQL and MariaDB where you use them.
+- **Every program that the app starts** with `program`. It can do all that the user of the app can. `explain` lists them under `STARTS PROGRAMS`, with who can start each.
 - **On the server:** Linux, systemd, Caddy, and whoever can sign in there as `root`.
 - **On your computer:** Docker, and `oplang` itself. A checksum shows that it got to you whole. That it was built on GitHub from this code is only checked where GitHub's own tool `gh` is there and signed in.
 - **GitHub**, which builds the releases, and whoever may press the button for one.
@@ -55,6 +56,7 @@ The full list, with the smaller ones, is in [SPEC.md](SPEC.md#known-gaps).
 
 - **The rules of the compiler:** more than 1,100 small programs, good and bad, each with what has to come out.
 - **Who may see and change what:** random tables with random rules. A second version, written in another way and in another language, works out who may do what, and both have to agree. This is the part that is tested best.
+- **A program that starts others:** the other one tries to stay when it should end, to say too much, to say its key, and to read the settings of the app, while workers and servers end in the middle.
 - **A program that runs:** it is attacked over the network, with several databases, and with too little memory, slow visitors and lost connections.
 - **Scripts of others:** one tries to get out of its cage, in Chrome and in Firefox. Not in Safari.
 - **Putting a site online:** on 13 systems, in containers, and on three of them also in virtual machines with SELinux. Not yet on a rented server.

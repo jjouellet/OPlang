@@ -2,7 +2,7 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own. `oplang stop` stops either of them.
 
 If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 
@@ -81,6 +81,7 @@ route POST "/tasks"
 | `SignedIn` | The user from an `access` line or from `auth.redeem`. Has all User fields |
 | `Image` `Upload` `File` | A picture or any file in a form, and a file that a column keeps, see Files from visitors |
 | `HttpAnswer` | What another service answers, see Other services |
+| `Ended` | How a program of the server ended that a job has started, see Programs of the server |
 
 `type Card { title: Text, note: Text? }` declares a record. Make one with `Card { title: "x" }` (optional fields may be left out).
 When others call a field something else, or something that cannot be a name here, say so: `kind: Text max 50 as "type"`. JSON, forms and addresses then have `type`, and the program has `kind`. This is for `type`, `form`, `query` and `body`, and not for a `type` that a column keeps. In a table, `as` says what the database calls a column, see Tables that are in use.
@@ -194,6 +195,7 @@ fn open_count(user: SignedIn) -> Int uses db.read { return db.count(Task for use
 | `http.write` | `post` `post_form` `put` `patch` `delete` of a service |
 | `mail` | `mail.send` |
 | `jobs` | `jobs.start`, see Jobs. What the job itself does counts there, and not here |
+| `programs` | `start` and `stop` of a `program`, only in a job, see Programs of the server |
 
 ## Tables
 
@@ -1002,7 +1004,7 @@ route GET "/repos/{owner: Text}/{name: Text}" access public uses http.read {
 ```
 
 - A program can only call the services that it declares. The address is written in place, or is a setting of the type Text: `service pay settings.pay_url`. It starts with `https://`, except for a server on your own computer or network.
-- After it come the headers that every call has. The values are fixed text and settings, and this is the only place where a `SecretKey` goes out. A header for a key, like `authorization`, `x-api-key` or `cookie`, needs a `SecretKey` in it. If what goes there is no secret, let the name of its setting say so, like `public_user`. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
+- After it come the headers that every call has. The values are fixed text and settings, and next to the environment of a `program` this is the only place where a `SecretKey` goes out. A header for a key, like `authorization`, `x-api-key` or `cookie`, needs a `SecretKey` in it. If what goes there is no secret, let the name of its setting say so, like `public_user`. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
 - `github.get(path)` and `github.delete(path)` send nothing else. `github.post(path, value)`, `put` and `patch` send JSON, and `github.post_form(path, {"name": form.name})` sends a form. The path is written in place, and every value in it is encoded.
 - An answer has a `status()`, which is 0 if there was none, `ok()` for 200 to 299, and `text()`, a `Text?`. `answer.read(Repo)` reads JSON as a `type`, and `answer.read([Repo])` a list of them. Both give an optional: `none` when the answer is not `ok()`, or does not have what the type says, and then the log says what is missing. `answer.read_error(Problem)` reads what comes with an error. Declare only the fields that you need. A Text in such a type can do without `max`.
 - A call takes at most 10 seconds and an answer has at most 5 MB. A redirect is an answer like any other. The visitor waits, so keep what you need often in a table, and renew it in a job that runs `every hour`.
@@ -1083,6 +1085,38 @@ route POST "/visits" access signed_in(user) form { day: Date, at: TimeOfDay } us
 - A server runs 4 of them at the same time. Everyone who has started some takes turns, so a lot from one person does not hold up the others. Of one person, 1,000 can wait that are due. A route or a job that starts more ends with status 429, and starts none of them. That does not count for a route for people that someone picked, see Mail. Each may run for 10 minutes, and its loops for one. For more, take 100 rows at a time, and let the job start itself again when there were 100. To do something for each of many people, start one job for each. Then one that does not work is tried again alone.
 - A job has no visitor, so `request`, `cookies` and signing someone in do not work there. Mail from it counts for whoever started it, see Mail. A job with `every` can write to everyone.
 - When you give a job another parameter, let that be optional, or what waits from before cannot be read any more.
+
+## Programs of the server
+
+A job can start a program that is on the server, such as an agent for the command line or `ffmpeg`, and gets what it says while it runs. `examples/agent` is a whole app that does this, with a page that shows the output live.
+
+```
+settings { agent_key: SecretKey }
+program agent "/usr/local/bin/agent" { "AGENT_KEY": "{settings.agent_key}", "PATH": "/usr/bin:/bin" } max 60 minutes silent 10 minutes
+
+job begin(id: Id<Run>) uses db.read, programs {
+  let r = db.one(Run any_owner where .id == id)?
+  agent.start(r.id, ["--print", "--model={r.model}", "--", r.question], heard, ended)
+}
+job heard(id: Id<Run>, part: Int, lines: [Text]) uses db.write {
+  db.insert(Output any_owner { run: id, part: part, lines: lines })?
+}
+job ended(id: Id<Run>, how: Ended) uses db.write {
+  let state = if how.ok() { RunState.Done } else { RunState.Failed }
+  db.update(Run any_owner where .id == id and .state == RunState.Working set .state = state, .why = how.why())
+}
+job stop(id: Id<Run>) uses programs { agent.stop(id) }
+```
+
+- `program` names it, with its whole path in place or from a setting (`program agent settings.agent_path`). In the braces is **all** of its environment, from fixed text and settings: without `"PATH"` or `"HOME"` it has none. A name for a key, like `AGENT_KEY`, needs a `SecretKey`. `max` is how long it may run (60 minutes if you do not say so, at most 24 hours), and `silent` how long it may say nothing (10 minutes).
+- `agent.start(row.id, arguments, heard, ended)` starts it when the job has ended well. The id says what the run is about. Only one of a program runs for the same id at a time: while it does, another `start` fails, and the job is tried again later. Of one person, 100 can wait or run. `agent.stop(row.id)` ends it, and does nothing if none runs.
+- The arguments are a list that is written in place, with a text, number, choice or id in each. There is no shell, so nothing in them has a special meaning. But a program takes what begins with `-` for an option. So something that a visitor typed has to come after a fixed `"--"`, or behind the name of its option: `"--title={r.title}"`. **Look up whether the program knows `--`.** They can be seen in the list of processes of the server, so no key goes in there.
+- `heard` and `ended` are jobs of your own with exactly these parameters, named without parentheses. `heard` gets the lines of its output, a few times a second, numbered from 1. Jobs run side by side, so **save the number and sort by it**, and expect that `ended` can come before the last `heard`: `how.parts()` says how many there are. A line longer than 16,000 letters comes in pieces.
+- `ended` comes once, however it ended. `how` has `ok()` (it ended by itself, with 0), `code()` (an `Int?`), `stopped()`, `lost()` (the server where it ran has stopped, and nobody starts it again by itself), `why()` in a few words, `errors()` with the end of what it wrote as errors, and `parts()`. An `ended` that starts a program again has to do that behind an `if`, because otherwise it would never stop.
+- Only a job can start one, with `uses programs`. **A route that is `public` cannot lead to one**, also not through a job or a function: let people sign in, best with a `when` and a `limit`. A visitor who may start one can make the server work, and spend money when the program does. What the compiler cannot see is a row: when a `public` route saves one, and a job with `every` starts a program for each new row, anyone can start it after all.
+- When a run has ended, everything that it started ends too. It gets no input, and an empty folder of its own that is removed after it. After 10 MB of output it is ended. The value of a `SecretKey` that it gets is replaced in its output before that is saved.
+- `./app serve` never starts one. That does `./app work`, a second process next to it with the same settings, on the computer that has the program. `./oplang run`, `demo` and `deploy` do not do that yet: see SERVER.md. Without it, runs wait.
+- **A program can do all that its user on the server can**, such as reading files there. The compiler does not know what it does. So give that user as little as possible, and tell the person that `STARTS PROGRAMS` in `oplang explain` is worth a look.
 
 ## Habits from other languages that do not work here
 
@@ -1186,7 +1220,7 @@ test "a note is only for who wrote it" {
 - `as ann` is a visitor with a name that you make up. Each has a browser of their own, which keeps its cookies until the end of the test.
 - Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. Files and JSON cannot be sent.
 - After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
-- Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, and mail is not sent. In programs with tables of another program, only tests of functions work: a test that opens a page or adds a row fails there and says why.
+- Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, mail is not sent, and jobs do not run, so no program starts. In programs with tables of another program, only tests of functions work: a test that opens a page or adds a row fails there and says why.
 
 **Rows that no form makes**, like those that a job gets from another service, are added by the test itself, before it opens a page:
 
@@ -1213,7 +1247,7 @@ test "the list only has what is open" {
 `{ x }` is any number of x, `[ x ]` is optional, `( a | b )` is a choice, quoted text is literal. `Name` starts uppercase, `name` lowercase. Commas between fields, choices and match arms are optional; in argument lists, `[ ]` lists and `Name { }` values they are required.
 
 ```ebnf
-program   = { table | type | enum | settings | database | service | guest | visits | fn | route | job | style | test | "drop" "table" Name [ "as" string ] } ;
+program   = { table | type | enum | settings | database | service | server_program | guest | visits | fn | route | job | style | test | "drop" "table" Name [ "as" string ] } ;
 table     = "table" Name [ "as" string | "existing" string [ "in" name ] ] [ "owned" "by" ( name | "nobody" ) ]
             "{" { id | field | ( "index" | "unique" ) columns | line | "drop" "." name [ "as" string ] { "," "." name [ "as" string ] } } "}" ;
 id        = "id" ":" ( "Int" | "Uuid" | "Text" | "none" ) { limit } [ "as" string ] ;    (* only when it is not a number called `id` *)
@@ -1226,6 +1260,7 @@ enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "the
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
+server_program = "program" name expr [ "{" { string ":" expr } "}" ] [ "max" time ] [ "silent" time ] ;    (* as in service, and a time is `90 minutes` or `2 hours` *)
 guest     = "guest" name string [ "own" "address" ] [ "light" "and" "dark" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
 visits    = "visits" Name "keep" int "days" ;
 field     = name ":" kind { limit | "unique" | "cascade" | "in" "any" "order" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
@@ -1298,4 +1333,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Scripts of your own in the page itself (only in a cage), messages that arrive when the page is closed, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.
+Input for a program that runs, or files for it and from it. Scripts of your own in the page itself (only in a cage), messages that arrive when the page is closed, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.

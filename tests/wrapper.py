@@ -98,6 +98,21 @@ check("each demo has a database of its own", len(names) == 2 and all(re.fullmatc
 ended = subprocess.Popen(["true"]); ended.wait(); put(f"{W}/gone", "")
 demo(LEFT=f"oplang-demo-db-{ended.pid} oplang-demo-db-{os.getpid()}"); label = f"oplang-demo={os.getuid()}-{os.uname().nodename}"
 check("and that of one that was killed", open(f"{W}/gone").read().splitlines() == [f"rm -fv oplang-demo-db-{ended.pid}", f"rm -fv {demo.db}"] and f"label={label} " in open(f"{W}/ps").read() and label in open(f"{W}/started").read().split("\0"), (open(f"{W}/gone").read(), open(f"{W}/ps").read()))
+# ---- stop, the opposite of run and demo ----
+ours, at = f"oplang-run={os.getuid()}-{os.uname().nodename}", f"oplang-folder={os.path.realpath(WORK)}/shop"
+labels = lambda asked: {b for a, b in zip(asked, asked[1:]) if a == "--label"}
+check("what runs has on it whose it is, and from which folder", [labels(oplang(*a)[2]) for a in (["run", "shop"], ["run", "--fix", "./shop/a.opl"])] == [{ours, at}] * 2 and {ours, at} <= labels(demo()[1]) and {ours, at} <= labels(open(f"{W}/started").read().split("\0")) and labels(oplang("check", "shop")[2]) == set())
+def halted(*args, **env):
+    for n in ("gone", "stop", "ps"): put(f"{W}/{n}", "")
+    said, _, asked = oplang("stop", *args, **env)
+    return oplang.end, said, open(f"{W}/stop").read().split("\0")[:-1], open(f"{W}/gone").read(), asked
+os.symlink(f"{WORK}/shop", f"{WORK}/link")
+r = [halted(a, LEFT="c1 c2") for a in ("shop", "shop/a.opl", "link", f"{WORK}/shop")]
+# The pretend one says that they still run, which nobody should be told is fine.
+check("stop ends all that runs from there, and says so when it does not", all(x[0] == 1 and "did not stop" in x[1] and x[2] == ["stop", "-t", "5", "c1", "c2"] and x[3] == "rm -fv c1 c2\n" and x[4] == [] for x in r) and f"label={ours} -f label={at}" in open(f"{W}/ps").read(), (r, open(f"{W}/ps").read()))
+r = halted("shop"); check("and nothing else", r[0] == 1 and "nothing runs from" in r[1] and r[2] == [] and r[3] == "", r)
+r = [halted(*a, LEFT="c1") for a in (["--all"], ["shop", "plain"])]; check("one folder at a time", all(x[0] == 1 and "Usage: ./oplang stop [folder]" in x[1] and x[2] == [] for x in r), r)
+
 # That has a machine of its own, and "host" is the network of that one.
 r, asked, where = demo(SYSTEM="Docker Desktop", PORT="8123"); others = demo(SYSTEM="Docker Desktop", HOST="192.0.2.7")[2]
 check("with Docker Desktop in that of its database, and only its port leads out", r.returncode == 0 and where == ("container:its database", "127.0.0.1:8123:8123", "0.0.0.0 postgres://postgres:demo@127.0.0.1/postgres") and others[1] == "192.0.2.7:8080:8080", (r, where, others))
@@ -404,6 +419,7 @@ r = installed("test", "site", path=nothing); check("and without Docker, and what
 code, said, asked, pulled = installed("build", "site", "-o", "x", MISSING="1")
 check("it gets the toolchain that it was made with, and no other", code == 0 and pulled == ["pull", "example.com/oplang@sha256:1"] and asked[-5:] == ["example.com/oplang@sha256:1", "build", "site", "-o", "x"] and "about 400 MB" in said, (said, asked, pulled))
 code, said, asked, _ = installed("demo", "site"); check("demo starts itself again", code == 0 and asked[-2:] == ["example.com/oplang@sha256:1", "run"] and f"{WORK}/site:/work" in asked, (said, asked))
+r = installed("stop", "site"); check("stop needs no toolchain", r[0] == 1 and "nothing runs from" in r[1] and "`oplang run`" in r[1] and r[2] is None and r[3] is None, r)
 code, said, asked, _ = installed("test", "site"); check("a test with pages gets a database", code == 0 and asked[-3:] == ["example.com/oplang@sha256:1", "test", "site"] and "container:oplang-pages-" in " ".join(asked), (said, asked))
 code, said, asked, _ = installed("backup", "x"); check("what goes to a server is there", "Usage: oplang backup you@server" in said and asked is None, said)
 os.remove(f"{W}/sent"); code, said, asked, _ = installed("deploy", "me@server", "shop.example", "site", FOUND="https"); sent = open(f"{W}/sent").read().split()

@@ -156,7 +156,7 @@ pub fn changes(old: &Said, new: &Said) -> String {
     let has: HashSet<&str> = new.code.iter().map(|c| c.0.as_str()).collect();
     // `table Note` is `Note` in the parts above, and settings are there one by one.
     let known = |n: &str| told.contains(n) || match n.split_once(' ') {
-        Some(("table" | "type" | "service" | "guest" | "job", n)) => told.contains(n),
+        Some(("table" | "type" | "service" | "program" | "guest" | "job", n)) => told.contains(n),
         _ => n == "settings" && told.iter().any(|t| t.starts_with("APP_")),
     };
     for (name, place, code) in &new.code {
@@ -191,7 +191,7 @@ fn code_of(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> St
         let word = |t: &str| t.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string();
         let name = match kind {
             "route" => text().replace('"', ""),
-            "table" | "type" | "enum" | "service" | "database" | "guest" | "job" => format!("{kind} {}", word(rest)),
+            "table" | "type" | "enum" | "service" | "program" | "database" | "guest" | "job" => format!("{kind} {}", word(rest)),
             "fn" => format!("function {}", word(rest)),
             "test" => format!("test {}", text()),
             "drop" => format!("drop {rest}"),
@@ -217,6 +217,7 @@ pub fn effect(e: &str) -> &str {
         "cookies" => "sets cookies",
         "http.read" => "asks other services",
         "http.write" => "sends to other services",
+        "programs" => "starts or stops programs of the server",
         e => e,
     }
 }
@@ -443,9 +444,41 @@ fn key_name(e: &Expr) -> Option<&str> {
 }
 /// The settings that go into the headers of a service.
 fn keys(v: &Service) -> Vec<&str> {
+    v.headers.iter().flat_map(|h| keys_in(&h.2)).collect()
+}
+fn keys_in(e: &Expr) -> Vec<&str> {
     let mut out = vec![];
-    v.headers.iter().for_each(|h| crate::walk::expr(&h.2, &mut |e| out.extend(key_name(e))));
+    crate::walk::expr(e, &mut |e| out.extend(key_name(e)));
     out
+}
+fn minutes(n: i64) -> String {
+    match (n / 60, n % 60) {
+        (0, 1) => "1 minute".into(),
+        (0, n) => format!("{n} minutes"),
+        (1, 0) => "1 hour".into(),
+        (n, 0) => format!("{n} hours"),
+        _ => format!("{n} minutes"),
+    }
+}
+/// The routes, and the jobs that run by themselves, that lead to one of these functions
+/// or jobs, and who can open each.
+fn causes(p: &Program, to: &BTreeSet<&str>, opens: &[String]) -> Vec<(String, String)> {
+    let names = |body: &[Stmt]| {
+        let mut all = HashSet::new();
+        body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| all.extend(crate::walk::names(e).into_iter().map(|n| n.0.to_string()))));
+        all
+    };
+    let calls: Vec<_> = p.funcs.iter().map(|f| (f, names(&f.body))).collect();
+    let mut leads: HashSet<String> = p.funcs.iter().map(|f| f.name.clone()).filter(|n| to.iter().any(|t| t.split(' ').next_back() == Some(n))).collect();
+    loop {
+        let more: Vec<String> = calls.iter().filter(|(f, all)| !leads.contains(&f.name) && !all.is_disjoint(&leads)).map(|(f, _)| f.name.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        leads.extend(more);
+    }
+    let own = p.funcs.iter().filter(|f| leads.contains(&f.name) && f.every().is_some()).map(|f| (format!("the job {}", f.name), "nobody in particular, because it runs by itself".to_string()));
+    p.routes.iter().zip(opens).filter(|(r, _)| !names(&r.body).is_disjoint(&leads)).map(|(r, who)| (format!("{} {}", r.method, r.path), who.clone())).chain(own).collect()
 }
 
 /// How long a cookie stays, if `e` says after how many days it goes.
@@ -548,6 +581,8 @@ fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
         begins(attrs, "src").into_iter().for_each(&mut *f);
     });
 }
+/// In what is touched: a job that a program tells something.
+const TOLD: usize = TOUCHES.len() + 1;
 /// What these statements do with rows and jobs, and the functions that they call.
 fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p str>) {
     /// The type of a path in a query on `t`. On its way, that gets to rows of other tables.
@@ -579,6 +614,9 @@ fn touched<'p>(p: &'p Program, body: &'p [Stmt]) -> (Touched<'p>, BTreeSet<&'p s
                     Some(_) => _ = all.insert((4, n)),
                     None => _ = calls.insert(n.as_str()),
                 }
+            } else {
+                // The program tells these something, and that is said where they are too.
+                all.extend(crate::walk::names(e).into_iter().map(|n| (TOLD, n.0)));
             },
             _ => {}
         });
@@ -609,13 +647,14 @@ fn touches<'p>(p: &'p Program, uses: &'p Uses, body: &'p [Stmt], funcs: &HashMap
     if all.contains(&(TOUCHES.len(), "")) {
         does.push("keeps parts of the page up to date".into());
     }
-    // One job can start others.
-    let (mut next, mut seen): (Vec<&str>, HashSet<_>) = (all.iter().filter(|t| t.0 == 4).map(|t| t.1).collect(), HashSet::new());
+    // One job can start others, also through a program.
+    let job = |t: &&(usize, &'p str)| t.0 == 4 || t.0 == TOLD;
+    let (mut next, mut seen): (Vec<&str>, HashSet<_>) = (all.iter().filter(job).map(|t| t.1).collect(), HashSet::new());
     let mut later = false;
     while let Some(f) = next.pop() {
         if let Some((more, calls)) = funcs.get(f).filter(|_| seen.insert(f)) {
             later |= p.funcs.iter().any(|x| x.name == f && sends(&x.uses));
-            next.extend(calls.iter().copied().chain(more.iter().filter(|t| t.0 == 4).map(|t| t.1)));
+            next.extend(calls.iter().copied().chain(more.iter().filter(job).map(|t| t.1)));
         }
     }
     (does, if sends(uses) { Some("sends") } else { later.then_some("leads to") })
@@ -789,6 +828,8 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     becomes(p, &mut said, &code, &at);
     said.part("PAGES AND ACTIONS", Some(""));
     let funcs: HashMap<_, _> = p.funcs.iter().map(|f| (f.name.as_str(), touched(p, &f.body))).collect();
+    // Who can open each, in words.
+    let mut opens: Vec<String> = vec![];
     for (i, r) in p.routes.iter().enumerate() {
         let who = match &r.access {
             Some(Access::SignedIn(_, _, None)) => "signed-in users".into(),
@@ -808,6 +849,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             _ => "anyone".into(),
         };
         said.entry(format!("{} {}", r.method, r.path), "");
+        opens.push(who.clone());
         let often = r.limit.as_ref().map_or(String::new(), |(n, per, _)| {
             let each = if matches!(r.access, Some(Access::SignedIn(..))) { "person" } else { "visitor" };
             format!(", at most {n} times for each {each} in a {}", per.word()).replace(" 1 times", " once").replace("a hour", "an hour")
@@ -871,6 +913,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     }
     said.part("JOBS (work that nobody waits for)", None);
     let starts = each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if m == "start" && matches!(&on.k, E::Name(n) if n == "jobs"))));
+    // Every place where a program of the server is started or stopped.
+    let runs: Vec<(&crate::syntax::Runs, String, &Expr)> = p.programs.iter().flat_map(|v| {
+        let of = |e: &Expr| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if *n == v.name)));
+        each(p, &of).into_iter().map(move |(who, e)| (v, who, e))
+    }).collect();
     for f in p.funcs.iter().filter(|f| f.job.is_some()) {
         said.entry(&f.name, "");
         let when = f.every().map(|e| one_line(src, &p.comments, e.s));
@@ -879,7 +926,12 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             let this = matches!(&args.first()?.k, E::Call(c, _) if matches!(&c.k, E::Name(n) if *n == f.name));
             let from = args.get(1).map_or(String::new(), |e| format!(", not before `{}`", code(e)));
             this.then(|| format!("{who}{} starts it{from}", at(e.s.0)))
-        }).collect();
+        }).chain(runs.iter().filter_map(|(v, who, e)| {
+            let E::Call(_, args) = &e.k else { return None };
+            let named = |i: usize| args.get(i).is_some_and(|a| matches!(&a.k, E::Name(n) if *n == f.name));
+            let what = if named(2) { "gives it what comes out" } else if named(3) { "starts it at the end" } else { return None };
+            Some(format!("the program {}, from {who}{}, {what}", v.name, at(e.s.0)))
+        })).collect();
         match when {
             Some(when) => said.line(format!("when:  {when}")),
             None if by.is_empty() => said.line("when:  never, because nothing starts it"),
@@ -919,6 +971,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
                     users.push(format!("service {}, which it is sent to", v.name));
                 }
             }
+            for v in &p.programs {
+                if v.env.iter().any(|e| keys_in(&e.2).contains(&c.name.as_str())) {
+                    users.push(format!("program {}, which can do with it what it likes", v.name));
+                }
+            }
             users.extend(p.databases.iter().filter(|d| d.setting.0 == c.name).map(|d| format!("database {}, as its address", d.name)));
             users.dedup();
             said.line(format!("used by {}", if users.is_empty() { "nothing".into() } else { users.join(", ") }));
@@ -933,6 +990,23 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         }
         for (name, e) in each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if *n == v.name)))) {
             said.line(format!("{name}{}\n      {}", at(e.s.0), code(e)));
+        }
+    }
+    said.part("STARTS PROGRAMS (on the server, where each can do all that its user there can)", None);
+    for v in &p.programs {
+        said.entry(&v.name, format!(": {}", key_name(&v.path).map_or_else(|| code(&v.path).trim_matches('"').to_string(), env_name)));
+        said.line(format!("for at most {}, and {} without a word", minutes(v.most), minutes(v.silent)));
+        let env: Vec<_> = v.env.iter().map(|(n, _, e)| format!("{n}: {}", code(e))).collect();
+        said.line(if env.is_empty() { "gets nothing in its environment".into() } else { format!("gets in its environment {}", env.join(", ")) });
+        let mut from = BTreeSet::new();
+        for (_, who, e) in runs.iter().filter(|r| r.0.name == v.name) {
+            said.line(format!("{who}{}\n      {}", at(e.s.0), code(e)));
+            if matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "start")) {
+                from.insert(who.as_str());
+            }
+        }
+        for (what, can) in causes(p, &from, &opens) {
+            said.line(format!("{what} can get it started, for {can}"));
         }
     }
     said.part("SCRIPTS OF OTHERS (in a cage: they get at nothing else of the site or its visitors)", None);

@@ -485,7 +485,9 @@ def mail_server_down():
     send = lambda n: Visitor(s)("POST", "/register", {"email": f"d{n}@example.com", "password": "correct horse"})[0]
     check("the page works without the mail server", send(1) == 200 and until(lambda: "cannot connect" in s.said()) and s.sql("select tries from op_mail") == "0", s.said())
     p = post(port=port, ways="LOGIN")
-    check("mail waits for the mail server", send(2) == 200 and len(mail_to(p, "d2@example.com")) == len(mail_to(p, "d1@example.com")) == 1 and until(lambda: s.sql("select count(*) from op_mail") == "0"), (p.heard, s.said()))
+    # After it found nobody, it does nothing for 5 seconds. A busy computer gets as long as elsewhere after that.
+    code, start = send(2), time.time(); until(lambda: len(p.got) >= 2, 5 + 8); took = time.time() - start
+    check("mail waits for the mail server", code == 200 and [len(mail_to(p, f"d{n}@example.com")) for n in (1, 2)] == [1, 1] and until(lambda: s.sql("select count(*) from op_mail") == "0"), (took, p.heard, s.said()))
     # A wrong setting is no reason to throw mail away.
     p.refuse = True; send(3)
     check("mail waits for a better setting", until(lambda: "not your address to the sender" in s.said()) and s.sql("select tries from op_mail") == "1", s.said())

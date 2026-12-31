@@ -2,7 +2,7 @@
 //! declares. Where a call goes is never up to a visitor.
 use crate::limits::{lock, share, Place, Places, Room};
 use crate::server::{receive, REQUEST_TIME};
-use crate::{parse, Bad, Buf, Ctx, Json, Map, Put, SecretKey, Stop, ToJson};
+use crate::{parse, Bad, Ctx, Json, Map, Put, Stop, ToJson};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::client::conn::http1::{handshake, SendRequest};
@@ -206,10 +206,6 @@ impl Service {
         let _ = self.to.set(To { tls: a.tls, host: Host::new(a.host, a.port), authority, base: a.base.into(), headers: all });
         Ok(())
     }
-}
-/// Writes a key into a header of a service. The only place where one goes out.
-pub fn put_key(o: &mut Buf, k: SecretKey) {
-    o.push_str(k.0)
 }
 /// `Basic` and the base64 of `name:key`.
 pub fn basic(s: &str) -> String {

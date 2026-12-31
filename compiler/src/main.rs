@@ -49,6 +49,7 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang notices [path] [-o file]        write down the licenses of all that is built into
                                          the program, for when you give it to others
   oplang demo [path]                     run it with a throwaway database of its own
+  oplang stop [path]                     stop what run or demo has started there
   oplang guide                           print the language guide
   oplang practices                       print what compiles and can still be wrong
   oplang version                         say which version this is
@@ -57,7 +58,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 49] = [
+const RUNTIME: [(&str, &str); 50] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -73,6 +74,7 @@ const RUNTIME: [(&str, &str); 49] = [
     ("src/worker.js", include_str!("../../runtime/src/worker.js")),
     ("src/visits.rs", include_str!("../../runtime/src/visits.rs")),
     ("src/work.rs", include_str!("../../runtime/src/work.rs")),
+    ("src/programs.rs", include_str!("../../runtime/src/programs.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
@@ -600,7 +602,7 @@ fn write(s: &Source, made: &Made) -> Result<(PathBuf, PathBuf), String> {
     put(dir.join(".gitignore"), "*\n")?;
     // The parts of the runtime that only some programs need.
     let kept = |k| made.kept == Some(k);
-    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    let parts: Vec<_> = [(made.patterns, "patterns"), (made.stores, "tls"), (made.away, "mysql"), (made.outside, "outside"), (made.jobs, "jobs"), (made.programs, "programs"), (kept(Kept::Bcrypt), "bcrypt"), (kept(Kept::Pbkdf2), "pbkdf2")].iter().filter(|p| p.0).map(|p| p.1).collect();
     put(dir.join("Cargo.toml"), &MANIFEST.replace("path = \"rt\" }", &format!("path = \"rt\", features = {parts:?} }}")))?;
     put(dir.join("Cargo.lock"), LOCK)?;
     // For cargo all of our programs have the same name. After another one in this
@@ -866,7 +868,7 @@ fn run() -> Result<bool, String> {
         "changes" if paths.len() == 2 && paths.iter().all(|p| p.exists()) => {}
         "changes" => return Err("`changes` is a part of the script ./oplang, because it needs git. Run that, or give this the folders of both versions, the older one first".into()),
         "deploy" if site.is_some() && output.is_some() => {}
-        c @ ("demo" | "deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs more than there is in here. Run that")),
+        c @ ("demo" | "stop" | "deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs more than there is in here. Run that")),
         "guide" => {
             print!("{GUIDE}");
             return Ok(true);
@@ -957,6 +959,9 @@ fn run() -> Result<bool, String> {
         }
         // Everything that the server gets, in one folder.
         "deploy" => {
+            if let Some(v) = p.programs.first() {
+                return Err(format!("this site starts a program, `{}`, and `deploy` cannot put such a site on a server yet. Build it with `oplang build -o app`, and start `./app migrate`, `./app serve` and `./app work` there yourself", v.name));
+            }
             let (file, to) = (format!(".env.{}", site.unwrap_or_default()), output.unwrap_or_default());
             let ours = |n: &str| DEPLOYED.contains(&n);
             let settings = settings_in(&file, &s.root, |n| {
@@ -994,6 +999,9 @@ fn run() -> Result<bool, String> {
             }
         }
         "run" => {
+            if let Some(v) = p.programs.first() {
+                eprintln!("Note: in here is no program `{}`, so this starts none. What a job starts waits until `./app work` runs, on a computer that has the program: `oplang build -o app` makes that, and it takes the same DATABASE_URL and settings.", v.name);
+            }
             return watch(&path, s, made);
         }
         _ => {}
@@ -1457,6 +1465,16 @@ route POST \"/x/{id: Id<User>}\" access signed_in(user) form { password: Secret 
             let (_, made, all) = analyze(&Source::new(text, vec![("a.opl".into(), 0)], ".".into()));
             assert!(all.is_empty() && parse::service(want).is_ok(), "{limits}: {all:?}");
             assert!(made.rust.contains(&format!("(\"APP_AT\", {want:?}), (\"APP_NAME\", \"testtestt\")")) || made.rust.contains(&format!("(\"APP_AT\", {want:?}), (\"APP_NAME\", \"test\")")), "{limits}: {}", made.rust);
+        }
+    }
+    /// And the same for where a program is.
+    #[test]
+    fn paths_in_tests() {
+        for (limits, want) in [("", "/test"), ("max 3", "/te"), ("min 7", "/testte")] {
+            let text = format!("settings {{ at: Text {limits} }}\nprogram tool settings.at\ntable User {{ email: Email unique password: Password }}\njob stop(id: Id<User>) uses programs {{ tool.stop(id) }}");
+            let (_, made, all) = analyze(&Source::new(text, vec![("a.opl".into(), 0)], ".".into()));
+            assert!(all.is_empty(), "{limits}: {all:?}");
+            assert!(made.rust.contains(&format!("(\"APP_AT\", {want:?})")), "{limits}: {}", made.rust);
         }
     }
     /// A drawing says what to write instead, and `--fix` only changes what stands there once.
@@ -2159,6 +2177,59 @@ route GET \"/a\" access public query { q: Text? max 9 } { return page(\"A\", <fo
     }
 
     /// What happens later, or by itself, is also something that a program can do.
+    #[test]
+    fn explains_programs() {
+        let of = |text: &str| {
+            let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{:?}", wrong.iter().map(|d| s.show(d)).collect::<Vec<_>>());
+            s.explain(&p)
+        };
+        let app = |access: &str, program: &str| of(&format!("table User {{ email: Email unique password: Password may_run: Bool = false }}
+table Bill owned by owner {{ owner: Id<User> title: Text max 99 }}
+settings {{ tool_key: SecretKey }}
+program tool \"/bin/tool\" {program}
+route GET \"/login\" access public {{ return not_found() }}
+route POST \"/bills/{{id: Id<Bill>}}\" access {access} uses db.read, jobs {{ let b = db.one(Bill for user where .id == id)? go(b.id) return json(1) }}
+route POST \"/stop\" access signed_in(user) uses db.read, jobs {{ if let b = db.one(Bill for user where .title == \"x\") {{ jobs.start(stop(b.id)) }} return json(1) }}
+fn go(id: Id<Bill>) uses jobs {{ jobs.start(begin(id)) }}
+job begin(id: Id<Bill>) uses programs {{ tool.start(id, [\"--print\"], heard, ended) }}
+job stop(id: Id<Bill>) uses programs {{ tool.stop(id) }}
+job heard(id: Id<Bill>, part: Int, lines: [Text]) uses log {{ log.info(\"{{id}} {{part}} {{lines.len()}}\") }}
+job ended(id: Id<Bill>, how: Ended) uses log {{ log.info(\"{{id}} {{how.why()}}\") }}"));
+        let old = app("signed_in(user) when user.may_run", "{ \"KEY\": \"{settings.tool_key}\" } max 90 minutes");
+        let text = old.to_string();
+        let part = text.split("\nSTARTS PROGRAMS").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert_eq!(part, " (on the server, where each can do all that its user there can)
+  tool: /bin/tool
+    for at most 90 minutes, and 10 minutes without a word
+    gets in its environment KEY: \"{settings.tool_key}\"
+    job begin (a.opl:9)
+      tool.start(id, [\"--print\"], heard, ended)
+    job stop (a.opl:10)
+      tool.stop(id)
+    POST /bills/{id: Id<Bill>} can get it started, for signed-in users when user.may_run");
+        assert!(text.contains("the program tool, from job begin (a.opl:9), starts it at the end") && text.contains("used by program tool, which can do with it what it likes"), "{text}");
+        // What a program tells a job leads on from there, to another program and to mail.
+        let text = of("table User { email: Email unique password: Password }
+table Bill owned by owner { owner: Id<User> title: Text max 99 }
+settings { to: Email }
+program one \"/bin/one\"
+program two \"/bin/two\"
+route GET \"/login\" access public { return not_found() }
+route POST \"/go/{id: Id<Bill>}\" access signed_in(user) uses db.read, jobs { let b = db.one(Bill for user where .id == id)? jobs.start(begin(b.id)) return json(1) }
+job begin(id: Id<Bill>) uses programs { one.start(id, [], heard, next) }
+job next(id: Id<Bill>, how: Ended) uses programs { if how.ok() { two.start(id, [], heard, last) } }
+job heard(id: Id<Bill>, part: Int, lines: [Text]) uses log { log.info(\"{id} {part} {lines.len()}\") }
+job last(id: Id<Bill>, how: Ended) uses mail { mail.send(settings.to, how.why(), <p>{id}</p>) }").to_string();
+        let two = text.split("  two: /bin/two\n").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(two.contains("POST /go/{id: Id<Bill>} can get it started, for signed-in users"), "{two}");
+        let route = text.split("POST /go/").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(route.contains("leads to"), "{route}");
+        let new = app("signed_in(user)", "{ \"KEY\": \"{settings.tool_key}\" } max 2 hours");
+        let changed = explain::changes(&old, &new).to_string();
+        assert!(changed.contains("can get it started, for signed-in users\n") && changed.contains("for at most 2 hours"), "{changed}");
+    }
     #[test]
     fn explains_jobs() {
         let of = |text: &str| {

@@ -27,6 +27,19 @@ pub fn expr<'p>(e: &'p Expr, f: &mut dyn FnMut(&'p Expr)) {
     });
 }
 
+/// The functions and jobs that `e` itself names: the one that it calls, and the two that a
+/// program tells something, as in `agent.start(run.id, [], heard, ended)`.
+pub fn names(e: &Expr) -> Vec<(&str, Span)> {
+    let E::Call(f, args) = &e.k else { return vec![] };
+    match (&f.k, &args[..]) {
+        (E::Name(n), _) => vec![(n, e.s)],
+        (E::Field(on, m, _), [_, _, told @ ..]) if m == "start" && told.len() == 2 && matches!(on.k, E::Name(_)) => {
+            told.iter().filter_map(|a| if let E::Name(n) = &a.k { Some((&n[..], a.s)) } else { None }).collect()
+        }
+        _ => vec![],
+    }
+}
+
 /// Every expression in a line of a test.
 pub fn check<'p>(c: &'p Check, f: &mut dyn FnMut(&'p Expr)) {
     match c {

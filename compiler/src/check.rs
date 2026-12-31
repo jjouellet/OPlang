@@ -14,6 +14,7 @@ mod flow;
 mod guests;
 pub use guests::shown_by;
 mod jobs;
+mod programs;
 mod loads;
 mod picked;
 pub(crate) mod rights;
@@ -23,8 +24,8 @@ pub(crate) mod steps;
 pub(crate) use loads::COLUMNS;
 pub(crate) use picked::Picks;
 
-pub(crate) const EFFECTS: [&str; 13] =
-    ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail", "jobs"];
+pub(crate) const EFFECTS: [&str; 14] =
+    ["db.read", "db.write", "auth", "secrets", "clock", "random", "log", "request", "cookies", "http.read", "http.write", "mail", "jobs", "programs"];
 /// How long a setting can be: Linux gives a program no longer ones.
 const LONGEST_SETTING: f64 = 100_000.0;
 /// What a link to a page must not cause.
@@ -69,6 +70,8 @@ pub struct Made {
     pub away: bool,
     /// Whether it has jobs.
     pub jobs: bool,
+    /// Whether its jobs start programs of the server.
+    pub programs: bool,
 }
 
 #[derive(Clone)]
@@ -199,6 +202,7 @@ pub(crate) struct Gen<'p> {
     ordered: Vec<&'p Func>,
     by_setting: HashMap<&'p str, usize>,
     by_service: HashMap<&'p str, usize>,
+    by_program: HashMap<&'p str, usize>,
     by_path: HashMap<&'p str, Paths<'p>>,
     pub src: &'p str,
     files: &'p [Public],
@@ -251,6 +255,8 @@ pub(crate) struct Gen<'p> {
     mails: bool,
     /// The functions and jobs that do, or that lead to one that does.
     mailing: HashSet<&'p str>,
+    /// The same for those that start or stop a program of the server.
+    running: HashSet<&'p str>,
     /// Who may send any number of them. Made when the first route asks.
     picks: Option<Picks<'p>>,
     /// What the program does with columns that have a choice in them. Made when the
@@ -360,7 +366,7 @@ pub(crate) fn rust(t: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Text | Ty::Email | Ty::Token => "&'a str".into(),
         Ty::Time | Ty::Date | Ty::TimeOfDay | Ty::Zone | Ty::Language => format!("{t:?}"),
-        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Upload | Ty::HttpAnswer => format!("{t:?}<'a>"),
+        Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::SecretKey | Ty::Password | Ty::Upload | Ty::HttpAnswer | Ty::Ended => format!("{t:?}<'a>"),
         Ty::Image => "Upload<'a>".into(),
         Ty::File => "FileId".into(),
         Ty::Row(n) => format!("T_{n}<'a>"),
@@ -789,6 +795,10 @@ impl<'p> Gen<'p> {
                 self.err("OP101", "Only a call to a `service` gives an HttpAnswer, and there is none here.", s).help =
                     Some("Declare one, like `service github \"https://api.github.com\"`.".into());
             }
+            Ty::Ended if self.p.programs.is_empty() => {
+                self.err("OP101", "Only a `program` tells a job how it Ended, and there is none here.", s).help =
+                    Some("Declare one, like `program agent \"/usr/local/bin/agent\"`.".into());
+            }
             _ => {}
         }
     }
@@ -844,7 +854,7 @@ impl<'p> Gen<'p> {
                 t if holds_key(t) => false,
                 Ty::Row(n) => kind == "type" || !single && self.table(n).is_some_and(|t| !t.stored),
                 Ty::Secret if kind == "type" => !list,
-                _ if kind == "type" => !matches!(base, Ty::Password | Ty::Reply | Ty::SignedIn),
+                _ if kind == "type" => !matches!(base, Ty::Password | Ty::Reply | Ty::SignedIn | Ty::Ended),
                 Ty::Id(_) if list => !table,
                 Ty::Bool if list => !single,
                 Ty::Time => !single,
@@ -1488,15 +1498,12 @@ impl<'p> Gen<'p> {
         let places: HashMap<&str, usize> = self.p.funcs.iter().enumerate().rev().map(|(i, f)| (f.name.as_str(), i)).collect();
         let calls: Vec<Vec<usize>> = self.p.funcs.iter().map(|f| {
             let mut calls = vec![];
-            let mut find = |e: &Expr| if let E::Call(c, _) = &e.k {
-                if let E::Name(n) = &c.k {
-                    calls.extend(places.get(n.as_str()));
-                }
-            };
+            let mut find = |e: &Expr| calls.extend(crate::walk::names(e).iter().filter_map(|n| places.get(n.0)));
             f.body.iter().for_each(|s| crate::walk::stmt(s, &mut find));
             calls
         }).collect();
-        self.who_mails(&calls);
+        self.mailing = self.who(&calls, "mail");
+        self.running = self.who(&calls, "programs");
         self.never_rests(&places);
         // What a job does counts where it is started, so jobs come first too. But one
         // can start itself, or whatever leads to it, and that is no recursion.
@@ -1530,6 +1537,8 @@ impl<'p> Gen<'p> {
         }
         if self.by_service.contains_key(name) {
             self.err("OP102", format!("`{name}` is a service here. Pick a different name."), s);
+        } else if self.by_program.contains_key(name) {
+            self.err("OP102", format!("`{name}` is a program here. Pick a different name."), s);
         }
         let code = format!("v_{name}");
         self.names.add(name, Var { ty, code: code.clone(), var, token: false, number: None, made: false, known: false, seen: None, rows: false, at: s.0 });
@@ -1601,6 +1610,10 @@ impl<'p> Gen<'p> {
         let has = |e: &str| uses.names.iter().any(|(n, _)| n == e);
         let want = used.keys().copied().collect::<Vec<_>>().join(", ");
         for (e, s) in used.iter().filter(|(e, _)| !has(e)) {
+            if f.is_none() && *e == "programs" {
+                self.only_a_job(*s);
+                continue;
+            }
             let d = self.err("OP202", format!("This uses `{e}`, which {what} does not declare."), *s);
             d.help = Some(format!("Declare `uses {want}`."));
             if let Some(f) = f {
@@ -2093,6 +2106,7 @@ impl<'p> Gen<'p> {
             Ty::File => ("OP105", "Make a route that returns `file(photo.file)`, and link to that: `<img src=\"/photos/{photo.id}/file\" alt=\"\">`."),
             Ty::Upload | Ty::Image => ("OP105", "It has a `.name()`, a `.kind()` and a `.size()`."),
             Ty::HttpAnswer => ("OP105", "Use `.text()`, or `.read(Type)` for JSON."),
+            Ty::Ended => ("OP105", "Use `.why()`, which says it in a few words."),
             _ => ("OP105", "Show one of its fields instead."),
         };
         self.err(code, format!("{} cannot be written into {place}.", show(t)), s).help = Some(help.into());
@@ -2748,7 +2762,7 @@ impl<'p> Gen<'p> {
     fn no_equal(&self, t: &Ty) -> Option<Ty> {
         self.part(t, &mut HashSet::new(), &|t| match t {
             t if hidden(t) => Some(t.clone()),
-            Ty::Html | Ty::Xml | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit | Ty::Upload | Ty::Image | Ty::HttpAnswer => Some(t.clone()),
+            Ty::Html | Ty::Xml | Ty::Reply | Ty::Url | Ty::Input(_) | Ty::Unit | Ty::Upload | Ty::Image | Ty::HttpAnswer | Ty::Ended => Some(t.clone()),
             _ => None,
         })
     }
@@ -2824,6 +2838,9 @@ impl<'p> Gen<'p> {
                     }
                     if let Some(&i) = self.by_service.get(ns.as_str()) {
                         return self.ask(i, m, a, s);
+                    }
+                    if let Some(&i) = self.by_program.get(ns.as_str()) {
+                        return self.run_program(i, m, a, s);
                     }
                     if let Some(all) = self.p.choices(ns) {
                         if m != "all" || !a.is_empty() {
@@ -3076,7 +3093,7 @@ impl<'p> Gen<'p> {
             Ty::Map(k, _) if matches!(**k, Ty::Opt(_)) => Some((**k).clone()),
             Ty::Token if self.sending.is_some() => None,
             t if hidden(t) => Some(t.clone()),
-            Ty::Html | Ty::Xml | Ty::Reply | Ty::Input(_) | Ty::Unit | Ty::Upload | Ty::Image | Ty::File | Ty::HttpAnswer => Some(t.clone()),
+            Ty::Html | Ty::Xml | Ty::Reply | Ty::Input(_) | Ty::Unit | Ty::Upload | Ty::Image | Ty::File | Ty::HttpAnswer | Ty::Ended => Some(t.clone()),
             _ => None,
         })
     }
@@ -3556,6 +3573,15 @@ impl<'p> Gen<'p> {
                 ("status", vec![], Int, "{s}.status()"),
                 ("ok", vec![], Bool, "{s}.ok()"),
                 ("text", vec![], opt(Text), "{s}.text()"),
+            ],
+            Ended => vec![
+                ("ok", vec![], Bool, "{s}.ok()"),
+                ("stopped", vec![], Bool, "{s}.stopped()"),
+                ("lost", vec![], Bool, "{s}.lost()"),
+                ("code", vec![], opt(Int), "{s}.code()"),
+                ("why", vec![], Text, "{s}.why()"),
+                ("errors", vec![], Text, "{s}.errors()"),
+                ("parts", vec![], Int, "{s}.parts()"),
             ],
             Text => vec![
                 ("len", vec![], Int, "({s}.chars().count() as i64)"),
@@ -4861,7 +4887,7 @@ fn sortables(nodes: &[Node]) -> Vec<(&str, Span)> {
 }
 
 fn awaits(u: &Uses) -> bool {
-    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth", "cookies", "http.read", "http.write", "mail", "jobs"].contains(&n.as_str()))
+    u.names.iter().any(|(n, _)| ["db.read", "db.write", "auth", "cookies", "http.read", "http.write", "mail", "jobs", "programs"].contains(&n.as_str()))
 }
 
 // ---- whole program ------------------------------------------------------------
@@ -4965,6 +4991,7 @@ pub(crate) fn from_json(t: &Ty, l: &Limits) -> String {
         Ty::Int => "Json::int".into(),
         Ty::Id(_) => "Json::id".into(),
         Ty::Time => "Json::time".into(),
+        Ty::Ended => "Ended::read".into(),
         Ty::TimeOfDay => "Json::time_of_day".into(),
         Ty::Email => "Json::email".into(),
         Ty::Float => "|j| rt::in_float(j.number()?)".into(),
@@ -5052,6 +5079,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         ordered: vec![],
         by_setting: p.settings.iter().enumerate().rev().map(|(i, c)| (c.name.as_str(), i)).collect(),
         by_service: p.services.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
+        by_program: p.programs.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
         by_path,
         src,
         files,
@@ -5081,6 +5109,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         lists: (vec![], vec![]),
         mails: false,
         mailing: HashSet::new(),
+        running: HashSet::new(),
         picks: None,
         moved: None,
         answered: None,
@@ -5246,6 +5275,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     for (i, v) in p.services.iter().enumerate() {
         _ = writeln!(out, "static V{i}: Service = Service::new({:?});", v.name);
     }
+    for (i, v) in p.programs.iter().enumerate() {
+        _ = writeln!(out, "static G{i}: Runs = Runs::new({:?}, {}, {});", v.name, v.most * 60, v.silent * 60);
+    }
     for t in &p.tables {
         let (name, of) = (&t.name, Ty::Row(t.name.clone()));
         let id = (t.stored && t.key.kind != Kind::None).then(|| Ty::Id(t.name.clone()));
@@ -5294,8 +5326,9 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.unneeded();
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
-    let jobs = p.funcs.iter().any(|f| f.job.is_some());
-    (Made { seen, answers: g.kept, rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
+    let programs = !p.programs.is_empty();
+    let jobs = programs || p.funcs.iter().any(|f| f.job.is_some());
+    (Made { seen, answers: g.kept, rust: out, jobs, programs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Finds what has the same `id` as something else on the page, where one of the two is
 /// `live`. Only one of the ways through an `if` is there. Gives whether it is in a `for`.
@@ -5412,6 +5445,8 @@ impl<'p> Gen<'p> {
                 let fits = all.into_iter().find(|a| max.is_none_or(|m| a.len() as f64 <= m))?;
                 format!("{fits}{}", "/".chars().chain("a".chars().cycle()).take((min.unwrap_or(0.0) as usize).saturating_sub(fits.len())).collect::<String>())
             }
+            // Where a program is. A test never starts one, but it has to be a path.
+            Ty::Text if self.p.programs.iter().any(|r| matches!(&r.path.k, E::Field(_, n, _) if server_says(&r.path) && *n == c.name)) => "/test".chars().chain("test".chars().cycle()).take(long(5.0)).collect(),
             Ty::Text => "test".chars().cycle().take(long(4.0)).collect(),
             // Each another one, or a mistake with two of them would work.
             Ty::SecretKey => char::from(b'a' + (n % 26) as u8).to_string().repeat(long(32.0)),
@@ -5701,7 +5736,8 @@ impl<'p> Gen<'p> {
             let fields: Vec<&str> = r.input.iter().flat_map(|i| &i.cols).map(|c| c.called()).collect();
             _ = writeln!(body, "if KEEP_{i} {{ if let Some(kept) = cx.kept({i}, &{fields:?}).await {{ return Ok(kept); }} }}");
         }
-        if jobs::uses(&r.uses, "mail") || jobs::uses(&r.uses, "jobs") && self.mails_later(&r.body) {
+        self.no_programs(r);
+        if jobs::uses(&r.uses, "mail") || jobs::uses(&r.uses, "jobs") && self.led(&r.body, &self.mailing).is_some() {
             match &r.access {
                 Some(Access::Public(_)) => body.push_str("cx.anyone_mails()?;\n"),
                 Some(Access::SignedIn(who, s, Some(e))) if self.picks.get_or_insert_with(|| Picks::new(self.p)).picked(who, *s, e) => body.push_str("cx.some_mail();\n"),
@@ -5851,8 +5887,11 @@ impl<'p> Gen<'p> {
         if self.mails {
             tables.push_str("rt::MAIL_TABLE,\n");
         }
-        if p.funcs.iter().any(|f| f.job.is_some()) {
+        if !p.programs.is_empty() || p.funcs.iter().any(|f| f.job.is_some()) {
             tables.push_str("rt::JOBS_TABLE,\n");
+        }
+        if !p.programs.is_empty() {
+            tables.push_str("rt::PROGRAMS_TABLE,\n");
         }
         // Only the database can say whether these go with a table of someone else.
         let theirs = p.tables.iter().any(|t| t.theirs && t.place.is_none());
@@ -5886,6 +5925,9 @@ impl<'p> Gen<'p> {
         }
         if !p.services.is_empty() {
             self.services(out);
+        }
+        if !p.programs.is_empty() {
+            self.programs(out);
         }
         self.jobs(out);
         out.push_str("async fn handle<'a>(cx: &'a Ctx<'a>) -> Result<Reply<'a>, Stop> {\nmatch (cx.method(), cx.path()?) {\n");

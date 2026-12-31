@@ -50,7 +50,7 @@ pub fn run(command: &str) -> Result<Option<bool>, String> {
         },
         // The script has put both versions in folders.
         "changes" if std::env::var_os("OPLANG_COMPARE").is_some() => Ok(None),
-        "test" | "build" | "run" | "demo" | "notices" | "changes" | "deploy" | "backup" | "restore" | "move" | "remove" | "update" => Err(start(command)),
+        "test" | "build" | "run" | "stop" | "demo" | "notices" | "changes" | "deploy" | "backup" | "restore" | "move" | "remove" | "update" => Err(start(command)),
         _ => Ok(None),
     }
 }

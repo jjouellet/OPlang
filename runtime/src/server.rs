@@ -118,6 +118,14 @@ pub trait App: 'static {
     fn services(_: &Ctx) -> Result<(), String> {
         Ok(())
     }
+    /// The programs of the server that its jobs start.
+    #[cfg(feature = "programs")]
+    const PROGRAMS: &'static [&'static crate::Runs] = &[];
+    /// Says where each of those is, and what it gets.
+    #[cfg(feature = "programs")]
+    fn programs(_: &Ctx) -> Result<(), String> {
+        Ok(())
+    }
     /// The databases of other programs that it uses, and the address of each.
     #[cfg(feature = "mysql")]
     const AWAY: &'static [crate::Away] = &[];
@@ -869,7 +877,7 @@ fn socket() -> Option<std::os::unix::net::UnixListener> {
     ours.then(|| s.into())
 }
 /// Tells systemd that visitors can come, if it wants to know (`Type=notify`).
-fn started() {
+pub(crate) fn started() {
     let Some(to) = std::env::var_os("NOTIFY_SOCKET") else { return };
     if let Err(e) = UnixDatagram::unbound().and_then(|s| s.send_to(b"READY=1", to)) {
         log!("[note] Could not tell systemd that this has started: {e}.");
@@ -1077,7 +1085,7 @@ const MOST: usize = 1024;
 /// has to leave room for everything else.
 const LEAST_MB: usize = MAX_ARENA >> 19;
 /// Every number that the server can be told, with the least and the most.
-const NUMBERS: [(&str, usize, usize); 12] = [
+const NUMBERS: [(&str, usize, usize); 13] = [
     ("PORT", 1, 65535),
     ("OP_MEMORY_MB", LEAST_MB, 1 << 24),
     ("OP_THREADS", 1, MOST),
@@ -1087,6 +1095,7 @@ const NUMBERS: [(&str, usize, usize); 12] = [
     ("OP_EXTRA_WRITERS", 0, MOST),
     ("OP_JOBS", 0, 64),
     ("OP_JOBS_LATER", 0, 1),
+    ("OP_PROGRAMS", 1, 64),
     ("OP_STALL_SECONDS", 1, 3600),
     ("OP_KEEP_SECONDS", 0, 60),
     ("OP_PROXIES", 0, 16),
@@ -1112,7 +1121,7 @@ fn thread(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
     const STACK: usize = if cfg!(debug_assertions) { 128 << 20 } else { 8 << 20 };
     std::thread::Builder::new().stack_size(STACK).spawn(f).map(drop).map_err(|e| format!("cannot start a thread: {e}"))
 }
-fn one_thread() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn one_thread() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
 }
 
@@ -1120,6 +1129,17 @@ fn run<A: App>() -> Result<(), String> {
     let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     if command == "test" {
         return test::<A>();
+    }
+    // Before anything else, because it has none of our settings.
+    #[cfg(feature = "programs")]
+    if command == "hold" {
+        return crate::programs::hold();
+    }
+    // The programs that `work` starts are of the same user, and would find our keys here,
+    // also while this only runs `migrate` or `check`.
+    #[cfg(feature = "programs")]
+    if !A::PROGRAMS.is_empty() {
+        crate::programs::hide();
     }
     let tables = A::NEEDS.tables;
     #[cfg(feature = "mysql")]
@@ -1131,7 +1151,7 @@ fn run<A: App>() -> Result<(), String> {
         say!("{}", if more.is_some() { "The tables of other programs fit." } else { "This program has no tables, so there is nothing to do." });
         return Ok(());
     }
-    if command == "serve" || command == "check" {
+    if ["serve", "check", "work"].contains(&&*command) {
         let all = Settings::new(std::env::vars_os());
         A::settings(&all);
         all.done()?;
@@ -1145,6 +1165,8 @@ fn run<A: App>() -> Result<(), String> {
             }
             crate::alone(A::services)?;
         }
+        #[cfg(feature = "programs")]
+        crate::alone(A::programs)?;
         own_settings()?;
         if let Some(site) = site()? {
             crate::cage::start(A::GUESTS, std::env::var("OP_GUESTS").ok(), &site)?;
@@ -1199,6 +1221,13 @@ fn run<A: App>() -> Result<(), String> {
         if let Some(new) = tables.iter().find_map(|t| t.user) {
             crate::password::prepare(new, &passwords);
         }
+    }
+    #[cfg(feature = "programs")]
+    if command == "work" && !A::PROGRAMS.is_empty() {
+        return crate::programs::work::<A>(main, database, number("OP_PROGRAMS", 4)?);
+    }
+    if command == "work" {
+        return Err("this program starts no other programs, so `work` has nothing to do. Its jobs run in `serve`".into());
     }
     if command != "serve" {
         return Err(format!("unknown command `{command}`. Use serve, migrate, check or test."));

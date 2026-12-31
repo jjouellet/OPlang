@@ -4,11 +4,17 @@
 # They have set `here`, `me`, `toolchain`, `both`, `again`, `alone` and `sum`, and have `image`.
 stop() { echo "error: $*" >&2; exit 1; }
 new_folder() { mktemp -d "${TMPDIR:-/tmp}/oplang.XXXXXXXXXX"; }
-# Everything that goes for Docker. Not every command needs it, and not everyone has it.
-with_docker() {
-  # What Docker is like: the system that it runs on, and whether it does without root.
+# What Docker is like: the system that it runs on, and whether it does without root.
+has_docker() {
   command -v docker >/dev/null || stop "\`$1\` needs Docker, and there is none on this computer: https://docs.docker.com/get-started/get-docker/${alone:+ (these do without: check, explain, changes, guide, practices and new)}"
   like=$(docker info -f '{{.OperatingSystem}} {{.SecurityOptions}}' 2>/dev/null) || stop "\`$1\` needs Docker, and that does not answer. Is it running? It says: $(docker info 2>&1 >/dev/null | tail -n 3)"
+  # What the containers of an app that runs have on them, so that `stop` finds them. Others can
+  # use this Docker too.
+  ours_in_docker=oplang-run=$(id -u)-$(uname -n)
+}
+# Everything that goes for Docker. Not every command needs it, and not everyone has it.
+with_docker() {
+  has_docker "$1"
   image oplang "$toolchain"
   # Without root, whoever started Docker is root in there. Anyone else could not write here.
   who=$(id -u):$(id -g); case $like in *name=rootless*) who=0:0 ;; esac
@@ -27,7 +33,7 @@ with_docker() {
   # What came with a folder could be a ready-made build of something else.
   built=/build/$(printf %s "$PWD" | "${sum[@]}" | cut -c1-16)
   run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$who" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
-    -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_KEEP_SECONDS -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
+    -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_PROGRAMS -e OP_MEMORY_MB -e OP_KEEP_SECONDS -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 }
 # The folder that a command is about. As in the compiler, options can be anywhere.
 folder() {
@@ -35,6 +41,27 @@ folder() {
   for a; do case $a in -*) ;; *) at=$a ;; esac; done
   # A file of the program stands for its folder. A name that is not there stays, to be refused.
   [ -d "$at" ] || [ ! -e "$at" ] || at=$(dirname "$at")
+}
+# The folder that a container is about has one name, however someone writes it.
+real_folder() { (cd "$1" 2>/dev/null && pwd -P) || echo "$1"; }
+# The opposite of run and demo.
+halt() {
+  local a at real had others
+  for a; do case $a in -*) set -- a b ;; esac; done
+  [ $# -le 1 ] || stop "Usage: $me stop [folder]"
+  folder stop "$@"; real=$(real_folder "$at")
+  has_docker stop
+  had=$(docker ps -aq -f label="$ours_in_docker" -f label="oplang-folder=$real")
+  if [ -z "$had" ]; then
+    others=$(docker ps -a -f label="$ours_in_docker" --format '{{.Label "oplang-folder"}}' | sort -u)
+    [ -z "$others" ] || stop "nothing runs from $real. This does, and \`$me stop\` with its folder stops it:"$'\n'"$others"
+    stop "nothing runs from $real. This only stops what \`$me run\` or \`$me demo\` has started on this computer."
+  fi
+  # The app gets a moment to end. With a demo, its database goes too, and `demo` itself may be first.
+  docker stop -t 5 $had >/dev/null 2>&1 || true
+  docker rm -fv $had >/dev/null 2>&1 || true
+  [ -z "$(docker ps -q -f label="$ours_in_docker" -f label="oplang-folder=$real")" ] || stop "Docker did not stop it. To see what runs: docker ps"
+  echo "Stopped what ran from $real."
 }
 # A folder can be from someone else, with a .git that names a program for getting what is
 # missing in there. So git gets nothing from anywhere here. Older ones only know the second.
@@ -134,20 +161,22 @@ demo() {
     out=$(host_for_docker):$PORT:$PORT db=127.0.0.1
     export HOST=0.0.0.0 OPLANG_NETWORK=container:$demo
   fi
-  docker run -d --name $demo --label "$whose" -p "$out" -e POSTGRES_PASSWORD=demo "$postgres" >/dev/null
+  docker run -d --name $demo --label "$whose" --label "$ours_in_docker" --label "oplang-folder=$(pwd -P)" -p "$out" -e POSTGRES_PASSWORD=demo "$postgres" >/dev/null
   end=$((SECONDS + 60))
   until docker exec $demo psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do
     [ $SECONDS -lt $end ] || stop "the database did not start."
+    [ -n "$(docker ps -q -f name="^$demo\$")" ] || stop "its database is gone. Did someone stop it?"
     sleep 0.3
   done
   export DATABASE_URL=postgres://postgres:demo@${db:-$(docker port $demo 5432 | head -1)}/postgres
-  echo "Open http://localhost:$PORT once it says Listening. Ctrl+C stops it and deletes the demo data."
+  echo "Open http://localhost:$PORT once it says Listening. Ctrl+C or \`$me stop\` stops it and deletes the demo data."
   "${again[@]}" run
 }
 case ${1:-} in
   # The only one of these that needs neither Docker nor ssh.
   changes) [ -n "$alone" ] || with_docker changes; shift; compare "$@"; exit ;;
   deploy | move) with_docker $1 ;;
+  stop) shift; halt "$@"; exit ;;
   update) shift; [ -n "$alone" ] || stop "this oplang is a copy of the repository. There, this gets the newest: git pull"; update "$@"; exit ;;
   backup | restore | remove) ;;
   *) with_docker "${1:-help}" ;;
@@ -157,6 +186,7 @@ case ${1:-} in
   demo) demo "$@"; exit ;;
   run)
     folder "$@"; kept_out_of_git "$at/.env"
+    run+=(--label "$ours_in_docker" --label "oplang-folder=$(real_folder "$at")")
     # The network of "host" is another one than that of this computer.
     if [ -n "${OPLANG_NETWORK:-}" ]; then :; elif [ -n "$apart" ]; then
       [ -n "${PORT:-}" ] || PORT=$(sed -n 's/^PORT=["'\'']\{0,1\}\([0-9]\{1,5\}\).*/\1/p' "$at/.env" 2>/dev/null | tail -n 1) || true

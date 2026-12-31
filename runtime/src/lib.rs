@@ -49,6 +49,8 @@ mod parse;
 mod password;
 #[cfg(feature = "patterns")]
 mod pattern;
+#[cfg(feature = "programs")]
+mod programs;
 mod reply;
 mod schema;
 mod server;
@@ -86,9 +88,11 @@ pub use map::*;
 #[cfg(feature = "mysql")]
 pub use mysql::{added, far, far_email, far_json, give, give_saved, new_uuid, small, Arg, Ask, Away, On, Part, Row as FarRow};
 #[cfg(feature = "outside")]
-pub use outside::{as_form, as_json, basic, put_key, HttpAnswer, Sent, Service};
+pub use outside::{as_form, as_json, basic, HttpAnswer, Sent, Service};
 #[cfg(feature = "patterns")]
 pub use pattern::*;
+#[cfg(feature = "programs")]
+pub use programs::{Ended, Runs, PROGRAMS_TABLE};
 pub use reply::*;
 pub use schema::*;
 pub use server::*;
@@ -374,7 +378,7 @@ pub fn done<'a>(mut o: Buf<'a>) -> &'a str {
 }
 
 /// Runs something that needs a request, without a server.
-#[cfg(any(test, feature = "outside"))]
+#[cfg(any(test, feature = "outside", feature = "programs"))]
 pub(crate) fn alone<T>(f: impl FnOnce(&Ctx) -> T) -> T {
     let (parts, _) = hyper::Request::new(()).into_parts();
     let req = Req::new(parts, [127, 0, 0, 1].into(), None);

@@ -1,0 +1,22 @@
+// For tests/starts.py, next to examples/agent: programs with the shortest limits, and
+// arguments of every kind.
+settings { quick_path: Text, plain: Text = "plain" }
+program brief settings.agent_path max 1 minutes
+program quiet settings.agent_path { "PLAIN": "a {settings.plain}" } max 1 hour silent 1 minute
+program missing "/usr/local/bin/there-is-no-such-program"
+program quick settings.quick_path
+
+job more(id: Id<Run>, which: Text, again: Bool) uses db.read, programs {
+  let r = db.one(Run any_owner where .id == id)?
+  if which == "brief" { brief.start(r.id, ["--", r.question], heard, ended) }
+  if which == "quiet" { quiet.start(r.id, ["--", r.question], heard, ended) }
+  if which == "missing" { missing.start(r.id, [], heard, ended) }
+  if which == "quick" { quick.start(r.id, ["{r.id}", "--model={r.question}", "page {r.question}", r.model, if r.why == "" { "--none" } else { "--some" }, "--", r.question, "-{r.question}"], heard, ended) }
+  if again { quiet.start(r.id, ["--", "again"], heard, ended) }
+}
+route POST "/more" access signed_in(user) form { which: Text max 20, question: Text max 1_000, again: Bool } uses db.write, jobs {
+  let r = db.insert(Run { person: user.id, model: Model.Small, question: form.question, state: RunState.Waiting })
+  jobs.start(more(r.id, form.which, form.again))
+  db.update(Run for user where .id == r.id and .state == RunState.Waiting set .state = RunState.Working)
+  return redirect("/runs/{r.id}")
+}

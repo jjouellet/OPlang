@@ -4838,6 +4838,8 @@ table C { t: Text max 9 a: Int? b: Int? read by signed_in where .a != none and .
 table D { t: Text max 9 mood: Mood? on: Bool read by everyone where .on or .mood == Mood.Good }
 table E { t: Text max 9 until: Time? read by everyone where .until > time.now() }
 table F { t: Text max 9 a: Int? b: Int read by signed_in where .a == .b }
+table G { on: Bool n: Int? read, delete by everyone where .n == none or not (.n < 3) }
+route POST "/g" access signed_in(user) uses db.write { return json(db.delete(G for user where .on)) }
 
 //# OP301 OP301 a kind of account that gives others more than it may do itself (alone)
 table User { email: Email unique password: Password staff: Bool = false boss: Bool = false age: Int? read .email, .age by everyone change .staff by User where .boss change .age by User where .staff }

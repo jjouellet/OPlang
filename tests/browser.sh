@@ -17,7 +17,7 @@ trap 'docker exec oplang-browser-app chown -R $(id -u) /edit 2>/dev/null; gone; 
 gone
 mkdir "$tmp/edit" "$tmp/firefox"
 printf 'route GET "/" access public { return page("Edit", <p>Version one</p>) }\n' >"$tmp/edit/a.opl"
-docker run -d --name oplang-browser-db --network host -m 1g -e POSTGRES_PASSWORD=test postgres:17-alpine -p 19443 -c listen_addresses=127.0.0.1 >/dev/null
+docker run -d --name oplang-browser-db --network host -m 1g -e POSTGRES_PASSWORD=test "$(sed -n 's/^postgres=//p' tool/run.sh)" -p 19443 -c listen_addresses=127.0.0.1 >/dev/null
 # Two servers with the same database, and a program that someone is still writing.
 docker run -d --name oplang-browser-app --init --network host -m 4g -v "$PWD":/w:ro -v "$tmp/edit":/edit -v oplang-target:/t oplang-dev bash -c '
   set -e

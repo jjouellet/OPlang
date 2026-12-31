@@ -77,7 +77,8 @@ route POST "/tasks"
 | `Url` | An address, from `url.to("/tasks")` for a page of this site, or from `url.parse(text)`, which gives a `Url?`: `none` unless it starts with `https://`, `http://` or one `/` |
 | `Secret` | A password or a key that someone sends. Can only go to `password.hash`, `auth.login` or `equals` of a `SecretKey` |
 | `Password` | A stored hash. Cannot be shown, compared or sent |
-| `SecretKey` | A key that only the server knows, see Settings and secret keys |
+| `SecretKey` | A key that only the server knows, see Settings and secret keys. Also one that a service gives, see Other services |
+| `PrivateKey` | A private RSA key in `settings`, which can only sign tokens, see Other services |
 | `SignedIn` | The user from an `access` line or from `auth.redeem`. Has all User fields |
 | `Image` `Upload` `File` | A picture or any file in a form, and a file that a column keeps, see Files from visitors |
 | `HttpAnswer` | What another service answers, see Other services |
@@ -956,14 +957,14 @@ settings {
 ```
 
 - Read one as `settings.shop_name`, anywhere. It never changes while the program runs.
-- The types are `Text`, `Int`, `Float`, `Decimal<2>`, `Bool`, `Email`, `Date`, `TimeOfDay`, `Zone`, `Language`, an enum, and `SecretKey`. `min` and `max` work as in a form, but here Text can do without.
+- The types are `Text`, `Int`, `Float`, `Decimal<2>`, `Bool`, `Email`, `Date`, `TimeOfDay`, `Zone`, `Language`, an enum, `SecretKey` and `PrivateKey`. `min` and `max` work as in a form, but here Text can do without.
 - On the server the name is `APP_` and then the name in capitals. An empty value counts as not set. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git. `HOST` in there only counts when it is an address of the computer itself. To let others in your network in, say it on the command line: `HOST=0.0.0.0 oplang run`.
 - `oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
 - Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
 - A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter. In a test that opens pages, it has a value that was made up. The address of a `service` is `https://test.invalid` then.
 
-A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
+A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, in a header, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
 
 ```
 // Sign something. Only this program can make this link, and anyone who has it can read one note.
@@ -1010,11 +1011,28 @@ route GET "/repos/{owner: Text}/{name: Text}" access public uses http.read {
 ```
 
 - A program can only call the services that it declares. The address is written in place, or is a setting of the type Text: `service pay settings.pay_url`. It starts with `https://`, except for a server on your own computer or network.
-- After it come the headers that every call has. The values are fixed text and settings, and next to the environment of a `program` this is the only place where a `SecretKey` goes out. A header for a key, like `authorization`, `x-api-key` or `cookie`, needs a `SecretKey` in it. If what goes there is no secret, let the name of its setting say so, like `public_user`. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
+- After it come the headers that every call has. The values are fixed text and settings. Next to the environment of a `program`, a header is the only place where a `SecretKey` goes out. A header for a key, like `authorization`, `x-api-key` or `cookie`, needs a `SecretKey` in it. If what goes there is no secret, let the name of its setting say so, like `public_user`. A service that wants a name and a password gets `"authorization": basic("{settings.pay_name}:{settings.pay_key}")`.
 - `github.get(path)` and `github.delete(path)` send nothing else. `github.post(path, value)`, `put` and `patch` send JSON, and `github.post_form(path, {"name": form.name})` sends a form. The path is written in place, and every value in it is encoded.
 - An answer has a `status()`, which is 0 if there was none, `ok()` for 200 to 299, and `text()`, a `Text?`. `answer.read(Repo)` reads JSON as a `type`, and `answer.read([Repo])` a list of them. Both give an optional: `none` when the answer is not `ok()`, or does not have what the type says, and then the log says what is missing. `answer.read_error(Problem)` reads what comes with an error. Declare only the fields that you need. A Text in such a type can do without `max`.
 - A call takes at most 10 seconds and an answer has at most 5 MB. A redirect is an answer like any other. The visitor waits, so keep what you need often in a table, and renew it in a job that runs `every hour`.
-- What a service did stays done when the route fails later. So call it last, and give it an id of your own to recognize the same order twice, if it takes one in what you send. Headers are the same in every call.
+- What a service did stays done when the route fails later. So call it last, and give it an id of your own to recognize the same order twice, in what you send or in a header for one call.
+- **A header for one call** goes last in that call, in a lookup table that is written in place: `pay.post("/charges", charge, {"idempotency-key": "order-{order.id}"})`, and `github.get("/user", {"x-request-id": id})`. All functions take it. The names are fixed, and none that the service has in every call. The values can be anything that text can have in it. One with a line break or with letters like `é` ends the request with status 400. In a header for a key, only a `SecretKey` and settings can stand next to fixed text.
+- **A key that a service gives**, like one that is good for an hour, is a `SecretKey` in the `type` that reads the answer: `type Access { token: SecretKey as "access_token" }`. It has no `min` or `max`. Like every key it cannot be shown, saved or given to a job, so ask for a new one in each route or job that needs it. A type with such a field cannot come from a visitor.
+- **A token that is signed with a private key** (a JWT with RS256), as a GitHub App needs one:
+
+```
+settings { app_id: Text app_key: PrivateKey }
+service github "https://api.github.com" { "accept": "application/vnd.github+json" }
+type Access { token: SecretKey }
+
+fn enter(installation: Int) -> SecretKey? uses http.write, secrets {
+  let me = settings.app_key.token({"iss": settings.app_id}, 9)
+  return github.post("/app/installations/{installation}/access_tokens", {"permissions": {"issues": "read"}}, {"authorization": "Bearer {me}"}).read(Access)?.token
+}
+route GET "/issues" access signed_in(user) when user.admin uses http.read, http.write, secrets { ... }
+```
+
+  `key.token(claims, minutes)` gives a `SecretKey`, which can only go into a header, and not into a form. The claims are written in place, with values that can be sent as JSON. The minutes are a number from 1 to 59. `iat` and `exp` are added. A `PrivateKey` can do nothing else, is never optional and has no default. On the server it is the text of the `.pem` file. As the setting has to be one line, write `\n` where a line ends, or use the base64 of the file (`base64 -w0 key.pem`), or name the file itself in `APP_APP_KEY_FILE`. It has to be an RSA key of 2048 bits or more, without a password. In a test, a new key is made up.
 - After such a call, other than a `get`, the route goes on to its end so that it can save what came out of it, also when the visitor leaves or the server is busy. Then there may be no time or room for a further call. That one is left out, and its `status()` is 0. So save what the first one did before you make the next.
 - A row that a route changes stays locked until the route ends, so also during every call after that. When many people change the same row, like the one that says how many of a product are left, they would all wait for each other's calls. So make no further call after changing it, and start a job that does the rest.
 
@@ -1037,9 +1055,9 @@ route POST "/hooks/stripe" access signed_by(stripe, settings.stripe_hook) body E
 ```
 
 - `signed_by(way, key)` lets in only what was signed with that key, and nobody else. The key comes from `settings`, and it is the one that the service shows for this, often called a signing secret. It needs no `uses secrets`. Numbers in such a message need no `min` and `max`.
-- The ways are `stripe`, `slack` and `standard`, which is what standardwebhooks.com says and many services do. For others, it is the name of the header that has an HMAC-SHA256 of the message, in hex or base64: `signed_by("x-hub-signature-256", settings.github_hook)`.
-- With a header of its own, only the body is signed. Someone can send the same body again with something else in every other header, like the id of the message. So tell by something in the body whether it came before. With `standard`, the id is signed too.
-- Services send a message again when they are not sure that it arrived. So do everything only once, as above, or keep the id of the message in a `unique` column, and answer a second one with success. Someone who gets hold of a message cannot use it later: after 5 minutes it is refused, except with a header of its own, which does not say when it was signed.
+- The ways are `stripe`, `slack` and `standard`, which is what standardwebhooks.com says and many services do. For others, it is the name of the header that has an HMAC-SHA256 of the message, in hex or base64: `signed_by("x-hub-signature-256", settings.github_hook)`. If it signs `<time>.<body>`, with the time in seconds in another header, name that one after it: `signed_by("x-signature", "x-timestamp", settings.hook_key)`.
+- With one header of its own, only the body is signed. Someone can send the same body again with something else in every other header, like the id of the message. So tell by something in the body whether it came before. With `standard`, the id is signed too.
+- Services send a message again when they are not sure that it arrived. So do everything only once, as above, or keep the id of the message in a `unique` column, and answer a second one with success. Someone who gets hold of a message cannot use it later: after 5 minutes it is refused, except with only one header of its own, which does not say when it was signed.
 
 ## Mail
 
@@ -1225,7 +1243,8 @@ test "a note is only for who wrote it" {
 ```
 
 - `as ann` is a visitor with a name that you make up. Each has a browser of their own, which keeps its cookies until the end of the test.
-- Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. Files and JSON cannot be sent.
+- Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. A name that is a word of the language, or that has other signs in it, goes in quotes: `"type": "paid"`. Files cannot be sent.
+- For a route with `body`, the same braces send JSON. The values are then of the types that the route has: `as shop post "/hooks/stripe" { "type": "paid", data: EventData { object: Checkout { order: order.id } } }`. For a route with `signed_by`, the test signs what it sends, as the service would, with a key that was made up.
 - After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
 - Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, mail is not sent, and jobs do not run, so no program starts. In programs with tables of another program, only tests of functions work: a test that opens a page or adds a row fails there and says why.
 
@@ -1281,11 +1300,12 @@ often     = "minute" | "hour" | int ( "minutes" | "hours" )
 uses      = "uses" effect { "," effect } ;
 route     = "route" METHOD path { access | input | uses | "work" | "limit" int "per" ( "minute" | "hour" | "day" ) } block ;
 path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a kind here is Id<Name>, Int or Text, or [Text] at the end *)
-access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string ) "," expr ")" ) ;
+access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string [ "," string ] ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
 test      = "test" string "{" { "assert" expr | statement
-            | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ name ":" expr { "," name ":" expr } ] "}" ] } "}" ;    (* the statement is no `return` *)
+            | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ sent { "," sent } ] "}" ] } "}" ;    (* the statement is no `return` *)
+sent      = ( name | string ) ":" expr ;
 
 block     = "{" { statement } "}" ;
 statement = ( "let" | "var" ) name [ ":" kind ] "=" expr

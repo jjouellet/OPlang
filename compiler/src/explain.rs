@@ -842,9 +842,9 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
                 let by = picks.get_or_insert_with(|| Picks::new(p)).anyone_enters(who, *s, e);
                 format!("signed-in users when {}{}", code(e), by.map_or(String::new(), |by| format!(", which anyone can get with {by}")))
             }
-            Some(Access::SignedBy { how, header, key, .. }) => {
+            Some(Access::SignedBy { how, header, time, key, .. }) => {
                 let way = match how.as_str() {
-                    _ if *header => format!("in the header {how}"),
+                    _ if *header => format!("in the header {how}{}", time.as_ref().map_or(String::new(), |t| format!(", with the time in {t}"))),
                     "stripe" => "the way Stripe does".into(),
                     "slack" => "the way Slack does".into(),
                     _ => "the way standardwebhooks.com says".into(),
@@ -964,7 +964,7 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             None => {}
         }
         said.entry(env_name(&c.name), format!(": {}", notes.join(", ")));
-        if c.ty == Ty::SecretKey {
+        if matches!(c.ty, Ty::SecretKey | Ty::PrivateKey) {
             let mut users: Vec<_> = each(p, &|e| matches!(&e.k, E::Field(b, n, _) if *n == c.name && matches!(&b.k, E::Name(s) if s == "settings"))).into_iter().map(|u| u.0).collect();
             for r in &p.routes {
                 if matches!(&r.access, Some(Access::SignedBy { key, .. }) if key_name(key) == Some(&c.name)) {

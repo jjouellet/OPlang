@@ -20,6 +20,8 @@ tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 # Passwords of another program, for programs with the same accounts.
 bcrypt = ["dep:bcrypt"]
 pbkdf2 = ["dep:aws-lc-rs"]
+# Tokens that are signed with a private key.
+rs256 = ["dep:aws-lc-rs"]
 # Calls to other services, and mail.
 outside = ["tls", "hyper/client"]
 # Work that nobody waits for, or that runs by itself.

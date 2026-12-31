@@ -213,6 +213,19 @@ pub fn basic(s: &str) -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(s))
 }
 
+/// Most letters in the value of a header.
+const LONGEST_HEADER: usize = 8000;
+/// The headers of one call. A value can come from a visitor, and may not begin another line.
+fn headers(own: &[(&'static str, &str)]) -> Result<HeaderMap, Stop> {
+    let one = |(name, value): &(&'static str, &str)| {
+        let fits = value.len() <= LONGEST_HEADER && value.bytes().all(|b| matches!(b, b' '..=b'~'));
+        let mut v = HeaderValue::from_str(value).ok().filter(|_| fits)?;
+        v.set_sensitive(true);
+        Some((HeaderName::from_static(name), v))
+    };
+    own.iter().map(one).collect::<Option<_>>().ok_or_else(|| Stop::Invalid("Something here can only have plain letters, digits and signs, and is not too long.".into()))
+}
+
 /// What a call sends.
 pub struct Sent(&'static str, Bytes);
 pub fn as_json<'a>(cx: &Ctx<'a>, v: impl ToJson) -> Option<Sent> {
@@ -292,7 +305,7 @@ impl To {
         });
         Ok(line)
     }
-    fn request(&self, method: &Method, path: &str, sent: &Option<Sent>) -> Result<Request<Full<Bytes>>, String> {
+    fn request(&self, method: &Method, path: &str, sent: &Option<Sent>, own: &HeaderMap) -> Result<Request<Full<Bytes>>, String> {
         let mut r = Request::builder().method(method).uri(format!("{}{path}", self.base));
         let h = r.headers_mut().ok_or("this address does not work")?;
         h.insert(header::HOST, self.authority.clone());
@@ -302,15 +315,16 @@ impl To {
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
         }
         h.extend(self.headers.clone());
+        h.extend(own.clone());
         r.body(Full::new(sent.as_ref().map_or(Bytes::new(), |s| s.1.clone()))).map_err(|e| e.to_string())
     }
-    async fn call(&self, name: &'static str, method: &Method, path: &str, sent: Option<Sent>, room: &mut Room) -> Result<(u16, Bytes), String> {
+    async fn call(&self, name: &'static str, method: &Method, path: &str, sent: Option<Sent>, own: &HeaderMap, room: &mut Room) -> Result<(u16, Bytes), String> {
         // The service can hang up at the moment that we use an old connection.
         // Trying again on a new one is only right if it cannot have seen the call,
         // or if the call changes nothing.
         let mut answer = None;
         if let Some(mut line) = idle(name) {
-            match line.try_send_request(self.request(method, path, &sent)?).await {
+            match line.try_send_request(self.request(method, path, &sent, own)?).await {
                 Ok(r) => answer = Some((r, line)),
                 Err(mut e) => {
                     if e.take_message().is_none() && *method != Method::GET {
@@ -323,7 +337,7 @@ impl To {
             Some(a) => a,
             None => {
                 let mut line = self.line().await?;
-                (line.send_request(self.request(method, path, &sent)?).await.map_err(|e| e.to_string())?, line)
+                (line.send_request(self.request(method, path, &sent, own)?).await.map_err(|e| e.to_string())?, line)
             }
         };
         let status = r.status().as_u16();
@@ -348,7 +362,8 @@ impl<'a> Ctx<'a> {
         self.step_aside()?;
         Ok(place)
     }
-    pub async fn ask(&self, s: &'static Service, method: Method, path: &str, sent: Option<Sent>) -> Result<HttpAnswer<'a>, Stop> {
+    pub async fn ask(&self, s: &'static Service, method: Method, path: &str, sent: Option<Sent>, own: &[(&'static str, &str)]) -> Result<HttpAnswer<'a>, Stop> {
+        let own = headers(own)?;
         let to = s.to.get().ok_or_else(|| Stop::Internal("a service is not ready".into()))?;
         let none = HttpAnswer { service: s.name, status: 0, text: None };
         let _place = match self.may_call() {
@@ -368,7 +383,7 @@ impl<'a> Ctx<'a> {
             self.until.set(self.until.get() + MORE_TIME);
         }
         let mut room = Room::new(&HEARD, self.req.visitor(), share(8));
-        let answer = timeout(CALL_TIME, to.call(s.name, &method, path, sent, &mut room)).await;
+        let answer = timeout(CALL_TIME, to.call(s.name, &method, path, sent, &own, &mut room)).await;
         match answer.unwrap_or_else(|_| Err(format!("no answer within {} seconds", CALL_TIME.as_secs()))) {
             Ok((status, body)) => {
                 let text = std::str::from_utf8(&body).ok().filter(|t| !t.contains('\0')).map(|t| &*self.arena.alloc_str(t));
@@ -441,6 +456,15 @@ mod tests {
             };
             assert!(c.peer_addr().unwrap() == works && most <= 2, "{most}");
         })
+    }
+
+    #[test]
+    fn headers_of_one_call() {
+        let all = headers(&[("x-a", "a b~"), ("x-b", "")]).unwrap();
+        assert!(all.len() == 2 && all["x-a"] == "a b~" && all["x-a"].is_sensitive());
+        for wrong in ["a\r\nx-c: 1", "a\nb", "a\rb", "a\tb", "\0", "\u{e9}", "\u{7f}", &"x".repeat(LONGEST_HEADER + 1)] {
+            assert!(matches!(headers(&[("x-a", wrong)]), Err(Stop::Invalid(_))), "{wrong:?}");
+        }
     }
 
     #[test]

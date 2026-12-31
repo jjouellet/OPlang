@@ -2,7 +2,7 @@
 //! visitors who each have their own cookies.
 use crate::server::App;
 use crate::tls::Database;
-use crate::{Bump, Ctx, Pool, Req, Stop};
+use crate::{Bump, Ctx, Pool, Req, SecretKey, Signer, Stop};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -24,7 +24,16 @@ pub struct World {
     all: BTreeMap<&'static str, BTreeMap<String, String>>,
     database: Option<(String, String)>,
     log: PathBuf,
+    /// The settings that its server has.
+    made_up: &'static [(&'static str, &'static str)],
 }
+/// What someone sends: the fields of a form, or of an object in JSON, without its braces.
+pub enum Sends<'a> {
+    Form(&'a [(&'a str, &'a str)]),
+    Json(&'a str),
+}
+/// How a service signs that, and the setting with its key.
+type Signed = Option<(Signer, &'static str)>;
 /// What came back.
 pub struct Seen<'a> {
     pub status: i64,
@@ -164,7 +173,7 @@ impl World {
             Ok(server)
         };
         match ready() {
-            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log }),
+            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log, made_up: A::MADE_UP }),
             Err(why) => {
                 clear(&database, &log);
                 Err(format!("the program does not start: {why}"))
@@ -173,15 +182,15 @@ impl World {
     }
 
     /// Someone asks for a page, or sends a form.
-    pub async fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, Stop> {
+    pub async fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, sends: Sends<'_>, signed: Signed) -> Result<Seen<'a>, Stop> {
         // The server only sees rows once they are saved.
         cx.end(true, WAIT).await?;
-        let seen = self.ask(cx, who, method, to, fields).map_err(Stop::Internal);
+        let seen = self.ask(cx, who, method, to, sends, signed).map_err(Stop::Internal);
         // That was waiting too, and all in one turn.
         cx.paused();
         seen
     }
-    fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, String> {
+    fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, sends: Sends<'_>, signed: Signed) -> Result<Seen<'a>, String> {
         let to = to.split('#').next().unwrap_or("");
         let own = format!("http://127.0.0.1:{}", self.port);
         let to = to.strip_prefix(&own).unwrap_or(to);
@@ -189,14 +198,23 @@ impl World {
             return Err(format!("`{to}` is not an address of this site"));
         }
         let mut form = crate::Buf::new_in(cx.arena);
-        for (name, value) in fields {
-            if !form.is_empty() {
-                form.push('&');
+        let kind = match sends {
+            Sends::Form(fields) => {
+                for (name, value) in fields {
+                    if !form.is_empty() {
+                        form.push('&');
+                    }
+                    crate::value::percent(&mut form, name);
+                    form.push('=');
+                    crate::value::percent(&mut form, value);
+                }
+                "application/x-www-form-urlencoded"
             }
-            crate::value::percent(&mut form, name);
-            form.push('=');
-            crate::value::percent(&mut form, value);
-        }
+            Sends::Json(fields) => {
+                form.extend(["{", fields, "}"]);
+                "application/json"
+            }
+        };
         let mine = self.all.entry(who).or_default();
         let cookies: Vec<String> = mine.iter().map(|(n, v)| format!("{n}={v}")).collect();
         let mut ask = format!("{method} {to} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: text/html\r\n", self.port);
@@ -204,7 +222,11 @@ impl World {
             ask += &format!("Cookie: {}\r\n", cookies.join("; "));
         }
         if method != "GET" {
-            ask += &format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len());
+            ask += &format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", form.len());
+        }
+        if let Some((by, key)) = signed {
+            let key = self.made_up.iter().find(|s| s.0 == key).ok_or_else(|| format!("{key} has no value in a test"))?.1;
+            by.sign(SecretKey(key), form.as_bytes()).iter().for_each(|(name, value)| ask += &format!("{name}: {value}\r\n"));
         }
         let send = |work: &str| {
             let ask = format!("{ask}{work}\r\n{form}");
@@ -319,11 +341,11 @@ mod tests {
             one.write_all(b"HTTP/1.1 200 OK\r\n\r\nslow").unwrap();
         });
         let log = std::env::temp_dir().join(format!("op_slow_{port}"));
-        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log };
+        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log, made_up: &[] };
         crate::testing(|cx| {
             rt.block_on(waiting(cx, async {
                 cx.tick();
-                let seen = w.step(cx, "ann", "GET", "/", &[]).await.unwrap_or_else(|why| panic!("{}", ended("", why)));
+                let seen = w.step(cx, "ann", "GET", "/", Sends::Form(&[]), None).await.unwrap_or_else(|why| panic!("{}", ended("", why)));
                 assert_eq!((seen.status, seen.text), (200, "slow"));
                 cx.tick();
             }));

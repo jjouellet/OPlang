@@ -72,6 +72,8 @@ mod pattern;
 #[cfg(feature = "programs")]
 mod programs;
 mod reply;
+#[cfg(feature = "rs256")]
+mod rsa;
 mod schema;
 mod server;
 mod settings;
@@ -91,7 +93,7 @@ pub use cage::{guest, Guest, READY_CHART, READY_EDITOR, READY_MAP};
 pub use markup::markup;
 pub use visits::Visits;
 pub use db::*;
-pub use steps::{ended, nothing, untrue, World};
+pub use steps::{ended, nothing, untrue, Sends, World};
 pub use decimal::*;
 pub use file::File;
 pub use hyper::Method;
@@ -114,6 +116,8 @@ pub use pattern::*;
 #[cfg(feature = "programs")]
 pub use programs::{Ended, Runs, PROGRAMS_TABLE};
 pub use reply::*;
+#[cfg(feature = "rs256")]
+pub use rsa::{in_private_key, PrivateKey};
 pub use schema::*;
 pub use server::*;
 pub use settings::*;

@@ -7,6 +7,12 @@ APP = sys.argv[1]
 Server.ports = itertools.count(19700)
 os.environ["APP_HUB_KEY"], os.environ["APP_HOOK_KEY"] = HUB_KEY, HOOK_KEY = "hub-key-for-the-tests", "hook-key-for-the-tests"
 os.environ.pop("OP_CA", None)
+# A private key in both ways to write it, and what a setting without room for lines can have.
+os.makedirs("/tmp/outside-keys", exist_ok=True)
+def openssl(line, **more): return subprocess.run(["openssl", *line.split()], cwd="/tmp/outside-keys", check=True, capture_output=True, **more).stdout
+openssl("genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out new.pem"); openssl("rsa -in new.pem -traditional -out old.pem"); openssl("pkey -in new.pem -pubout -out public.pem")
+APP_KEYS = {n: open(f"/tmp/outside-keys/{n}.pem").read() for n in ("new", "old", "public")}
+os.environ["APP_APP_KEY"] = APP_KEYS["new"].replace("\n", "\\n")
 
 # ---- the other side ----
 def certificates(dir):
@@ -48,6 +54,8 @@ class Hub(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b" " * (4 << 20)); time.sleep(4); self.close_connection = True
         elif name == "huge": self.answer(200, b" " * (6 << 20))
         elif name == "odd": self.answer(200, b'{"name": "x", "stargazers_count": "SECRET"}')
+        elif name == "access": self.answer(201, json.dumps({"token": "tok_" + "x" * 300, "expires_at": "soon"}).encode())
+        elif name == "lines": self.answer(201, json.dumps({"token": "secret-in-lines\r\nX-Other: 1"}).encode())
         elif name == "bytes": self.answer(200, b"\xff\xfe")
         elif name == "short": self.answer(200, b"{}", **{"Content-Length": 500}); self.close_connection = True
         elif name == "hangup": self.close_connection = True
@@ -171,6 +179,11 @@ def hooks(s, p):
     own = lambda sig: s.ask("POST", "/hooks/hub", raw=body("h"), headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig})
     good = own("sha256=" + mac(body("h")).hexdigest())
     check("a header of its own, and names of others", (good[0], json.loads(good[1])) == (200, {"id": "h", "type": "paid", "data": {"the-note": "a", "to": None}}) and own("sha256=" + "0" * 64)[0] == 400, good[:2])
+    def timed(id, at, sent=None, key=HOOK_KEY.encode(), way=lambda m: m.hexdigest(), **more):
+        return s.ask("POST", "/hooks/timed", raw=body(id), headers={"Content-Type": "application/json", "X-Shop-Time": str(sent or at), "X-Shop-Signature": way(mac(at, ".", body(id), key=key)), **more})[0]
+    good = [timed("t1", at), timed("t2", at - 250, way=lambda m: "sha256=" + m.hexdigest()), timed("t3", at, way=lambda m: base64.b64encode(m.digest()).decode())]
+    wrong = [timed("t4", at - 400), timed("t4", at + 400), timed("t4", at - 400, sent=at), timed("t4", at, key=b"x"), timed("t4", at, sent="now"), timed("t4", at, way=lambda m: ""), timed("t4", at, way=lambda m: mac(body("t4")).hexdigest())]
+    check("the time in a header of its own", (good, wrong) == ([200] * 3, [400] * 7) and s.sql("select count(*) from message where key like 't_'") == "3", (good, wrong))
     # Files come in later, so a signature for nothing at all would fit them.
     sent = files([("id", "x"), ("type", "y")])
     code, said, _ = s.ask("POST", "/hooks/slack", raw=sent["raw"], headers={**sent["headers"], "X-Slack-Request-Timestamp": str(at), "X-Slack-Signature": "v0=" + mac("v0:", at, ":", b"").hexdigest()})
@@ -613,6 +626,36 @@ def raw(s, path, **headers):
     r = c.getresponse(); b = r.read(); c.close()
     return r.status, {k.lower(): v for k, v in r.getheaders()}, b
 
+def headers_of_one_call():
+    """A token that we sign gives another one, and that goes along with the next calls."""
+    h = hub(); keys = APP_KEYS
+    forms = {"APP_APP_KEY": [os.environ["APP_APP_KEY"], keys["old"], base64.b64encode(keys["old"].encode()).decode()], "APP_APP_KEY_FILE": ["/tmp/outside-keys/new.pem"]}
+    for name, ways in forms.items():
+        for value in ways:
+            s = app(h.server_port, 1, **{"APP_APP_KEY": "", name: value}); h.seen.clear()
+            code, said, _ = s.ask("POST", "/own/access", {"order": "7"})
+            seen = [(m, path, {k.lower(): v for k, v in heads.items()}) for m, path, heads, _, _ in h.seen]
+            check("calls with headers of their own", (code, said) == (200, "[201,200,200,200]"), (code, said))
+            token = seen[0][2]["authorization"].removeprefix("Bearer "); what, signature = token.rsplit(".", 1)
+            read = lambda t: base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+            with open("/tmp/outside-keys/signature", "wb") as f: f.write(read(signature))
+            fits = openssl("dgst -sha256 -verify public.pem -signature signature", input=what.encode())
+            head, claims = [json.loads(read(t)) for t in what.split(".")]; now = time.time()
+            check("a token that openssl finds right", fits.strip() == b"Verified OK" and head == {"alg": "RS256", "typ": "JWT"} and {k: claims[k] for k in ("iss", "n", "may")} == {"iss": 'app "7"', "n": 5, "may": ["read", "write"]}
+                  and abs(claims["iat"] - now + 60) < 5 and abs(claims["exp"] - now - 540) < 5 and len(claims) == 5, (fits, head, claims))
+            own = [{k: v for k, v in each[2].items() if k in ("authorization", "idempotency-key", "x-n")} for each in seen[1:]]
+            check("each header is only in its own call", own == [{"authorization": "token tok_" + "x" * 300, "idempotency-key": "order-7"}, {"x-n": "201"}, {"x-n": "202"}, {}] and all(each[2]["x-version"] == "v2" for each in seen), own)
+            if name == "APP_APP_KEY": s.stop()
+    n = len(h.seen)
+    codes = [s.ask("POST", "/own/access", {"order": o})[0] for o in ("a\r\nX-Other: 1", "a\nb", "é", "\t", "x" * 8001)]
+    check("no value begins another line", codes == [400] * 5 and len(h.seen) == n + 5 and not any("x-other" in [k.lower() for k in r[2]] for r in h.seen), (codes, len(h.seen) - n))
+    code = s.ask("POST", "/own/lines", {"order": "7"})[0]
+    check("nor does a token with lines in it, which no log shows", code == 404 and "is not what the program expects" in s.said() and "secret-in-lines" not in s.said(), (code, s.said()[-300:]))
+    s.stop()
+    # What is wrong with a key is said at the start, and nothing of the key.
+    for value, why in [(keys["public"], "is the public part"), (keys["new"][:300], "is cut off"), ("hunter-seven", "must be a private RSA key"), ("", "is required. It is the private RSA key"), (openssl("genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1").decode(), "is damaged, or not an RSA key")]:
+        r = subprocess.run([APP, "check"], capture_output=True, text=True, env={**os.environ, "APP_HUB_URL": "http://127.0.0.1:1", "APP_APP_KEY": value})
+        check("what is wrong with a private key", r.returncode != 0 and f"APP_APP_KEY {why}" in r.stdout + r.stderr and (value[60:90] or "hunter") not in r.stdout + r.stderr and "hunter" not in r.stdout + r.stderr, r.stdout + r.stderr)
 def services(s, h):
     get = lambda path: s.ask("GET", "/hub/" + path)[:2]
     check("an answer of a service", get("ok?q=a%26b%3D%C3%A9") == (200, '{"name":"ok","stargazers_count":7}'), get("ok"))
@@ -888,7 +931,7 @@ def slow_lines():
 h, p = hub(), post()
 # Two of these look at who waits for a table, so nobody else may use theirs.
 s, s2, s3, s4 = [app(h.server_port, p.server_address[1]) for _ in range(4)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s3, p), lambda: signing_in(s4, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), mail_server_down, mail_passwords, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s3, p), lambda: signing_in(s4, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), headers_of_one_call, mail_server_down, mail_passwords, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

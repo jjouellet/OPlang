@@ -24,6 +24,30 @@ pub enum Signer {
     Standard,
     /// The signature is all that this header has.
     Header(&'static str),
+    /// The same, and another header has the time. That is signed too: `<time>.<body>`.
+    Timed(&'static str, &'static str),
+}
+impl Signer {
+    /// What a service with this key sends along with `body`, for a test.
+    pub(crate) fn sign(self, key: SecretKey, body: &[u8]) -> Vec<(&'static str, String)> {
+        use base64::Engine;
+        let (at, key) = ((crate::now().0 / 1_000_000).to_string(), key.0);
+        let (time, hex) = (at.as_bytes(), |pieces: &[&[u8]]| crate::auth::hex(&mac_of(key.as_bytes(), pieces)));
+        match self {
+            Signer::Stripe => vec![("stripe-signature", format!("t={at},v1={}", hex(&[time, b".", body])))],
+            Signer::Slack => vec![("x-slack-signature", format!("v0={}", hex(&[b"v0:", time, b":", body]))), ("x-slack-request-timestamp", at)],
+            Signer::Standard => {
+                let mac = mac_of(&standard_key(key), &[b"test.", time, b".", body]);
+                vec![("webhook-id", "test".into()), ("webhook-signature", format!("v1,{}", base64::engine::general_purpose::STANDARD.encode(mac))), ("webhook-timestamp", at)]
+            }
+            Signer::Header(name) => vec![(name, format!("sha256={}", hex(&[body])))],
+            Signer::Timed(name, when) => vec![(name, hex(&[time, b".", body])), (when, at)],
+        }
+    }
+}
+/// In that way of signing, a key is base64.
+fn standard_key(key: &str) -> Vec<u8> {
+    base64(key.strip_prefix("whsec_").unwrap_or(key)).unwrap_or_else(|| key.as_bytes().to_vec())
 }
 
 impl<'a> Ctx<'a> {
@@ -131,6 +155,11 @@ impl<'a> Ctx<'a> {
         let time = |s: &str| s.parse::<i64>().ok().filter(|t| (0..1 << 40).contains(t));
         // Other services write their signatures as they like, some in capitals.
         let hex = |s: &str| crate::settings::unhex(&s.to_ascii_lowercase());
+        let either = |name: &str| {
+            let given = self.sent(name).filter(|g| !g.is_empty())?;
+            let given = given.strip_prefix("sha256=").unwrap_or(given);
+            Some(hex(given).map(Vec::from).or_else(|| base64(given)).unwrap_or_default())
+        };
         Some(match by {
             Signer::Stripe => {
                 let parts = || self.sent("stripe-signature").unwrap_or("").split(',').filter_map(|p| p.trim().split_once('='));
@@ -158,16 +187,14 @@ impl<'a> Ctx<'a> {
                     (new, old) => new.or(old)?,
                 };
                 let (id, at, all) = (id?, at?, all?);
-                let key = base64(key.strip_prefix("whsec_").unwrap_or(key)).unwrap_or_else(|| key.as_bytes().to_vec());
-                let want = mac_of(&key, &[id.as_bytes(), b".", at.as_bytes(), b".", body]);
+                let want = mac_of(&standard_key(key), &[id.as_bytes(), b".", at.as_bytes(), b".", body]);
                 let mut given = all.split(' ').filter_map(|g| g.strip_prefix("v1,")).take(10);
                 (Some(time(at)?), given.any(|g| base64(g).is_some_and(|g| same_mac(&want, &g))))
             }
-            Signer::Header(name) => {
-                let given = self.sent(name).filter(|g| !g.is_empty())?;
-                let given = given.strip_prefix("sha256=").unwrap_or(given);
-                let given = hex(given).map(Vec::from).or_else(|| base64(given)).unwrap_or_default();
-                (None, same_mac(&mac_of(key.as_bytes(), &[body]), &given))
+            Signer::Header(name) => (None, same_mac(&mac_of(key.as_bytes(), &[body]), &either(name)?)),
+            Signer::Timed(name, when) => {
+                let (at, given) = (self.sent(when)?, either(name)?);
+                (Some(time(at)?), same_mac(&mac_of(key.as_bytes(), &[at.as_bytes(), b".", body]), &given))
             }
         })
     }
@@ -239,6 +266,26 @@ mod tests {
             assert_eq!(why(Signer::Stripe, &[("stripe-signature", &format!("t={at},v1={},v1={good},v0=x", "0".repeat(64)))]), want, "{at}");
             let good = hex(&["v0:", &at.to_string(), ":", body]);
             assert_eq!(why(Signer::Slack, &[("x-slack-request-timestamp", &at.to_string()), ("x-slack-signature", &format!("v0={good}"))]), want, "{at}");
+            let good = hex(&[&at.to_string(), ".", body]);
+            for good in [good.clone(), good.to_uppercase(), format!("sha256={good}")] {
+                assert_eq!(why(Signer::Timed("x-sig", "x-at"), &[("x-at", &at.to_string()), ("x-sig", &good)]), want, "{at}");
+            }
+        }
+        // The time has to be there once, and be the one that was signed.
+        let good = hex(&[&now.to_string(), ".", body]);
+        let (sig, at, other) = (("x-sig", &*good), now.to_string(), (now - 1).to_string());
+        for (all, want) in [(vec![sig], "is"), (vec![("x-at", &*at)], "is"), (vec![sig, ("x-at", &at), ("x-at", &at)], "is"), (vec![sig, ("x-at", "soon")], "is"), (vec![sig, ("x-at", &other)], "does"), (vec![("x-sig", "x"), ("x-at", &at)], "does"), (vec![("x-sig", &*hex(&[body])), ("x-at", &at)], "does")] {
+            assert_eq!(why(Signer::Timed("x-sig", "x-at"), &all), want, "{all:?}");
+        }
+        // What a test sends is what each way asks for.
+        for key in [KEY, "whsec_c2VjcmV0IG9mIGEgc2VydmljZQ==", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            for by in [Signer::Stripe, Signer::Slack, Signer::Standard, Signer::Header("x-sig"), Signer::Timed("x-sig", "x-at")] {
+                let key = in_key(key).unwrap();
+                let sent = by.sign(key, body.as_bytes());
+                let all: Vec<_> = sent.iter().map(|(n, v)| (*n, &**v)).collect();
+                assert!(with(&all, "{\"a\":1}", |cx| cx.signed_by(by, key).is_ok()), "{all:?}");
+                assert!(with(&all, "{\"a\":2}", |cx| cx.signed_by(by, key).is_err()), "{all:?}");
+            }
         }
         // Another time, another message, another key, and nothing that fits.
         let good = hex(&[&now.to_string(), ".", body]);

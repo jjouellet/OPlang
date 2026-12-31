@@ -2798,6 +2798,37 @@ route GET \"/x\" access signed_in(user) when {when} {{ return json(1) }}")).len(
             assert_eq!(account(when, line), any, "{when}: {line}");
         }
     }
+    /// Functions that call many others are not looked at once for each way to them. There are
+    /// 8 routes here, and 8 * 8 * 8 ways through the functions behind each of them.
+    #[test]
+    fn explains_a_program_with_many_ways_through_it() {
+        let mut text = "enum Role { Member, Admin, Owner }
+table User { email: Email unique password: Password }
+table Team { name: Text max 9 read by Member.person }
+table Member owned by team { team: Id<Team> cascade person: Id<User> cascade role: Role = Role.Member unique .team, .person read by Member.person add, change .role, delete by Member.person where .role == Role.Admin or .role == Role.Owner }
+fn f0(m: Member) -> Bool { return m.role == Role.Owner }
+".to_string();
+        const EACH: usize = 8;
+        for level in 1..=3 {
+            for n in 0..EACH {
+                let calls: Vec<_> = (0..EACH).map(|to| if level == 1 { "f0(m)".into() } else { format!("f{}_{to}(m)", level - 1) }).collect();
+                text += &format!("fn f{level}_{n}(m: Member) -> Bool {{ return {} }}\n", calls.join(" or "));
+            }
+        }
+        text += "route GET \"/login\" access public { return not_found() }\n";
+        for n in 0..EACH {
+            text += &format!("route GET \"/t{n}/{{id: Id<Team>}}\" access signed_in(user) uses db.read {{ let m = db.one(Member for user where .team == id and .person == user.id)? return json(f3_{n}(m)) }}\n");
+        }
+        let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+        let before = check::rights::given::LOOKED.get();
+        let (p, _, wrong) = analyze(&s);
+        assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+        let said = s.explain(&p).to_string();
+        assert_eq!(said.matches("people can give that who may not have it themselves").count(), EACH, "{said}");
+        // For each route every function at most once, or again from a place with more room.
+        let looked = check::rights::given::LOOKED.get() - before;
+        assert!((1..=EACH * 3 * (3 * EACH + 1)).contains(&looked), "{looked}");
+    }
     /// What an answer gives away about a column that someone may not read, and an option that
     /// takes what comes after it.
     #[test]

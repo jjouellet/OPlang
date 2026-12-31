@@ -1,7 +1,7 @@
 """What programs do with databases that have something in them already: from an older version, or from
 another program. Every check has a database of its own. Usage: databases.py [build | run | names of checks]"""
 import base64, concurrent.futures, filecmp, hashlib, itertools, json, os, re, select, shutil, signal, socket, socketserver, ssl, struct, subprocess, sys, threading, time, traceback, urllib.parse as U
-from client import Holding, MYSQLS, SENDS, PG, Server, check, finish, mysql, new_database, psql, ready, refuses, token, until, waiting
+from client import Holding, MYSQLS, SENDS, PG, Server, check, finish, mysql, new_database, psql, ready, refuses, token, until
 
 HOME = "/tmp/databases"
 Server.ports = itertools.count(19500)

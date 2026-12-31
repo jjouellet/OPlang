@@ -198,7 +198,7 @@ fn plain_name<'a>(cx: &Ctx<'a>, name: &str) -> &'a str {
     let name = name.replace("%22", "\"");
     let name = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut o = cx.buf();
-    let seen = |c: &char| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+    let seen = |c: &char| !c.is_control() && !crate::parse::unseen(*c);
     name.trim().chars().filter(seen).take(200).for_each(|c| o.push(c));
     if o.is_empty() {
         o.push_str("file");
@@ -446,7 +446,7 @@ mod tests {
                 assert_eq!((fields.len(), files[0].0, files[0].1.name(), files[0].1.data), (0, "f", want, &b"abc"[..]), "{names}");
             }
             assert_eq!(cx.form_of(b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx=1; y\r\n--b--", "b").unwrap().0, [("a", "x=1; y")]);
-            assert_eq!([plain_name(cx, "../../etc/passwd"), plain_name(cx, "\r\n"), plain_name(cx, " a b\u{7}.txt ")], ["passwd", "file", "a b.txt"]);
+            assert_eq!([plain_name(cx, "../../etc/passwd"), plain_name(cx, "\r\n"), plain_name(cx, " a b\u{7}.txt "), plain_name(cx, "a\u{3164}\u{202e}b\u{e0041}.txt")], ["passwd", "file", "a b.txt", "ab.txt"]);
         });
         assert_eq!([boundary("multipart/form-data; boundary=x-1"), boundary("Multipart/Form-Data; charset=utf-8; boundary=\"x 2\"")], [Some("x-1"), Some("x 2")]);
         assert_eq!([boundary("multipart/form-data"), boundary("multipart/form-data; boundary="), boundary("text/plain; boundary=x")], [None; 3]);

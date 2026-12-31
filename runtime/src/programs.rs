@@ -733,7 +733,8 @@ fn told(tell: mpsc::Sender<News>) -> Result<(), String> {
 fn folder(how: &How) -> std::io::Result<PathBuf> {
     let mut name = [0; 12];
     getrandom::fill(&mut name).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let place = how.env.iter().find(|(n, _)| *n == "TMPDIR").map_or("/tmp", |(_, to)| to);
+    // Only a whole path is the same place for `hold`, which runs in another folder than this.
+    let place = how.env.iter().find(|(n, _)| *n == "TMPDIR").map(|(_, to)| to.as_str()).filter(|to| to.starts_with('/')).unwrap_or("/tmp");
     Ok(Path::new(place).join(format!("op-{}", name.iter().map(|b| format!("{b:02x}")).collect::<String>())))
 }
 fn watch_over(id: u32, line: &UnixStream, tell: mpsc::Sender<News>, news: &mpsc::Receiver<News>) -> String {
@@ -821,6 +822,14 @@ mod tests {
         pieces.iter().for_each(|p| l.push(p, &mut out));
         l.last(&mut out);
         out
+    }
+    #[test]
+    fn a_folder_that_is_the_same_place_for_everyone() {
+        for (to, want) in [(None, "/tmp"), (Some("/var/tmp"), "/var/tmp"), (Some(""), "/tmp"), (Some("own"), "/tmp"), (Some("../own"), "/tmp")] {
+            let env = to.map(|to| ("TMPDIR", to.to_string())).into_iter().collect();
+            let got = folder(&How { path: "/bin/true".into(), env, keys: vec![] }).unwrap();
+            assert_eq!(got.parent(), Some(Path::new(want)), "{to:?}");
+        }
     }
     #[test]
     fn lines_of_what_comes_in() {

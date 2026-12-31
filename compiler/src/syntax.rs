@@ -2857,20 +2857,7 @@ impl<'s> Parser<'s> {
     }
 }
 
-/// Whether nobody can see a character, or it puts those around it in another
-/// order. With one of them, a program can look different from what it does.
-/// These are the ones that Unicode calls "default ignorable", and two more that
-/// show as nothing. Languages and emoji are written with a few of them, which
-/// `unseen_in` knows about.
-pub fn unseen(c: char) -> bool {
-    match c {
-        '\n' | '\r' | '\t' => false,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' => true,
-        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' => true,
-        '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d159}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}' => true,
-        c => c.is_control(),
-    }
-}
+pub use crate::parse::unseen;
 /// Where a text has such characters, and which ones. Three kinds are left out
 /// where emoji and languages need them: a heart as an emoji ends with one that
 /// picks how it is drawn (U+FE0F), a family is people with U+200D between them,

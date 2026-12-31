@@ -4825,6 +4825,13 @@ table C { t: Text max 9 a: Int? b: Int? read by signed_in where .a == .b }
 table D { t: Text max 9 mood: Mood? read by everyone where not (.mood in [Mood.Bad]) }
 table E { t: Text max 9 a: Int? b: Int? read by signed_in where .a != none and not (.a < .b) }
 
+//# OP301 the same in a line with so many conditions that not all of it can be tried
+table A { t: Text max 9 until: Time? b0: Bool b1: Bool b2: Bool b3: Bool b4: Bool b5: Bool b6: Bool b7: Bool b8: Bool b9: Bool b10: Bool b11: Bool b12: Bool read by everyone where not (.until < time.now()) and not .b0 and not .b1 and not .b2 and not .b3 and not .b4 and not .b5 and not .b6 and not .b7 and not .b8 and not .b9 and not .b10 and not .b11 and not .b12 }
+
+//# ok a line with as many that says it, or that has no empty column
+table A { t: Text max 9 until: Time? b0: Bool b1: Bool b2: Bool b3: Bool b4: Bool b5: Bool b6: Bool b7: Bool b8: Bool b9: Bool b10: Bool b11: Bool b12: Bool read by everyone where .until != none and not (.until < time.now()) and not .b0 and not .b1 and not .b2 and not .b3 and not .b4 and not .b5 and not .b6 and not .b7 and not .b8 and not .b9 and not .b10 and not .b11 and not .b12 }
+table B { t: Text max 9 until: Time b0: Bool b1: Bool b2: Bool b3: Bool b4: Bool b5: Bool b6: Bool b7: Bool b8: Bool b9: Bool b10: Bool b11: Bool b12: Bool read by everyone where not (.until < time.now()) and not .b0 and not .b1 and not .b2 and not .b3 and not .b4 and not .b5 and not .b6 and not .b7 and not .b8 and not .b9 and not .b10 and not .b11 and not .b12 }
+
 //# OP301 the same for accounts (alone)
 enum Role { Guest, Staff }
 table User { email: Email unique password: Password role: Role? }

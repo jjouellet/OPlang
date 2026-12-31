@@ -15,7 +15,7 @@ macro_rules! say {
 }
 pub(crate) fn write_line(mut to: impl std::io::Write, line: std::fmt::Arguments) {
     // In one piece, so that nothing else ends up in the middle of it.
-    let _ = to.write_all(format!("{}\n", harmless(line.to_string())).as_bytes());
+    let _ = to.write_all(harmless(format!("{line}\n")).as_bytes());
 }
 /// Some of it can be the words of a database, or of another server. What would tell a terminal
 /// to do something, or what nobody sees, is written out, like `\u{1b}`.
@@ -23,13 +23,9 @@ fn harmless(line: String) -> String {
     if line.bytes().all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\t')) {
         return line;
     }
-    // Languages and emoji need two that nobody sees: U+200C and U+200D.
-    let odd = |c: char| match c {
-        '\n' | '\t' => false,
-        '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' => true,
-        '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}' => true,
-        c => c.is_control(),
-    };
+    // Languages and emoji need some that nobody sees: two that join letters or keep them apart,
+    // and those that pick how the one before is drawn.
+    let odd = |c| c == '\r' || parse::unseen(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
     line.chars().fold(String::with_capacity(line.len() + 16), |mut out, c| {
         if odd(c) { out.extend(c.escape_unicode()) } else { out.push(c) }
         out

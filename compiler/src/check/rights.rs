@@ -18,7 +18,7 @@ use super::*;
 use crate::sql::{has_col, id_of, Params};
 
 mod climbs;
-mod given;
+pub(crate) mod given;
 
 /// Most rows of other tables that one query may look at to know who may do it.
 pub const MOST_ASKED: usize = 64;

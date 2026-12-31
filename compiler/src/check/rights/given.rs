@@ -12,6 +12,11 @@ use crate::walk::{expr_if, row};
 
 /// How many functions deep a condition is followed.
 const DEEP: usize = 4;
+#[cfg(test)]
+thread_local! {
+    /// How often a function was looked at, for a test.
+    pub(crate) static LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Something that has to be true, or not, of a row in one of these tables.
 struct Asks<'p> {
@@ -72,15 +77,19 @@ impl<'p> Gen<'p> {
         // Without a line that changes something there, nobody gives anything.
         lists.retain(|(t, _)| self.rights.get(t.name.as_str()).is_some_and(|r| r.lines.iter().any(|l| l.rule.may.iter().any(|m| matches!(m, May::Add | May::Change)))));
         lists.sort_by_key(|x| x.0.s);
+        // Many routes ask the same, in a function that they share.
+        let mut known: HashMap<_, Option<(String, String)>> = HashMap::new();
         let mut out = vec![];
         for r in &self.p.routes {
             let mut all: Vec<String> = vec![];
             if !lists.is_empty() {
-                let mut look = Look { g: self, lists: &lists, found: vec![], followed: HashSet::new(), kept: vec![], used: HashSet::new() };
+                let mut look = Look { g: self, lists: &lists, found: vec![], followed: HashSet::new(), went: HashMap::new(), kept: vec![], used: HashSet::new() };
                 look.route(r);
                 // What one line gives is said once, with all that this asks for.
                 let mut told: Vec<(String, Vec<String>)> = vec![];
-                for (asks, line) in look.found.iter().filter_map(|a| self.giver(a, &lists)) {
+                for a in &look.found {
+                    let giver = known.entry((a.e.s, a.is, a.table.name.as_str(), a.cols.clone(), a.within)).or_insert_with(|| self.giver(a, &lists));
+                    let Some((asks, line)) = giver.clone() else { continue };
                     match told.iter_mut().find(|t| t.0 == line) {
                         Some(t) if t.1.contains(&asks) => {}
                         Some(t) => t.1.push(asks),
@@ -162,6 +171,10 @@ struct Look<'a, 'p> {
     found: Vec<Asks<'p>>,
     /// The functions whose result was part of a condition already.
     followed: HashSet<&'p str>,
+    /// How deep it was where a function was followed for the same answer before. Looking at it
+    /// again finds nothing new, unless this time there is more room to go on from there. Without
+    /// this, functions that call many others would be looked at once for each way to them.
+    went: HashMap<(&'p str, Option<bool>), usize>,
     /// Conditions with a name, with what the names in them stand for there. Those that no
     /// other condition used are looked at in the end.
     kept: Vec<(&'p Expr, Names<'p>)>,
@@ -219,6 +232,12 @@ impl<'p> Look<'_, 'p> {
     /// What a function gives back, where that has to be true, or not.
     fn returns(&mut self, f: &'p Func, is: Option<bool>, deep: usize) {
         self.followed.insert(&f.name);
+        if self.went.get(&(&f.name[..], is)).is_some_and(|d| *d <= deep) {
+            return;
+        }
+        self.went.insert((&f.name, is), deep);
+        #[cfg(test)]
+        LOOKED.set(LOOKED.get() + 1);
         fn all<'p>(body: &'p [Stmt], at: &mut Names<'p>, out: &mut Vec<&'p Expr>) {
             for s in body {
                 match s {

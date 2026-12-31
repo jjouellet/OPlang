@@ -4,7 +4,7 @@
 # They have set `here`, `me`, `toolchain`, `both`, `again`, `alone` and `sum`, and have `image`.
 stop() { echo "error: $*" >&2; exit 1; }
 # What nobody can see, and what puts others in another order: the bytes in UTF-8 of the characters that
-# `unseen` in compiler/src/syntax.rs has. tests/wrapper.py compares the two.
+# `unseen` in runtime/src/parse.rs has. tests/wrapper.py compares the two.
 unseen=(
   $'\xc2[\x80-\x9f\xad]' $'\xcd\x8f' $'\xd8\x9c' $'\xe1\x85[\x9f\xa0]' $'\xe1\x9e[\xb4\xb5]' $'\xe1\xa0[\x8b-\x8f]'
   $'\xe2\x80[\x8b-\x8f\xa8-\xae]' $'\xe2\x81[\xa0-\xaf]' $'\xe2\xa0\x80' $'\xe3\x85\xa4'

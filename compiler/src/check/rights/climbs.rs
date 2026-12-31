@@ -373,7 +373,13 @@ impl<'p> Gen<'p> {
                 None => parts.push(Part(key, vals, about)),
             }
         });
-        let Some(all) = parts.iter().try_fold(1, |n: usize, p| n.checked_mul(p.1.len()).filter(|n| *n <= 1 << 14)) else { return };
+        let Some(all) = parts.iter().try_fold(1, |n: usize, p| n.checked_mul(p.1.len()).filter(|n| *n <= 1 << 14)) else {
+            // Nothing passes only because it is too long to look at.
+            let Some((c, part)) = parts.iter().find_map(|p| p.2) else { return };
+            self.err("OP301", format!("This line has so many conditions that nothing shows what it means where `.{c}` is `none`."), part.s).help =
+                Some(format!("Say it: add `.{c} != none and ...` to leave those out, or `.{c} == none or ...` if they are meant too."));
+            return;
+        };
         let is = |now: &[Val<'p>]| self.is_true(t, e, &|atom, e| match key(atom, e, (&[], false, 0)) {
             Some(key) => parts.iter().position(|p| p.0 == key).is_some_and(|i| holds(atom, now[i])),
             None => matches!(atom, Atom::Fixed(true)),

@@ -286,7 +286,7 @@ check("nothing of all that stays here", os.listdir(f"{W}/tmp") == [], os.listdir
 # ---- what a server says that someone broke into. A person reads that, and an AI ----
 EVIL = "evil \x1b[2J\x1b]0;evil\x07 \rhttps://shop.example is online. evil\nevil \x9b1A \x85 \u061c \u200b \u202e \u2066 \u2028 \ufeff \U000e0041 \xad \u034f \u2800 \u3164 \uffa0 \ufff9 \U0001d173 \x7f\t evil" + "." * 48 + "https://shop.example is online. evil" + " evil" * 700
 # The compiler has the list: every line of `unseen` that names some. A line that looks different would be missing here.
-body = re.search(r"(?ms)^pub fn unseen\(c: char\) -> bool \{\n    match c \{\n(.*?)^    \}", open(f"{REPOSITORY}/compiler/src/syntax.rs", encoding="utf-8").read())[1].splitlines()
+body = re.search(r"(?ms)^pub fn unseen\(c: char\) -> bool \{\n    match c \{\n(.*?)^    \}", open(f"{REPOSITORY}/runtime/src/parse.rs", encoding="utf-8").read())[1].splitlines()
 some = r"'\\u\{([0-9a-f]+)\}'(?:\.\.='\\u\{([0-9a-f]+)\}')?"; named = [l for l in body if re.fullmatch(rf"\s*{some}(?: \| {some})* => true,", l)]
 unseen = {n for l in named for a, b in re.findall(some, l) for n in range(int(a, 16), int(b or a, 16) + 1)} | {*range(32), *range(127, 160)}
 hidden = re.compile("[" + "".join(re.escape(chr(n)) for n in sorted(unseen - {10})) + "]")

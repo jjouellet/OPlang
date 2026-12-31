@@ -18,6 +18,7 @@ use super::*;
 use crate::sql::{has_col, id_of, Params};
 
 mod climbs;
+mod given;
 
 /// Most rows of other tables that one query may look at to know who may do it.
 pub const MOST_ASKED: usize = 64;
@@ -591,6 +592,7 @@ impl<'p> Gen<'p> {
         for t in tables {
             if let Some(r) = self.rights.get(t.name.as_str()).cloned() {
                 r.lines.iter().for_each(|l| self.too_many(l));
+                r.lines.iter().for_each(|l| self.empties(t, l));
                 r.lines.iter().for_each(|l| self.climbs(t, l));
                 self.shown_codes(t, &r);
             }

@@ -42,7 +42,7 @@ You do not have to trust the AI that wrote your program about anything that `exp
 ## What it does not do
 
 - **Wrong rules.** When a program says that everyone may read the invoices, everyone can. The compiler only asks whose something is when a table points to a person, or to something that belongs to someone. **A table that does neither can be shown to everyone without an error.** That includes a copy of something private. `explain` lists what anyone can see, column by column.
-- **Rights that people give themselves.** A route that lets people set their own `role` to anything is refused when a rule goes by it, or when another route asks for it. One that gets there in two steps, or through another table, is not. `explain` says so next to the rule or the route that goes by it, also where someone wrote down that it is meant.
+- **Rights that people give themselves.** A route that lets people set their own `role` to anything is refused when a rule goes by it, or when another route asks for it. One that gets there in two steps, or through another table, is not. `explain` says so next to the rule or the route that goes by it, also where someone wrote down that it is meant. The same goes for a role in a list like `Member`: when a line lets people give a role that they do not have, and only a route makes a difference between the two, `explain` says it at that route.
 - **Wrong calculations.** Whether a price is right is up to the tests of the program.
 - **Everything at the same moment.** Many cases where two requests at once do something twice are refused, but not all.
 - **Stolen passwords,** and a visitor's computer that someone else controls.

@@ -324,6 +324,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
         made = rust;
         p.seen = std::mem::take(&mut made.seen);
         p.answers = std::mem::take(&mut made.answers);
+        p.given = std::mem::take(&mut made.given);
         all.extend(more);
     }
     // Nothing of ours may leave out for whom a query is, so another part looks once more.
@@ -2707,6 +2708,91 @@ route POST \"/me\" access signed_in(user) form {{ admin: Bool }} uses db.write {
             assert!(wrong.is_empty(), "{looks}: {}", wrong.iter().map(|d| s.show(d)).collect::<String>());
             let said = s.explain(&p).to_string();
             assert_eq!(said.matches("note:  everyone chooses their own `.admin` here, and `GET /s` asks for it").count(), usize::from(says), "{looks}: {said}");
+        }
+    }
+    /// What a route asks for can be given by people who do not have it, or only by those who do.
+    #[test]
+    fn explains_who_gives_what_a_route_asks_for() {
+        let said = |text: String| {
+            let s = Source::new(text.clone(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{text}: {}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+            let said = s.explain(&p).to_string();
+            said.lines().filter(|l| l.contains("people can give that who may not have it themselves")).map(|l| l.trim().to_string()).collect::<Vec<_>>()
+        };
+        let team = |lines: &str, body: &str| format!("enum Role {{ Member, Admin, Owner }}
+table User {{ email: Email unique password: Password }}
+table Team {{ name: Text max 9 read by Member.person }}
+table Member owned by team {{ team: Id<Team> cascade person: Id<User> cascade role: Role = Role.Member level: Int = 0 note: Text max 9 = \"\" unique .team, .person read by Member.person {lines} }}
+fn is_owner(m: Member) -> Bool {{ return m.role == Role.Owner }}
+fn rank(r: Role) -> Int {{ return match r {{ Role.Owner => 2 else => 1 }} }}
+route GET \"/login\" access public {{ return not_found() }}
+route GET \"/t/{{id: Id<Team>}}\" access signed_in(user) uses db.read {{ let m = db.one(Member for user where .team == id and .person == user.id)? {body} }}");
+        let both = "add, change .role, delete by Member.person where .role == Role.Admin or .role == Role.Owner";
+        let owner = "add, change .role, delete by Member.person where .role == Role.Owner";
+        for (lines, body, any) in [
+            (both, "if not is_owner(m) { return forbidden() } return json(1)", true),
+            (both, "if m.role != Role.Owner { return forbidden() } return json(1)", true),
+            (both, "if m.role != Role.Owner { return redirect(\"/login\") } return json(1)", true),
+            (both, "let own = m.role == Role.Owner if not own { return forbidden() } return json(1)", true),
+            (both, "let own = m.role == Role.Owner return json(own)", true),
+            (both, "return json(is_owner(m))", true),
+            (both, "return json(if m.role == Role.Owner { 2 } else { 1 })", true),
+            (both, "return json(match m.role { Role.Owner => 2 else => 1 })", true),
+            (both, "if rank(m.role) < 2 { return forbidden() } return json(1)", true),
+            (both, "let o = db.one(Member for user where .team == id and .person == user.id and .role == Role.Owner)? return json(o.id)", true),
+            (both, "if user.id == m.person and m.role == Role.Owner { return json(2) } return json(1)", true),
+            // Everyone who can give it has it, or it is not about what they may do.
+            (both, "if m.role == Role.Member { return forbidden() } return json(1)", false),
+            (both, "if not (m.role in [Role.Admin, Role.Owner]) { return forbidden() } return json(1)", false),
+            (both, "return json(m.role)", false),
+            (owner, "if not is_owner(m) { return forbidden() } return json(1)", false),
+            (owner, "if rank(m.role) < 2 { return forbidden() } return json(1)", false),
+            ("delete by .person", "if not is_owner(m) { return forbidden() } return json(1)", false),
+            // Another column, that they may change or not.
+            ("change .level by Member.person where .role == Role.Admin", "if m.level < 5 { return forbidden() } return json(1)", true),
+            ("change .level by Member.person where .level >= 5", "if m.level < 5 { return forbidden() } return json(1)", false),
+            ("change .note by .person", "if not is_owner(m) { return forbidden() } return json(1)", false),
+            ("change .role by .person", "if not is_owner(m) { return forbidden() } return json(1)", true),
+            ("add by .person where .role == Role.Member", "if not is_owner(m) { return forbidden() } return json(1)", false),
+            ("add by .person", "if not is_owner(m) { return forbidden() } return json(1)", true),
+        ] {
+            assert_eq!(!said(team(lines, body)).is_empty(), any, "{lines}: {body}");
+        }
+        assert_eq!(said(team(both, "if not is_owner(m) { return forbidden() } return json(1)")), ["note:  goes by `m.role == Role.Owner` in `is_owner`, and with `add, change .role by Member.person where .role == Role.Admin or .role == Role.Owner` in Member, people can give that who may not have it themselves"]);
+        let account = |when: &str, line: &str| said(format!("enum Role {{ Member, Admin, Super }}
+table User {{ email: Email unique password: Password role: Role = Role.Member {line} }}
+route GET \"/login\" access public {{ return not_found() }}
+route GET \"/x\" access signed_in(user) when {when} {{ return json(1) }}")).len();
+        let line = "change .role by User where .role == Role.Admin or .role == Role.Super";
+        for (when, line, any) in [("user.role == Role.Super", line, 1), ("user.role != Role.Member", line, 0), ("user.role == Role.Super", "change .role by User where .role == Role.Super", 0), ("user.role == Role.Super", "read .role by signed_in", 0)] {
+            assert_eq!(account(when, line), any, "{when}: {line}");
+        }
+    }
+    /// What an answer gives away about a column that someone may not read, and an option that
+    /// takes what comes after it.
+    #[test]
+    fn explains_what_shows_by_itself() {
+        let explain = |text: &str| {
+            let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, _, wrong) = analyze(&s);
+            assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+            s.explain(&p).to_string()
+        };
+        for (reads, says) in [("read .t by .by", true), ("read .t, .code by .by", false), ("read .code by signed_in read .t by .by", false), ("read by .by", false)] {
+            let said = explain(&format!("table User {{ email: Email unique password: Password }}
+table A owned by who {{ who: Id<User> by: Id<User> t: Text max 9 code: Text max 9 unique {reads} change .code by .by }}
+route GET \"/login\" access public {{ return not_found() }}"));
+            assert_eq!(said.contains("They can find out whether a `code` is taken, and may not read it"), says, "{reads}: {said}");
+        }
+        for (args, says) in [("[\"--title\", \"--\", r.q]", true), ("[\"-t\", \"--\", r.q]", true), ("[\"--title=a\", \"--\", r.q]", false), ("[\"run\", \"--\", r.q]", false), ("[\"--\", r.q]", false)] {
+            let said = explain(&format!("table Run {{ q: Text max 9 }}
+program tool \"/usr/bin/tool\" {{}}
+job begin(id: Id<Run>) uses db.read, programs {{ let r = db.one(Run where .id == id)? tool.start(r.id, {args}, heard, ended) }}
+job heard(id: Id<Run>, part: Int, lines: [Text]) {{ let _all = \"{{id}} {{part}} {{lines.len()}}\" }}
+job ended(id: Id<Run>, how: Ended) {{ let _all = \"{{id}} {{how.why()}}\" }}
+route GET \"/login\" access public {{ return not_found() }}"));
+            assert_eq!(said.contains("takes the `--` after it"), says, "{args}: {said}");
         }
     }
     /// What `check` cannot know to be wrong, and a person can see.

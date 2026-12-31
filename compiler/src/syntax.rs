@@ -666,6 +666,9 @@ pub struct Program {
     /// For each route whether the server keeps what it answers, to give it to others too:
     /// the tables whose changes end that, or why it does not. None where that is no question.
     pub answers: Vec<Option<Result<Vec<String>, String>>>,
+    /// For each route what it asks for that a line in a table lets people give who may not
+    /// have it themselves.
+    pub given: Vec<Vec<String>>,
     /// The same for the ids of each table.
     keys: OnceCell<HashMap<String, Kind>>,
 }

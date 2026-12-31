@@ -67,7 +67,11 @@ def condition(r, cols):
     c = r.choice([c for c in cols if c != "id"])
     kind, empty = cols[c]
     n = r.randint(0, 3)
-    if empty: one = r.choice([(f".{c} == none", lambda x: x[c] is None), (f".{c} != none", lambda x: x[c] is not None)])
+    if empty:
+        some = [(f".{c} == none", lambda x: x[c] is None), (f".{c} != none", lambda x: x[c] is not None)]
+        # What is true of nothing at all has to say so.
+        if kind == "Int": some += [(f".{c} > {n}", lambda x: x[c] is not None and x[c] > n), (f"(.{c} == none or .{c} != {n})", lambda x: x[c] != n), (f"(.{c} != none and not (.{c} in [1, {n}]))", lambda x: x[c] is not None and x[c] not in (1, n))]
+        one = r.choice(some)
     elif kind == "Bool": one = r.choice([(f".{c}", lambda x: x[c]), (f"not .{c}", lambda x: not x[c]), (f".{c} == false", lambda x: not x[c])])
     elif kind == "Int": one = r.choice([(f".{c} > {n}", lambda x: x[c] > n), (f"{n} != .{c}", lambda x: x[c] != n), (f".{c} in [1, {n}]", lambda x: x[c] in (1, n))])
     else: return condition(r, cols)

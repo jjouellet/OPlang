@@ -128,6 +128,13 @@ impl SecretKey<'_> {
     }
 }
 
+/// Writes a key into a header of a service, or into the environment of a program. The
+/// only place where one goes out.
+#[cfg(any(feature = "outside", feature = "programs"))]
+pub fn put_key(o: &mut crate::Buf, k: SecretKey) {
+    o.push_str(k.0)
+}
+
 fn mac(key: &str) -> Hmac<Sha256> {
     Hmac::new_from_slice(key.as_bytes()).expect("a key can have any length")
 }

@@ -606,7 +606,7 @@ fn is_param(sql: &str) -> bool {
 }
 /// What `db.group` and `into` cannot fill, because no column ever holds it.
 fn never_stored(t: &Ty) -> bool {
-    matches!(t, Ty::Map(..) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password | Ty::Upload | Ty::Image | Ty::HttpAnswer)
+    matches!(t, Ty::Map(..) | Ty::Url | Ty::Html | Ty::Xml | Ty::Reply | Ty::Secret | Ty::Password | Ty::Upload | Ty::Image | Ty::HttpAnswer | Ty::Ended)
 }
 /// Whether this is a total over many rows, like `count()` or `sum(.price)`.
 fn is_total(e: &Expr) -> bool {

@@ -236,7 +236,7 @@ async fn look(client: &impl GenericClient, tables: &[Table]) -> Result<Vec<Found
     Ok(ask(client, tables, COLUMNS).await?.iter().map(found).collect())
 }
 /// Tables of the runtime, which no program can name.
-const RUNTIME: [&str; 5] = [SESSIONS, "op_token", "op_file", "op_mail", "op_job"];
+const RUNTIME: [&str; 6] = [SESSIONS, "op_token", "op_file", "op_mail", "op_job", "op_program"];
 /// Two names for one table would get around what the program says about it: with
 /// `existing "public.user"`, everyone could be allowed to read its own accounts.
 async fn twice(client: &impl GenericClient, tables: &[Table], gone: &[&str]) -> Result<Option<String>, tokio_postgres::Error> {

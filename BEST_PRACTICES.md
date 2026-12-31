@@ -23,7 +23,7 @@ Most of what goes wrong is about that, and an AI fills in what you leave out.
 
 ### Look at what `explain` says
 
-`oplang explain <folder>` says what the app can do. The compiler makes that from the code itself, so it is true whatever the AI says about it. For each of the three examples, that is about 100 lines:
+`oplang explain <folder>` says what the app can do. The compiler makes that from the code itself, so it is true whatever the AI says about it. For each of the examples, that is about 100 lines:
 
 | Part | Ask yourself |
 | --- | --- |
@@ -35,6 +35,7 @@ Most of what goes wrong is about that, and an AI fills in what you leave out.
 | `CROSSES ACCOUNTS` | Each of these looks at the data of all people. Who gets to that page, and what does it show? |
 | `WHAT CAN BECOME WHAT` | Can something that is paid become unpaid again? |
 | `LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT` | Do these mails go to the address of that same account? |
+| `STARTS PROGRAMS` | Each of these can do on your server what its user there can. Who can get it started, and would you give those people that? |
 | `SENDS MAIL`, `OTHER SERVICES`, `SENDS PEOPLE TO OTHER SITES`, `COOKIES`, `JOBS` | Do you know what each of them is for? |
 | `FILES THAT ANYONE CAN OPEN` | Is something in there that is not for everyone? |
 

@@ -1,0 +1,191 @@
+"""Programs that jobs start: what comes out of them, how they end, and that nothing of them
+stays. Usage: starts.py program, which is examples/agent with tests/starts in it."""
+import concurrent.futures, itertools, json, os, re, signal, subprocess, sys, time, traceback
+from client import Line, Server, check, finish, token, until
+
+APP = sys.argv[1]
+Server.ports = itertools.count(19900)
+KEY = "a-key-that-only-the-agent-gets"
+AGENT, QUICK, STARTED = "/tmp/starts-agent", "/tmp/starts-quick", "/tmp/starts-seen"
+
+# ---- the program ----
+# It does what the question says. What it starts has `MARK` in its arguments, to find it again.
+with open(AGENT, "w") as f: f.write(r'''#!/usr/bin/python3 -I
+import json, os, signal, subprocess, sys, time
+does, _, rest = sys.argv[-1].partition(" "); n = int(rest) if rest.isdigit() else 0
+def say(*what): print(*what, flush=True)
+def child(mark, code="import time; time.sleep(300)", **how): return subprocess.Popen([sys.executable, "-I", "-c", code, mark], **how)
+if does == "about": say(json.dumps({"args": sys.argv[1:], "env": dict(os.environ), "in": sys.stdin.read(), "folder": os.getcwd(), "files": os.listdir(), "mode": oct(os.stat(".").st_mode)}))
+elif does == "count":
+    for i in range(n): say("line", i); time.sleep(.02)
+elif does == "many": sys.stdout.write("".join(f"line {i}\n" for i in range(n)))
+elif does == "slow": say("first"); time.sleep(300)
+elif does == "key": say("the key is", os.environ["AGENT_KEY"], "!"); sys.stderr.write("oh " + os.environ["AGENT_KEY"]); sys.exit(3)
+elif does == "open": sys.stdout.write("x" * n); sys.stdout.flush()
+elif does == "odd": sys.stdout.buffer.write(b"a\0b \xff\r\n\n<b>\n")
+elif does == "stubborn":
+    code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
+    child(rest, code); child(rest, code, start_new_session=True)
+    child(rest, "import subprocess, sys; subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(300)', sys.argv[1]], start_new_session=True)")
+    signal.signal(signal.SIGTERM, signal.SIG_IGN); say("ready"); time.sleep(300)
+elif does == "leaves": child(rest, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); child(rest); say("done")
+elif does == "again": open("%s", "a").write("x"); time.sleep(.2)
+elif does == "killed": os.kill(os.getpid(), 9)
+elif does == "spy":
+    found = 0
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try: found += b"DATABASE_URL=" in open(f"/proc/{p}/environ", "rb").read()
+        except OSError: pass
+    say("found", found)
+elif does == "flood":
+    while True: sys.stdout.write("y" * 1000 + "\n")
+''' % STARTED)
+with open(QUICK, "w") as f: f.write('#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done\n')
+for p in AGENT, QUICK: os.chmod(p, 0o755)
+os.environ.update(APP_AGENT_PATH=AGENT, APP_AGENT_KEY=KEY, APP_QUICK_PATH=QUICK)
+
+# ---- those who start it ----
+class Worker:
+    all = []
+    def __init__(self, s, run="exec", **env):
+        self.log = f"/tmp/starts-work{len(self.all)}.log"
+        self.p = subprocess.Popen(["bash", "-c", f"{run} {APP} work"], env={**s.env, **{k: str(v) for k, v in env.items()}}, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+        self.all.append(self)
+        if not until(lambda: "Starts " in self.said() or self.p.poll() is not None, 30): raise RuntimeError(self.said())
+    def said(self): return open(self.log).read()
+    def children(self): return open(f"/proc/{self.p.pid}/task/{self.p.pid}/children").read().split()
+    def stop(self, how=signal.SIGTERM, wait=30): self.p.send_signal(how); return self.p.wait(wait)
+class Person:
+    def __init__(self, s, name="ann"):
+        self.s = s; r = s.ask("POST", "/login", {"email": f"{name}@example.com", "password": "a long password", "new": "yes"})
+        self.cookie = token(r[2]); s.sql("update \"user\" set may_run = true")
+    def ask(self, *a, **k): return self.s.ask(*a, cookie=self.cookie, **k)
+    def run(self, question, which=None, again=False):
+        r = self.ask("POST", "/runs", {"question": question, "model": "Small"}) if which is None else self.ask("POST", "/more", {"question": question, "which": which, **({"again": "on"} if again else {})})
+        if r[0] != 303: raise RuntimeError(r[:2])
+        return int(r[2].getheader("location").rsplit("/", 1)[1])
+    def state(self, id): return self.s.sql(f"select state || ' ' || why from run where id = {id}")
+    def over(self, id, wait=20): until(lambda: self.state(id).split()[0] in ("Done", "Failed"), wait); return self.state(id)
+    def lines(self, id):
+        rows = json.loads(self.s.sql(f"select coalesce(json_agg(json_build_array(part, lines) order by part), '[]') from output where run = {id}"))
+        return [l for _, lines in rows for l in lines], [p for p, _ in rows]
+    def out(self, id): return self.lines(id)[0]
+    def stop(self, id): return self.ask("POST", f"/runs/{id}/stop", {})[0]
+    def whole(self, id, n, wait=20):
+        """Waits until all that it said is there. The jobs that save it can come after the one that says that it has ended."""
+        until(lambda: len(self.out(id)) >= n, wait); return self.out(id)
+def alive(mark):
+    """The processes with this in their arguments. One that has ended has none any more."""
+    found = []
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try: line = open(f"/proc/{p}/cmdline").read().replace("\0", " ")
+        except OSError: continue
+        if re.search(mark, line): found.append(line)
+    return found
+def waits(s): return int(s.sql("select count(*) from op_program"))
+
+# ---- one worker, and many runs ----
+def usual():
+    s = Server(APP); w = Worker(s, OP_PROGRAMS=30); ann = Person(s); ben = Person(s, "ben")
+    about, key, odd, killed, long, many = (ann.run(q) for q in ("about", "key", "odd", "killed", "open 40000", "many 3000"))
+    kept = json.loads(ann.whole(about, 1)[0])
+    check("it gets its arguments and nothing more", kept["args"] == ["--model=Small", "--print", "--", "about"], kept)
+    check("nothing of our environment", {k: v for k, v in kept["env"].items() if k != "LC_CTYPE"} == {"AGENT_KEY": "[APP_AGENT_KEY]", "PATH": "/usr/local/bin:/usr/bin:/bin"}, kept)
+    check("no input, and an empty folder for itself", kept["in"] == "" and kept["files"] == [] and kept["mode"].endswith("700"), kept)
+    check("that goes with it", ann.over(about).startswith("Done it ended well") and until(lambda: not os.path.exists(kept["folder"])), ann.state(about))
+    check("a key that it says is not kept", ann.whole(key, 1) == ["the key is [APP_AGENT_KEY] !"], ann.out(key))
+    check("nor one among its errors, which come with the end", ann.over(key) == "Failed it ended with an error\noh [APP_AGENT_KEY]", ann.state(key))
+    check("signs that no text can have", ann.whole(odd, 3) == ["a\ufffdb \ufffd", "", "<b>"], ann.out(odd))
+    check("ended by force", ann.over(killed) == "Failed something ended it by force", ann.state(killed))
+    x = ann.whole(long, 3); check("a line without an end", [len(l) for l in x] == [16000, 16000, 8000], [len(l) for l in x])
+    x = ann.whole(many, 3000); parts = ann.lines(many)[1]
+    check("many lines at once, in their order", x == [f"line {i}" for i in range(3000)] and parts == list(range(1, len(parts) + 1)) and len(parts) < 40, (len(x), parts))
+    bad = ann.run("--help me"); check("a question that looks like an option comes after `--`", ann.over(bad).startswith("Done"), ann.state(bad))
+    id = ann.run("-x y", "quick"); check("arguments of every kind", ann.whole(id, 8) == [str(id), "--model=-x y", "page -x y", "Small", "--none", "--", "-x y", "--x y"], ann.out(id))
+    id = ann.run("x", "missing"); check("a program that is not there", ann.over(id).startswith("Failed it could not be started\n/usr/local/bin/there-is-no-such-program: No such file"), ann.state(id))
+    check("and the worker said so when it began", "There is no program /usr/local/bin/there-is-no-such-program on this computer, so each start of missing fails" in w.said(), w.said())
+    # A page that is open.
+    id = ann.run("slow"); line = Line(s.port, f"/runs/{id}", ann.cookie); check("others do not see it", ben.ask("GET", f"/runs/{id}")[0] == 404 and ben.stop(id) == 404)
+    check("what it says is on the page while it runs", until(lambda: ">first" in ann.ask("GET", f"/runs/{id}")[1]) and line.open and ann.state(id).startswith("Working"))
+    before = time.time(); check("someone stops it", ann.stop(id) == 303 and ann.over(id) == "Failed it was stopped", ann.state(id)); took = time.time() - before
+    check("soon", took < 4, took); check("the page heard of it", line.news())
+    # How soon a line is there.
+    id = ann.run("count 100"); until(lambda: ann.out(id)); seen = []
+    while ann.state(id).startswith("Working") and len(seen) < 400: seen.append((time.time(), len(ann.out(id)))); time.sleep(.02)
+    news = [t for (t, n), (_, m) in zip(seen[1:], seen) if n != m]; gaps = [b - a for a, b in zip(news, news[1:])]
+    check("lines come within about a second", news and max(gaps, default=0) < 1.5, gaps)
+    # Nothing stays, however it ends.
+    marks = [f"starts-mark-{s.port}-{i}" for i in range(2)]
+    a, b = ann.run(f"stubborn {marks[0]}"), ann.run(f"leaves {marks[1]}")
+    check("they do start others", until(lambda: len(alive(marks[0])) >= 4), alive(marks[0]))
+    check("what a program leaves behind goes when it has ended", ann.over(b) == "Done it ended well" and until(lambda: not alive(marks[1])), (ann.state(b), alive(marks[1])))
+    ann.stop(a); check("whoever does not want to end is ended", ann.over(a, 25) == "Failed it was stopped" and until(lambda: not alive(marks[0])), (ann.state(a), alive(marks[0])))
+    id = ann.run("flood"); check("one that says too much", ann.over(id, 40) == "Failed it said too much", ann.state(id))
+    size = int(s.sql(f"select sum(length(array_to_string(lines, ''))) from output where run = {id}") or 0); check("does not fill the database", size <= 11_000_000, size)
+    # Two at once for the same row: the second one waits as a job, and is tried again.
+    id = ann.run("slow twice", "quiet", again=True); check("one program for a row at a time", until(lambda: f"quiet still runs for {id}" in s.said()) and waits(s) == 0, s.said()[-500:])
+    check("nothing is left of any", waits(s) == 0 and until(lambda: not w.children()), [(alive(APP), open(f"/proc/{c}/status").read()[:200], open(f"/proc/{c}/cmdline").read()) for c in w.children()])
+    check("the worker says nothing of what they said", KEY not in w.said() and "line 1" not in w.said())
+    check("it ends when it is told to", w.stop() == 0, w.said()[-300:]); s.stop()
+
+# Each of these takes a minute, because no program can have a shorter limit.
+def limits():
+    s = Server(APP); w = Worker(s); ann = Person(s); a, b = ann.run("slow", "brief"), ann.run("slow", "quiet"); until(lambda: ann.out(a) and ann.out(b)); before = time.time()
+    check("one that takes too long", ann.over(a, 80) == "Failed it took too long", ann.state(a)); check("one that says nothing", ann.over(b, 20) == "Failed it said nothing for too long", ann.state(b))
+    check("and not before its time", time.time() - before > 55, time.time() - before); w.stop(); s.stop()
+
+# ---- a server or a worker that is gone ----
+def broken():
+    s = Server(APP); w = Worker(s); ann = Person(s)
+    id = ann.run("count 150"); until(lambda: len(ann.out(id)) > 5)
+    s.stop(); time.sleep(.5); s = Server(APP, db=s.db); ann.s = s
+    check("a server that starts again loses no line", ann.whole(id, 150) == [f"line {i}" for i in range(150)] and ann.over(id).startswith("Done"), (ann.state(id), len(ann.out(id))))
+    mark = f"starts-mark-{s.port}-gone"; id = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
+    w.stop(signal.SIGKILL); check("without its worker, a program ends too", until(lambda: not alive(mark), 20), alive(mark))
+    check("nobody says it is lost before that is sure", ann.state(id).startswith("Working") and waits(s) == 1, ann.state(id))
+    s.sql("update op_program set seen = now() - interval '61 seconds'"); w = Worker(s)
+    check("then the run is lost, and does not start again", ann.over(id) == "Failed the server that it ran on stopped" and waits(s) == 0 and not alive(mark), ann.state(id))
+    id = ann.run("slow"); until(lambda: ann.out(id)); mark = f"starts-mark-{s.port}-end"; other = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
+    ended = w.stop(); check("a worker that stops ends what it runs, and says so", ended == 0 and ann.over(id) == ann.over(other) == "Failed the server that it ran on stopped" and not alive(mark), (ended, ann.state(id), ann.state(other), w.said()[-500:]))
+    id = ann.run("about"); time.sleep(1); check("without a worker, a run waits", ann.state(id).startswith("Working") and waits(s) == 1)
+    # A connection that breaks is no reason to say anything twice.
+    w = Worker(s); ann.over(id); id = ann.run("count 150"); until(lambda: len(ann.out(id)) > 5)
+    for _ in range(3): s.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and query like '%op_program%' and pid <> pg_backend_pid()"); time.sleep(.6)
+    check("a connection that breaks loses nothing", ann.whole(id, 150) == [f"line {i}" for i in range(150)], (len(ann.out(id)), w.said()[-600:]))
+    mark = f"starts-mark-{s.port}-gone-row"; id = ann.run(f"slow {mark}"); until(lambda: ann.out(id)); s.sql(f"delete from op_program where whose = '{id}'")
+    check("a run that someone deletes ends", until(lambda: "is over: lost" in w.said() and not alive(mark)), w.said()[-300:])
+    w.stop(); s.stop()
+
+# ---- two workers ----
+def two():
+    if os.path.exists(STARTED): os.remove(STARTED)
+    s = Server(APP); both = [Worker(s, OP_PROGRAMS=3) for _ in range(2)]; ann, ben = Person(s), Person(s, "ben")
+    with concurrent.futures.ThreadPoolExecutor(8) as p: ids = list(p.map(lambda _: ann.run("again"), range(12)))
+    check("two workers start each run once", all([ann.over(i, 40).startswith("Done") for i in ids]) and len(open(STARTED).read()) == 12, (open(STARTED).read(), [ann.state(i) for i in ids]))
+    check("and both do some of it", all(" starts" in w.said() for w in both))
+    slow = [ann.run("slow") for _ in range(6)]; until(lambda: s.sql("select count(*) from op_program where taken is not null") == "4")
+    id = ben.run("about"); check("whoever starts many leaves a place for others", ben.over(id).startswith("Done") and s.sql("select count(*) from op_program where taken is null") == "2")
+    waited = s.sql("select string_agg(whose, ' ') from op_program where taken is null").split()
+    [ann.stop(int(i)) for i in waited]; check("one that waits can be stopped, and never starts", all([ann.over(int(i), 5) == "Failed it was stopped" for i in waited]) and not any(ann.out(int(i)) for i in waited) and s.sql("select count(*) from op_program where taken is not null") == "4", waited)
+    [ann.stop(i) for i in slow]; check("all of them can be stopped", all([ann.over(i, 30) == "Failed it was stopped" for i in slow]), [ann.state(i) for i in slow])
+    [w.stop() for w in both]; s.stop()
+
+# ---- as someone who is not root ----
+def spied():
+    s = Server(APP); nobody = "exec setpriv --reuid=65534 --regid=65534 --clear-groups"; w = Worker(s, run=nobody); ann = Person(s)
+    # The same server once more, as that user, so that a program could look at both.
+    other = Server(APP, db=s.db, run=nobody)
+    id = ann.run("spy"); check("a program cannot read the settings of those who start it", ann.whole(id, 1) == ["found 0"], (ann.out(id), ann.state(id)))
+    look = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", APP, "hold", "/bin/true"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check("only a worker can use what starts them", look.returncode == 1 and "only `work` starts this" in look.stderr, look)
+    w.stop(); other.stop(); s.stop()
+
+def whole(f):
+    try: f()
+    except Exception: check(f"all of {f.__name__}", False, traceback.format_exc() + "".join(w.said()[-600:] for w in Worker.all))
+try:
+    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, (limits, usual, broken, two, spied)))
+finally:
+    for w in Worker.all:
+        if w.p.poll() is None: w.p.kill()
+finish("checks of programs that a program starts")

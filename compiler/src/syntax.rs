@@ -52,6 +52,8 @@ pub enum Ty {
     File,
     /// What another service answered.
     HttpAnswer,
+    /// How a program ended that a job has started.
+    Ended,
     Id(String),
     /// A table row or a declared `type`.
     Row(String),
@@ -402,6 +404,21 @@ pub struct Service {
     /// What every call says.
     pub headers: Vec<(String, Span, Expr)>,
 }
+/// A program of the server that jobs start.
+#[derive(Debug, Clone)]
+pub struct Runs {
+    pub name: String,
+    pub s: Span,
+    pub path: Expr,
+    /// All that is in its environment.
+    pub env: Vec<(String, Span, Expr)>,
+    /// How many minutes it may take, and how many it may say nothing.
+    pub most: i64,
+    pub silent: i64,
+}
+/// What a program gets if it does not say so.
+pub const MOST_MINUTES: i64 = 60;
+pub const SILENT_MINUTES: i64 = 10;
 /// A script of someone else, which only runs in a cage.
 #[derive(Debug, Clone)]
 pub struct Guest {
@@ -623,6 +640,7 @@ pub struct Program {
     /// What the server has to say when the program starts.
     pub settings: Vec<Column>,
     pub services: Vec<Service>,
+    pub programs: Vec<Runs>,
     pub databases: Vec<Elsewhere>,
     pub guests: Vec<Guest>,
     /// The table that visits are counted in, and for how many days.
@@ -705,7 +723,7 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 14] = ["table", "type", "enum", "settings", "service", "database", "guest", "visits", "fn", "job", "route", "style", "test", "drop"];
+const ITEMS: [&str; 15] = ["table", "type", "enum", "settings", "service", "program", "database", "guest", "visits", "fn", "job", "route", "style", "test", "drop"];
 const WEEK: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
@@ -1028,7 +1046,7 @@ impl<'s> Parser<'s> {
             T::Id(k) if ITEMS.contains(&k.as_str()) => k.clone(),
             _ => {
                 let f = self.found();
-                return self.fail(format!("Expected table, type, enum, settings, service, database, guest, visits, fn, job, route, style or test, found {f}."));
+                return self.fail(format!("Expected table, type, enum, settings, service, program, database, guest, visits, fn, job, route, style or test, found {f}."));
             }
         };
         self.next();
@@ -1111,6 +1129,23 @@ impl<'s> Parser<'s> {
                     }
                 }
                 p.services.push(Service { name, s, address, headers });
+            }
+            "program" => {
+                let (name, s) = self.cased(false, "a name for the program")?;
+                let path = self.expr()?;
+                let mut env = vec![];
+                if self.eat("{") {
+                    while !self.eat("}") {
+                        let at = self.at;
+                        let name = self.plain("a name in its environment")?;
+                        self.expect(":")?;
+                        env.push((name, at, self.expr()?));
+                        self.eat(",");
+                    }
+                }
+                let most = if self.eat("max") { self.minutes()? } else { MOST_MINUTES };
+                let silent = if self.eat("silent") { self.minutes()? } else { SILENT_MINUTES.min(most) };
+                p.programs.push(Runs { name, s, path, env, most, silent });
             }
             "visits" => {
                 let (table, s) = self.cased(true, "the table that they are counted in")?;
@@ -1284,6 +1319,14 @@ impl<'s> Parser<'s> {
             }
         }
         Ok(params)
+    }
+    /// How long a program may take: `90 minutes` or `2 hours`.
+    fn minutes(&mut self) -> P<i64> {
+        const LIKE: &str = "Expected how long, from 1 minute to 24 hours, like `max 90 minutes` or `silent 5 minutes`.";
+        let T::Int(n) = self.tok else { return self.fail(LIKE) };
+        self.next();
+        let n = if self.eat("hours") || n == 1 && self.eat("hour") { n.saturating_mul(60) } else if self.eat("minutes") || n == 1 && self.eat("minute") { n } else { return self.fail(LIKE) };
+        if (1..=24 * 60).contains(&n) { Ok(n) } else { self.fail(LIKE) }
     }
     /// `every 10 minutes`, or `every monday at time_of_day("07:00") in zone("Europe/Paris")`.
     fn every(&mut self) -> P<Every> {
@@ -1714,6 +1757,8 @@ impl<'s> Parser<'s> {
                     "Image" => Ty::Image,
                     "File" => Ty::File,
                     "HttpAnswer" => Ty::HttpAnswer,
+                    // Without programs, this can be a type of its own.
+                    "Ended" if !p.declares("Ended") => Ty::Ended,
                     "SignedIn" => Ty::SignedIn,
                     "Id" => {
                         p.expect("<")?;

@@ -22,7 +22,7 @@ Most of OPlang was written by AI, and yours can be too. But look at it before yo
 | `install.sh` | Installs `oplang`, and updates it |
 | `.github/` | The tests for pull requests, and the releases |
 | `tests/` | See below |
-| `examples/` | Three complete apps, which are tested too |
+| `examples/` | Four complete apps, which are tested too |
 | `bench/` | The speed test, the speed recording, and the test with AI |
 
 ## Trying your change
@@ -59,7 +59,7 @@ After the first time, all of it takes about 20 minutes on a computer with 16 pro
 
 - **A new rule:** a case in `tests/cases.opl`, once accepted and once refused.
 - **The language:** also `GUIDE.md`, with its grammar, and `Writer` in `tests/random_programs.py`, which writes programs that have to be accepted. Lines like `read by .paper` go into `tests/rights.py` too. Then run `./test random` a few times. When it finds something, the guide decides who is right. What a calculation or a condition gives also goes into `tests/results.py`, which works it out a second time in Python.
-- **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
+- **What a program does while it runs:** a check in `tests/live.py`, or in `limits.py` when it needs a server of its own, `outside.py` for files, mail, cookies and other services, `starts.py` for programs that a job starts, or `databases.py` for tables of other programs, encrypted connections and `migrate`.
 - **What happens in the browser:** a check in `tests/browser.mjs`, which opens the pages of `tests/browser/app.opl` in Chrome. `tests/browser.sh sort people` only tries those parts. After a change to `live.js`, `reload.js` or `join.js`, their fingerprints (`.print`, next to them) have to change too: `./test code` says what to.
 - **What a script in a cage may do:** another way to try to get out, in `tests/browser/public/steal.js`. Chrome and Firefox both run it.
 - **`./oplang` itself, and the one that people install:** a check in `tests/wrapper.py`. The second one is the compiler with the feature `alone` (`compiler/src/alone.rs`), and `tests/apart.sh <path of it>` tries it with a real Docker. `tests/demo.sh` starts a demo for real, and `tests/apart.sh` tries `./oplang` where Docker has a network of its own: without root, and on GitHub also on a Mac. `tests/apple.sh` tries what needs no Docker on a Mac with an Apple processor. The scripts have to work with bash 3.2 and without `timeout` and `sha256sum`, because that is what a Mac has. What it does on a server: one in `tests/deploy.py`. Containers have no SELinux, so for that there are virtual machines (`tests/server/machine.sh`).

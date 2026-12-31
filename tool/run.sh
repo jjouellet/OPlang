@@ -33,7 +33,7 @@ with_docker() {
   # What came with a folder could be a ready-made build of something else.
   built=/build/$(printf %s "$PWD" | "${sum[@]}" | cut -c1-16)
   run=(docker run --rm -i "${more[@]}" --network "${OPLANG_NETWORK:-host}" -u "$who" -v "$PWD":/work -v oplang-build:/build -e OPLANG_BUILD="$built"
-    -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_MEMORY_MB -e OP_KEEP_SECONDS -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
+    -e DATABASE_URL -e PORT -e HOST -e OP_THREADS -e OP_READERS -e OP_WRITERS -e OP_EXTRA_READERS -e OP_EXTRA_WRITERS -e OP_PROXIES -e OP_GUESTS -e OP_JOBS -e OP_JOBS_LATER -e OP_PROGRAMS -e OP_MEMORY_MB -e OP_KEEP_SECONDS -e OP_URL -e OP_MAIL -e OP_MAIL_FROM -e OP_CA)
 }
 # The folder that a command is about. As in the compiler, options can be anywhere.
 folder() {

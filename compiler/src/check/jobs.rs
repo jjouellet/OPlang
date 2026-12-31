@@ -66,6 +66,10 @@ impl<'p> Gen<'p> {
                 self.needs_user(*s);
                 continue;
             }
+            // Only a program tells it that, see `hears`.
+            if *t == Ty::Ended {
+                continue;
+            }
             let item = if let Ty::List(t) = bare(t) { &**t } else { bare(t) };
             if self.in_json(item, false) {
                 if let Ty::Row(n) = item {
@@ -208,6 +212,11 @@ impl<'p> Gen<'p> {
             when.into_iter().for_each(|e| _ = self.expr(e, None));
             return none;
         };
+        if f.params.iter().any(|p| p.2 == Ty::Ended) {
+            self.err("OP105", format!("Only a program tells `{n}` how it ended."), call.s).help = Some(format!("Name it where the program is started: `agent.start(run.id, [], heard, {n})`."));
+            self.visit(given);
+            return none;
+        }
         let sig: Vec<Ty> = f.params.iter().map(|p| p.2.clone()).collect();
         let args = self.args(n, &sig, given, call.s);
         let before = self.diags.len();
@@ -232,23 +241,25 @@ impl<'p> Gen<'p> {
         (Ty::Unit, format!("{{ let a: ({types}) = ({values}); let when = {when}; let mut o = cx.buf(); {open}{json}o.push('}}'); cx.start_job(&Q{add}, {n:?}, rt::done(o), when).await? }}"))
     }
 
-    /// Whether this can lead to mail that goes out later, from a job.
-    pub(super) fn mails_later(&self, body: &'p [Stmt]) -> bool {
-        let mut found = false;
-        named(body, &mut |n, _| found |= self.mailing.contains(n));
+    /// The first in `body` of those functions and jobs, and where it is named. With
+    /// `mailing`, whether this can lead to mail that goes out later, from a job.
+    pub(super) fn led(&self, body: &'p [Stmt], to: &HashSet<&'p str>) -> Option<(&'p str, Span)> {
+        let mut found = None;
+        named(body, &mut |n, s| if found.is_none() && to.contains(n) { found = Some((n, s)) });
         found
     }
-    /// Finds the functions and jobs that send mail, or lead to one that does.
-    pub(super) fn who_mails(&mut self, calls: &[Vec<usize>]) {
-        let all = &self.p.funcs;
+    /// The functions and jobs with this effect, and those that lead to one of them.
+    pub(super) fn who(&self, calls: &[Vec<usize>], effect: &str) -> HashSet<&'p str> {
+        let (all, mut found) = (&self.p.funcs, HashSet::new());
         let mut callers = vec![vec![]; calls.len()];
         calls.iter().enumerate().for_each(|(f, to)| to.iter().for_each(|g| callers[*g].push(f)));
-        let mut next: Vec<usize> = (0..all.len()).filter(|i| uses(&all[*i].uses, "mail")).collect();
+        let mut next: Vec<usize> = (0..all.len()).filter(|i| uses(&all[*i].uses, effect)).collect();
         while let Some(i) = next.pop() {
-            if self.mailing.insert(&all[i].name) {
+            if found.insert(&all[i].name[..]) {
                 next.extend(&callers[i]);
             }
         }
+        found
     }
 
     /// The part of `impl App` about jobs.

@@ -71,6 +71,7 @@ You can check who has access without reading every line of code.
 - **Interactive components** — Add maps, charts, and a text editor. Run third-party scripts in isolated frames with the data you choose to share. Charts and the editor follow a dark page.
 - **Analytics and spam prevention** — Count visits on the server without tracking cookies. Limit how often each person can use a route. Deter automated form submissions with a short browser calculation instead of a CAPTCHA.
 - **Background work** — Send email, schedule recurring jobs, call external APIs, and receive webhooks.
+- **Programs on your server** — Let a job start one, such as an agent for the command line, and show on a page what it says while it runs.
 - **Tests** — Open pages as different visitors, each test with an empty database of its own.
 - **Money, dates, and time** — Use exact decimal arithmetic, handle time zones, and format dates and amounts in 94 languages.
 - **Self-hosting** — Deploy with HTTPS, roll out updates without downtime, keep encrypted daily backups, and move your app to another server.
@@ -95,7 +96,7 @@ oplang demo
 
 The first line puts one file, `oplang`, into `~/.local/bin`. It needs no root, and says what to do when your terminal does not find it. `oplang demo` downloads about 500 MB the first time: Rust and Postgres, in Docker. Once it says `Listening`, open http://localhost:8080. Ctrl+C stops it, or `oplang stop` in the same folder from anywhere else, and what was saved in there is gone.
 
-So far that is one empty page. Next, an AI makes a site out of it. Or look at one that is finished: a [notes app](examples/notes) with accounts and sharing, an [issue tracker](examples/tracker), and a [blog](examples/blog) with drafts and search. An AI wrote most of the last two, after reading only the guide.
+So far that is one empty page. Next, an AI makes a site out of it. Or look at one that is finished: a [notes app](examples/notes) with accounts and sharing, an [issue tracker](examples/tracker), and a [blog](examples/blog) with drafts and search. An AI wrote most of the last two, after reading only the guide. A small fourth one starts [a program on the server](examples/agent) and shows its output.
 
 ```sh
 git clone https://github.com/labboy0276/OPlang
@@ -224,6 +225,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 - **Other databases.** Its own tables are always in Postgres. It works with tables of other programs in MySQL and MariaDB too, but not in SQL Server, Oracle or SQLite.
 - **Mobile and desktop apps.** It can be the server for one, with a JSON API.
 - **More than one server for a site.** Several can share a database, but `deploy` only looks after one.
+- **Programs of the server with `deploy`.** An app that starts some needs a second process next to it, which `deploy`, `run` and `demo` do not start yet. [SERVER.md](SERVER.md#settings-of-a-server) says how to do it yourself.
 - **Editors.** None of them knows OPlang yet, and there is no command that formats the code.
 
 [TODO.md](TODO.md) says which of these come next, and [SPEC.md](SPEC.md#known-gaps) what OPlang does not protect against.

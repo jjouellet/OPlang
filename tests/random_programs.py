@@ -67,6 +67,7 @@ table Sheet owned by who { who: Id<User> cascade title: Text max 900 secret: Tex
   read .title, .n by signed_in where .n > 2 read .title, .secret, .n by .see read, change .title, .n, delete by .edit read, change .title, .secret, .n, delete by User where .admin and not (.points < 3) }
 table Row owned by sheet { sheet: Id<Sheet> cascade who: Id<User>? text: Text max 900 n: Int = 0 read by .sheet to read .title, .n add, change .text by .sheet to change .title add by .sheet to read read by .who where .n > 1 }
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
+program tool "/usr/bin/tool" { "NAME": "{settings.mail}" } max 2 hours silent 1 minute
 service near "http://localhost:8080/api/"
 type Group { kind: Color other: Color? day: Date n: Int total: Int cost: Decimal<2> most: Decimal<4>? mean: Float? first: Date }
 type Whole { n: Int total: Float low: Decimal<2>? late: Time? mean: Float? }
@@ -627,6 +628,24 @@ class Writer:
         begin = s.every("form", [i for i, _ in form], begin)
         return "\n".join(made) + f'\nroute POST "/start/{n}" access {"signed_in(me)" if signed else "public"} form {{ {", ".join(f"{i}: {INPUTS[i]}" for i, _ in form)} }} uses jobs {{\n  {begin}\n  return json(1)\n}}'
 
+    def starts(s, n):
+        """A program of the server that a job starts, with arguments that a visitor cannot make into an option."""
+        r, there = s.r, [("t", "Text"), ("k", "Int"), ("o", "Text?")]
+        def argument(after):
+            free = lambda: r.choice([s.e("Text", 1), f'"{{{s.e("Text", 1)}}}"', f'"-{{{s.e("Text", 1)}}}"'])
+            sure = [lambda: f'"--{r.choice(["", "x", "é"])}{n}"', lambda: s.e("Int", 1), lambda: f'"--a={{{s.e("Text", 1)}}} {{{s.e("Int", 1)}}}"', lambda: f'"a{{{s.e("Text", 1)}}}"', lambda: f'"-{{{s.e("Int", 1)}}}"', lambda: "id", lambda: "settings.mail", lambda: f'if {s.condition(1)} {{ "-a" }} else {{ settings.mail }}']
+            return free() if after and r.random() < .6 else r.choice(sure)()
+        def begin():
+            some = [argument(False) for _ in range(r.randrange(4))] + (['"--"'] + [argument(True) for _ in range(r.randrange(4))]) * (r.random() < .7)
+            start = f"tool.start(id, [{', '.join(some)}], heard{n}, ended{n})"
+            return [r.choice([start, f"if {s.condition(1)} {{ {start} }} else {{ tool.stop(id) }}"])]
+        def ended(): return [f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(['how.ok()', 'how.stopped()', 'how.lost()', 'how.code() == none', 'how.parts() > 0'], 3))}]"]
+        nl = "\n  "
+        return f"""job begin{n}(id: Id<Item>, t: Text, k: Int, o: Text?) uses programs {{\n  {nl.join(s.within(there, begin))}\n}}
+job heard{n}(id: Id<Item>, part: Int, lines: [Text]) uses log {{ log.info("{{id}} {{part}} {{lines.len()}}") }}
+job ended{n}(id: Id<Item>, how: Ended) uses log {{\n  {nl.join(ended())}\n}}
+route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 60 }} uses jobs {{ jobs.start(begin{n}(id, form.t, 1, none)) return json(1) }}"""
+
     # ---- whole programs
     # The statements of a function that returns a t.
     def body(s, t):
@@ -789,7 +808,7 @@ class Writer:
     def program(s):
         return [HEAD] + [s.function() for _ in range(8)] + [s.route(n, "query", "db.read", lambda: f"return json({s.read()})") for n in range(5)] + [s.route(n, "query", "db.read", s.several) for n in (5, 6)] + [s.route(n, "form", "db.write", s.write) for n in range(3)] + [s.route(9, "form", "db.read, db.write", s.locked), s.route(9, "query", "", s.reply), s.feed(), s.page(), s.signed(), *map(s.outside, range(3)), *map(s.owned, range(3)), *map(s.allowed, range(3)), *map(s.linked, range(3)), *map(s.stepped, range(2)), *map(s.shown, range(2)),
             *[s.route(n, "query", "db.read", s.there(lambda: f"return json({s.read()})")) for n in range(10, 14)], s.route(14, "query", "db.read", s.there(s.several)), *[s.route(n, "form", "db.write", s.there(s.write)) for n in (10, 11)],
-            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2)), *map(s.jobs, range(2)), s.opened()]
+            s.route(12, "form", "db.read, db.write", s.there(s.locked)), s.linked(3, True), s.linked(4, True), *map(s.clubs, range(2)), *map(s.jobs, range(2)), s.starts(0), s.opened()]
     def opened(s):
         """A test that opens pages. Only the compiler looks at these."""
         def step():
@@ -908,7 +927,7 @@ def tables(code):
     # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
     out[:0] = [f"CREATE TABLE op_session (token bytea, user_id {person}, expires timestamptz, password bytea);", f"CREATE TABLE op_token (id bigint, hash bytea, user_id {person}, purpose text, expires timestamptz, account bytea);",
                 "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);",
-                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);"]
+                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);", "CREATE TABLE op_program (id bigint, name text, whose text, args text[], heard text[], ended text[], starter text, UNIQUE (name, whose));"]
     return out, later
 
 # What a table in MySQL or MariaDB can have where a program has this.

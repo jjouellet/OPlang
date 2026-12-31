@@ -23,6 +23,8 @@ prepare tests/features t19202 & b=$!
 prepare examples/tracker t19203 & c=$!
 prepare examples/blog t19204 & d=$!
 prepare tests/outside outside & e=$!
+# An app that starts programs, with a second file for what the example does not do.
+(rm -rf /tmp/with-more && cp -r examples/agent /tmp/with-more && cp tests/starts/*.opl /tmp/with-more && prepare /tmp/with-more agent) & h=$!
 # Tests that go wrong in all the ways that they can.
 mkdir -p /tmp/wrong && cat >/tmp/wrong/a.opl <<'END'
 table Shop { name: Text max 9 unique open: Bool = false }
@@ -43,7 +45,7 @@ test "right" { for n in ["a", "b"] { db.insert(Shop { name: n })? } as ann get "
 END
 CARGO_TARGET_DIR=$base-wrong oplang test /tmp/wrong >/tmp/wrong.log 2>&1 & g=$!
 CARGO_TARGET_DIR=$base python3 tests/databases.py build & f=$!
-wait $a; wait $b; wait $c; wait $d; wait $e; wait $f
+wait $a; wait $b; wait $c; wait $d; wait $e; wait $f; wait $h
 wait $g && { echo "FAIL tests that go wrong pass"; exit 1; }
 for port in 19201 19202 19203 19204; do
   db=t$port
@@ -226,13 +228,14 @@ suite() {
     live) python3 tests/live.py 19201 19202 19203 19204 || { tail -n 5 /tmp/t19*.log; return 1; } ;;
     limits) python3 tests/limits.py /tmp/notes /tmp/features || { tail -n 5 /tmp/limits*.log; return 1; } ;;
     outside) python3 tests/outside.py /tmp/outside ;;
+    starts) python3 tests/starts.py /tmp/agent || { tail -n 9 /tmp/starts-work*.log; return 1; } ;;
     databases) python3 tests/databases.py run ;;
   esac
 }
 failed=0 others=()
 # One that breaks off in the middle says nothing at its end, and between the others nobody sees that.
 whole() { suite $1 || { echo "FAIL the checks in tests/$1.py, or it broke off"; return 1; }; }
-for each in limits outside databases live; do
+for each in limits outside starts databases live; do
   # Some checks measure how long something takes. So these only run side by side where there is room for it.
   if [ $(nproc) -ge 8 ]; then whole $each & others+=($!); else whole $each || failed=1; fi
 done

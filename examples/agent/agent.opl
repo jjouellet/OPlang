@@ -1,0 +1,137 @@
+// People ask a program on the server something, like an agent for the command line, and
+// see what it says while it says it. `./app serve` has the pages, and `./app work` next to
+// it starts the program. APP_AGENT_PATH says where that is, and APP_AGENT_KEY is its key.
+settings { agent_path: Text, agent_key: SecretKey }
+
+// All that it gets: no shell, and nothing else of our environment.
+program agent settings.agent_path { "AGENT_KEY": "{settings.agent_key}", "PATH": "/usr/local/bin:/usr/bin:/bin" } max 60 minutes silent 10 minutes
+
+enum Model { Small, Large }
+enum RunState {
+  Waiting then Working
+  Working then Done or Failed
+  Done
+  Failed
+}
+
+table User { email: Email unique, password: Password, may_run: Bool = false }
+table Run owned by person {
+  person: Id<User> cascade
+  model: Model
+  question: Text min 1 max 10_000
+  state: RunState = RunState.Waiting
+  why: Text = ""
+  created: Time = now
+  index .person, .id desc
+}
+// One row for each part of what it says. The number keeps them in order.
+table Output {
+  run: Id<Run> cascade
+  part: Int
+  lines: [Text]
+  unique .run, .part
+  read by .run
+}
+
+// These four work for the program, and not for someone who is signed in. So they say
+// `any_owner`, and which run it is about comes from the route that started them.
+job begin(id: Id<Run>) uses db.read, db.write, programs {
+  let r = db.one(Run any_owner where .id == id)?
+  agent.start(r.id, ["--model={r.model}", "--print", "--", r.question], heard, ended)
+  db.update(Run any_owner where .id == id and .state == RunState.Waiting set .state = RunState.Working)
+}
+job heard(id: Id<Run>, part: Int, lines: [Text]) uses db.write {
+  db.insert(Output any_owner { run: id, part: part, lines: lines })?
+}
+job ended(id: Id<Run>, how: Ended) uses db.write {
+  let state = if how.ok() { RunState.Done } else { RunState.Failed }
+  db.update(Run any_owner where .id == id and .state == RunState.Working set .state = state, .why = "{how.why()}\n{how.errors()}".trim())
+}
+job stop(id: Id<Run>) uses programs { agent.stop(id) }
+
+fn layout(title: Text, content: Html) -> Reply {
+  return page(title, <main><h1>{title}</h1>{content}</main>)
+}
+route GET "/" access signed_in(user) uses db.read {
+  let runs = db.all(Run where .person == user.id order .id desc limit 50)
+  return layout("Runs", <div>
+    {if user.may_run { <form method="post" action="/runs">
+      <label>Question <textarea name="question" required></textarea></label>
+      <label>Model <select name="model">{for m in Model.all() { <option value={m}>{m}</option> }}</select></label>
+      <button>Ask</button>
+    </form> } else { <p>Someone has to let you run the agent first.</p> }}
+    <ul>{for r in runs { <li><a href="/runs/{r.id}">{r.question.first(80)}</a> {r.state}</li> }}</ul>
+  </div>)
+}
+route POST "/runs"
+  access signed_in(user) when user.may_run
+  limit 20 per hour
+  form { question: Text min 1 max 10_000, model: Model }
+  uses db.write, jobs
+{
+  let r = db.insert(Run { person: user.id, model: form.model, question: form.question })
+  jobs.start(begin(r.id))
+  return redirect("/runs/{r.id}")
+}
+route GET "/runs/{id: Id<Run>}" access signed_in(user) uses db.read {
+  let r = db.one(Run where .id == id and .person == user.id)?
+  let parts = db.all(Output for user where .run == r.id order .part limit 10_000)
+  return layout("Run", <div>
+    <p>{r.question}</p>
+    <p id="state" live>{r.state} {r.why}</p>
+    <pre id="output" live>{for p in parts { <span id="p{p.part}">{p.lines.join("\n")}{"\n"}</span> }}</pre>
+    <form method="post" action="/runs/{r.id}/stop"><button>Stop</button></form>
+  </div>)
+}
+route POST "/runs/{id: Id<Run>}/stop" access signed_in(user) uses db.read, jobs {
+  let r = db.one(Run where .id == id and .person == user.id)?
+  jobs.start(stop(r.id))
+  return redirect("/runs/{r.id}")
+}
+
+route GET "/login" access public {
+  return layout("Sign in", <form method="post" action="/login">
+    <label>Email <input name="email" type="email" required/></label>
+    <label>Password <input name="password" type="password" required/></label>
+    <button name="new" value="no">Sign in</button>
+    <button name="new" value="yes">Make an account</button>
+  </form>)
+}
+route POST "/login" access public form { email: Email, password: Secret min 10, new: Text max 3 } uses db.write, auth {
+  if form.new == "yes" {
+    let hash = password.hash(form.password)
+    if db.insert(User { email: form.email, password: hash }) == none { return bad_request("That email is already in use.") }
+  }
+  if auth.login(form.email, form.password) { return redirect("/") }
+  return bad_request("The email or password is wrong.")
+}
+route POST "/logout" access signed_in(user) uses auth {
+  auth.logout()
+  return redirect("/login")
+}
+
+test "only people who may start the agent" {
+  let hash = password.hash("a long password")
+  db.insert(User { email: "ann@example.com", password: hash })?
+  as ann post "/login" { email: "ann@example.com", password: "a long password", new: "no" }
+  as ann post "/runs" { question: "What is new?", model: "Small" }
+  assert status == 403
+}
+
+test "a run is only for who started it" {
+  let hash = password.hash("a long password")
+  db.insert(User { email: "ann@example.com", password: hash })?
+  let bob = db.insert(User { email: "bob@example.com", password: hash, may_run: true })?
+  let run = db.insert(Run { person: bob.id, model: Model.Small, question: "What is new?" })
+  db.insert(Output { run: run.id, part: 1, lines: ["Nothing at all"] })?
+  as bob post "/login" { email: "bob@example.com", password: "a long password", new: "no" }
+  as bob get "/runs/{run.id}"
+  assert status == 200 and text contains "Nothing at all"
+  as bob post "/runs" { question: "And now?", model: "Large" }
+  assert leads_to != "/login" and status == 303
+  as ann post "/login" { email: "ann@example.com", password: "a long password", new: "no" }
+  as ann get "/runs/{run.id}"
+  assert status == 404
+  as ann post "/runs/{run.id}/stop"
+  assert status == 404
+}

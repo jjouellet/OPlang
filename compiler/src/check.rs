@@ -16,7 +16,7 @@ pub use guests::shown_by;
 mod jobs;
 mod programs;
 mod loads;
-mod picked;
+pub(crate) mod picked;
 pub(crate) mod rights;
 mod slow;
 mod spoken;

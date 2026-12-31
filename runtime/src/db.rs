@@ -917,6 +917,8 @@ counted!(TimeOfDay, i64, 0, TIME);
 /// How long the database gets to let us in. One that accepts a connection and
 /// then says nothing would keep us waiting forever.
 const CONNECT_TIME: Duration = Duration::from_secs(10);
+/// How long to go on when it has too many connections.
+const FREE_TIME: Duration = Duration::from_secs(3);
 
 /// When the computer of the database is gone, nobody says so. Someone who only
 /// waits for an answer would wait for two hours, so this asks after a minute. What
@@ -970,7 +972,15 @@ pub(crate) async fn while_there<T>(to: &Database, work: impl Future<Output = Res
 
 pub(crate) async fn connect(to: &Database) -> Result<Client, String> {
     let silent = |_| format!("cannot reach the database: it did not answer within {} seconds", CONNECT_TIME.as_secs());
-    let (client, connection) = timeout(CONNECT_TIME, to.reach()).await.map_err(silent)?.map_err(|e| format!("cannot reach the database: {}", to.trouble(&e)))?;
+    let start = Instant::now();
+    let (client, connection) = loop {
+        match timeout(CONNECT_TIME, to.reach()).await.map_err(silent)? {
+            Ok(new) => break new,
+            // The database still counts one for a moment after it was closed.
+            Err(e) if e.code().is_some_and(|c| c.code() == "53300") && start.elapsed() < FREE_TIME => sleep(Duration::from_millis(100)).await,
+            Err(e) => return Err(format!("cannot reach the database: {}", to.trouble(&e))),
+        }
+    };
     tokio::spawn(async move {
         let _ = connection.await;
     });

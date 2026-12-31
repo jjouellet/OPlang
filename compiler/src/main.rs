@@ -2820,14 +2820,16 @@ fn f0(m: Member) -> Bool { return m.role == Role.Owner }
             text += &format!("route GET \"/t{n}/{{id: Id<Team>}}\" access signed_in(user) uses db.read {{ let m = db.one(Member for user where .team == id and .person == user.id)? return json(f3_{n}(m)) }}\n");
         }
         let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
-        let before = check::rights::given::LOOKED.get();
+        let before = (check::rights::given::LOOKED.get(), check::picked::WENT.get());
         let (p, _, wrong) = analyze(&s);
         assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
         let said = s.explain(&p).to_string();
         assert_eq!(said.matches("people can give that who may not have it themselves").count(), EACH, "{said}");
         // For each route every function at most once, or again from a place with more room.
-        let looked = check::rights::given::LOOKED.get() - before;
+        let looked = check::rights::given::LOOKED.get() - before.0;
         assert!((1..=EACH * 3 * (3 * EACH + 1)).contains(&looked), "{looked}");
+        // None of them does anything to an account.
+        assert_eq!(check::picked::WENT.get() - before.1, 0);
     }
     /// What an answer gives away about a column that someone may not read, and an option that
     /// takes what comes after it.

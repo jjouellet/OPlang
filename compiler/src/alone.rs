@@ -18,7 +18,7 @@ To have the newest:
                                          or another one, like 0.2.1. With --preview, the
                                          newest that is not a release yet
 
-check, explain, changes, guide, practices and new do without Docker.
+check, explain, changes, guide, practices, migrating and new do without Docker.
 ";
 /// tool/alone.sh begins, and reads the others.
 const SCRIPTS: [(&str, &str); 9] = [

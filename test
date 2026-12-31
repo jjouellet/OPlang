@@ -29,12 +29,12 @@ trap '{ kill $deploy $rootless; [ $part = code ] || gone; } 2>/dev/null || true'
 if [ $part != code ]; then
   gone
   docker run -d --name oplang-test-db --network host --cpus $(most 2) -m 1g -e POSTGRES_PASSWORD=test \
-    postgres:17-alpine -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
+    "$(sed -n 's/^postgres=//p' tool/run.sh)" -p 19438 -c listen_addresses=127.0.0.1 -c max_connections=300 >/dev/null
   # Two more, with tables that another program takes care of.
   docker run -d --name oplang-test-mariadb --network host --cpus $(most 2) -m 1g -e MARIADB_ROOT_PASSWORD=test \
-    mariadb:11 --port=19441 --bind-address=127.0.0.1 >/dev/null
+    mariadb:11@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8 --port=19441 --bind-address=127.0.0.1 >/dev/null
   docker run -d --name oplang-test-mysql --network host --cpus $(most 2) -m 1500m -e MYSQL_ROOT_PASSWORD=test \
-    mysql:8 --port=19442 --bind-address=127.0.0.1 --mysqlx=OFF >/dev/null
+    mysql:8@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea --port=19442 --bind-address=127.0.0.1 --mysqlx=OFF >/dev/null
 fi
 inside() { docker run --rm --init --network host --cpus $(most 8) -m 6g -v "$PWD":/w:ro -v oplang-target:/t -w /w oplang-dev "$@"; }
 # Programs that have to be accepted, what queries `for` someone find, and what programs calculate.

@@ -76,11 +76,16 @@ case $1 in
     case $2 in *-preview.*) more+=(--prerelease) ;; esac
     # Since the last release, and not since the last preview.
     [ -z "$now" ] || more+=(--notes-start-tag "$now")
-    # When this step runs again, a part of it can be there already.
-    if gh release view "v$2" >/dev/null 2>&1; then
-      gh release upload "v$2" "$3"/* --clobber
-      gh release edit "v$2" --draft=false
+    # When this step runs again, a part of it can be there already. Until all files are there, it is
+    # a draft that nobody else sees, and begins anew. What is out does not change any more.
+    draft=$(gh release view "v$2" --json isDraft --jq .isDraft 2>/dev/null) || draft=
+    if [ "$draft" = false ]; then
+      gh release download "v$2" --pattern SHA256SUMS --output - | cmp - "$3/SHA256SUMS" >&2 || {
+        echo "::error::Version $2 is out already, with other files than these. What is out never changes, so this needs a new version." >&2
+        exit 1
+      }
     else
+      [ -z "$draft" ] || gh release delete "v$2" --yes
       gh release create "v$2" "$3"/* --target "$GITHUB_SHA" --title "OPlang $2" --generate-notes ${more[@]+"${more[@]}"}
     fi
     # Only the newest previews stay.

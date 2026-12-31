@@ -22,6 +22,13 @@ Run it again to put a new version online. Nobody on the site notices, because th
 - **Another system** will do if it has systemd, and glibc 2.34 or newer. `deploy` then says what to install yourself.
 - **Cloudflare**, or another proxy in front of the server: put the site online without it first ("DNS only"). Then add `OP_BEHIND=cloudflare` to the settings, or the addresses of the other proxy, like `OP_BEHIND=203.0.113.0/24`, and run `deploy` again. After that, switch it on, with the encryption mode "Full (strict)". Without that setting, the sign-in limit counts many visitors as one.
 
+## Updates of the system
+
+What `deploy` installs on the server gets its updates from the system, like everything else there. `deploy` does not switch that on. But each time, it says when Caddy or Postgres is older than the last version that closed a security hole. It only knows those that were out when your `oplang` was made. After `apt upgrade` or `dnf upgrade` it says nothing more, unless the makers of the system have no newer one yet.
+
+- **Debian and Ubuntu:** where `unattended-upgrades` is on, as on most rented servers, it updates Postgres, and Caddy too: `deploy` adds the source of Caddy to it.
+- **AlmaLinux, Rocky Linux, CentOS Stream and Fedora:** normally, nothing updates itself there until you install `dnf-automatic`, set `apply_updates = yes` in `/etc/dnf/automatic.conf`, and switch on its timer: `systemctl enable --now dnf-automatic.timer`. Newer versions of Fedora have other names for these. Leave `upgrade_type` at `default`. With `security`, Caddy gets no updates on the first three, because its source does not say which ones are for security. `deploy` cannot change that, and does not change what you have chosen for the whole server.
+
 ## Backups
 
 ```sh

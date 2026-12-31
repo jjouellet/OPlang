@@ -52,6 +52,8 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang stop [path]                     stop what run or demo has started there
   oplang guide                           print the language guide
   oplang practices                       print what compiles and can still be wrong
+  oplang migrating                       print how to move an app here from another
+                                         language or framework
   oplang version                         say which version this is
 
 path is a folder of .opl files or a single file. The default is this folder.
@@ -122,6 +124,7 @@ const GUIDE: &str = include_str!("../../GUIDE.md");
 /// The release sets this.
 const VERSION: Option<&str> = option_env!("OPLANG_VERSION");
 const PRACTICES: &str = include_str!("../../BEST_PRACTICES.md");
+const MIGRATING: &str = include_str!("../../MIGRATING.md");
 const MANIFEST: &str = r#"[package]
 name = "app"
 version = "0.1.0"
@@ -425,7 +428,8 @@ impl Source {
     }
 }
 
-/// A text the way JSON has it.
+/// A text the way JSON has it. What nobody can see is written as its number, because
+/// a file can have any name, and people and their AI read this as it is.
 fn quoted(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
@@ -433,7 +437,7 @@ fn quoted(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
-            c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 32 || syntax::unseen(c) => c.encode_utf16(&mut [0; 2]).iter().for_each(|n| o.push_str(&format!("\\u{n:04x}"))),
             c => o.push(c),
         }
     }
@@ -702,9 +706,26 @@ fn settings_in(file: &str, dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec
     let all = env_file(&text).map_err(|e| format!("{}, {e}", path.display()))?;
     let known = |n: &str| ["APP_", "OP_"].iter().any(|s| n.starts_with(s)) || ["DATABASE_URL", "HOST", "PORT"].contains(&n);
     for (line, ..) in all.iter().filter(|(_, n, _)| !known(n)) {
-        eprintln!("Note: {}, line {line}: this is left out, because no program reads that name. The names of settings start with APP_.", path.display());
+        eprintln!("Note: {}, line {line}: this is left out, because no program reads that name. The names of settings start with APP_.", name(&path));
     }
     Ok(all.into_iter().filter(|(_, n, _)| known(n) && !set(n)).map(|(_, n, v)| (n, v)).collect())
+}
+/// The settings for trying a program out on this computer. A file that came with a folder does not
+/// decide that others in the network get to it, so an address for that is left out.
+fn settings_here(dir: &Path, set: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>, String> {
+    let mut all = settings_in(".env", dir, set)?;
+    let away = |(n, v): &mut (String, String)| n == "HOST" && !is_here(v);
+    for (_, host) in all.extract_if(.., away) {
+        let host: String = host.chars().map(keys::shown).collect();
+        eprintln!("Note: HOST in {} is left out, because it lets others in the network get to the program. If you want that, say it yourself: HOST={host} oplang run", name(&dir.join(".env")));
+    }
+    Ok(all)
+}
+/// Whether only this computer gets to a program that listens there. An empty one is not there.
+fn is_here(host: &str) -> bool {
+    let host = host.trim();
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    host.is_empty() || host == "localhost" || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 /// Settings the way systemd reads them from a file.
 fn for_systemd(all: &[(String, String)]) -> String {
@@ -777,7 +798,7 @@ fn state(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
 /// if the database says no.
 fn ready(s: &Source, made: &Made) -> Result<Option<Command>, String> {
     // For a program, an empty setting is one that is not there.
-    let local = settings_in(".env", &s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
+    let local = settings_here(&s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
     let app = build(s, made, false, None)?;
     // The next version is built in the same place, while this one still runs.
     let own = app.with_file_name("app-now");
@@ -877,6 +898,10 @@ fn run() -> Result<bool, String> {
         // Only the part for whoever writes the code. The rest is for people.
         "practices" => {
             print!("{}", &PRACTICES[PRACTICES.find("## For the AI").unwrap_or(0)..]);
+            return Ok(true);
+        }
+        "migrating" => {
+            print!("{MIGRATING}");
             return Ok(true);
         }
         "version" | "--version" | "-V" => {
@@ -1021,6 +1046,8 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
+            // It can have the name of a file in it, or what another program says.
+            let e: String = e.chars().map(keys::shown).collect();
             eprintln!("error: {e}");
             ExitCode::from(2)
         }
@@ -4117,6 +4144,14 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         assert_eq!(settings_in(".env", &dir, |_| false), Ok(vec![]));
         fs::write(dir.join(".env"), "APP_X=1\nLD_PRELOAD=/x.so\nPORT=1\nAPP_Y=2\n").unwrap();
         assert_eq!(settings_in(".env", &dir, |n| n == "APP_Y"), Ok(vec![("APP_X".into(), "1".into()), ("PORT".into(), "1".into())]));
+        // Only this computer gets to a program because of such a file.
+        for (host, stays) in [("127.0.0.1", true), ("::1", true), ("127.8.0.1", true), ("", true), ("0.0.0.0", false), ("::", false), ("192.0.2.7", false), ("[::]", false), ("::ffff:0.0.0.0", false), ("0", false)] {
+            fs::write(dir.join(".env"), format!("APP_X=1\nHOST={host}\n")).unwrap();
+            assert_eq!(settings_here(&dir, |_| false).unwrap().iter().any(|(n, _)| n == "HOST"), stays, "{host}");
+            // What someone says on the command line counts, and that is not in here.
+            assert_eq!(settings_here(&dir, |n| n == "HOST").unwrap().len(), 1);
+        }
+        fs::write(dir.join(".env"), "APP_X=1\nPORT=1\nAPP_Y=2\n").unwrap();
         // Nobody may think that it is in use when it is not.
         fs::rename(dir.join(".env"), dir.join("mine")).unwrap();
         std::os::unix::fs::symlink("mine", dir.join(".env")).unwrap();
@@ -4127,6 +4162,15 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         // tests/deploy.py has systemd read these, and compares.
         let all = [("APP_A", "two words"), ("APP_B", "a\"b\\c$d`e 'f' #g %h é"), ("APP_C", "")].map(|(n, v)| (n.to_string(), v.to_string()));
         assert_eq!(for_systemd(&all), "APP_A=\"two words\"\nAPP_B=\"a\\\"b\\\\c\\$d\\`e 'f' #g %h é\"\nAPP_C=\"\"\n");
+    }
+
+    /// A file can have any name, and JSON shows it to whoever reads it as it is.
+    #[test]
+    fn names_that_nobody_sees_in_json() {
+        assert_eq!(quoted("a\u{200b}\u{202e}\u{7f}\u{9b}\u{ad}\u{3164}\u{e0041}\"\\\n\r\té€😀"), "\"a\\u200b\\u202e\\u007f\\u009b\\u00ad\\u3164\\udb40\\udc41\\\"\\\\\\n\\u000d\\u0009é€😀\"");
+        let s = Source::new("fn".into(), vec![("a\u{200b}\u{e0041}.opl".into(), 0)], ".".into());
+        let said = s.json(&analyze(&s).2);
+        assert!(said.contains("\"file\":\"a\\u200b\\udb40\\udc41.opl\"") && !said.chars().any(syntax::unseen), "{said}");
     }
 
     #[test]

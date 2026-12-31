@@ -1,0 +1,43 @@
+// Answers that the server keeps, for everyone who asks the same. tests/live.py looks for one
+// that somebody gets who should not, or that is too old, and tests/limits.py for one too many.
+table Story owned by author {
+  author: Id<User> cascade
+  title: Text max 60
+  open: Bool = true
+  turn: Int = 0
+  read by everyone where .open
+  read by .author
+}
+route POST "/stories" access signed_in(user) form { title: Text max 60 } uses db.write {
+  return json(db.insert(Story { author: user.id, title: form.title }).id)
+}
+route POST "/stories/{id: Id<Story>}" access signed_in(user) form { title: Text max 60, open: Bool } uses db.write {
+  return json(db.update(Story for user where .id == id set .title = form.title, .open = form.open))
+}
+route POST "/stories/{id: Id<Story>}/turn" access signed_in(user) uses db.read, db.write {
+  db.update(Story for user where .id == id set .turn = .turn + 1)
+  return json(db.one(Story for user where .id == id)?.turn)
+}
+route POST "/stories/{id: Id<Story>}/delete" access signed_in(user) uses db.write { return json(db.delete(Story for user where .id == id)) }
+route GET "/stories/{id: Id<Story>}" access public(visitor) uses db.read {
+  let s = db.one(Story for visitor where .id == id)?
+  return page(s.title, <><p>{s.title}</p><p>{if let v = visitor { v.email } else { "nobody" }}</p></>)
+}
+route GET "/stories/{id: Id<Story>}/turn" access public uses db.read { return json(db.one(Story for everyone where .id == id)?.turn) }
+route GET "/stories" access public query { q: Text? max 60, page: Int? min 1 max 9 } uses db.read {
+  let q = query.q ?? ""
+  return json([s.title for s in db.all(Story for everyone where q == "" or .title contains q order .id limit 20)].concat([q, "{query.page ?? 1}"]))
+}
+route GET "/stories/few" access public limit 3 per hour uses db.read { return json(db.count(Story for everyone)) }
+// These depend on more than the address.
+route GET "/stories/language" access public uses db.read, request { return json("{db.count(Story for everyone)} {request.header("x-word") ?? "none"}") }
+route GET "/stories/when" access public uses db.read, clock { return json("{db.count(Story for everyone)} {time.now().iso()}") }
+// Its rule looks at the time, although nothing here says so.
+table Offer { until: Time index .until read by everyone where .until > time.now() }
+route POST "/stories/offers" access signed_in(user) uses db.write, clock { return json(db.insert(Offer { until: time.now().plus_seconds(2) }).id) }
+route GET "/stories/offers" access public uses db.read { return json(db.count(Offer for everyone)) }
+// A long one, to fill the memory with.
+route GET "/stories/long" access public query { n: Int min 0 max 9_000, from: Int min 0 max 9_999_999 } uses db.read {
+  let titles = [s.title for s in db.all(Story for everyone order .id limit 5)]
+  return json(["{i} {titles.join(" ")}" for i in range(query.from, query.from + query.n)])
+}

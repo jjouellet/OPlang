@@ -168,6 +168,7 @@ impl<'a> Ctx<'a> {
     pub async fn session<T: Someone>(&self, q: &Query, read: impl FromRow<'a, T>) -> Result<Option<T>, Stop> {
         self.private.set(true);
         let Some(t) = self.token() else { return Ok(None) };
+        self.only_mine();
         let session: [u8; 32] = Sha256::digest(t).into();
         let user = self.lookup(q, &[&session.as_slice()]).await?.first().map(|r| read(self.arena, r)).transpose()?;
         self.user.set(user.as_ref().map(|u| (u.who(), Some(session))));
@@ -281,6 +282,7 @@ impl<'a> Ctx<'a> {
     /// is not used up, because all of that happens or nothing does.
     pub async fn redeem<T>(&self, take: &Query, token: &str, purpose: &str, read: impl FromRow<'a, T>) -> Result<Option<T>, Stop> {
         self.private.set(true);
+        self.only_mine();
         self.one(take, &[&Sha256::digest(token.trim()).as_slice(), &purpose], read).await
     }
 

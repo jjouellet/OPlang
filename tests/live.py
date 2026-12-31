@@ -7,7 +7,16 @@ from client import Holding, Line, until
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 def notes(*a, **k): return ask(NOTES, *a, **k)
 def feat(*a, **k): return ask(FEATURES, *a, **k)
-def sql(q, port=NOTES): return psql(f"t{port}", q)
+hearing = None
+def sql(q, port=NOTES):
+    """What the database says to this. After a change by hand, this tells the server, as another server would, and waits until it has heard. Otherwise it could go on showing what it has kept."""
+    global hearing
+    said = psql(f"t{port}", q)
+    if port == FEATURES and not q.lstrip().lower().startswith("select"):
+        if hearing is None: hearing = Line(FEATURES, "/wall"); hearing.until(b"data: "); hearing.got = b""
+        psql(f"t{port}", "select pg_notify('op_live', E'by hand\\n*')")
+        if not hearing.news(): raise RuntimeError(f"The server did not hear of this: {q}")
+    return said
 def takes(q, port):
     """Whether the database takes a change of a row that is there. When it does not, that has to be because of a rule that the program made."""
     try: changed = sql(q + " returning id", port)
@@ -157,11 +166,12 @@ check("garbage refused", b" 200 " not in wire(b"\x16\x03\x01 nonsense\r\n\r\n"))
 
 # ---- guessing passwords ----
 def login(email, pw): return notes("POST", "/login", {"email": email, "password": pw})[:2]
-# What the server computed, in hundredths of a second. Other work on this machine changes the time on a clock.
-def spent(): return sum(map(int, open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/stat").read().split()[13:15]))
+# What all threads of the server computed, in seconds. Other work on this machine changes the time on a clock.
+# This is the number that Linux gives to that clock of a process. The times in /proc only go in steps of 10 ms, and a password takes one or two of those.
+def spent(): return time.clock_gettime(~int(open(f"/tmp/t{NOTES}.pid").read()) << 3 | 2)
 def work(email): a = spent(); login(email, "wrong"); return spent() - a
 known, missing = map(sum, zip(*[(work("bob@example.com"), work("nobody@example.com")) for _ in range(5)]))
-check("login time does not reveal accounts", missing and 0.5 < known / missing < 2, (known, missing))
+check("login time does not reveal accounts", missing > .01 and 0.7 < known / missing < 1.4, (known, missing))
 for _ in range(5): login("bob@example.com", "wrong")
 s, t = login("bob@example.com", "correct horse")
 check("guessing is limited", s == 429 and "Too many" in t, (s, t))
@@ -965,6 +975,64 @@ for app, who in (notes, "cleo"), (track, "olga"), (blog, "wendy"):
     page = app("GET", "/login")[1]
     given = [app("POST", "/login", {"email": f"{who}@example.com", "password": "correct horse", **box})[2].getheader("set-cookie") or "" for box in ({}, {"remember": "on"})]
     check(f"{who} is only remembered if they want that", '<input name="remember" type="checkbox"> Keep me signed in' in page and "Max-Age" not in given[0] and "; Max-Age=2592000;" in given[1] and all("__Host-session=" in g for g in given), (given, page))
+
+# ---- answers that are kept for everyone ----
+def by_hand(story, title): psql(f"t{FEATURES}", f"update story set title = '{title}' where id = {story}")
+def given_again(path, story, cookie=None):
+    """Whether this address gives what it gave before, after a change that nobody told the server of. At first, the server has to begin to listen to others."""
+    word = f"by hand {random.getrandbits(40)}"
+    before = feat("GET", path, cookie=cookie)[1]; by_hand(story, word); after = feat("GET", path, cookie=cookie)[1]
+    return word not in after and after == before
+kim, lou = (token(feat("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in ("kim", "lou"))
+story = int(feat("POST", "/stories", {"title": "first"}, kim)[1]); page_of = f"/stories/{story}"
+check("an answer is kept", all(until(lambda: given_again(p, story)) for p in (page_of, "/stories")))
+change = lambda title, **more: feat("POST", page_of, {"title": title, **more}, kim)[0]
+seen = []
+for n in range(30):
+    change(f"title {n}", open="on"); seen.append(all(f"title {n}" in feat("GET", p)[1] for p in (page_of, "/stories") for _ in range(2)))
+check("whoever saves something sees it at once, and so does everyone", all(seen), seen)
+s, t, r = feat("GET", page_of)
+check("a kept page has all that another one has", s == 200 and t.startswith("<!doctype html>") and "default-src 'none'" in r.getheader("content-security-policy") and "no-store" in r.getheader("cache-control") and r.getheader("content-type") == "text/html; charset=utf-8", r.getheaders())
+s, h, r2 = feat("HEAD", page_of)
+check("also when only its head is asked for", (s, h, r2.getheader("content-length")) == (200, "", str(len(t.encode()))), r2.getheaders())
+who = lambda cookie=None: [n for n in ("kim@", "lou@", "nobody") if n in feat("GET", page_of, cookie=cookie)[1]]
+seen = [who(c) for _ in range(5) for c in (kim, None, lou, None, "f" * 64)]
+check("nobody gets the page of someone else", seen == [["kim@"], ["nobody"], ["lou@"], ["nobody"], ["nobody"]] * 5, seen)
+check("whoever is signed in gets a page of their own each time", not given_again(page_of, story, kim))
+change("taken back")
+seen = [feat("GET", page_of)[0], feat("GET", page_of, cookie=lou)[0], feat("GET", page_of, cookie=kim)[0], "taken back" in feat("GET", "/stories")[1]]
+check("what is taken back is gone at once", seen == [404, 404, 200, False], seen)
+change("back", open="on"); check("and there again", feat("GET", page_of)[0] == 200)
+# What the address says, and what it does not.
+def lists(query): return json.loads(feat("GET", "/stories?" + query)[1])[-2:]
+seen = [lists(q) for _ in range(2) for q in ("q=a", "q=b", "q=a&page=2", "page=2", "", "q=page")]
+check("other fields, another answer", seen == [["a", "1"], ["b", "1"], ["a", "2"], ["", "2"], ["", "1"], ["page", "1"]] * 2, seen)
+check("a field that is wrong is still refused", [feat("GET", f"/stories?{q}")[0] for q in ("page=1", "page=99", "page=1&page=1", "q=%00")] == [200, 400, 400, 400])
+def same_for(first, second):
+    word = f"seen {random.getrandbits(40)}"; feat("GET", first); by_hand(story, word); return word not in feat("GET", second)[1]
+check("a field that the route does not know changes nothing", until(lambda: same_for("/stories?q=&utm_source=a", "/stories?q=&utm_source=b&fbclid=c")) and not same_for("/stories?page=3", "/stories?page=4"))
+check("what looks at the request is made for each", [json.loads(feat("GET", "/stories/language", headers=h)[1]).split()[1] for h in ({"X-Word": "one"}, {}, {"X-Word": "two"})] == ["one", "none", "two"])
+def ends_soon():
+    feat("POST", "/stories/offers", {}, kim); before = feat("GET", "/stories/offers")[1]
+    return before, until(lambda: feat("GET", "/stories/offers")[1] == "0", 6)
+seen = ends_soon(); check("what a rule only shows for a while is gone in time", seen == ("1", True), seen)
+before = feat("GET", "/stories/when")[1]
+check("the time goes on", until(lambda: feat("GET", "/stories/when")[1] != before, 2))
+check("a limit also counts what is kept", [feat("GET", "/stories/few")[0] for _ in range(4)] == [200, 200, 200, 429])
+# Some change a number, and tell everyone which one is there now. Whoever asks after that may not see an older one.
+told, wrong, asked, end = 0, [], 0, time.time() + 4
+def changes():
+    global told
+    while time.time() < end: told = int(feat("POST", f"{page_of}/turn", {}, kim)[1]); time.sleep(random.random() / 50)
+def reads():
+    global asked
+    while time.time() < end:
+        least = told; got = int(feat("GET", f"{page_of}/turn")[1]); asked += 1
+        if got < least: wrong.append((least, got))
+with concurrent.futures.ThreadPoolExecutor(8) as ex:
+    done = [ex.submit(f) for f in [changes] + [reads] * 7]; [d.result() for d in done]
+check("nobody sees what was there before a change that is saved", told > 50 and asked > 500 and not wrong, (told, asked, wrong[:9]))
+feat("POST", f"{page_of}/delete", {}, kim); check("what is deleted is gone at once", feat("GET", page_of)[0] == 404 and feat("GET", f"{page_of}/turn")[0] == 404)
 
 # ---- pages that change by themselves ----
 s, t, r = feat("GET", "/wall")

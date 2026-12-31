@@ -55,6 +55,8 @@ pub struct Public {
 pub struct Made {
     /// What pages get that is not only for some people.
     pub seen: Vec<Seen>,
+    /// See `Program::answers`.
+    pub answers: Vec<Option<Result<Vec<String>, String>>>,
     pub rust: String,
     pub patterns: bool,
     /// Whether it talks to other servers.
@@ -241,6 +243,10 @@ pub(crate) struct Gen<'p> {
     action: Option<&'p Route>,
     /// Whether a part of a page changes by itself.
     live: bool,
+    /// Whether the server could keep the answer of any route, and for each what is known
+    /// about that in the end.
+    keeps: bool,
+    kept: Vec<Option<Result<Vec<String>, String>>>,
     /// Whether it sends mail.
     mails: bool,
     /// The functions and jobs that do, or that lead to one that does.
@@ -5069,6 +5075,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         markup: HashSet::new(),
         action: None,
         live: false,
+        keeps: p.routes.iter().any(|r| matches!(Gen::keeps(r), Some(Ok(())))),
+        kept: vec![None; p.routes.len()],
         drawn: None,
         lists: (vec![], vec![]),
         mails: false,
@@ -5287,7 +5295,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
     let jobs = p.funcs.iter().any(|f| f.job.is_some());
-    (Made { seen, rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
+    (Made { seen, answers: g.kept, rust: out, jobs, patterns: !g.patterns.is_empty(), outside: g.mails || !p.services.is_empty(), stores: jobs || g.mails || p.tables.iter().any(|t| t.stored && t.place.is_none()), away: !p.databases.is_empty(), kept: p.tables.iter().flat_map(|t| &t.cols).find_map(|c| c.kept).map(|k| k.0) }, g.diags)
 }
 /// Finds what has the same `id` as something else on the page, where one of the two is
 /// `live`. Only one of the ways through an `if` is there. Gives whether it is in a `for`.
@@ -5687,6 +5695,11 @@ impl<'p> Gen<'p> {
             }
             self.names.add(kind, Var { ty, code: v.clone(), var: false, token: false, number: None, made: false, known: false, seen: None, rows: false, at: s.0 });
             _ = writeln!(body, "let {v} = {read}; {v}.check()?;");
+        }
+        // After everything that counts or refuses a request, and before all that costs time.
+        if matches!(Self::keeps(r), Some(Ok(()))) {
+            let fields: Vec<&str> = r.input.iter().flat_map(|i| &i.cols).map(|c| c.called()).collect();
+            _ = writeln!(body, "if KEEP_{i} {{ if let Some(kept) = cx.kept({i}, &{fields:?}).await {{ return Ok(kept); }} }}");
         }
         if jobs::uses(&r.uses, "mail") || jobs::uses(&r.uses, "jobs") && self.mails_later(&r.body) {
             match &r.access {

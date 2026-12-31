@@ -654,6 +654,14 @@ You only write the word `live`. OPlang brings the one script that this takes, an
 - In a browser without scripts, forms load the next page. Sorting, `locate`, `guest` and forms to a route with `work` do not work there.
 - Each open page is a connection, and every change makes each of them ask for the page again, at most about four times a second. Keep such pages cheap: few queries, with a `limit`.
 
+### Pages that are kept
+
+The server keeps what is the same for everyone, and gives it to the next one who asks the same, until something changes in a table that it came from. There is no word for it, so do not look for one, and do not build your own with a table. That is so for a `GET` with `access public` that uses nothing but `db.read`. With `public(visitor)`, it is so for people who are not signed in. `oplang explain` says it for each page: `kept:  for everyone who asks the same, until something in Post changes`, or why not.
+
+- `clock`, `random`, `request`, `log`, `secrets` and `http.read` end that, because then two people can get something different. So for a page that many people open, write the date, and not "3 minutes ago". A rule of a table that looks at the time, like `read by everyone where .until > time.now()`, ends it too.
+- `limit 5 per hour` and `visits` count every request, also one that gets what is kept.
+- A change by hand in the database, or by another program, shows up after 10 seconds at the latest. A page that reads a table of another program is never kept.
+
 ### Maps, charts, editors and scripts of others
 
 A script that is not OPlang's runs in a cage: a frame that gets at nothing of the page, of the visitor's account, or of the site. A program says what it gets, and which sites it may reach. It also hears the name of the site that it is on, and not the address of the page.

@@ -57,7 +57,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 48] = [
+const RUNTIME: [(&str, &str); 49] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -80,6 +80,7 @@ const RUNTIME: [(&str, &str); 48] = [
     ("src/input.rs", include_str!("../../runtime/src/input.rs")),
     ("src/jobs.rs", include_str!("../../runtime/src/jobs.rs")),
     ("src/json.rs", include_str!("../../runtime/src/json.rs")),
+    ("src/kept.rs", include_str!("../../runtime/src/kept.rs")),
     ("src/key.rs", include_str!("../../runtime/src/key.rs")),
     ("src/language.rs", include_str!("../../runtime/src/language.rs")),
     ("src/languages.txt", parse::LANGUAGES),
@@ -320,6 +321,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
         let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
         made = rust;
         p.seen = std::mem::take(&mut made.seen);
+        p.answers = std::mem::take(&mut made.answers);
         all.extend(more);
     }
     // Nothing of ours may leave out for whom a query is, so another part looks once more.
@@ -2275,6 +2277,63 @@ OTHER CODE
 ");
     }
 
+    /// Only what is the same for everyone may be given to someone else.
+    #[test]
+    fn knows_what_can_be_kept() {
+        let text = "settings { shop_db: SecretKey link_key: SecretKey }
+database shop mysql settings.shop_db
+table User { email: Email unique password: Password name: Text max 9 = \"\" read .name by everyone }
+table Post owned by who { who: Id<User> title: Text max 99 photo: File? read by everyone }
+table Tag { name: Text max 9 }
+table Offer { name: Text max 9 until: Time index .until read by everyone where .until > time.now() }
+table Old existing \"old\" { name: Text max 9 }
+table Far existing \"far\" in shop { name: Text max 9 }
+fn posts() -> [Text] uses db.read { return [p.title for p in db.all(Post for everyone order .id limit 9)] }
+fn old() -> Int uses db.read { return db.count(Old) }
+fn offers() -> Int uses db.read { return db.count(Offer for everyone) }
+service bank \"https://bank.example\" {}
+route GET \"/login\" access public { return page(\"In\", <p>In</p>) }
+route GET \"/direct\" access public uses db.read { return json(db.count(Tag)) }
+route GET \"/inside\" access public uses db.read { return json(posts()) }
+route GET \"/visitor\" access public(visitor) uses db.read { return page(\"x\", <p>{posts().len()} {if let v = visitor { v.email } else { \"nobody\" }}</p>) }
+route GET \"/way\" access public uses db.read { return json([p.title for p in db.all(Post for everyone where .who.name != \"\" order .id limit 9)]) }
+route GET \"/mine\" access signed_in(user) uses db.read { return json(db.count(Post for user)) }
+route POST \"/add\" access public uses db.read { return json(db.count(Tag)) }
+route GET \"/time\" access public uses db.read, clock { return json([time.now().iso(), \"{db.count(Tag)}\"]) }
+route GET \"/offers\" access public uses db.read { return json([o.name for o in db.all(Offer for everyone order .id limit 9)]) }
+route GET \"/offers/number\" access public uses db.read { return json(offers()) }
+route GET \"/random\" access public uses db.read, random { return json([random.token(), \"{db.count(Tag)}\"]) }
+route GET \"/asked\" access public uses db.read, request { return json([request.header(\"x-a\") ?? \"\", \"{db.count(Tag)}\"]) }
+route GET \"/log\" access public uses db.read, log { log.info(\"x\") return json(db.count(Tag)) }
+route GET \"/secret\" access public uses db.read, secrets { return json([settings.link_key.sign(\"a\"), \"{db.count(Tag)}\"]) }
+route GET \"/bank\" access public uses db.read, http.read { return json([\"{bank.get(\"/a\").status()}\", \"{db.count(Tag)}\"]) }
+route GET \"/old\" access public uses db.read { return json(old() + db.count(Tag)) }
+route GET \"/far\" access public uses db.read { return json(db.count(Far)) }
+route GET \"/photo/{id: Id<Post>}\" access public uses db.read { return file(db.one(Post for everyone where .id == id)?.photo?) }";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, made, wrong) = analyze(&s);
+        assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+        let said = s.explain(&p).to_string();
+        let of = |path: &str| {
+            let (_, rest) = said.split_once(&format!(" {path}\n")).unwrap();
+            rest.lines().take_while(|l| l.starts_with("    ")).find_map(|l| l.trim().strip_prefix("kept:  ")).unwrap_or("").to_string()
+        };
+        let until = |t: &str| format!("for everyone who asks the same, until something in {t} changes");
+        for (path, is) in [
+            ("/login", String::new()), ("/mine", String::new()), ("/add", String::new()),
+            ("/direct", until("Tag")), ("/inside", until("Post")), ("/visitor", until("Post")), ("/way", until("Post or User")),
+            ("/time", "no, because it reads the time".into()), ("/offers", "no, because it reads the time".into()), ("/offers/number", "no, because it reads the time".into()), ("/random", "no, because it makes random tokens".into()),
+            ("/asked", "no, because it reads what the browser says".into()), ("/log", "no, because it writes to the log".into()),
+            ("/secret", "no, because it uses secret keys".into()), ("/bank", "no, because it asks other services".into()),
+            ("/old", "no, because another program takes care of what it reads".into()), ("/far", "no, because another program takes care of what it reads".into()),
+            ("/photo/{id: Id<Post>}", "no, because it answers with a file".into()),
+        ] {
+            assert_eq!(of(path), is, "{path}");
+            // What it says is also what the server does.
+            let i = p.routes.iter().position(|r| r.path == path).unwrap();
+            assert!(made.rust.contains(&format!("const KEEP_{i}: bool = {};", is.starts_with("for"))), "{path}");
+        }
+    }
     /// What another version can do, for a person who does not read code. Neither does
     /// it say anything about what only moved.
     #[test]
@@ -2330,6 +2389,7 @@ PAGES AND ACTIONS
       was: signed-in users
     does:  reads Bill and User
       was: reads Bill
+    new: kept:  for everyone who asks the same, until something in Bill or User changes
   changed: POST /bills/{id: Id<Bill>}/send
     does:  changes Bill
       was: changes Bill, sends mail (at most 100 for each person in 5 minutes, and 10 to each address)

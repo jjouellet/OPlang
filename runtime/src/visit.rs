@@ -37,11 +37,13 @@ impl<'a> Ctx<'a> {
     /// The same for the program. What it shows then is only for this visitor.
     pub fn header(&self, name: &str) -> Option<&'a str> {
         self.private.set(true);
+        self.only_mine();
         self.sent(name).filter(|v| !v.is_empty())
     }
     /// The key in `Authorization: Bearer ...`.
     pub fn bearer(&self) -> Option<Secret<'a>> {
         self.private.set(true);
+        self.only_mine();
         let (kind, key) = self.sent("authorization")?.split_once(' ')?;
         kind.eq_ignore_ascii_case("bearer").then(|| Secret(key.trim()))
     }
@@ -50,6 +52,7 @@ impl<'a> Ctx<'a> {
     /// first of them if it says nothing that fits.
     pub fn preferred(&self, ours: &[Language]) -> Language {
         self.private.set(true);
+        self.only_mine();
         let main = |l: Language| l.tag().split('-').next();
         let find = |tag: &str| match tag.trim() {
             "*" => ours.first().copied(),
@@ -81,6 +84,7 @@ impl<'a> Ctx<'a> {
     /// change it, so it is input like any other.
     pub fn cookie(&self, name: &str) -> Option<&'a str> {
         self.private.set(true);
+        self.only_mine();
         let value = decode(self.arena, self.cookie_named(&format!("{OURS}{name}"))?, false)?;
         (!value.contains('\0')).then_some(value)
     }

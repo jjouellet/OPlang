@@ -645,6 +645,9 @@ pub struct Program {
     known: OnceCell<HashMap<String, (usize, HashSet<String>)>>,
     /// What pages get from the database, which the compiler finds out.
     pub seen: Vec<Seen>,
+    /// For each route whether the server keeps what it answers, to give it to others too:
+    /// the tables whose changes end that, or why it does not. None where that is no question.
+    pub answers: Vec<Option<Result<Vec<String>, String>>>,
     /// The same for the ids of each table.
     keys: OnceCell<HashMap<String, Kind>>,
 }

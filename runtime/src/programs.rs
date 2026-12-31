@@ -357,6 +357,14 @@ impl Run {
             let _ = self.line.send(b"c\n".to_vec());
         }
     }
+    /// Says why something has to be done again. The same each second would hide what else there is
+    /// to read.
+    fn later(&self, why: String, told: &mut String) {
+        if why != *told {
+            log!("[later] program {} {}: {}", self.name, self.id, why.escape_debug());
+            *told = why;
+        }
+    }
     fn too_much(&self) -> bool {
         self.said.get() > MOST || self.lines.get() > MOST_LINES
     }
@@ -373,6 +381,7 @@ impl Boss {
     /// Asks this on a connection of its own, because a file can take long, and the sign of life
     /// must not wait for that.
     async fn apart<T>(&self, run: &Run, ask: impl AsyncFn(&Client) -> Result<T, String>) -> Option<T> {
+        let mut told = String::new();
         while !run.gone.get() {
             let asked = async {
                 let db = crate::connect(&self.at).await?;
@@ -382,12 +391,20 @@ impl Boss {
             match asked.await {
                 Ok(done) => return Some(done),
                 Err(why) => {
-                    log!("[later] program {} {}: {}", run.name, run.id, why.escape_debug());
+                    run.later(why, &mut told);
                     sleep(Duration::from_secs(1)).await;
                 }
             }
         }
         None
+    }
+    /// Why this run has to end, if someone wants that, or it is not ours any more.
+    fn called_off(&self, run: &Run) -> Option<&'static str> {
+        match () {
+            _ if run.gone.get() || self.stopping.get() => Some("lost"),
+            _ if run.stop.get() => Some("stopped"),
+            _ => None,
+        }
     }
     async fn db(&self) -> Result<Rc<Client>, String> {
         let mut db = self.db.lock().await;
@@ -406,11 +423,7 @@ impl Boss {
             match asked.await {
                 Ok(n) => return n,
                 Err(why) => {
-                    // The same each second would hide what else there is to read.
-                    if why != told {
-                        log!("[later] program {} {}: {}", run.name, run.id, why.escape_debug());
-                        told = why;
-                    }
+                    run.later(why, &mut told);
                     sleep(Duration::from_secs(1)).await;
                 }
             }
@@ -637,13 +650,31 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
     let folder = folder(how);
     let group = boss.groups.as_ref().and_then(|all| group(&all.join(format!("run-{}", run.id)), &p.more, run));
     let wants = Wants { filled: !files.is_empty(), keeps: !p.more.gives.is_empty(), input: p.more.input, terminal: p.more.terminal };
+    let mut off = None;
     let ready = match &folder {
-        Ok(f) if wants.filled => fill(boss, run, f, files).await,
+        // Large files, or a slow database, can take long. Someone can stop it before it has begun.
+        Ok(f) if wants.filled => tokio::select! {
+            done = fill(boss, run, f, files) => done,
+            why = async {
+                loop {
+                    if let Some(why) = boss.called_off(run) {
+                        break why;
+                    }
+                    sleep(LOOK_AGAIN / 2).await;
+                }
+            } => {
+                off = Some(why);
+                Err(std::io::Error::other("nobody wants it any more"))
+            }
+        },
         Ok(_) => Ok(()),
         Err(e) => Err(std::io::Error::other(e.to_string())),
     };
+    // Until here, it had nothing to say.
+    run.last.set(Instant::now());
     let mut made = vec![];
     let (mut how, code) = match ready.and_then(|()| folder.as_ref().map_err(|e| std::io::Error::other(e.to_string()))).and_then(|f| hold_it(how, wants, group.as_deref(), f, args)) {
+        Err(_) if off.is_some() => (off.unwrap_or("lost"), None),
         Err(why) => {
             tail.push(format!("{}: {why}", how.path).as_bytes());
             ("none", None)
@@ -684,9 +715,10 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
                 let limits = async {
                     let reason = loop {
                         sleep(LOOK_AGAIN / 2).await;
+                        if let Some(why) = boss.called_off(run) {
+                            break why;
+                        }
                         break match () {
-                            _ if run.gone.get() || boss.stopping.get() => "lost",
-                            _ if run.stop.get() => "stopped",
                             _ if start.elapsed() > p.most => "slow",
                             _ if run.last.get().elapsed() > p.silent => "silent",
                             _ if run.too_much() => "much",
@@ -865,24 +897,32 @@ async fn fill(boss: &Boss, run: &Run, folder: &Path, files: &[(String, i64)]) ->
     std::fs::DirBuilder::new().mode(0o700).create(folder)?;
     for (name, id) in files {
         let at = &folder.join(name);
+        // The database can work again in a moment. A full disk is for whoever wanted this run to
+        // hear of, so that is an answer too.
         let there = boss.apart(run, async |db| {
-            let wrong = |e: std::io::Error| e.to_string();
             let piece = db.prepare("SELECT substr(data, $2, $3) FROM op_file WHERE id = $1").await.map_err(|e| crate::why(&e))?;
             // From the beginning again, if the connection broke.
-            let mut to = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(at).map_err(wrong)?;
+            let mut to = match std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(at) {
+                Ok(to) => to,
+                Err(e) => return Ok(Err(e)),
+            };
             let mut from = 1;
             loop {
-                let Some(r) = db.query_opt(&piece, &[id, &from, &PIECE]).await.map_err(|e| crate::why(&e))? else { return Ok(false) };
+                let Some(r) = db.query_opt(&piece, &[id, &from, &PIECE]).await.map_err(|e| crate::why(&e))? else { return Ok(Ok(false)) };
                 let data: &[u8] = r.get(0);
-                to.write_all(data).map_err(wrong)?;
+                if let Err(e) = to.write_all(data) {
+                    return Ok(Err(e));
+                }
                 from += PIECE;
                 if data.len() < PIECE as usize {
-                    return Ok(true);
+                    return Ok(Ok(true));
                 }
             }
         });
-        if there.await != Some(true) {
-            return Err(std::io::Error::other(format!("the file {name} for it is not there any more")));
+        match there.await {
+            Some(Ok(true)) => {}
+            Some(Err(e)) => return Err(std::io::Error::other(format!("the file {name} for it cannot be put there: {e}"))),
+            _ => return Err(std::io::Error::other(format!("the file {name} for it is not there any more"))),
         }
     }
     Ok(())

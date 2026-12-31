@@ -29,7 +29,7 @@ job more(id: Id<Run>, which: Text, again: Bool) uses db.read, db.write, programs
 job kept(id: Id<Run>, how: Ended) uses db.write {
   if let f = how.file("out.txt") { db.insert(Paper any_owner { run: id, file: f, made: true }) }
   if let f = how.file("more.bin") { db.insert(Paper any_owner { run: id, file: f, made: true }) }
-  db.update(Run any_owner where .id == id and .state == RunState.Working set .state = if how.ok() { RunState.Done } else { RunState.Failed }, .why = how.why())
+  db.update(Run any_owner where .id == id and .state == RunState.Working set .state = if how.ok() { RunState.Done } else { RunState.Failed }, .why = if how.errors() == "" { how.why() } else { "{how.why()}\n{how.errors()}" })
 }
 job answer(id: Id<Run>, which: Text, line: Text?) uses programs {
   if let l = line {

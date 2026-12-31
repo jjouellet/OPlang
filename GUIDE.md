@@ -1163,7 +1163,7 @@ job converted(id: Id<Clip>, how: Ended) uses db.write {
 - `terminal`: for a program that only works in a terminal, or says more there. It gets one of 200 by 50 characters. What it draws arrives as plain lines, without colors, and its errors are among them, so `how.errors()` is empty. With `input` as well, a line that you tell it is typed there, with at most 4,000 bytes.
 - `memory 2 GB` (or `MB`) and `processors 2`: how much one run with all that it starts gets. One that needs more memory is ended, and `how.why()` says so. More processors than that only make it slower. **Only a service of systemd can keep it to that**, like the one that `deploy` makes. Elsewhere `./app work` says at its start that nothing does.
 - A file from a column goes to it with the name that you write: `{ "in.mov": c.original }`, as the last argument of `start`. It lies in the folder where the program starts. It has to be there, so write `c.small?` for a column with a `File?`.
-- `gives "out.mp4" max 20_000_000` is a file that it leaves in that folder, with its largest size in bytes (at most 25 MB). `how.file("out.mp4")` is a `File?`: `none` if there was none, or it was larger. Save it in a column, because otherwise it goes after 7 days. What is in it is as little to be trusted as an upload.
+- `gives "out.mp4" max 20_000_000` is a file that it leaves in that folder, with its largest size in bytes (at most 25 MB, and 100 MB for all files of one program). `how.file("out.mp4")` is a `File?`: `none` if there was none, or it was larger. Save it in a column, because otherwise it goes after 7 days. What is in it is as little to be trusted as an upload.
 
 ## Habits from other languages that do not work here
 

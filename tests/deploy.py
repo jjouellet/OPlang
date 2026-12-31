@@ -786,7 +786,7 @@ def programs():
     names(site); there(f"echo '{SERVER} {site}' >>/etc/hosts", at=SECOND)
     tool = f"""#!/bin/bash
 case $2 in
-  look) echo "${{#TOOL_KEY}} $(id -un) $(touch $HOME/kept && ls $HOME) $(cat /proc/$PPID/environ /proc/*/environ 2>/dev/null | tr '\\0' '\\n' | grep -c '^\\(APP_\\|OP_\\|DATABASE_\\)') $(cat /opt/oplang/{site}/*/{{settings,own}} /opt/oplang/{site}/worker* 2>/dev/null | wc -c) $(psql -h /var/run/postgresql -U op_tools_internal -wtAc 'select 1' 2>&1 | grep -c '^1$')" ;;
+  look) echo "${{#TOOL_KEY}} $(id -un) $(touch $HOME/kept && ls $HOME) $(cat /proc/$PPID/environ /proc/*/environ 2>/dev/null | tr '\\0' '\\n' | grep -c '^\\(APP_\\|OP_\\|DATABASE_\\)') $(cat /opt/oplang/{site}/*/{{settings,own}} /opt/oplang/{site}/worker* 2>/dev/null | wc -c) $(psql -h /var/run/postgresql -U op_tools_internal -wtAc 'select 1' 2>&1 | grep -c '^1$') $(for each in postgres template1 op_tools_internal; do psql -h /var/run/postgresql -d $each -wtAc 'select 1' 2>&1; done | grep -c '^1$')" ;;
   eat) exec perl -e '$| = 1; print "eats\\n"; my @all; push @all, "x" x 1e6 while 1' ;;
   wait) echo began; until [ -e $HOME/go ]; do sleep 0.1; done; echo went on ;;
 esac
@@ -805,8 +805,8 @@ esac
         return sql(f"with r as (insert into run (which) values ('{which}') returning id, which) insert into op_job (name, input) select 'begin', jsonb_build_object('id', id, 'which', which) from r returning 'told'", at=at, db="op_tools_internal").split()[0] == "told"
     said, code = deploy(site, f"APP_WORD={'w' * 32}\n"); trust()
     check("a site that starts programs is online, and it says which one is not there", "is not there yet" not in said and code in (0, 1) and "There is no program /usr/local/bin/there-is-none" in said, said)
-    start("look"); right = shows(r"look: 1 32 opw_tools_internal kept 0 0 0, it ended well")
-    check("a program has its own user and its own place, and gets at no settings and no database", right, (runs(), there(f"journalctl -o cat -u '{work}*' | tail -n 20")))
+    start("look"); right = shows(r"look: 1 32 opw_tools_internal kept 0 0 0 0, it ended well")
+    check("a program has its own user and its own place, and gets at no settings and into no database, also not under its own name", right, (runs(), there(f"journalctl -o cat -u '{work}*' | tail -n 20")))
     start("eat"); check("one that takes too much memory ends alone", shows(r"eat: 1 eats, .*memory.*") and there(f"systemctl is-active {work}a") == "active", (runs(), there(f"journalctl -o cat -u '{work}*' | tail -n 20")))
     group = f'"/sys/fs/cgroup$(systemctl show -p ControlGroup --value {work}a)"'
     start("wait"); began = shows("wait: 1 began, ")
@@ -816,6 +816,7 @@ esac
     said, code = deploy(site)
     check("an update does not end what runs", runs().endswith("wait: 1 began, ") and there(f"systemctl is-active {work}a {work}b") == "active\nactive", (said, runs(), there(f"systemctl status '{work}*' | head -n 40")))
     there(f"touch {state}/go"); check("which goes on to its end, and then the old one ends too", shows("wait: 2 went on, it ended well") and until(lambda: there(f"systemctl is-active {work}a") == "inactive", 15), (runs(), there(f"systemctl status {work}a")))
+    there(f"systemctl start {work}a; sleep 1"); check("and does not start again, as after a crash", there(f"systemctl is-active {work}a") == "inactive", there(f"systemctl status {work}a"))
     check("only the new one starts with the server", there(f"systemctl is-enabled {work}a {work}b") == "disabled\nenabled")
     start("look"); check("and the new one starts them now", shows("look: 1 .*, it ended well"), runs())
     said, code = oplang("backup", root, site); there(f"rm {state}/go"); start("wait"); shows("wait: 1 began, ")

@@ -841,7 +841,10 @@ fn hand_over(app: &Path, local: &[(String, String)], dir: &Path) -> std::io::Res
     fs::copy(app, dir.join(format!("app-{n}")))?;
     let ours = |n: &str| ["APP_", "OP_"].iter().any(|s| n.starts_with(s)) || n == "DATABASE_URL";
     let given = std::env::vars_os().filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?))).filter(|(n, v)| ours(n) && !v.is_empty());
-    let mut to = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join(format!("settings-{n}")))?;
+    let settings = dir.join(format!("settings-{n}"));
+    // From a time before this, when it did not get to its end.
+    let _ = fs::remove_file(&settings);
+    let mut to = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(settings)?;
     for (n, v) in given.chain(local.iter().filter(|(n, _)| ours(n)).cloned()) {
         write!(to, "{n}={v}\0")?;
     }

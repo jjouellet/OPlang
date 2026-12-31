@@ -193,7 +193,7 @@ def reads():
     tell(id, None, "screen"); check("and that nothing more comes", ann.over(id).startswith("Done") and ann.whole(id, 7)[6:] == ["? no more"], (ann.state(id), ann.out(id)))
     check("nothing of it stays", until(lambda: not alive(mark)), alive(mark)); id = ann.run("x y", "screen"); tell(id, None, "screen"); ann.over(id)
     # Files for it, and files from it.
-    size = 2_500_000; text = "abcdefghij" * (size // 10)
+    size = 2_500_000
     def paper(data):
         f = s.sql(f"insert into op_file (name, kind, data) values ('a', 'text/plain', convert_to({data}, 'UTF8')) returning id").split()[0]
         r = s.sql("insert into run (person, model, question) select min(id), 'Small', 'x' from \"user\" returning id").split()[0]; s.sql(f"insert into paper (run, file) values ({r}, {f})")
@@ -207,6 +207,18 @@ def reads():
     paper(f"repeat('abcdefghij', {size // 10})"); s.sql("update paper set made = true where file < (select max(id) from op_file)"); id = ann.run("tells", "maker")
     check("a large file for it", ann.over(id).startswith("Done"), ann.state(id)); id = ann.run("makes it", "maker"); ann.over(id); check("comes whole", "more than 1000 bytes" in w.said() and ann.state(id).startswith("Done"), ann.state(id))
     check("nothing is left of any", waits(s) == 0 and until(lambda: not w.children()), w.said()[-300:])
+    # No room on the disk, for which a limit on the size of a file stands in here.
+    paper(f"repeat('abcdefghij', {size // 10})"); full = Worker(s, run="trap '' XFSZ; ulimit -f 512; exec", OP_PROGRAMS=1); w.p.send_signal(signal.SIGUSR1)
+    until(lambda: w.p.poll() is not None); id = ann.run("makes it", "maker"); end = ann.over(id)
+    check("without room for its file, it does not start, and says why", end.startswith("Failed it could not be started") and "in.txt" in end and waits(s) == 0, (end, full.said()[-600:]))
+    id = ann.run("about"); check("and its place is free again", ann.over(id).startswith("Done"), full.said()[-600:]); full.stop(); w = Worker(s)
+    # Someone stops it while the database is slow with its file.
+    w.stop(); id = ann.run("makes it", "maker"); until(lambda: waits(s) == 1)
+    slow = subprocess.Popen(["psql", "-d", s.db, "-qc", "begin; lock table op_file; select pg_sleep(20)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until(lambda: s.sql("select count(*) from pg_locks where relation = 'op_file'::regclass and mode = 'AccessExclusiveLock' and granted") == "1"); w = Worker(s)
+    until(lambda: s.sql("select count(*) from op_program where taken is not null") == "1"); s.sql("update op_program set stop = true"); end = ann.over(id, 10)
+    check("one that still waits for its file can be stopped", end == "Failed it was stopped" and slow.poll() is None, (end, slow.poll(), w.said()[-400:]))
+    s.sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%lock table op_file%' and pid <> pg_backend_pid()"); slow.wait(20)
     # The worker of an older version ends when its programs have, and takes no other.
     id = ann.run("count 100"); until(lambda: ann.out(id)); w.p.send_signal(signal.SIGUSR1); time.sleep(.7); other = ann.run("about"); new = Worker(s)
     check("the worker of an older version ends with its programs", ann.over(id).startswith("Done") and w.p.wait(10) == 0 and ann.over(other).startswith("Done") and new.said().count("[program] agent") == 2, (ann.state(id), ann.state(other), w.said()[-300:], new.said()[-300:]))

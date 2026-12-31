@@ -1948,6 +1948,10 @@ program tool "/bin/tool" gives "a.txt" max 10
 job ended(id: Id<Note>, how: Ended) uses log { let _all = [how.file("b.txt") == none, how.file("{id}") == none] log.info("{id}") }
 //# OP105 OP102 OP306 files that a program cannot give
 program tool "/bin/tool" gives "a/b" max 10, "c" max 10, "c" max 10, "d" max 30_000_000
+//# OP306 more than all files of a program can have together
+program tool "/bin/tool" gives "a" max 25_000_000, "b" max 25_000_000, "c" max 25_000_000, "d" max 25_000_000, "e" max 1
+//# ok as much as they can have
+program tool "/bin/tool" gives "a" max 25_000_000, "b" max 25_000_000, "c" max 25_000_000, "d" max 25_000_000
 //# OP001 the same twice behind a program
 program tool "/bin/tool" input max 5 minutes input
 //# OP001 no memory at all

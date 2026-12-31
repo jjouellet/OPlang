@@ -4738,7 +4738,7 @@ enum From {
     Job,
 }
 
-/// Largest file that a form can take, in bytes, and all files of one form.
+/// Largest file that a form can take or a program can give, in bytes, and all of them together.
 const LARGEST_FILE: u64 = 25_000_000;
 const LARGEST_FORM: u64 = 100_000_000;
 /// Most records in a list that another service answers with.

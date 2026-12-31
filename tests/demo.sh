@@ -56,7 +56,8 @@ END
   PORT=$port setsid ./oplang demo --programs "$tmp/app" >"$tmp/said" 2>&1 & p=$!; db=oplang-demo-db-$p
   listens 1; begin; shows '1 32 none, ;'
   # A new version of the app takes over, and what the one before has started goes on to its end.
-  echo "// changed" >>"$tmp/app/a.opl"; listens 2; begin; shows '1 32 none, ; 1 32 none, ;'; touch "$tmp/go"; shows '1 32 none, it ended well; 1 32 none, it ended well;'
+  echo "// changed" >>"$tmp/app/a.opl"; listens 2; begin; shows '1 32 none, ; 1 32 none, ;'; [ "$(find "${TMPDIR:-/tmp}" -path '*/oplang.*/app-*' -newer "$tmp/agent-began" 2>/dev/null | sed 's|.*/||')" = app-2 ] || said+="older versions stay; "
+  touch "$tmp/go"; shows '1 32 none, it ended well; 1 32 none, it ended well;'
   begin; shows '1 32 none, ;'; ps axww -o args >"$tmp/seen"; ! grep -qF "$word" "$tmp/seen" || said+="its key is in the list of processes; "
   if [ "$1" = stop ]; then ./oplang stop "$tmp/app" >/dev/null 2>&1 || said+="stop fails; "; else kill -HUP -- -$p; wait $p 2>/dev/null || true; fi
   timeout 30 bash -c "while pgrep -f '^sleep 300\$' -g $p >/dev/null || pgrep -f 'app-[0-9]+ (work|hold)' >/dev/null; do sleep 0.2; done" || left=yes

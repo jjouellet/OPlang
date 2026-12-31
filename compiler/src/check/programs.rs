@@ -279,6 +279,10 @@ impl<'p> Gen<'p> {
                     self.err("OP306", format!("A file can have at most {} MB.", LARGEST_FILE / 1_000_000), *s).help = Some("The database keeps it. For a larger one, let the program bring it to a service that is made for that.".into());
                 }
             }
+            let most = v.gives.iter().map(|g| g.2 as u64).fold(0, u64::saturating_add);
+            if let (true, Some((_, s, _))) = (most > LARGEST_FORM, v.gives.last()) {
+                self.err("OP306", format!("This program can give {} MB at once.", most.div_ceil(1_000_000)), *s).help = Some(format!("Lower the sizes, so that all of its files together are at most {} MB. They are saved at once, together with how it ended.", LARGEST_FORM / 1_000_000));
+            }
             let path = match literal(&v.path) {
                 Some(l) => {
                     if !l.starts_with('/') || l.ends_with('/') || l.chars().any(char::is_control) {

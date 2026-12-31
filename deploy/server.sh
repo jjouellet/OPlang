@@ -334,8 +334,9 @@ let_in() {
   # older versions, has to name a group. Before Postgres 15, a site could put anyone into
   # that, such as `postgres`, who then got in nowhere.
   all=$(sed -n 's/^oplang [^ ]* \(op_[^ ]*\)$/local \1,\1.new,\1.before \1 peer map=oplang/p' people | sort -u)
-  # What starts programs has a password. By its user, those programs would get in too.
-  workers=$(sql "select format('local %s %s scram-sha-256 # oplang', o.rolname, w.rolname) from pg_auth_members m join pg_roles o on o.oid = m.roleid join pg_roles w on w.oid = m.member where w.rolname like 'opw\\_%' and o.rolname like 'op\\_%' order by 1")
+  # What starts programs has a password. By its user, those programs would get in too, and with any
+  # database they could give it another password.
+  workers=$(sql "select format('local all %s scram-sha-256 # oplang', rolname) from pg_roles where rolname like 'opw\\_%' order by 1")
   all+=${workers:+$'\n'$workers}
   # The first line that fits counts, so these have to be at the top.
   {
@@ -668,6 +669,7 @@ case $does in
     stored || fail "the database of $domain is not on this server, because it has a DATABASE_URL, or no tables. If it is somewhere else, put the backup back there."
     [ -z "$id" ] || { say "Fetching it..."; (umask 077; keep get "$id" | gzip -1 >saved); }
     load
+    [ -z "$wrong" ] || say "error: $wrong." >&2
     exit
     ;;
   forget) drop "$name.before"; exit ;;
@@ -1080,6 +1082,8 @@ SupplementaryGroups=$(user %i)
 EnvironmentFile=$home/%i/settings
 EnvironmentFile=$home/%i/own
 $([ -z "$ours" ] || echo "EnvironmentFile=$home/worker")
+# After a crash, only the version that is online starts again.
+ExecCondition=+/bin/sh -c '[ "\$\$(readlink $home/current)" = %i ]'
 ExecStart=$home/%i/app work
 StandardOutput=journal
 Type=notify

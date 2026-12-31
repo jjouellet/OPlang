@@ -174,7 +174,7 @@ opens_pages() {
 # For each version of the app, the container leaves in $share the app itself, which is its worker,
 # and its settings. What a worker before that has started still goes on to its end.
 beside() {
-  local seen= n= line= all=() each over=
+  local seen= n= line= all=() each over= gone=1
   # What ends the app, or closes its terminal, comes here too. This is what cleans up after that.
   trap '' INT HUP; trap 'over=yes' TERM
   # Whoever started this can be gone without a word.
@@ -190,6 +190,8 @@ beside() {
         OP_WRITING=1 exec "$share/app-$n" work <"$share/alive"
       ) &
       all+=($!) seen=$n
+      # Each is a whole app. One that still runs does not need its file any more.
+      while [ $gone -lt "$n" ]; do rm -f "$share/app-$gone" "$share/settings-$gone"; gone=$((gone + 1)); done
     fi
     sleep 0.3
   done

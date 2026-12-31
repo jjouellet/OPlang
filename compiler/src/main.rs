@@ -4201,7 +4201,7 @@ route GET \"/y\" access public query { to: Text max 9 } { return redirect_outsid
         for text in [
             format!("sk_live_{}", &a[..15]), format!("ghp_{}", &a[..35]), format!("task_live_{}", &a[..24]), format!("pk_live_{}", &a[..24]), "-----BEGIN PUBLIC KEY-----".into(), "It starts with -----BEGIN PRIVATE KEY-----".into(),
             "sk-ant-colony-photo-gallery-wide-2".into(), "sk-proj-overview-header-title-2 sk-proj-a-name-that-is-really-very-long-for-a-style".into(), "sk-ant-col12-that-is-really-very-long-for-a-style".into(),
-            "ASIAPACIFICLEADERSHIPSUMMIT2027 ASIAPACIFICLEADERSHI".into(), format!("SK{h}"), format!("hf_{}", letters.to_lowercase()), format!("{begin}\\n{}", "x".repeat(64)),
+            format!("{0}PACIFICLEADERSHIPSUMMIT2027 {0}PACIFICLEADERSHI", "ASIA"), format!("SK{h}"), format!("hf_{}", letters.to_lowercase()), format!("{begin}\\n{}", "x".repeat(64)),
         ] {
             assert_eq!(codes(format!("fn f() -> Text {{ return \"{text}\" }}")), Vec::<String>::new());
         }

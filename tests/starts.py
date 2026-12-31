@@ -1,5 +1,5 @@
 """Programs that jobs start: what comes out of them, how they end, and that nothing of them
-stays. Usage: starts.py program, which is examples/agent with tests/starts in it."""
+stays. Usage: starts.py program [parts], where that is examples/agent with tests/starts in it."""
 import concurrent.futures, itertools, json, os, re, signal, socket, subprocess, sys, time, traceback
 from client import Line, Server, check, finish, token, until
 
@@ -42,6 +42,26 @@ elif does == "halts": child(rest); os.kill(os.getppid(), signal.SIGSTOP); say("r
 elif does == "kills": child(rest); say(os.getcwd()); os.kill(os.getppid(), signal.SIGKILL); time.sleep(300)
 elif does == "tidy":
     signal.signal(signal.SIGTERM, lambda *_: (time.sleep(1), say("tidied up"), os._exit(0))); say(os.getcwd()); time.sleep(300)
+elif does == "reads":
+    say("ready")
+    for l in sys.stdin: say("got", ascii(l))
+    say("no more")
+elif does == "never": time.sleep(300)  # and never reads
+elif does == "looks":
+    say(sys.stdin.isatty(), sys.stdout.isatty(), sys.stderr.isatty(), *os.get_terminal_size(), os.getsid(0) == os.getpid(), os.tcgetpgrp(0) == os.getpid())
+    open("/dev/tty", "w").write("\x1b]0;a title\x07\x1b[1;31mred\x1b[0m\n"); sys.stderr.write("an error\n")
+    for i in 1, 50, 100: sys.stdout.write(f"\r{i}%%"); sys.stdout.flush(); time.sleep(.05)
+    say("\nabc\x08d \x1b(Bkey", os.environ.get("AGENT_KEY", "none"))
+    try:
+        while True: say("got", ascii(input("? ")))
+    except EOFError: say("no more")
+    if rest: child(rest); child(rest, start_new_session=True)
+elif does == "makes":
+    if rest == "links": os.symlink("/etc/passwd", "out.txt"); os.mkfifo("more.bin")
+    elif rest == "large": open("out.txt", "w").write("x" * 1001); open("more.bin", "w").write("x" * 10)
+    elif rest == "folder": os.rename(os.getcwd(), os.getcwd() + "-x"); os.symlink("/etc", os.getcwd()[:-2])
+    elif rest != "nothing": open("out.txt", "w").write(open("in.txt").read().upper())
+    say(os.getcwd(), oct(os.stat("in.txt").st_mode) if os.path.exists("in.txt") else "", sorted(os.listdir()))
 elif does == "flood":
     while True: sys.stdout.write("y" * 1000 + "\n")
 ''' % STARTED)
@@ -147,6 +167,51 @@ def limits():
     check("one that takes too long", ann.over(a, 80) == "Failed it took too long", ann.state(a)); check("one that says nothing", ann.over(b, 20) == "Failed it said nothing for too long", ann.state(b))
     check("and not before its time", time.time() - before > 55, time.time() - before); w.stop(); s.stop()
 
+# ---- what a program gets to read, its terminal and its files ----
+def reads():
+    s = Server(APP); w = Worker(s, OP_PROGRAMS=30); ann = Person(s); ben = Person(s, "ben")
+    tell = lambda id, line=None, which="asks", who=ann: who.ask("POST", f"/runs/{id}/answer", {"which": which, **({} if line is None else {"line": line})})[0]
+    check("nothing keeps limits without groups, and the worker says so", "Nothing keeps tight to its `memory` and `processors` here" in w.said(), w.said())
+    id = ann.run("reads", "asks"); ann.whole(id, 1)
+    for i in range(3): tell(id, f"line {i} \u00e9"); ann.whole(id, i + 2)
+    check("lines go to it one by one, and it can answer each", ann.out(id) == ["ready", *("got " + ascii(f"line {i} \u00e9\n") for i in range(3))], ann.out(id))
+    check("nobody else can tell it something", tell(id, "x", who=ben) == 404); long = "z" * 100_000; tell(id, long); ann.whole(id, 11)
+    check("a long line stays whole", "".join(ann.out(id)[4:]) == f"got '{long}\\n'", [len(l) for l in ann.out(id)])
+    tell(id); check("the end of its input", ann.over(id).startswith("Done") and ann.out(id)[-1] == "no more", (ann.state(id), ann.out(id)[-1:]))
+    tell(id, "too late"); check("what comes after its end does nothing", until(lambda: s.sql("select count(*) from op_job") == "0"), s.said()[-400:])
+    id = ann.run("reads", "asks"); ann.whole(id, 1); tell(id, "a\nb"); check("a line break makes no second line", until(lambda: "asks gets one line at a time" in s.said()) and ann.out(id) == ["ready"], s.said()[-400:])
+    s.sql("delete from op_job"); ann.stop(id)
+    # Before it runs, and more than a pipe holds, to one that does not read.
+    a = ann.run("never", "asks"); tell(a); b = ann.run("never", "asks"); [tell(b, "y" * 99_000) for _ in range(9)]; until(lambda: s.sql(f"select cardinality(input) from op_program where whose = '{b}'") == "9")
+    time.sleep(1.5); s.sql(f"update op_program set stop = true"); before = time.time()
+    check("one that never reads can still be stopped", ann.over(a, 9).startswith("Failed it was stopped") and ann.over(b, 9).startswith("Failed it was stopped") and time.time() - before < 5, (ann.state(a), ann.state(b)))
+    # In a terminal.
+    mark = f"starts-mark-{s.port}-screen"; id = ann.run(f"looks {mark}", "screen"); ann.whole(id, 5)
+    check("a terminal of its own", ann.out(id)[0] == "True True True 200 50 True True", ann.out(id))
+    check("without what only a terminal understands", ann.out(id)[1:5] == ["red", "an error", "100%", "abd key none"], ann.out(id))
+    tell(id, "hello", "screen"); ann.whole(id, 6); check("it can be told something there, which does not come out again", ann.out(id)[5:] == ["? got 'hello'"], ann.out(id))
+    tell(id, None, "screen"); check("and that nothing more comes", ann.over(id).startswith("Done") and ann.whole(id, 7)[6:] == ["? no more"], (ann.state(id), ann.out(id)))
+    check("nothing of it stays", until(lambda: not alive(mark)), alive(mark)); id = ann.run("x y", "screen"); tell(id, None, "screen"); ann.over(id)
+    # Files for it, and files from it.
+    size = 2_500_000; text = "abcdefghij" * (size // 10)
+    def paper(data):
+        f = s.sql(f"insert into op_file (name, kind, data) values ('a', 'text/plain', convert_to({data}, 'UTF8')) returning id").split()[0]
+        r = s.sql("insert into run (person, model, question) select min(id), 'Small', 'x' from \"user\" returning id").split()[0]; s.sql(f"insert into paper (run, file) values ({r}, {f})")
+    made = lambda id: s.sql(f"select string_agg(f.name || ' ' || octet_length(f.data) || ' ' || left(convert_from(f.data, 'UTF8'), 20), ', ' order by f.name) from paper p join op_file f on f.id = p.file where p.run = {id} and f.name <> 'a'")
+    paper("'hello'"); id = ann.run("makes it", "maker"); end = ann.over(id); out = ann.whole(id, 1)[0].split(" ", 2)
+    check("it finds a file, and the one that it makes is kept", end == "Done it ended well" and out[1:] == ["0o100600", "['in.txt', 'out.txt']"] and made(id) == "out.txt 5 HELLO", (end, out, made(id)))
+    check("its folder goes after that", until(lambda: not os.path.exists(out[0])), out)
+    for what in "nothing", "links", "folder": id = ann.run(f"makes {what}", "maker"); end = ann.over(id); check(f"no file: {what}", end == "Done it ended well" and made(id) == "", (end, made(id)))
+    check("and the worker says why", "its file more.bin is left out, because it is no file" in w.said() and "its file out.txt is left out" in w.said(), w.said()[-900:])
+    id = ann.run("makes large", "maker"); ann.over(id); check("each has its own limit", made(id) == "more.bin 10 " + "x" * 10 and "because it has more than 1000 bytes" in w.said(), made(id))
+    paper(f"repeat('abcdefghij', {size // 10})"); s.sql("update paper set made = true where file < (select max(id) from op_file)"); id = ann.run("tells", "maker")
+    check("a large file for it", ann.over(id).startswith("Done"), ann.state(id)); id = ann.run("makes it", "maker"); ann.over(id); check("comes whole", "more than 1000 bytes" in w.said() and ann.state(id).startswith("Done"), ann.state(id))
+    check("nothing is left of any", waits(s) == 0 and until(lambda: not w.children()), w.said()[-300:])
+    # The worker of an older version ends when its programs have, and takes no other.
+    id = ann.run("count 100"); until(lambda: ann.out(id)); w.p.send_signal(signal.SIGUSR1); time.sleep(.7); other = ann.run("about"); new = Worker(s)
+    check("the worker of an older version ends with its programs", ann.over(id).startswith("Done") and w.p.wait(10) == 0 and ann.over(other).startswith("Done") and new.said().count("[program] agent") == 2, (ann.state(id), ann.state(other), w.said()[-300:], new.said()[-300:]))
+    new.stop(); s.stop()
+
 # ---- when all of a service ends at once, as with systemd ----
 def service():
     s = Server(APP); w = Worker(s); ann = Person(s); id = ann.run("tidy"); folder = ann.whole(id, 1)[0]
@@ -229,7 +294,7 @@ def spied():
     id = ann.run("spy"); check("a program cannot read the settings of those who start it", ann.whole(id, 1) == ["found 1"] and migrate.poll() is None, (ann.out(id), ann.state(id), migrate.poll()))
     for p in migrate, plain: p.kill(); p.wait()
     line[0].close(); silent.close()
-    look = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", APP, "hold", "/bin/true"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    look = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", APP, "hold", "-", "-", "/tmp/nothing-there", "/bin/true"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     check("only a worker can use what starts them", look.returncode == 1 and "only `work` starts this" in look.stderr, look)
     w.stop(); other.stop(); s.stop()
 
@@ -237,7 +302,7 @@ def whole(f):
     try: f()
     except Exception: check(f"all of {f.__name__}", False, traceback.format_exc() + "".join(w.said()[-600:] for w in Worker.all))
 try:
-    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, (limits, usual, broken, service, two, spied)))
+    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, [f for f in (limits, usual, reads, broken, service, two, spied) if f.__name__ in sys.argv[2:] or not sys.argv[2:]]))
 finally:
     for w in Worker.all:
         if w.p.poll() is None: w.p.kill()

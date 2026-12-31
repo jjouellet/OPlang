@@ -38,8 +38,10 @@ impl<'p> Gen<'p> {
         let like = match m {
             "start" => format!("{name}.start(run.id, [\"--print\", \"--\", run.question], heard, ended)"),
             "stop" => format!("{name}.stop(run.id)"),
+            "tell" => format!("{name}.tell(run.id, answer)"),
+            "close" => format!("{name}.close(run.id)"),
             _ => {
-                self.unknown("OP101", "function", &format!("{name}.{m}"), s, &["start", "stop"].map(|m| format!("{name}.{m}")));
+                self.unknown("OP101", "function", &format!("{name}.{m}"), s, &["start", "stop", "tell", "close"].map(|m| format!("{name}.{m}")));
                 self.visit(a);
                 return none;
             }
@@ -51,9 +53,14 @@ impl<'p> Gen<'p> {
             return none;
         }
         self.use_effect("programs", s);
-        if a.len() != if m == "start" { 4 } else { 1 } {
+        let fits = match m {
+            "start" => (4..=5).contains(&a.len()),
+            "tell" => a.len() == 2,
+            _ => a.len() == 1,
+        };
+        if !fits {
             self.err("OP105", format!("Write it like `{like}`."), s).help =
-                (m == "start").then(|| "What it takes: the id of the row that this run is about, the arguments, the job that gets its output, and the job that hears how it ended.".into());
+                (m == "start").then(|| "What it takes: the id of the row that this run is about, the arguments, the job that gets its output, and the job that hears how it ended. After that can come files for it, like `{ \"in.jpg\": run.photo }`.".into());
             self.visit(a);
             return none;
         }
@@ -64,6 +71,17 @@ impl<'p> Gen<'p> {
         let whose = format!("let id = {id}; let mut o = cx.buf(); id.json(&mut o, true); let id = rt::done(o);");
         if m == "stop" {
             return (Ty::Unit, format!("{{ {whose} cx.stop_program({name:?}, id).await? }}"));
+        }
+        if m != "start" {
+            if !self.p.programs[i].input {
+                self.err("OP510", format!("`{name}` gets nothing to read, because it is declared without `input`."), s).help =
+                    Some(format!("Write `input` behind it: `program {name} \"/usr/local/bin/{name}\" input`. Then it does not hear by itself that nothing more comes, so end that with `{name}.close(run.id)`."));
+            }
+            if m == "close" {
+                return (Ty::Unit, format!("{{ {whose} cx.close_program(&G{i}, id).await? }}"));
+            }
+            let line = self.want(&a[1], &Ty::Text);
+            return (Ty::Unit, format!("{{ {whose} let line = {line}; cx.tell_program(&G{i}, id, line).await? }}"));
         }
         let (mut given, mut after) = (String::new(), false);
         if let E::List(all) = &a[1].k {
@@ -79,12 +97,97 @@ impl<'p> Gen<'p> {
         let known = matches!(t, Ty::Id(_));
         let heard = self.hears(&a[2], "heard", &[id.clone(), Ty::Int, list(Ty::Text)], &["id", "part", "lines"], known);
         let ended = self.hears(&a[3], "ended", &[id, Ty::Ended], &["id", "how"], known);
+        let files = a.get(4).map_or(String::new(), |e| self.its_files(i, e));
         let q = self.query(format!(
-            "INSERT INTO op_program (name, whose, args, heard, ended, starter) SELECT $1, $2, $3, $4, $5, $6 \
+            "INSERT INTO op_program (name, whose, args, heard, ended, starter, called, files) SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
              WHERE $6::text IS NULL OR (SELECT count(*) FROM (SELECT FROM op_program WHERE starter = $6 LIMIT {MOST_RUNS}) waits) < {MOST_RUNS} \
              ON CONFLICT (name, whose) DO NOTHING"
         ));
-        (Ty::Unit, format!("{{ {whose} let args: Vec<String> = vec![{given}]; cx.start_program(&Q{q}, {name:?}, id, &args, &{heard:?}, &{ended:?}).await? }}"))
+        (Ty::Unit, format!("{{ {whose} let args: Vec<String> = vec![{given}]; cx.start_program(&Q{q}, {name:?}, id, &args, &{heard:?}, &{ended:?}, &[{files}]).await? }}"))
+    }
+
+    /// The files that it finds in its folder: `{ "in.jpg": run.photo }`.
+    fn its_files(&mut self, i: usize, e: &'p Expr) -> String {
+        let E::Map(all) = &e.k else {
+            self.err("OP105", "Here are the files that it finds in its folder, each with the name that it has there.", e.s).help = Some("Write it like `{ \"in.jpg\": run.photo }`, where `photo` is a column with a `File`.".into());
+            self.expr(e, None);
+            return String::new();
+        };
+        let (mut c, mut names) = (String::new(), HashSet::new());
+        for (n, file) in all {
+            let v = self.want(file, &Ty::File);
+            match literal(n) {
+                Some(name) if self.file_name(name, n.s) => {
+                    if !names.insert(name) {
+                        self.err("OP102", format!("`{}` gets two files with the name {name}.", self.p.programs[i].name), n.s);
+                    }
+                    _ = write!(c, "({name:?}, {v}), ");
+                }
+                Some(_) => {}
+                None => self.err("OP510", "What a file is called there, is written in place.", n.s).help = Some("Write it like `\"in.jpg\"`. A name that someone else chose could be an option, or lead out of its folder.".into()),
+            }
+        }
+        c
+    }
+    /// Whether this can be the name of a file in the folder of a program.
+    fn file_name(&mut self, n: &str, s: Span) -> bool {
+        let fits = n.len() <= 100 && n.starts_with(|c: char| c.is_ascii_alphanumeric()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if !fits {
+            self.err("OP105", "The name of a file for a program has only letters, digits, `.`, `_` and `-`, begins with a letter or a digit, and is in no other folder.", s).help = Some("Write it like `\"in.jpg\"`.".into());
+        }
+        fits
+    }
+    /// `how.file("out.mp4")` only finds what some program is declared to make.
+    pub(super) fn made(&mut self, a: &'p [Expr]) {
+        let [e] = a else { return };
+        let all: Vec<String> = self.p.programs.iter().flat_map(|v| &v.gives).map(|g| g.0.clone()).collect();
+        match literal(e) {
+            Some(n) if all.iter().any(|g| g == n) => {}
+            Some(n) => self.err("OP510", format!("No program is declared to make a file {n}."), e.s).help =
+                Some(if all.is_empty() { format!("Write it behind the program: `gives \"{n}\" max 5_000_000`, in bytes.") } else { format!("Declared are {}. Others are written behind their program, like `gives \"{n}\" max 5_000_000`.", all.join(", ")) }),
+            None => self.err("OP510", "Which file it is, is written in place.", e.s).help = Some("Write it like `how.file(\"out.mp4\")`.".into()),
+        }
+    }
+
+    /// The program that a line of a test is about.
+    fn plays(&mut self, who: &str, s: Span) -> Option<usize> {
+        let i = self.by_program.get(who).copied();
+        if i.is_none() {
+            let all: Vec<_> = self.p.programs.iter().map(|v| v.name.clone()).collect();
+            self.err("OP101", format!("Only a program can `say` or `end` something, and `{who}` is none."), s).help =
+                Some(if all.is_empty() { "Declare it, like `program agent \"/usr/local/bin/agent\"`.".into() } else { format!("There is {}.", all.join(", ")) });
+        }
+        i
+    }
+    /// What a program would have said, in a test.
+    pub(super) fn says(&mut self, who: &str, lines: &'p Expr, s: Span, b: &mut String) {
+        let v = self.want(lines, &list(Ty::Text));
+        if let Some(i) = self.plays(who, s) {
+            _ = writeln!(b, "{{ let lines = {v}; w.says::<Program>(cx, &G{i}, lines).await?; }}");
+        }
+    }
+    pub(super) fn ends(&mut self, who: &str, code: &'p Expr, with: &'p [(Option<String>, Span, Expr)], s: Span, b: &mut String) {
+        let (code, i) = (self.want(code, &Ty::Int), self.plays(who, s));
+        let (mut errors, mut files) = (None, String::new());
+        for (name, at, e) in with {
+            let v = self.want(e, &Ty::Text);
+            let Some(i) = i else { continue };
+            match name {
+                None => {
+                    if errors.replace(v).is_some() {
+                        self.err("OP102", "`errors` is there twice.", *at);
+                    }
+                }
+                Some(n) if self.p.programs[i].gives.iter().any(|g| g.0 == *n) => _ = write!(files, "({n:?}, {v}), "),
+                Some(n) => {
+                    let all: Vec<_> = self.p.programs[i].gives.iter().map(|g| g.0.clone()).collect();
+                    self.unknown("OP510", &format!("file that `{who}` makes"), n, *at, &all);
+                }
+            }
+        }
+        if let Some(i) = i {
+            _ = writeln!(b, "{{ let code = {code}; let errors = {}; let files: &[(&str, &str)] = &[{files}]; w.ends::<Program>(cx, &G{i}, code, errors, files).await?; }}", errors.unwrap_or_else(|| "\"\"".into()));
+        }
     }
 
     /// One argument. Before a fixed `"--"`, it cannot be something that a visitor made into an option.
@@ -150,7 +253,7 @@ impl<'p> Gen<'p> {
     }
 
     pub(super) fn only_a_job(&mut self, s: Span) {
-        self.err("OP510", "Only a job starts or stops a program, and not a route.", s).help =
+        self.err("OP510", "Only a job has to do with a program, and not a route.", s).help =
             Some("Declare a job that does this, like `job begin(id: Id<Run>) uses db.read, programs { ... }`, and write `jobs.start(begin(run.id))` in the route. Then the program only starts when the request has ended well.".into());
     }
 
@@ -166,6 +269,15 @@ impl<'p> Gen<'p> {
             }
             if NAMESPACES.contains(&v.name.as_str()) || ["db", "settings", "form", "query", "body"].contains(&v.name.as_str()) {
                 self.err("OP102", format!("`{}` is built in. Pick a different name.", v.name), v.s);
+            }
+            let mut made = HashSet::new();
+            for (n, s, most) in &v.gives {
+                if self.file_name(n, *s) && !made.insert(n) {
+                    self.err("OP102", format!("`{n}` is there twice."), *s);
+                }
+                if *most as u64 > LARGEST_FILE {
+                    self.err("OP306", format!("A file can have at most {} MB.", LARGEST_FILE / 1_000_000), *s).help = Some("The database keeps it. For a larger one, let the program bring it to a service that is made for that.".into());
+                }
             }
             let path = match literal(&v.path) {
                 Some(l) => {

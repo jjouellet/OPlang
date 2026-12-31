@@ -3560,6 +3560,9 @@ impl<'p> Gen<'p> {
                 self.err("OP105", "A currency is a code of three letters, like `\"EUR\"`.", *s);
             }
         }
+        if (&t, m) == (&Ty::Ended, "file") {
+            self.made(a);
+        }
         use Ty::*;
         // (name, argument types, result, Rust with {s} for the value)
         type M = (&'static str, Vec<Ty>, Ty, &'static str);
@@ -3584,6 +3587,7 @@ impl<'p> Gen<'p> {
                 ("why", vec![], Text, "{s}.why()"),
                 ("errors", vec![], Text, "{s}.errors()"),
                 ("parts", vec![], Int, "{s}.parts()"),
+                ("file", vec![Text], opt(File), "{s}.file({0})"),
             ],
             Text => vec![
                 ("len", vec![], Int, "({s}.chars().count() as i64)"),
@@ -5210,7 +5214,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         g.names = Names::default();
         g.here = Some(loads::Place::Test(i));
         let mut b = String::new();
-        let first = lines.iter().find_map(|a| if let Check::Step { s, .. } = a { Some(*s) } else { None });
+        let first = lines.iter().find_map(|a| if let Check::Step { s, .. } | Check::Say { s, .. } | Check::End { s, .. } = a { Some(*s) } else { None });
         if let Some(s) = first {
             b.push_str("let w = w.as_mut().expect(\"a test that opens pages has a server\");\n");
             for (n, ty, none) in [("status", Ty::Int, "0i64"), ("text", Ty::Text, "\"\""), ("html", Ty::Text, "\"\""), ("leads_to", Ty::Text, "\"\"")] {
@@ -5234,6 +5238,16 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
                     g.visit_page(who, method, to, fields, *s, &mut b);
                     unseen = None;
                 }
+                Check::Say { who, lines, s } => {
+                    at(*s, &one_line(src, &p.comments, (s.0, lines.s.1)));
+                    g.says(who, lines, *s, &mut b);
+                    unseen = Some(*s);
+                }
+                Check::End { who, code, with, s } => {
+                    at(*s, &one_line(src, &p.comments, (s.0, code.s.1)));
+                    g.ends(who, code, with, *s, &mut b);
+                    unseen = Some(*s);
+                }
                 Check::Do(line, s) => {
                     at(*s, &one_line(src, &p.comments, *s).chars().take(200).collect::<String>());
                     g.adds = true;
@@ -5252,7 +5266,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
             }
         }
         if let Some(s) = unseen {
-            g.err("OP204", "No page is opened after this, so nothing shows whether these rows are right.", s).help = Some("Open one, like `as ann get \"/\"`, and look at its `text`.".into());
+            g.err("OP204", "No page is opened after this, so nothing shows whether this is right.", s).help = Some("Open one, like `as ann get \"/\"`, and look at its `text`.".into());
         }
         _ = write!(names, "({:?}, {}), ", flat(name), first.is_some());
         _ = write!(turns, "{i} => test_{i}(cx, w).await, ");
@@ -5278,7 +5292,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         _ = writeln!(out, "static V{i}: Service = Service::new({:?});", v.name);
     }
     for (i, v) in p.programs.iter().enumerate() {
-        _ = writeln!(out, "static G{i}: Runs = Runs::new({:?}, {}, {});", v.name, v.most * 60, v.silent * 60);
+        _ = writeln!(out, "static G{i}: Runs = Runs::new({:?}, {}, {}, More {{ input: {}, terminal: {}, memory: {}, processors: {}, gives: &{:?} }});",
+            v.name, v.most * 60, v.silent * 60, v.input, v.terminal, v.memory, v.processors, v.gives.iter().map(|g| (&g.0, g.2)).collect::<Vec<_>>());
     }
     for t in &p.tables {
         let (name, of) = (&t.name, Ty::Row(t.name.clone()));
@@ -5881,7 +5896,7 @@ impl<'p> Gen<'p> {
         let login = if login { "Some(\"/login\")" } else { "None" };
         let zones = self.queries.iter().any(|q| q.sql.split("AT TIME ZONE ").skip(1).any(|z| !z.starts_with("'UTC'")));
         let mut tables = sql::schema(p, None);
-        if p.tables.iter().any(|t| t.stored && t.cols.iter().any(|c| *bare(&c.ty) == Ty::File)) {
+        if p.tables.iter().any(|t| t.stored && t.cols.iter().any(|c| *bare(&c.ty) == Ty::File)) || p.programs.iter().any(|v| !v.gives.is_empty()) {
             tables.push_str("rt::FILES_TABLE,\n");
         }
         if let Some(t) = self.table("User").filter(|_| self.tokens) {

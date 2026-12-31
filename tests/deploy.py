@@ -1,6 +1,6 @@
 """Puts a site on a throwaway server with the real ./oplang deploy, and looks at
-what became of it. Usage: deploy.py new|used|backups|move, from tests/deploy.sh. The new
-server has nothing on it. The others have Postgres and Caddy. For `move` there are two."""
+what became of it. Usage: deploy.py new|used|backups|move|programs, from tests/deploy.sh. The new
+server has nothing on it. The others have Postgres and Caddy. For `move` and `programs` there are two."""
 import glob, gzip, http.client, json, os, pty, re, select, signal, socket, ssl, subprocess, sys, threading, time, urllib.parse as U
 from concurrent.futures import ThreadPoolExecutor
 from client import check, finish, until
@@ -127,7 +127,7 @@ def current(site=SHOP): return there(f"readlink /opt/oplang/{site}/current")
 def remains(site):
     """All that is there of a site, and of others whose names begin like that."""
     name = site.replace(".", "_")
-    return there(f"getent passwd | grep -E '^op[ab]?_{name}'; ls -d /opt/oplang/{site} /etc/caddy/oplang/{site} /etc/systemd/system/*oplang-{site}* /etc/systemd/system/*/oplang-{site}* /etc/systemd/system/oplang-{{backup,open}}* /var/cache/oplang/{site} /var/lib/caddy/.local/share/caddy/certificates/*/{site} /var/tmp/oplang.* 2>/dev/null; systemctl list-units --all --plain --no-legend 'oplang-{site}*' 'oplang-backup-{site}*'; cd /; runuser -u postgres -- psql -tAc \"select datname from pg_database where datname ~ '^op_{name}' union all select rolname from pg_roles where rolname ~ '^op_{name}'\"; for each in ident_file hba_file; do grep -h op_{name} $(runuser -u postgres -- psql -tAc \"show $each\"); done")
+    return there(f"getent passwd | grep -E '^op[abw]?_{name}'; ls -d /opt/oplang/{site} /etc/caddy/oplang/{site} /etc/systemd/system/*oplang-{site}* /etc/systemd/system/*/oplang-{site}* /etc/systemd/system/oplang-{{backup,open}}* /var/cache/oplang/{site} /var/lib/caddy/.local/share/caddy/certificates/*/{site} /var/tmp/oplang.* 2>/dev/null; systemctl list-units --all --plain --no-legend 'oplang-{site}*' 'oplang-backup-{site}*'; cd /; runuser -u postgres -- psql -tAc \"select datname from pg_database where datname ~ '^op_{name}' union all select rolname from pg_roles where rolname ~ '^op_{name}'\"; for each in ident_file hba_file; do grep -h op_{name} $(runuser -u postgres -- psql -tAc \"show $each\"); done")
 def saved(site, when="last"):
     """What the copies have in them that `remove` or `restore` made here."""
     return [gzip.open(f"{W}/{n}", "rt", encoding="utf-8").read() for n in sorted(os.listdir(W)) if n.startswith(f"{site}-") and n.endswith(f"-{when}.sql.gz")]
@@ -779,6 +779,59 @@ def move():
     said, code = oplang("remove", going[0], SHOP, typed=f"{SHOP}\n")
     check("what is left there can go", code == 0 and there("ls /opt/oplang; getent passwd | grep -c op_shop") == "0" and motto() == "Two" and ask("/notes", cookie=cookie)[0] == 200, said)
 
+def programs():
+    """A site that starts programs of the server."""
+    site, root, work = "tools.internal", f"root@{SERVER}", "oplang-work_tools.internal@"; state = f"/var/lib/oplang/{site}"
+    os.rename(f"{W}/site", f"{W}/other"); os.makedirs(f"{BUILT}/tools", exist_ok=True); put(f"{W}/site/site.opl", open("tests/server/programs.opl", encoding="utf-8").read()); os.symlink(f"{BUILT}/tools", f"{W}/site/.oplang")
+    names(site); there(f"echo '{SERVER} {site}' >>/etc/hosts", at=SECOND)
+    tool = f"""#!/bin/bash
+case $2 in
+  look) echo "${{#TOOL_KEY}} $(id -un) $(touch $HOME/kept && ls $HOME) $(cat /proc/$PPID/environ /proc/*/environ 2>/dev/null | tr '\\0' '\\n' | grep -c '^\\(APP_\\|OP_\\|DATABASE_\\)') $(cat /opt/oplang/{site}/*/{{settings,own}} /opt/oplang/{site}/worker* 2>/dev/null | wc -c) $(psql -h /var/run/postgresql -U op_tools_internal -wtAc 'select 1' 2>&1 | grep -c '^1$')" ;;
+  eat) exec perl -e '$| = 1; print "eats\\n"; my @all; push @all, "x" x 1e6 while 1' ;;
+  wait) echo began; until [ -e $HOME/go ]; do sleep 0.1; done; echo went on ;;
+esac
+"""
+    for at in (SERVER, SECOND): there("cat >/usr/local/bin/tool; chmod 755 /usr/local/bin/tool", input=tool, at=at)
+    def runs(): b = ask("/", site=site)[1]; return (gzip.decompress(b) if b[:2] == b"\x1f\x8b" else b).decode()
+    # A server looks every 20 seconds for jobs that it was not told about, like these.
+    def shows(line, seconds=45):
+        """Whether the last one gets to be like this."""
+        def last():
+            try: return re.fullmatch(line, runs().split("\n")[-1])
+            except (OSError, http.client.HTTPException): return None
+        return bool(until(last, seconds))
+    def start(which, at=SERVER):
+        """As a job would. No route does, because then any visitor could."""
+        return sql(f"with r as (insert into run (which) values ('{which}') returning id, which) insert into op_job (name, input) select 'begin', jsonb_build_object('id', id, 'which', which) from r returning 'told'", at=at, db="op_tools_internal").split()[0] == "told"
+    said, code = deploy(site, f"APP_WORD={'w' * 32}\n"); trust()
+    check("a site that starts programs is online, and it says which one is not there", "is not there yet" not in said and code in (0, 1) and "There is no program /usr/local/bin/there-is-none" in said, said)
+    start("look"); right = shows(r"look: 1 32 opw_tools_internal kept 0 0 0, it ended well")
+    check("a program has its own user and its own place, and gets at no settings and no database", right, (runs(), there(f"journalctl -o cat -u '{work}*' | tail -n 20")))
+    start("eat"); check("one that takes too much memory ends alone", shows(r"eat: 1 eats, .*memory.*") and there(f"systemctl is-active {work}a") == "active", (runs(), there(f"journalctl -o cat -u '{work}*' | tail -n 20")))
+    group = f'"/sys/fs/cgroup$(systemctl show -p ControlGroup --value {work}a)"'
+    start("wait"); began = shows("wait: 1 began, ")
+    check("each has limits of its own", began and there(f"cat {group}/*/cpu.max {group}/*/memory.max | sort | uniq").count("100000 100000") == 1 and "67108864" in there(f"cat {group}/*/memory.max"), there(f"ls {group}; cat {group}/*/cpu.max {group}/*/memory.max"))
+
+    # ---- a new version comes while one runs ----
+    said, code = deploy(site)
+    check("an update does not end what runs", runs().endswith("wait: 1 began, ") and there(f"systemctl is-active {work}a {work}b") == "active\nactive", (said, runs(), there(f"systemctl status '{work}*' | head -n 40")))
+    there(f"touch {state}/go"); check("which goes on to its end, and then the old one ends too", shows("wait: 2 went on, it ended well") and until(lambda: there(f"systemctl is-active {work}a") == "inactive", 15), (runs(), there(f"systemctl status {work}a")))
+    check("only the new one starts with the server", there(f"systemctl is-enabled {work}a {work}b") == "disabled\nenabled")
+    start("look"); check("and the new one starts them now", shows("look: 1 .*, it ended well"), runs())
+    said, code = oplang("backup", root, site); there(f"rm {state}/go"); start("wait"); shows("wait: 1 began, ")
+    said, code = oplang("restore", root, site, sorted(glob.glob(f"{W}/*{site}*.gz"))[-1], typed=f"{site}\n")
+    check("a backup can come back, and programs start again after that", code == 0 and there(f"systemctl is-active {work}b") == "active" and start("look") and shows("look: 1 .*, it ended well"), (said, runs()))
+    reboot(); check("also after a restart of the server", until(lambda: "look" in str(runs()), 40) and start("look") and shows("look: 1 .*, it ended well"), there(f"systemctl status '{work}*' | head -n 30"))
+
+    # ---- it moves ----
+    there("cat >/usr/local/share/ca-certificates/caddy.crt && update-ca-certificates" if APT else "cat >/etc/pki/ca-trust/source/anchors/caddy.pem && update-ca-trust", input=open(f"{W}/root.crt").read()); there("systemctl restart caddy")
+    start("wait"); shows("wait: 1 began, "); said, code = oplang("move", root, f"root@{SECOND}", site, "site")
+    check("a move ends what runs, and says why", code == 0 and until(lambda: "wait: 1 began, the server that it ran on stopped" in runs().split("\n"), 45), (said, runs()))
+    check("then only the new server starts any", there(f"systemctl is-active {work}a {work}b; systemctl is-enabled {work}a {work}b") == "inactive\ninactive\ndisabled\ndisabled" and there(f"systemctl is-active {work}a", at=SECOND) == "active", there(f"systemctl status '{work}*'"))
+    start("look", SECOND); check("and it does", shows("look: 1 .*, it ended well") and there(f"ls {state}", at=SECOND) == "kept", (runs(), there(f"journalctl -o cat -u '{work}*' | tail -n 20", at=SECOND)))
+    said, code = oplang("remove", root, site, typed=f"{site}\n")
+    check("nothing is left of it on the old one", code == 0 and remains(site) == "" and there(f"ls {state} 2>&1 | grep -c 'No such'; grep -c opw_ /etc/passwd") == "1\n0", (said, remains(site)))
+
 there(f"echo '127.0.0.1 localhost' >>/etc/hosts"); APT = there("command -v apt-get") != ""
 def selinux(at):
     """What SELinux forbade on this server since it was made. That goes on in a file, also after a restart."""
@@ -788,7 +841,7 @@ def selinux(at):
     return there("grep -h 'avc:  *denied' /var/log/audit/audit.log* | grep -v 'comm=\"\\(sudo\\|unix_chkpwd\\)\".*:httpd_t:.*\\|comm=\"sshd-session\".*:sftpd_t:' | sed 's/^.*avc: /avc:/; s/ \\(pid\\|ino\\)=[^ ]*//g' | sort | uniq -c", at=at)
 SERVERS = [s for s in (SERVER, SECOND) if s] if os.environ.get("SELINUX") else []
 before = [selinux(s) for s in SERVERS]
-{"new": new, "used": used, "backups": backups, "move": move}[sys.argv[1]]()
+{"new": new, "used": used, "backups": backups, "move": move, "programs": programs}[sys.argv[1]]()
 if SERVERS: check("SELinux watches over Caddy, or not", there("ps -o context= -C caddy").split(":")[2:3] == ["unconfined_service_t" if sys.argv[1] == "new" and there("rpm -E '%{?fedora}'") == "" else "httpd_t"], there("ps -eZ | grep caddy"))
 for s, had in zip(SERVERS, before): check("SELinux forbids nothing that a site or `deploy` does", (now := selinux(s)) == had, now)
 finish(f"checks of a {sys.argv[1]} server")

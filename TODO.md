@@ -132,7 +132,7 @@ Then, how it gets to people:
 - [x] Live updates (server-sent events): `live` on a part of a page
 - [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
-- [x] Start programs of the server from a job, and follow what they say (`program agent "/usr/local/bin/agent"`, issue 22). `./app work` runs them, next to `./app serve`
+- [x] Start programs of the server from a job, and follow what they say (`program agent "/usr/local/bin/agent"`, issue 22). `./app work` runs them, next to `./app serve`. They can read what the app tells them, use a terminal, get files and give some back, and have limits for memory and processors. `run --programs`, `demo --programs` and `deploy` start that worker, and a test makes up what a program says
 - [ ] The rest of that: `./oplang deploy` with a second service and a user of its own for programs, and `./oplang run` and `demo` that start them too; input for one that runs, and a terminal (PTY) for those that want one; files for it and from it; made-up output in a test, so that a page test can see what comes of it; memory and processor limits for each
 - [x] Database joins, by following a link: `.author.name`
 - [x] Migrations that rename or remove a column or a table (`as "old_name"`, `drop .column`, `drop table`)
@@ -236,7 +236,7 @@ Installing it:
 - [ ] Windows without WSL. For that, the scripts have to become a part of the compiler
 
 Bigger apps:
-- [ ] Try workers for programs (`./app work`) on several computers with one database, and `work` as a real service of systemd, on Intel/AMD and ARM. Until now, two workers on one computer were tried, and the signal that systemd sends
+- [ ] Try workers for programs (`./app work`) on several computers with one database, and on a real server, on Intel/AMD and ARM. Until now, two workers on one computer were tried, and services of systemd in the test servers
 - [ ] Try `deploy` and its relatives on real servers from a hosting company, also an ARM one, with rented storage for the backups and with Cloudflare in front. Until now they have only run on throwaway ones on one computer
 - [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
 - [ ] Sign-in with Google and others, two-factor codes, API keys

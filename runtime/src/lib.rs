@@ -70,6 +70,8 @@ mod password;
 #[cfg(feature = "patterns")]
 mod pattern;
 #[cfg(feature = "programs")]
+mod hold;
+#[cfg(feature = "programs")]
 mod programs;
 mod reply;
 mod schema;
@@ -112,7 +114,7 @@ pub use outside::{as_form, as_json, basic, HttpAnswer, Sent, Service};
 #[cfg(feature = "patterns")]
 pub use pattern::*;
 #[cfg(feature = "programs")]
-pub use programs::{Ended, Runs, PROGRAMS_TABLE};
+pub use programs::{Ended, More, Runs, PROGRAMS_TABLE};
 pub use reply::*;
 pub use schema::*;
 pub use server::*;

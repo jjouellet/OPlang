@@ -1121,9 +1121,31 @@ job stop(id: Id<Run>) uses programs { agent.stop(id) }
 - `heard` and `ended` are jobs of your own with exactly these parameters, named without parentheses. `heard` gets the lines of its output, a few times a second, numbered from 1. Jobs run side by side, so **save the number and sort by it**, and expect that `ended` can come before the last `heard`: `how.parts()` says how many there are. A line longer than 16,000 letters comes in pieces.
 - `ended` comes once, however it ended. `how` has `ok()` (it ended by itself, with 0), `code()` (an `Int?`), `stopped()`, `lost()` (the server where it ran has stopped, and nobody starts it again by itself), `why()` in a few words, `errors()` with the end of what it wrote as errors, and `parts()`. An `ended` that starts a program again has to do that behind an `if`, because otherwise it would never stop.
 - Only a job can start one, with `uses programs`. **A route that is `public` cannot lead to one**, also not through a job or a function: let people sign in, best with a `when` and a `limit`. A visitor who may start one can make the server work, and spend money when the program does. What the compiler cannot see is a row: when a `public` route saves one, and a job with `every` starts a program for each new row, anyone can start it after all.
-- When a run has ended, everything that it started ends too. It gets no input, and an empty folder of its own that is removed after it. After 10 MB of output, or 200,000 lines, it is ended. A run that waits for a day, of a program that the app does not have any more, ends too. The value of a `SecretKey` that it gets is replaced in its output before that is saved.
-- `./app serve` never starts one. That does `./app work`, a second process next to it with the same settings, on the computer that has the program. `./oplang run`, `demo` and `deploy` do not do that yet: see SERVER.md. Without it, runs wait.
+- When a run has ended, everything that it started ends too. Its folder is its own, empty but for the files that you give it, and removed after it. After 10 MB of output, or 200,000 lines, it is ended. A run that waits for a day, of a program that the app does not have any more, ends too. The value of a `SecretKey` that it gets is replaced in its output before that is saved.
+- `./app serve` never starts one. That does `./app work`, a second process next to it with the same settings, on the computer that has the program. `./oplang run --programs` and `demo --programs` do that while you write, with the programs of your own computer, and `deploy` sets it up on the server. Without it, runs wait.
 - **A program can do all that its user on the server can**, such as reading files there. The compiler does not know what it does. So give that user as little as possible, and tell the person that `STARTS PROGRAMS` in `oplang explain` is worth a look.
+
+What a program can do besides that stands behind it, next to `max` and `silent`, in any order:
+
+```
+program agent settings.agent_path { "PATH": "/usr/bin:/bin" } input max 60 minutes
+program video "/usr/bin/ffmpeg" memory 2 GB processors 2 gives "out.mp4" max 20_000_000
+
+job answer(id: Id<Run>, line: Text) uses programs { agent.tell(id, line) }
+job convert(id: Id<Clip>) uses db.read, programs {
+  let c = db.one(Clip any_owner where .id == id)?
+  video.start(c.id, ["-nostdin", "-i", "in.mov", "out.mp4"], heard, converted, { "in.mov": c.original })
+}
+job converted(id: Id<Clip>, how: Ended) uses db.write {
+  if let f = how.file("out.mp4") { db.update(Clip any_owner where .id == id set .smaller = f) }
+}
+```
+
+- `input`: it can read what you tell it. `agent.tell(row.id, text)` gives it one line, and `agent.close(row.id)` says that nothing more comes, which many programs wait for before they end. Both are for a job, also while the run still waits, and do nothing when none runs. A line has at most 100,000 bytes and no line break, and a run gets at most 1,000 lines and 1 MB. Who may answer is up to you: look the row up as the person who asks, before the route starts the job.
+- `terminal`: for a program that only works in a terminal, or says more there. It gets one of 200 by 50 characters. What it draws arrives as plain lines, without colors, and its errors are among them, so `how.errors()` is empty. With `input` as well, a line that you tell it is typed there, with at most 4,000 bytes.
+- `memory 2 GB` (or `MB`) and `processors 2`: how much one run with all that it starts gets. One that needs more memory is ended, and `how.why()` says so. More processors than that only make it slower. **Only a service of systemd can keep it to that**, like the one that `deploy` makes. Elsewhere `./app work` says at its start that nothing does.
+- A file from a column goes to it with the name that you write: `{ "in.mov": c.original }`, as the last argument of `start`. It lies in the folder where the program starts. It has to be there, so write `c.small?` for a column with a `File?`.
+- `gives "out.mp4" max 20_000_000` is a file that it leaves in that folder, with its largest size in bytes (at most 25 MB). `how.file("out.mp4")` is a `File?`: `none` if there was none, or it was larger. Save it in a column, because otherwise it goes after 7 days. What is in it is as little to be trusted as an upload.
 
 ## Habits from other languages that do not work here
 
@@ -1227,7 +1249,22 @@ test "a note is only for who wrote it" {
 - `as ann` is a visitor with a name that you make up. Each has a browser of their own, which keeps its cookies until the end of the test.
 - Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. Files and JSON cannot be sent.
 - After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
-- Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, mail is not sent, and jobs do not run, so no program starts. In programs with tables of another program, only tests of functions work: a test that opens a page or adds a row fails there and says why.
+- Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, mail is not sent, and jobs do not run by themselves. No program of the server ever starts: see below. In programs with tables of another program, only tests of functions work: a test that opens a page or adds a row fails there and says why.
+
+**What a program of the server says** is made up by the test, after a page has asked for the run:
+
+```
+test "an answer is on the page" {
+  ...
+  as ann post "/runs" { question: "What is new?" }
+  as agent say ["Let me see.", "Nothing."]
+  as agent end 0
+  as ann get "/runs/1"
+  assert text contains "Nothing." and text contains "Done"
+}
+```
+
+`agent` is the name of the program here. `say` gives lines to its `heard`, and `end` with the number that it ends with calls its `ended`, with what it wrote as errors and the files that it `gives`, if you like: `as agent end 1 { errors: "no money left" }` or `as video end 0 { "out.mp4": "as text" }`. Right before that, and after it, the jobs run that are due. Both are about the oldest run of that program that has not ended.
 
 **Rows that no form makes**, like those that a job gets from another service, are added by the test itself, before it opens a page:
 
@@ -1267,7 +1304,7 @@ enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "the
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
-server_program = "program" name expr [ "{" { string ":" expr } "}" ] [ "max" time ] [ "silent" time ] ;    (* as in service, and a time is `90 minutes` or `2 hours` *)
+server_program = "program" name expr [ "{" { string ":" expr } "}" ] { "max" time | "silent" time | "input" | "terminal" | "memory" int ( "MB" | "GB" ) | "processors" int | "gives" string "max" int { "," string "max" int } } ;    (* as in service, a time is `90 minutes` or `2 hours`, and each at most once *)
 guest     = "guest" name string [ "own" "address" ] [ "light" "and" "dark" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
 visits    = "visits" Name "keep" int "days" ;
 field     = name ":" kind { limit | "unique" | "cascade" | "in" "any" "order" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
@@ -1285,7 +1322,9 @@ access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "w
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
 test      = "test" string "{" { "assert" expr | statement
-            | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ name ":" expr { "," name ":" expr } ] "}" ] } "}" ;    (* the statement is no `return` *)
+            | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ name ":" expr { "," name ":" expr } ] "}" ]
+            | "as" name "say" expr
+            | "as" name "end" expr [ "{" ( name | string ) ":" expr { "," ( name | string ) ":" expr } "}" ] } "}" ;    (* the statement is no `return`, and `say` and `end` are for a `program` *)
 
 block     = "{" { statement } "}" ;
 statement = ( "let" | "var" ) name [ ":" kind ] "=" expr

@@ -31,7 +31,7 @@ A mistake in any of these can open a site, whatever the program says:
 - **The compiler.** It decides what is refused, and it writes the queries that ask whether someone may see a row. A small second part looks at the finished queries once more. It only sees whether each one asks for whom it is, and not whether it asks the right thing.
 - **The part that is in every program** (`runtime/`): the web server, signing in, forms and files, and the connection to the database. It has no `unsafe` code of its own, but the packages that it uses do.
 - **About 120 packages of others**, the Rust compiler, and Postgres, or MySQL and MariaDB where you use them.
-- **Every program that the app starts** with `program`. It can do all that the user of the app can. `explain` lists them under `STARTS PROGRAMS`, with who can start each.
+- **Every program that the app starts** with `program`. It can do all that the user of `./app work` can. After `oplang deploy` that is a user of its own, which gets at neither the settings nor the database of the site. With `oplang run --programs`, it is you. `explain` lists them under `STARTS PROGRAMS`, with who can start each.
 - **On the server:** Linux, systemd, Caddy, and whoever can sign in there as `root`.
 - **On your computer:** Docker, and `oplang` itself. A checksum shows that it got to you whole. That it was built on GitHub from this code is only checked where GitHub's own tool `gh` is there and signed in.
 - **GitHub**, which builds the releases, and whoever may press the button for one.

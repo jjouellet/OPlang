@@ -537,6 +537,24 @@ impl Boss {
     }
 }
 
+/// Runs all that are due, one after the other, until there is none. For tests.
+#[cfg(feature = "programs")]
+pub(crate) async fn due<A: App>(at: Database, pool: Rc<Pool>) -> Result<(), String> {
+    let boss = Boss {
+        at, pool, places: 1, plans: vec![], names: A::JOBS.iter().map(|n| n.to_string()).collect(), all: A::JOBS, db: Mutex::default(), busy: RefCell::default(),
+        turns: RefCell::default(), sure: Rc::default(), planned: Cell::new(None), known: RefCell::default(), programs: A::PROGRAMS.iter().map(|p| p.name).collect(),
+    };
+    for _ in 0..MOST_DUE {
+        match boss.next().await? {
+            Ok(job) => one::<A>(&boss, job).await,
+            Err(_) => return Ok(()),
+        }
+    }
+    Err(format!("after {MOST_DUE} jobs, there are still others that they have started"))
+}
+#[cfg(feature = "programs")]
+const MOST_DUE: usize = 10_000;
+
 /// Runs one from its start to its end.
 async fn one<A: App>(boss: &Boss, job: Taken) {
     // What it does is what a request does that nobody waits for, and that may take longer.

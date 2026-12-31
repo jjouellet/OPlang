@@ -1894,6 +1894,67 @@ program tool "/bin/tool" max 25 hours
 program tool "/bin/tool"
 fn f(id: Id<Note>) uses programs { tool.stop(id) }
 test "x" { f(db.insert(Note { owner: db.insert(User { email: "a@b.cd", password: password.hash("a long password"), name: "a" })?.id, title: "x" }).id) as ann get "/login" }
+//# ok a program that reads, gets files and gives some, with limits
+table Clip owned by person { person: Id<User> original: File small: File? }
+settings { word: Text }
+program agent "/bin/agent" { "WORD": "{settings.word}" } silent 5 minutes input terminal processors 2 max 1 hour memory 512 MB
+program video "/bin/video" gives "out.mp4" max 20_000_000, "sound_2.ogg" max 1 memory 2 GB
+job begin(id: Id<Clip>, first: Text) uses db.read, programs {
+  let c = db.one(Clip any_owner where .id == id)?
+  video.start(c.id, ["-i", "in.mov", "out.mp4"], heard, ended, { "in.mov": c.original, "in-2.mov": c.small? })
+  agent.start(c.id, [], heard, ended)
+  agent.tell(c.id, "about {first}")
+  agent.close(c.id)
+}
+job heard(id: Id<Clip>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Clip>, how: Ended) uses db.write { if let f = how.file("out.mp4") { db.update(Clip any_owner where .id == id set .small = f) } }
+test "it says something" {
+  let word = "two"
+  as agent say ["one", word]
+  as agent end 1 { errors: "no {word}" }
+  as video end 0 { "out.mp4": "not a film", "sound_2.ogg": "" }
+  as ann get "/login"
+  assert status == 200
+}
+//# OP510 OP510 a program that does not read
+program tool "/bin/tool"
+job begin(id: Id<Note>) uses programs { tool.tell(id, "x") tool.close(id) }
+//# OP510 a visitor who tells a program something, without a job
+program tool "/bin/tool" input
+route POST "/x" access signed_in(user) uses programs { tool.tell(user.id, "x") return json(1) }
+//# OP510 a route for everyone that tells one something
+program tool "/bin/tool" input
+job answer(id: Id<Note>, line: Text) uses programs { tool.tell(id, line) }
+route POST "/x/{id: Id<Note>}" access public(visitor) limit 5 per hour uses jobs { let _v = visitor jobs.start(answer(id, "x")) return json(1) }
+//# OP105 OP105 OP102 OP510 OP105 OP105 files for a program that do not fit
+program tool "/bin/tool"
+table Clip { file: File }
+job begin(id: Id<Note>, name: Text, clip: Id<Clip>) uses programs, db.read {
+  let c = db.one(Clip where .id == clip)?
+  tool.start(id, [], heard, ended, { "../x": c.file, "-x": c.file, "a": c.file, "a": c.file, "{name}": c.file })
+  tool.start(id, [], heard, ended, { "a": "text" })
+  tool.start(id, [], heard, ended, ["a"])
+}
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP510 OP510 a file that no program makes
+program tool "/bin/tool" gives "a.txt" max 10
+job ended(id: Id<Note>, how: Ended) uses log { let _all = [how.file("b.txt") == none, how.file("{id}") == none] log.info("{id}") }
+//# OP105 OP102 OP306 files that a program cannot give
+program tool "/bin/tool" gives "a/b" max 10, "c" max 10, "c" max 10, "d" max 30_000_000
+//# OP001 the same twice behind a program
+program tool "/bin/tool" input max 5 minutes input
+//# OP001 no memory at all
+program tool "/bin/tool" memory 0 MB
+//# OP001 memory without a unit
+program tool "/bin/tool" memory 512
+//# OP001 no processors
+program tool "/bin/tool" processors 0
+//# OP101 OP101 a visitor who says something in a test
+test "x" { as ann say ["x"] as ann end 0 as ann get "/login" assert status == 200 }
+//# OP510 OP105 OP105 what a program cannot have done in a test
+program tool "/bin/tool" gives "a.txt" max 10
+test "x" { as tool end 0 { "b.txt": "x" } as tool say "x" as tool end "x" as ann get "/login" assert status == 200 }
 //# ok a type of the program's own with that name
 type Ended { at: Int }
 fn f(e: Ended) -> Int { return e.at }

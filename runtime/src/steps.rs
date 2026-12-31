@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ pub struct World {
     all: BTreeMap<&'static str, BTreeMap<String, String>>,
     database: Option<(String, String)>,
     log: PathBuf,
+    own: PathBuf,
 }
 /// What came back.
 pub struct Seen<'a> {
@@ -89,6 +90,19 @@ pub fn untrue() -> Stop {
 pub fn nothing() -> Stop {
     Stop::Internal("there is nothing before the `?`".into())
 }
+/// This program with what only a test gives it: nothing of a real site, so that a test says
+/// the same everywhere.
+fn command<A: App>(own: &Path, what: &str, port: u16, database: Option<&(String, String)>) -> Command {
+    let mut c = Command::new(own);
+    c.arg(what).env_clear().envs(A::MADE_UP.iter().copied());
+    // A job would run at some moment, and a test would not always say the same.
+    c.envs([("HOST", "127.0.0.1"), ("OP_THREADS", "1"), ("OP_MAIL", "log"), ("OP_JOBS", "0")]).env("PORT", port.to_string()).env("OP_URL", format!("http://127.0.0.1:{port}"));
+    if let Some((url, _)) = database {
+        c.env("DATABASE_URL", url);
+    }
+    c.stdin(Stdio::null());
+    c
+}
 /// Which line ended a test, and why.
 pub fn ended(at: &str, why: Stop) -> String {
     let why = match why {
@@ -133,24 +147,18 @@ impl World {
             database = Some((within(&place, &name).ok_or_else(|| format!("{PLACE} is not an address of a database"))?, place));
         }
         let own = std::env::current_exe().map_err(|e| e.to_string())?;
-        let command = |what: &str| -> Result<Command, String> {
+        let to_log = |what: &str| -> Result<Command, String> {
             let out = to.try_clone().map_err(|e| e.to_string())?;
-            let mut c = Command::new(&own);
-            // Nothing of a real site, so that a test says the same everywhere.
-            c.arg(what).env_clear().envs(A::MADE_UP.iter().copied());
-            c.envs([("HOST", "127.0.0.1"), ("OP_THREADS", "1"), ("OP_MAIL", "log")]).env("PORT", port.to_string()).env("OP_URL", format!("http://127.0.0.1:{port}"));
-            if let Some((url, _)) = &database {
-                c.env("DATABASE_URL", url);
-            }
-            c.stdin(Stdio::null()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+            let mut c = command::<A>(&own, what, port, database.as_ref());
+            c.stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
             Ok(c)
         };
         let said = || std::fs::read_to_string(&log).unwrap_or_default().trim().to_string();
         let ready = || -> Result<Child, String> {
-            if database.is_some() && !command("migrate")?.status().map_err(|e| e.to_string())?.success() {
+            if database.is_some() && !to_log("migrate")?.status().map_err(|e| e.to_string())?.success() {
                 return Err(said());
             }
-            let mut server = command("serve")?.spawn().map_err(|e| e.to_string())?;
+            let mut server = to_log("serve")?.spawn().map_err(|e| e.to_string())?;
             let end = Instant::now() + WAIT;
             // Whatever answers there could also be something else.
             while !said().lines().any(|l| l.starts_with("Listening on ")) {
@@ -164,7 +172,7 @@ impl World {
             Ok(server)
         };
         match ready() {
-            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log }),
+            Ok(server) => Ok(World { server, port, all: BTreeMap::new(), database, log, own }),
             Err(why) => {
                 clear(&database, &log);
                 Err(format!("the program does not start: {why}"))
@@ -180,6 +188,40 @@ impl World {
         // That was waiting too, and all in one turn.
         cx.paused();
         seen
+    }
+    /// Lets a program say something, or end. The jobs that wait run before that, because one of
+    /// them can start it, and those that hear of it run after that.
+    #[cfg(feature = "programs")]
+    async fn play<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, what: crate::programs::Play<'_>) -> Result<(), Stop> {
+        cx.end(true, WAIT).await?;
+        let done = async {
+            self.due::<A>()?;
+            let (url, _) = self.database.as_ref().ok_or("there is no database")?;
+            let db = crate::connect(&Database::new(url)?).await?;
+            crate::programs::play(&db, p, what).await?;
+            self.due::<A>()
+        };
+        let done = done.await.map_err(Stop::Internal);
+        cx.paused();
+        done
+    }
+    #[cfg(feature = "programs")]
+    fn due<A: App>(&self) -> Result<(), String> {
+        let done = command::<A>(&self.own, "due", self.port, self.database.as_ref()).output().map_err(|e| e.to_string())?;
+        let said = String::from_utf8_lossy(&done.stderr);
+        // It would run again later, which no test waits for.
+        for l in said.lines().filter(|l| l.starts_with("[job]")) {
+            say!("      {l}");
+        }
+        if done.status.success() { Ok(()) } else { Err(format!("its jobs do not run: {}", said.trim())) }
+    }
+    #[cfg(feature = "programs")]
+    pub async fn says<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, lines: &[&str]) -> Result<(), Stop> {
+        self.play::<A>(cx, p, crate::programs::Play::Says(lines)).await
+    }
+    #[cfg(feature = "programs")]
+    pub async fn ends<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, code: i64, errors: &str, files: &[(&str, &str)]) -> Result<(), Stop> {
+        self.play::<A>(cx, p, crate::programs::Play::Ends { code, errors, files }).await
     }
     fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, fields: &[(&str, &str)]) -> Result<Seen<'a>, String> {
         let to = to.split('#').next().unwrap_or("");
@@ -319,7 +361,7 @@ mod tests {
             one.write_all(b"HTTP/1.1 200 OK\r\n\r\nslow").unwrap();
         });
         let log = std::env::temp_dir().join(format!("op_slow_{port}"));
-        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log };
+        let mut w = World { server: Command::new("true").spawn().unwrap(), port, all: BTreeMap::new(), database: None, log, own: PathBuf::new() };
         crate::testing(|cx| {
             rt.block_on(waiting(cx, async {
                 cx.tick();

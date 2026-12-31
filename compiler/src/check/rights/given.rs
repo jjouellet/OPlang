@@ -340,13 +340,17 @@ impl<'p> Look<'_, 'p> {
         for e in tests {
             self.asks(e, named(e), at, 0);
         }
-        for (t, filter) in finds {
+        self.finds(finds, at, 0);
+    }
+    /// What queries look for, in the rows that say who someone is.
+    fn finds(&mut self, all: Vec<(&'p str, &'p Expr)>, at: &Names<'p>, deep: usize) {
+        for (t, filter) in all {
             // Which row of theirs that is, and not a list of all who have some role.
             let Some((_, persons)) = self.lists.iter().find(|x| x.0.name == t) else { continue };
             let mut own = false;
             crate::walk::expr(filter, &mut |e| own |= matches!(&e.k, E::Col(c) if persons.contains(&c.as_str())));
             if own {
-                self.asks(filter, true, &Names { table: Some(t), ..at.clone() }, 0);
+                self.asks(filter, true, &Names { table: Some(t), ..at.clone() }, deep);
             }
         }
     }
@@ -378,23 +382,29 @@ impl<'p> Look<'_, 'p> {
         for f in calls.into_iter().filter(|_| deep < DEEP) {
             self.returns(f, Some(is), deep);
         }
+        // `db.count(Member where ...) > 0` asks for what the query looks for.
+        let mut finds = vec![];
+        crate::walk::expr(e, &mut |e| if let E::Db(_, q) = &e.k { finds.extend(q.filter.iter().map(|f| (&q.table[..], f))) });
+        self.finds(finds, at, deep);
         let of = if let E::Match(of, _) = &e.k { of } else { e };
         for (t, persons) in self.lists {
             let mut cols: Vec<&'p str> = vec![];
-            crate::walk::expr(of, &mut |x| {
+            expr_if(of, &mut |x| {
                 let c = match &x.k {
+                    E::Db(..) => return false,
                     E::Col(c) if at.table == Some(&t.name[..]) => c,
                     E::Field(on, c, _) => match &on.k {
                         // A name that nothing is known about can be a row of this table.
-                        E::Name(n) if self.g.p.choices(n).is_none() && n != "settings" && at.rows.get(n.as_str()).is_none_or(|x| *x == t.name) => c,
-                        _ => return,
+                        E::Name(n) if self.g.p.choices(n).is_none() && !["settings", "form", "query", "body"].contains(&n.as_str()) && at.rows.get(n.as_str()).is_none_or(|x| *x == t.name) => c,
+                        _ => return true,
                     },
-                    _ => return,
+                    _ => return true,
                 };
-                let Some(col) = self.g.col(t, c).filter(|c| !persons.contains(&c.name.as_str())) else { return };
+                let Some(col) = self.g.col(t, c).filter(|c| !persons.contains(&c.name.as_str())) else { return true };
                 if picked::chooses(col) || matches!(bare(&col.ty), Ty::Text | Ty::Int) {
                     cols.push(c);
                 }
+                true
             });
             // Someone's name or points say something only where the program names one of them.
             let mut fixed: Vec<&str> = vec![];

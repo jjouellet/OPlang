@@ -2741,6 +2741,8 @@ route GET \"/t/{{id: Id<Team>}}\" access signed_in(user) uses db.read {{ let m =
             (both, "return json(match m.role { Role.Owner => 2 else => 1 })", true),
             (both, "if rank(m.role) < 2 { return forbidden() } return json(1)", true),
             (both, "let o = db.one(Member for user where .team == id and .person == user.id and .role == Role.Owner)? return json(o.id)", true),
+            (both, "if db.count(Member for user where .team == id and .person == user.id and .role == Role.Owner) == 0 { return forbidden() } return json(m.id)", true),
+            (both, "if db.count(Member for user where .team == id and .role == Role.Owner) == 0 { return forbidden() } return json(m.id)", false),
             (both, "if user.id == m.person and m.role == Role.Owner { return json(2) } return json(1)", true),
             // Everyone who can give it has it, or it is not about what they may do.
             (both, "if m.role == Role.Member { return forbidden() } return json(1)", false),

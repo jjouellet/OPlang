@@ -49,6 +49,7 @@ const HELP: &str = "oplang: a language and web framework for AI to write
   oplang notices [path] [-o file]        write down the licenses of all that is built into
                                          the program, for when you give it to others
   oplang demo [path]                     run it with a throwaway database of its own
+  oplang stop [path]                     stop what run or demo has started there
   oplang guide                           print the language guide
   oplang practices                       print what compiles and can still be wrong
   oplang version                         say which version this is
@@ -866,7 +867,7 @@ fn run() -> Result<bool, String> {
         "changes" if paths.len() == 2 && paths.iter().all(|p| p.exists()) => {}
         "changes" => return Err("`changes` is a part of the script ./oplang, because it needs git. Run that, or give this the folders of both versions, the older one first".into()),
         "deploy" if site.is_some() && output.is_some() => {}
-        c @ ("demo" | "deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs more than there is in here. Run that")),
+        c @ ("demo" | "stop" | "deploy" | "backup" | "restore" | "move" | "remove") => return Err(format!("`{c}` is a part of the script ./oplang, because it needs more than there is in here. Run that")),
         "guide" => {
             print!("{GUIDE}");
             return Ok(true);

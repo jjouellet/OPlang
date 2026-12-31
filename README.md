@@ -93,7 +93,7 @@ cd my-shop
 oplang demo
 ```
 
-The first line puts one file, `oplang`, into `~/.local/bin`. It needs no root, and says what to do when your terminal does not find it. `oplang demo` downloads about 500 MB the first time: Rust and Postgres, in Docker. Once it says `Listening`, open http://localhost:8080. Ctrl+C stops it, and what was saved in there is gone.
+The first line puts one file, `oplang`, into `~/.local/bin`. It needs no root, and says what to do when your terminal does not find it. `oplang demo` downloads about 500 MB the first time: Rust and Postgres, in Docker. Once it says `Listening`, open http://localhost:8080. Ctrl+C stops it, or `oplang stop` in the same folder from anywhere else, and what was saved in there is gone.
 
 So far that is one empty page. Next, an AI makes a site out of it. Or look at one that is finished: a [notes app](examples/notes) with accounts and sharing, an [issue tracker](examples/tracker), and a [blog](examples/blog) with drafts and search. An AI wrote most of the last two, after reading only the guide.
 
@@ -126,7 +126,7 @@ In a chat app that cannot run commands, attach [GUIDE.md](GUIDE.md), save what i
 
 While you try a site out, `oplang demo` starts it again after every change to a file, and the pages that you have open then show the new version. It reads its settings from a file `.env` in its folder, with lines like `APP_SHOP_NAME=My shop`. Keep that file out of git, as the `.gitignore` in there does. `openssl rand -hex 32` makes a good secret key.
 
-`oplang run` does the same with a database of your own, so what is saved stays. With Docker Desktop, that needs a setting: Settings → Resources → Network → **Enable host networking**. In `oplang demo`, a site gets to a database on your own computer at `host.docker.internal` there, not at `localhost`.
+`oplang run` does the same with a database of your own, so what is saved stays. `oplang stop` stops that too. With Docker Desktop, that needs a setting: Settings → Resources → Network → **Enable host networking**. In `oplang demo`, a site gets to a database on your own computer at `host.docker.internal` there, not at `localhost`.
 
 ## Move an app you have
 

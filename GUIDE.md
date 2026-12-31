@@ -2,7 +2,7 @@
 
 Everything needed to write OPlang. It is written for an AI with no earlier knowledge of the language. The compiler is strict on purpose: when it refuses something, change the program, do not look for a way around it.
 
-Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own.
+Workflow: write `.opl` files in one folder, run `oplang check --json`, fix every problem, repeat until `"ok":true`, then `oplang test`. `oplang run` starts the app, and starts it again after every change to a file, which open pages then show by themselves. It needs a Postgres address in `DATABASE_URL`, and what its `settings` ask for. `oplang demo` does the same with a throwaway database of its own. `oplang stop` stops either of them.
 
 If you cannot run the compiler, say so: hand over the code as unchecked, and ask for the output of `oplang check`. If something is not in this guide, OPlang does not have it. Say that instead of inventing syntax.
 

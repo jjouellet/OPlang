@@ -411,6 +411,10 @@ impl Boss {
             }
             self.planned.set(Some(Instant::now()));
         }
+        // First, because its end can come at any moment. After the look for jobs, that end would
+        // be missed, and nobody would look again for a while.
+        #[cfg(feature = "programs")]
+        let busy: bool = self.programs && db.query_one(crate::programs::BUSY, &[]).await.map_err(trouble)?.get(0);
         loop {
             let (enough, own) = self.enough();
             let (had, last) = (self.turns.borrow().had.clone(), self.turns.borrow().own);
@@ -429,7 +433,7 @@ impl Boss {
         let soon: Option<f64> = db.query_one(SOON, &[&self.names]).await.map_err(trouble)?.get(0);
         let soon = soon.map_or(LOOK_AGAIN, |s| Duration::from_secs_f64(s.max(0.0)));
         #[cfg(feature = "programs")]
-        if self.programs && db.query_one(crate::programs::BUSY, &[]).await.map_err(trouble)?.get(0) {
+        if busy {
             return Ok(Err(soon.min(SHORT)));
         }
         Ok(Err(soon))

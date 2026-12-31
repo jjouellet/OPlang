@@ -176,6 +176,10 @@ def broken():
     id = ann.run("slow"); until(lambda: ann.out(id)); mark = f"starts-mark-{s.port}-end"; other = ann.run(f"stubborn {mark}"); until(lambda: len(alive(mark)) >= 4)
     ended = w.stop(); check("a worker that stops ends what it runs, and says so", ended == 0 and ann.over(id) == ann.over(other) == "Failed the server that it ran on stopped" and not alive(mark), (ended, ann.state(id), ann.state(other), w.said()[-500:]))
     id = ann.run("about"); time.sleep(1); check("without a worker, a run waits", ann.state(id).startswith("Working") and waits(s) == 1)
+    # One ends just after the server looked for news, and before it asks whether any still runs.
+    s.sql("""begin; lock table op_program; select pg_sleep(1); with run as (delete from op_program returning ended, whose, starter, parts) insert into op_job (name, input, starter)
+        select ended[1], jsonb_build_object(ended[2], whose::jsonb, ended[3], jsonb_build_object('how', 'stopped', 'code', null, 'errors', '', 'parts', parts)), starter from run; commit""")
+    check("an end is not missed between two looks", ann.over(id, 8) == "Failed it was stopped", ann.state(id))
     # A connection that breaks is no reason to say anything twice.
     w = Worker(s); ann.over(id); id = ann.run("count 150"); until(lambda: len(ann.out(id)) > 5)
     for _ in range(3): s.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and query like '%op_program%' and pid <> pg_backend_pid()"); time.sleep(.6)

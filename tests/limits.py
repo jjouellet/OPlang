@@ -674,7 +674,7 @@ def kept_answers():
 
 def the_same_as_fresh():
     """Two servers with the same rows: one keeps its answers, and one makes each of them again. Nobody may see a difference, whoever they are."""
-    few = {"OP_READERS": 2, "OP_WRITERS": 1}; s = Server(FEATURES, OP_KEEP_SECONDS=60, **few); fresh = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=0, **few)
+    few = {"OP_THREADS": 2, "OP_READERS": 2, "OP_WRITERS": 2}; s = Server(FEATURES, OP_KEEP_SECONDS=60, **few); fresh = Server(FEATURES, db=s.db, OP_KEEP_SECONDS=0, **few)
     chance = random.Random(9); names = ("kim", "lou")
     kim, lou = (token(s.ask("POST", "/register", {"email": f"{n}@example.com", "password": "correct horse"})[2]) for n in names)
     stories = [(int(s.ask("POST", "/stories", {"title": f"of {n} {i}"}, c)[1]), c) for i in range(3) for n, c in zip(names, (kim, lou))]

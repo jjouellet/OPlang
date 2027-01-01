@@ -84,6 +84,8 @@ pub enum Check {
     Say { who: String, lines: Expr, s: Span },
     /// `as agent end 0 { errors: "", "out.txt": "what is in it" }`. The errors have no name here.
     End { who: String, code: Expr, with: Vec<(Option<String>, Span, Expr)>, s: Span },
+    /// `as agent lost`: the worker that ran it is gone.
+    Lost { who: String, s: Span },
     /// Something that comes before that, like `db.insert(Note { ... })`.
     Do(Stmt, Span),
 }
@@ -432,6 +434,8 @@ pub struct Runs {
     pub processors: i64,
     /// The files that it makes, and how many bytes each can have.
     pub gives: Vec<(String, Span, i64)>,
+    /// How often one whose worker is gone can be started again, or 0.
+    pub again: i64,
 }
 /// What a program gets if it does not say so.
 pub const MOST_MINUTES: i64 = 60;
@@ -1169,9 +1173,9 @@ impl<'s> Parser<'s> {
                         self.eat(",");
                     }
                 }
-                let mut v = Runs { name, s, path, env, most: MOST_MINUTES, silent: 0, input: false, terminal: false, memory: 0, processors: 0, gives: vec![] };
+                let mut v = Runs { name, s, path, env, most: MOST_MINUTES, silent: 0, input: false, terminal: false, memory: 0, processors: 0, gives: vec![], again: 0 };
                 let mut had = vec![];
-                while let Some(word) = ["max", "silent", "input", "terminal", "memory", "processors", "gives"].into_iter().find(|w| self.is(w)) {
+                while let Some(word) = ["max", "silent", "input", "terminal", "memory", "processors", "gives", "again"].into_iter().find(|w| self.is(w)) {
                     if had.contains(&word) {
                         return self.fail(format!("`{word}` is there twice."));
                     }
@@ -1187,6 +1191,14 @@ impl<'s> Parser<'s> {
                             let T::Int(n @ 1..=1024) = self.tok else { return self.fail("Expected how many processors it can keep busy, from 1 to 1024, like `processors 2`.") };
                             self.next();
                             v.processors = n;
+                        }
+                        "again" => {
+                            let T::Int(n @ 1..=100) = self.tok else { return self.fail("Expected how often it can be started again, from 1 to 100, like `again 2 times`.") };
+                            self.next();
+                            if !self.eat("time") {
+                                self.expect("times")?;
+                            }
+                            v.again = n;
                         }
                         _ => loop {
                             let at = self.at;
@@ -1328,6 +1340,10 @@ impl<'s> Parser<'s> {
                         asserts.push(Check::Say { who, lines: self.expr()?, s });
                         continue;
                     }
+                    if self.eat("lost") {
+                        asserts.push(Check::Lost { who, s: (s.0, self.prev) });
+                        continue;
+                    }
                     if self.eat("end") {
                         let (code, mut with) = (self.expr()?, vec![]);
                         if self.eat("{") {
@@ -1344,7 +1360,7 @@ impl<'s> Parser<'s> {
                     }
                     let method = ["get", "post", "put", "patch", "delete"].into_iter().find(|m| self.eat(m));
                     let Some(method) = method else {
-                        return self.fail("Expected `get`, `post`, `put`, `patch` or `delete`, or for a program `say` or `end`.");
+                        return self.fail("Expected `get`, `post`, `put`, `patch` or `delete`, or for a program `say`, `end` or `lost`.");
                     };
                     let (to, mut fields) = (self.expr()?, vec![]);
                     if self.eat("{") {

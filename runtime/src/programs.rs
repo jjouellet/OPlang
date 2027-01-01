@@ -4,11 +4,13 @@
 //! saved together with the row, so nothing is told twice or gets lost on the way.
 //!
 //! Between that worker and each program is a small process, see `hold.rs`.
+use crate::db::Pool;
 use crate::schema::{OURS, PLAIN};
-use crate::server::{App, STOP_TIME};
+use crate::server::{guarded, App, COMMIT_TIME, MAX_ARENA, STOP_TIME};
 use crate::tls::Database;
 use crate::hold::{Wants, WORKERS};
-use crate::{Bad, Column, Ctx, FileId, Json, Query, SecretKey, Stop, Table};
+use crate::{Bad, Column, Ctx, FileId, Json, Query, Req, SecretKey, Stop, Table};
+use bumpalo::Bump;
 use rustix::fs::{openat, Mode, OFlags, CWD};
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::cell::{Cell, RefCell};
@@ -57,6 +59,8 @@ pub const PROGRAMS_TABLE: Table = Table {
         // The files that it gets, by the names that they have there.
         Column { name: "called", default: Some("'{}'"), ..LIST },
         Column { name: "files", sql: "bigint[]", default: Some("'{}'"), ..PLAIN },
+        // Which try this is, for one that goes on where another was lost.
+        Column { name: "tries", sql: "bigint", default: Some("1"), ..PLAIN },
     ],
     indexes: &["(\"starter\")"],
     uniques: &["\"name\", \"whose\""],
@@ -69,7 +73,7 @@ const TAKE: &str = "WITH busy AS (SELECT starter, count(*) AS n FROM op_program 
      UPDATE op_program SET taken = now(), seen = now() WHERE id = (\
      SELECT p.id FROM op_program p LEFT JOIN busy ON busy.starter IS NOT DISTINCT FROM p.starter \
      WHERE p.taken IS NULL AND p.name = ANY($1) AND (p.starter IS NULL OR p.starter <> ALL($2)) \
-     ORDER BY coalesce(busy.n, 0), p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED) RETURNING id, name, args, starter, called, files";
+     ORDER BY coalesce(busy.n, 0), p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED) RETURNING id, name, args, starter, called, files, whose, parts";
 /// What is new for those that run. Each worker knows how many lines it has passed on already.
 const LOOK: &str = "SELECT p.id, p.stop, p.closed, p.input[m.had + 1:] FROM op_program p JOIN unnest($1::bigint[], $2::int[]) m(id, had) ON m.id = p.id";
 const SIGN: &str = "UPDATE op_program p SET seen = now() FROM unnest($1::bigint[], $2::int[]) m(id, had) WHERE m.id = p.id RETURNING p.id, p.stop, p.closed, p.input[m.had + 1:]";
@@ -78,13 +82,15 @@ const SIGN: &str = "UPDATE op_program p SET seen = now() FROM unnest($1::bigint[
 const SAVE: &str = "WITH run AS (UPDATE op_program SET parts = $2 WHERE id = $1 AND parts + 1 = $2 RETURNING heard, whose, starter) \
      INSERT INTO op_job (name, input, starter) \
      SELECT heard[1], jsonb_build_object(heard[2], whose::jsonb, heard[3], $2::bigint, heard[4], to_jsonb($3::text[])), starter FROM run";
+// When someone wanted it to stop, it was stopped, also when its worker was gone before that
+// happened. Or the app would start it again, which is the one thing that they did not want.
 macro_rules! end {
     ($which:literal, $how:literal, $code:literal, $errors:literal) => {
         end!($which, $how, $code, $errors, "", "'{}'::jsonb")
     };
     ($which:literal, $how:literal, $code:literal, $errors:literal, $made:literal, $files:literal) => {
-        concat!("WITH run AS (DELETE FROM op_program WHERE ", $which, " RETURNING name, ended, whose, starter, parts)", $made, " INSERT INTO op_job (name, input, starter) \
-             SELECT ended[1], jsonb_build_object(ended[2], whose::jsonb, ended[3], jsonb_build_object('how', ", $how, "::text, 'code', ", $code, "::bigint, 'errors', ", $errors, "::text, 'parts', parts, 'files', ", $files, ")), starter FROM run RETURNING id")
+        concat!("WITH run AS (DELETE FROM op_program WHERE ", $which, " RETURNING name, ended, whose, starter, parts, tries, stop)", $made, " INSERT INTO op_job (name, input, starter) \
+             SELECT ended[1], jsonb_build_object(ended[2], whose::jsonb, ended[3], jsonb_build_object('how', CASE WHEN stop AND ", $how, "::text = 'lost' THEN 'stopped' ELSE ", $how, "::text END, 'code', ", $code, "::bigint, 'errors', ", $errors, "::text, 'parts', parts, 'tries', tries, 'files', ", $files, ")), starter FROM run RETURNING id")
     };
 }
 const END: &str = end!("id = $1", "$2", "$3", "$4");
@@ -117,6 +123,11 @@ const TAKING: Duration = Duration::from_secs(1);
 /// How long a program gets to end by itself, and how long until nobody waits any more.
 pub(crate) const POLITE: Duration = Duration::from_secs(5);
 pub(crate) const SWEEP: Duration = Duration::from_secs(5);
+/// How long it gets to ask for a token before each start, how often it tries that, and how long
+/// it waits in between.
+const TOKEN_TIME: Duration = Duration::from_secs(60);
+const TOKEN_TRIES: usize = 3;
+const TOKEN_AGAIN: Duration = Duration::from_secs(2);
 const AT_LAST: Duration = Duration::from_secs(20);
 const STOP_WRITING: Duration = Duration::from_secs(2);
 /// When a program ends because the whole service does, `hold` hears of that so soon.
@@ -161,12 +172,33 @@ pub struct More {
     pub processors: u64,
     /// The files that it makes, and how large each can be.
     pub gives: &'static [(&'static str, u64)],
+    /// Whether something in its environment is asked for just before each start.
+    pub fresh: bool,
 }
+/// What a program gets just before it starts: the name that it has there, the function that gave
+/// it, and the token, if there is one.
+pub type Token<'a> = (&'static str, &'static str, Option<SecretKey<'a>>);
+#[derive(Clone)]
 struct How {
     path: String,
     env: Vec<(&'static str, String)>,
     /// The keys among that, longest first, and what is written in place of each.
     keys: Vec<(String, String)>,
+}
+impl How {
+    /// What is written in place of each key. A key can be a part of a longer one. What a program
+    /// says is looked at line by line, so of a key with more of them, each line counts as well.
+    /// Only not a short one, like a `}`, which can be anything.
+    fn hides(&mut self, more: impl Iterator<Item = (String, String)>) {
+        for (key, name) in more {
+            if key.contains(['\n', '\r']) {
+                let whole = key.trim();
+                self.keys.extend(key.split(['\n', '\r']).map(str::trim).filter(|l| l.len() >= 8 || !l.is_empty() && *l == whole).map(|l| (l.to_string(), name.clone())));
+            }
+            self.keys.push((key, name));
+        }
+        self.keys.sort_by_key(|k| std::cmp::Reverse(k.0.len()));
+    }
 }
 impl Runs {
     pub const fn new(name: &'static str, most: u64, silent: u64, more: More) -> Self {
@@ -176,9 +208,9 @@ impl Runs {
         if !path.starts_with('/') {
             return Err(format!("the program {}: its path has to be a whole one, from the first `/`", self.name));
         }
-        let mut keys: Vec<_> = keys.into_iter().filter(|k| !k.1.0.is_empty()).map(|(name, k)| (k.0.to_string(), format!("[{name}]"))).collect();
-        keys.sort_by_key(|k| std::cmp::Reverse(k.0.len()));
-        let _ = self.how.set(How { path: path.into(), env, keys });
+        let mut how = How { path: path.into(), env, keys: vec![] };
+        how.hides(keys.into_iter().filter(|k| !k.1.0.is_empty()).map(|(name, k)| (k.0.to_string(), format!("[{name}]"))));
+        let _ = self.how.set(how);
         Ok(())
     }
 }
@@ -190,26 +222,29 @@ pub struct Ended<'a> {
     code: Option<i64>,
     errors: &'a str,
     parts: i64,
+    tries: i64,
     files: &'a [(&'a str, i64)],
 }
 impl<'a> Ended<'a> {
     pub fn read(j: &mut Json<'a>) -> Result<Self, Bad> {
         let (mut how, mut code, mut errors, mut parts) = (None, None, None, None);
         let arena = j.arena;
-        // An older version did not say this.
+        // An older version did not say these.
+        let mut tries = None;
         let mut files = crate::List::new_in(arena);
         j.object(|j, n| match n {
             "how" => j.member(&mut how, "how", Json::text),
             "code" => j.member(&mut code, "code", Json::int),
             "errors" => j.member(&mut errors, "errors", Json::text),
             "parts" => j.member(&mut parts, "parts", Json::int),
+            "tries" => j.member(&mut tries, "tries", Json::int),
             "files" => j.object(|j, n| {
                 files.push((&*arena.alloc_str(n), j.int()?));
                 Ok(())
             }),
             _ => j.skip(),
         })?;
-        Ok(Ended { files: files.into_bump_slice(), how: crate::given("how", how)?, code: code.flatten(), errors: crate::given("errors", errors)?, parts: crate::given("parts", parts)? })
+        Ok(Ended { tries: tries.flatten().unwrap_or(1), files: files.into_bump_slice(), how: crate::given("how", how)?, code: code.flatten(), errors: crate::given("errors", errors)?, parts: crate::given("parts", parts)? })
     }
     pub fn ok(self) -> bool {
         self.how == "status" && self.code == Some(0)
@@ -228,6 +263,10 @@ impl<'a> Ended<'a> {
     }
     pub fn parts(self) -> i64 {
         self.parts
+    }
+    /// 1 for the first, and one more each time that it was started again.
+    pub fn tries(self) -> i64 {
+        self.tries
     }
     /// A file that it has made, if it did.
     pub fn file(self, name: &str) -> Option<FileId> {
@@ -259,6 +298,23 @@ impl<'a> Ctx<'a> {
             return Err(Stop::Invalid(format!("{name} still runs for {whose}, or 100 that the same person has started are not done yet")));
         }
         Ok(())
+    }
+    /// Goes on with one whose worker is gone, if it can be tried again. Gives whether it does.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_again(&self, add: &Query, name: &str, whose: &str, args: &[String], heard: &[&str], ended: &[&str], files: &[(&str, FileId)], how: Ended<'_>, most: i64) -> Result<bool, Stop> {
+        if !how.lost() || how.tries > most {
+            return Ok(false);
+        }
+        let (called, files): (Vec<&str>, Vec<i64>) = files.iter().map(|f| (f.0, f.1.0)).unzip();
+        let free = self.signed.get() || self.chosen.get();
+        // The numbers of its parts go on, so what came out of both stays apart and in order. When
+        // there is one already, someone else has started it, and that one goes on.
+        self.exec(add, &[&name, &whose, &args, &heard, &ended, &(!free).then(|| self.sender()), &called, &files, &how.parts, &(how.tries + 1)]).await?;
+        Ok(true)
+    }
+    /// The id that a run is about, for a function that gives it a token.
+    pub fn whose<T>(&self, whose: &'a str, read: impl FnOnce(&mut Json<'a>) -> Result<T, Bad>) -> Result<T, Stop> {
+        Json::read(self.arena, whose, false, read).map_err(|b| Stop::Internal(format!("another version of the program started it, with something else: {b}")))
     }
     /// Gives one that waits or runs a line to read. For one that is over, there is nothing to do.
     pub async fn tell_program(&self, p: &Runs, whose: &str, line: &str) -> Result<(), Stop> {
@@ -450,7 +506,7 @@ impl Boss {
 }
 
 /// Starts what jobs ask for, until it is told to stop.
-pub(crate) fn work<A: App>(main: tokio::runtime::Runtime, database: Database, places: usize) -> Result<(), String> {
+pub(crate) fn work<A: App>(main: tokio::runtime::Runtime, database: Database, pool: Rc<Pool>, places: usize) -> Result<(), String> {
     use tokio::signal::unix::{signal, SignalKind};
     let names: Vec<&str> = A::PROGRAMS.iter().map(|p| p.name).collect();
     for p in A::PROGRAMS {
@@ -471,7 +527,7 @@ pub(crate) fn work<A: App>(main: tokio::runtime::Runtime, database: Database, pl
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
         let mut told = async || tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} };
         let mut last = signal(SignalKind::user_defined1()).map_err(|e| e.to_string())?;
-        let mut busy = Box::pin(look::<A>(database, names, places, groups, stopping));
+        let mut busy = Box::pin(look::<A>(database, pool, names, places, groups, stopping));
         // After an update, the worker of the old version only waits for what runs already.
         // Whoever writes the app tells its worker over its input that a newer one is there, and it
         // ends with them. Not with tokio, which would wait for that input at the end.
@@ -506,6 +562,7 @@ pub(crate) fn work<A: App>(main: tokio::runtime::Runtime, database: Database, pl
 pub(crate) enum Play<'a> {
     Says(&'a [&'a str]),
     Ends { code: i64, errors: &'a str, files: &'a [(&'a str, &'a str)] },
+    Lost,
 }
 /// Does this for the first of its runs that is not over.
 pub(crate) async fn play(db: &Client, p: &Runs, what: Play<'_>) -> Result<(), String> {
@@ -518,6 +575,9 @@ pub(crate) async fn play(db: &Client, p: &Runs, what: Play<'_>) -> Result<(), St
     match what {
         Play::Says(lines) => {
             db.execute(SAVE, &[&id, &(parts + 1), &lines]).await.map_err(wrong)?;
+        }
+        Play::Lost => {
+            db.execute(END, &[&id, &"lost", &None::<i64>, &""]).await.map_err(wrong)?;
         }
         Play::Ends { code, errors, files } => {
             let how = if stop { "stopped" } else { "status" };
@@ -545,9 +605,11 @@ enum Until {
     Done,
     Now,
 }
-async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, groups: Option<PathBuf>, mut stop: watch::Receiver<Until>) {
+async fn look<A: App>(at: Database, pool: Rc<Pool>, names: Vec<&str>, places: usize, groups: Option<PathBuf>, mut stop: watch::Receiver<Until>) {
     let boss = Rc::new(Boss { at, db: Mutex::default(), runs: RefCell::default(), stopping: Cell::new(false), groups });
     let mut running = JoinSet::new();
+    let resting = pool.clone();
+    tokio::task::spawn_local(async move { resting.rest().await });
     let (mut signed, mut swept, mut well) = (Instant::now(), None::<Instant>, true);
     loop {
         let until = *stop.borrow_and_update();
@@ -597,16 +659,20 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, groups: Opt
                 let Some(r) = db.query_opt(TAKE, &[&names, &full]).await.map_err(trouble)? else { break };
                 let (name, args): (String, Vec<String>) = (r.get(1), r.get(2));
                 let files: Vec<(String, i64)> = r.get::<_, Vec<String>>(4).into_iter().zip(r.get::<_, Vec<i64>>(5)).collect();
+                let whose: String = r.get(6);
                 let (line, lines) = mpsc::unbounded_channel();
                 let Some(p) = A::PROGRAMS.iter().find(|p| p.name == name) else { continue };
                 let run = Rc::new(Run {
-                    id: r.get(0), name, starter: r.get(3), stop: Cell::new(false), gone: Cell::new(false), parts: Cell::new(0), last: Cell::new(Instant::now()), said: Cell::new(0), lines: Cell::new(0),
+                    id: r.get(0), name, starter: r.get(3), stop: Cell::new(false), gone: Cell::new(false), parts: Cell::new(r.get(7)), last: Cell::new(Instant::now()), said: Cell::new(0), lines: Cell::new(0),
                     told: Cell::new(0), closed: Cell::new(false), line,
                 });
                 boss.runs.borrow_mut().insert(run.id, run.clone());
-                let boss = boss.clone();
+                let (boss, pool) = (boss.clone(), pool.clone());
                 running.spawn_local(async move {
-                    if crate::server::caught(one(&boss, p, &run, &args, &files, lines)).await.is_none() {
+                    if crate::server::caught(async {
+                        let tokens = async || tokens::<A>(&pool, &run, &whose).await;
+                        one(&boss, p, &run, &args, &files, lines, tokens).await
+                    }).await.is_none() {
                         // Nobody gives a sign of life for it now, so it is lost in a minute.
                         log!("[error] program {} {}: watching it crashed, so it ends.", run.name, run.id);
                     }
@@ -642,19 +708,77 @@ async fn look<A: App>(at: Database, names: Vec<&str>, places: usize, groups: Opt
     }
 }
 
+/// Why there is no token, for whoever reads the log.
+fn short(why: Stop) -> String {
+    match why {
+        Stop::Internal(why) | Stop::Invalid(why) => why,
+        Stop::Refused(_, why) => why.into(),
+        Stop::NotFound => "something is not there that it asks for with `?`".into(),
+        Stop::Conflict => "this conflicts with a change that already happened".into(),
+        Stop::Busy => format!("the database or a service is busy, or it took more than {} seconds", TOKEN_TIME.as_secs()),
+        Stop::Forbidden | Stop::SignIn => "nobody is signed in".into(),
+    }
+}
+/// Asks the app for the tokens that one gets, just before it starts. They are never saved: they
+/// go from here into its environment.
+async fn tokens<A: App>(pool: &Rc<Pool>, run: &Run, whose: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let (mut told, mut tries) = (String::new(), 0);
+    loop {
+        // Like a page: it only reads, and keeps no connection while it waits for the service.
+        let Ok(req) = hyper::Request::get("/").body(()) else { return Err("there is no token for it".into()) };
+        let (req, mut arena) = (Req::new(req.into_parts().0, [127, 0, 0, 1].into(), None), Bump::new());
+        arena.set_allocation_limit(Some(MAX_ARENA));
+        let asked = {
+            let cx = &Ctx::new(&arena, &req, pool);
+            // Nobody waits for it in a browser.
+            cx.chosen.set(true);
+            let asked = guarded(cx, &mut crate::limits::Held::default(), TOKEN_TIME, A::tokens(cx, &run.name, arena.alloc_str(whose))).await;
+            let _ = cx.end(false, COMMIT_TIME).await;
+            asked.map(|all| all.into_iter().map(|(name, from, t)| (name, from, t.filter(|t| !t.0.is_empty()).map(|t| t.0.to_string()))).collect::<Vec<_>>())
+        };
+        arena.reset();
+        tries += 1;
+        // The service can be away for a moment too, and then there is none.
+        let why = match asked {
+            Ok(all) => match all.iter().find(|t| t.2.is_none()) {
+                None => return Ok(all.into_iter().filter_map(|(name, _, t)| Some((name, t?))).collect()),
+                Some((name, from, _)) => format!("`{from}` gave no {name}"),
+            },
+            Err(why) => {
+                run.later(format!("its token: {}", short(why)), &mut told);
+                "asking for its token did not work, and the log says why".into()
+            }
+        };
+        if tries == TOKEN_TRIES {
+            return Err(why);
+        }
+        sleep(TOKEN_AGAIN).await;
+    }
+}
 /// Runs one from its start to its end, and says how it ended.
-async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String, i64)], mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
-    let Some(how) = p.how.get() else { return };
+async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String, i64)], mut lines: mpsc::UnboundedReceiver<Vec<u8>>, tokens: impl AsyncFn() -> Result<Vec<(&'static str, String)>, String>) {
+    let Some(mut how) = p.how.get().cloned() else { return };
     log!("[program] {} {} starts", run.name, run.id);
     let mut tail = Tail::default();
-    let folder = folder(how);
+    let folder = folder(&how);
     let group = boss.groups.as_ref().and_then(|all| group(&all.join(format!("run-{}", run.id)), &p.more, run));
     let wants = Wants { filled: !files.is_empty(), keeps: !p.more.gives.is_empty(), input: p.more.input, terminal: p.more.terminal };
     let mut off = None;
     let ready = match &folder {
-        // Large files, or a slow database, can take long. Someone can stop it before it has begun.
-        Ok(f) if wants.filled => tokio::select! {
-            done = fill(boss, run, f, files) => done,
+        // Large files, a slow database or a service can take long. Someone can stop it before it has begun.
+        Ok(f) if wants.filled || p.more.fresh => tokio::select! {
+            done = async {
+                if wants.filled {
+                    fill(boss, run, f, files).await?;
+                }
+                // Last, so that as much as possible of its hour is left.
+                if p.more.fresh {
+                    let all = tokens().await.map_err(std::io::Error::other)?;
+                    how.hides(all.iter().map(|(name, t)| (t.clone(), format!("[{name}]"))));
+                    how.env.extend(all);
+                }
+                Ok(())
+            } => done,
             why = async {
                 loop {
                     if let Some(why) = boss.called_off(run) {
@@ -673,10 +797,11 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
     // Until here, it had nothing to say.
     run.last.set(Instant::now());
     let mut made = vec![];
-    let (mut how, code) = match ready.and_then(|()| folder.as_ref().map_err(|e| std::io::Error::other(e.to_string()))).and_then(|f| hold_it(how, wants, group.as_deref(), f, args)) {
+    let what = how;
+    let (mut how, code) = match ready.and_then(|()| folder.as_ref().map_err(|e| std::io::Error::other(e.to_string()))).and_then(|f| hold_it(&what, wants, group.as_deref(), f, args)) {
         Err(_) if off.is_some() => (off.unwrap_or("lost"), None),
         Err(why) => {
-            tail.push(format!("{}: {why}", how.path).as_bytes());
+            tail.push(format!("{}: {why}", what.path).as_bytes());
             ("none", None)
         }
         Ok((mut child, mut line, out, err)) => {
@@ -711,7 +836,7 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
                         end_group();
                     }
                 };
-                let work = async { tokio::join!(listen(boss, run, p, out, err, &mut tail), hear) };
+                let work = async { tokio::join!(listen(boss, run, p, &what.keys, out, err, &mut tail), hear) };
                 let limits = async {
                     let reason = loop {
                         sleep(LOOK_AGAIN / 2).await;
@@ -763,7 +888,7 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
                     (Some(n), ..) => ("status", n.parse::<i64>().ok()),
                     (_, Some(n), _) => ("signal", n.parse().ok()),
                     (.., Some(why)) => {
-                        tail.push(format!("{}: {why}", how.path).as_bytes());
+                        tail.push(format!("{}: {why}", what.path).as_bytes());
                         ("none", None)
                     }
                     _ => ("lost", None),
@@ -788,7 +913,7 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
     if let Ok(folder) = folder {
         let _ = tokio::task::spawn_blocking(|| std::fs::remove_dir_all(folder)).await;
     }
-    let errors = tail.text(&p.how.get().unwrap().keys);
+    let errors = tail.text(&what.keys);
     if made.is_empty() {
         boss.surely(run, END, &[&run.id, &how, &code, &errors]).await;
     } else {
@@ -955,9 +1080,8 @@ fn fetch(folder: &Path, gives: &[(&'static str, u64)], who: &str) -> Vec<(&'stat
 }
 
 /// Saves what comes out, until nobody can write there any more.
-async fn listen(boss: &Boss, run: &Run, p: &Runs, mut out: impl AsyncRead + Unpin, mut err: impl AsyncRead + Unpin, tail: &mut Tail) {
+async fn listen(boss: &Boss, run: &Run, p: &Runs, keys: &[(String, String)], mut out: impl AsyncRead + Unpin, mut err: impl AsyncRead + Unpin, tail: &mut Tail) {
     let (mut a, mut b) = (vec![0; 32 << 10], vec![0; 4 << 10]);
-    let keys = p.how.get().map_or(&[][..], |h| &h.keys);
     let (mut lines, mut ready, mut open) = (Lines::new(keys), vec![], (true, true));
     let mut screen = p.more.terminal.then(Screen::default);
     let mut due = tokio::time::Instant::now();
@@ -1271,6 +1395,21 @@ mod tests {
         assert!(said.chars().count() <= ERRORS && !said.contains("key") && said.ends_with("[APP_A]"));
     }
     #[test]
+    fn a_token_that_is_only_for_one_run() {
+        let p = Runs::new("x", 1, 1, More { input: false, terminal: false, memory: 0, processors: 0, gives: &[], fresh: true });
+        p.ready("/x", vec![], vec![("APP_KEY", SecretKey("abc")), ("APP_NONE", SecretKey(""))]).unwrap();
+        let mut how = p.how.get().unwrap().clone();
+        how.hides([("abcdef".to_string(), "[GH_TOKEN]".to_string())].into_iter());
+        // The longer one first, or the end of it would come out.
+        assert_eq!(without(b"abcdef abc".to_vec(), &how.keys), b"[GH_TOKEN] [APP_KEY]");
+        assert_eq!(without(b"abcdef abc".to_vec(), &p.how.get().unwrap().keys), b"[APP_KEY]def [APP_KEY]");
+        // One of several lines comes out line by line. What is short in there can be anything.
+        how.hides([("-----BEGIN KEY-----\r\nMIIEvQIBADANBg\n}\n".to_string(), "[PEM]".to_string())].into_iter());
+        let (mut lines, mut said) = (Lines::new(&how.keys), vec![]);
+        lines.push(b"k=-----BEGIN KEY-----\r\nMIIEvQIBADANBg\n}\nabc\n", &mut said);
+        assert_eq!(said, ["k=[PEM]", "[PEM]", "}", "[APP_KEY]"]);
+    }
+    #[test]
     fn how_one_ended() {
         let arena = crate::Bump::new();
         let read = |s| Json::read(&arena, s, false, Ended::read).ok().unwrap();
@@ -1278,6 +1417,9 @@ mod tests {
         assert!(e.ok() && !e.stopped() && e.code() == Some(0) && e.parts() == 3);
         let e = read(r#"{"how": "signal", "code": 9, "parts": 0, "errors": "oh"}"#);
         assert!(!e.ok() && e.code().is_none() && e.errors() == "oh" && e.why() == "something ended it by force");
-        assert!(read(r#"{"how": "lost", "code": null, "parts": 0, "errors": ""}"#).lost());
+        // An older version did not say how often.
+        let e = read(r#"{"how": "lost", "code": null, "parts": 0, "errors": ""}"#);
+        assert!(e.lost() && e.tries() == 1);
+        assert_eq!(read(r#"{"how": "lost", "code": null, "parts": 4, "tries": 3, "errors": ""}"#).tries(), 3);
     }
 }

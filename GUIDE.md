@@ -135,7 +135,7 @@ Methods:
 - Dates and times stay within the years 1 to 9999. When `plus_days`, `plus_months` or `plus_seconds` would leave them, the request ends with status 500, like for a number that is too large.
 - Url: `full()` is the whole address as Text, for places outside of this site: `url.to("/posts/{id}").full()`. For pages of this site it starts with what the server has in `OP_URL`, like `https://example.com`. Without that, it only works on the server itself.
 
-Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. Keep a `zone: Zone` in the User table, and let people choose: `<select name="zone" aria-label="Time zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
+Time zones: a `Time` has none, so it is shown for a zone, and made from what someone types with `form.day.at(form.time, zone)`. Changes of the clocks are taken care of. A server cannot see which zone a visitor is in. `<time local={...}>` lets the browser write a moment in that zone ([Pages that change by themselves](#pages-that-change-by-themselves)). For anything else, keep a `zone: Zone` in the User table, and let people choose: `<select name="zone" aria-label="Time zone">{for z in time.zones() { <option selected={z == user.zone}>{z}</option> }}</select>`.
 
 Languages: dates and numbers are written differently in each. These methods take a `Language`:
 
@@ -660,9 +660,11 @@ You only write the word `live`. OPlang brings the one script that this takes, an
   With several lists in the same form, items can go from one to another. The route gets ids from the browser, so check whose they are, as everywhere.
 - **Without any script:** `<details><summary>More</summary>...</details>` opens and closes, and with the same `name` on several, only one is open. `<button popovertarget="menu">Menu</button> <div id="menu" popover="auto">...</div>` is a menu. `<button commandfor="sure" command="show-modal">Delete</button> <dialog id="sure">...</dialog>` asks something first, and `command="close"` closes it.
 - **Where someone is:** `<button type="button" locate="We could not find out where you are.">Near me</button>` in a form fills in its inputs `lat` and `lng`, once the visitor says yes to the browser. The text is what they read when it does not work. The form needs both inputs, like `<input type="hidden" name="lat"/>`. On a form with `live` and without `method="post"`, the page changes at once.
+- **Copying:** `<code id="key">{key}</code> <button type="button" copy="key" copied="Copied">Copy</button>` copies the text of what has that id, or what is in it if that is a field. `copied` is what the button says for two seconds then.
+- **Times:** `<time local={r.starts}>{r.starts.date()} {r.starts.time()} UTC</time>` becomes that moment in the time zone and the language of the page where the visitor is, like `Dec 31, 2026, 3:04 PM`. `<time since={r.started}>{r.started.time()} UTC</time>` counts up by itself: `3:12`, and after an hour `1:03:12`. Take it out of a `live` part when it is over, as in `{if r.state == RunState.Working { <time since={r.started}>...</time> }}`. What you write in the element is for browsers without scripts.
 - **The camera** needs no script: `<input type="file" name="photo" accept="image/*" capture="environment"/>` opens it on a phone.
 - **Without a connection:** if there is a `route GET "/offline" access public`, browsers keep that page, with its styles and pictures, and show it when they cannot reach the site. It is fetched without cookies, so it is the same for everyone. Nothing else works then, and nothing that someone fills in is kept for later.
-- In a browser without scripts, forms load the next page. Sorting, `locate`, `guest` and forms to a route with `work` do not work there.
+- In a browser without scripts, forms load the next page. Sorting, `locate`, `copy`, `guest` and forms to a route with `work` do not work there.
 - Each open page is a connection, and every change that it hears of makes it ask for the page again, at most about four times a second. A page that is the same for everyone is then made once for all who have it open on the same server, and any other one for each of them. Keep such pages cheap: few queries, with a `limit`.
 
 ### Pages that are kept
@@ -713,7 +715,7 @@ guest editor "/_op/editor.js" takes Html
 
 **On a dark page**, the chart and the editor are dark too, if its CSS says so with `color-scheme`, next to its own dark colors: `:root { color-scheme: light dark }` to go by the visitor's computer, or `.dark { color-scheme: dark }` for the part with that class, when the visitor chooses. A map is always light. Any other script is on white, so that its dark letters can be read. One that has colors for both says so where it is declared, like `guest board "/board.js" light and dark takes [Move]`, and uses `light-dark(#333, #ddd)` in its CSS. Do not set `colorScheme` in the script for that: the frame would be white until it runs.
 
-`text.markup()` makes `Html` of a Text with `# heading` (also `##` and `###`), `**strong**`, `*other*`, `` `code` ``, `[a link](https://example.com)`, `- item`, `1. item`, `> quote` and lines of code between two lines of three backticks. Nothing else can come out of it, whoever wrote the text. It also works without the editor, with a `<textarea>`.
+`text.markup()` makes `Html` of a Text with `# heading` (also `##` and `###`), `**strong**`, `*other*`, `` `code` ``, `[a link](https://example.com)`, `- item`, `1. item`, `> quote`, lines of code between two lines of three backticks, and tables: a line `| Name | Price |`, then `|---|---|`, then a line like the first for each row. Nothing else can come out of it, whoever wrote the text. It also works without the editor, with a `<textarea>`.
 
 **A script of your own, or of others**, is a file in `public`, like `guest board "/board.js" takes [Move]`. Never load the script of a service from its own site if there is a file that you can keep. In a cage there is an empty page and `op`:
 
@@ -745,7 +747,7 @@ return page(post.title, <article>...</article>, PageInfo {
   language: language("nl"),                   // of this page. Without it, `en`
   address: url.to("/posts/{post.slug}"),      // the main one, if the page has several
   feed: url.to("/feed.xml"),                  // RSS
-  hidden: post.draft                          // `true` keeps search engines away
+  hidden: post.draft                          // `true` keeps search engines away (`noindex`)
 })
 ```
 
@@ -1170,11 +1172,11 @@ job ended(id: Id<Run>, how: Ended) uses db.write {
 job stop(id: Id<Run>) uses programs { agent.stop(id) }
 ```
 
-- `program` names it, with its whole path in place or from a setting (`program agent settings.agent_path`). In the braces is **all** of its environment, from fixed text and settings: without `"PATH"` or `"HOME"` it has none. A name for a key, like `AGENT_KEY`, needs a `SecretKey`. `max` is how long it may run (60 minutes if you do not say so, at most 24 hours), and `silent` how long it may say nothing (10 minutes).
+- `program` names it, with its whole path in place or from a setting (`program agent settings.agent_path`). In the braces is **all** of its environment, from fixed text, settings and [tokens](#a-token-for-each-start): without `"PATH"` or `"HOME"` it has none. A name for a key, like `AGENT_KEY`, needs a `SecretKey`. `max` is how long it may run (60 minutes if you do not say so, at most 24 hours), and `silent` how long it may say nothing (10 minutes).
 - `agent.start(row.id, arguments, heard, ended)` starts it when the job has ended well. The id says what the run is about. Only one of a program runs for the same id at a time: while it does, another `start` fails, and the job is tried again later. Of one person, 100 can wait or run. `agent.stop(row.id)` ends it, and does nothing if none runs.
 - The arguments are a list that is written in place, with a text, number, choice or id in each. There is no shell, so nothing in them has a special meaning. But a program takes what begins with `-` for an option. So something that a visitor typed has to come after a fixed `"--"`, or behind the name of its option: `"--title={r.title}"`. **Look up whether the program knows `--`**, and whether the option right before it takes a value: in `["--title", "--", r.question]`, `--title` takes the `--`, and the question can be an option again. So write values behind their name, `"--title=..."`. They can be seen in the list of processes of the server, so no key goes in there.
 - `heard` and `ended` are jobs of your own with exactly these parameters, named without parentheses. `heard` gets the lines of its output, a few times a second, numbered from 1. Jobs run side by side, so **save the number and sort by it**, and expect that `ended` can come before the last `heard`: `how.parts()` says how many there are. A line longer than 16,000 letters comes in pieces.
-- `ended` comes once, however it ended. `how` has `ok()` (it ended by itself, with 0), `code()` (an `Int?`), `stopped()`, `lost()` (the server where it ran has stopped, and nobody starts it again by itself), `why()` in a few words, `errors()` with the end of what it wrote as errors, and `parts()`. An `ended` that starts a program again has to do that behind an `if`, because otherwise it would never stop.
+- `ended` comes once, however it ended. `how` has `ok()` (it ended by itself, with 0), `code()` (an `Int?`), `stopped()`, `lost()` (the server where it ran has stopped, and nobody starts it again by itself, see [below](#going-on-after-a-server-that-stopped)), `tries()` (1, and one more each time that it went on), `why()` in a few words, `errors()` with the end of what it wrote as errors, and `parts()`. An `ended` that starts a program again has to do that behind an `if`, because otherwise it would never stop.
 - Only a job can start one, with `uses programs`. **A route that is `public` cannot lead to one**, also not through a job or a function: let people sign in, best with a `when` and a `limit`. A visitor who may start one can make the server work, and spend money when the program does. What the compiler cannot see is a row: when a `public` route saves one, and a job with `every` starts a program for each new row, anyone can start it after all.
 - When a run has ended, everything that it started ends too. Its folder is its own, empty but for the files that you give it, and removed after it. After 10 MB of output, or 200,000 lines, it is ended. A run that waits for a day, of a program that the app does not have any more, ends too. The value of a `SecretKey` that it gets is replaced in its output before that is saved.
 - `./app serve` never starts one. That does `./app work`, a second process next to it with the same settings, on the computer that has the program. `./oplang run --programs` and `demo --programs` do that while you write, with the programs of your own computer, and `deploy` sets it up on the server. Without it, runs wait.
@@ -1201,6 +1203,46 @@ job converted(id: Id<Clip>, how: Ended) uses db.write {
 - `memory 2 GB` (or `MB`) and `processors 2`: how much one run with all that it starts gets. One that needs more memory is ended, and `how.why()` says so. More processors than that only make it slower. **Only a service of systemd can keep it to that**, like the one that `deploy` makes. Elsewhere `./app work` says at its start that nothing does.
 - A file from a column goes to it with the name that you write: `{ "in.mov": c.original }`, as the last argument of `start`. It lies in the folder where the program starts. It has to be there, so write `c.small?` for a column with a `File?`.
 - `gives "out.mp4" max 20_000_000` is a file that it leaves in that folder, with its largest size in bytes (at most 25 MB, and 100 MB for all files of one program). `how.file("out.mp4")` is a `File?`: `none` if there was none, or it was larger. Save it in a column, because otherwise it goes after 7 days. What is in it is as little to be trusted as an upload.
+
+### A token for each start
+
+A service can give a token that is only good for an hour, as GitHub does for an app. Name a function in the environment, without parentheses:
+
+```
+settings { hub_app: Text, hub_key: PrivateKey }
+service hub "https://api.github.com" { "user-agent": "my-app" }
+type Access { token: SecretKey }
+
+fn hub_token() -> SecretKey? uses http.write, secrets {
+  let pass = settings.hub_key.token({"iss": settings.hub_app}, 9)
+  return hub.post("/app/installations/1/access_tokens", {"permissions": {"contents": "read"}}, {"authorization": "Bearer {pass}"}).read(Access)?.token
+}
+program coder "/usr/local/bin/coder" { "GH_TOKEN": hub_token, "PATH": "/usr/bin:/bin" }
+```
+
+- `./app work` calls it just before each start, and the token goes from there into the environment. **It is never saved**, and in what the program says, `[GH_TOKEN]` stands in its place. Only for the token of this start: an older one that the program has kept in a file of its own is not recognized.
+- The function takes nothing, or the id that the run is about: `fn hub_token(id: Id<Run>) -> SecretKey?`. It gives a `SecretKey` or a `SecretKey?`, and uses nothing but `db.read`, `secrets`, `clock`, `random`, `log`, `http.read` and `http.write`. It can be called more than once for one start.
+- It has a minute. When it gives `none` or goes wrong, it is called again, three times in all. Then the program does not start, and `ended` hears it, with why in `how.errors()`.
+- A test never calls it, because it starts no program.
+- The program can do with the token all that the token can. So ask for one that can do little, and say so to the person.
+
+### Going on after a server that stopped
+
+Nobody starts a program twice by itself: what it did until then stays done. One that can go on by itself, such as an agent that saves its session, can be started again at the end. `again 2 times` says how often at most:
+
+```
+program coder "/usr/local/bin/coder" { "PATH": "/usr/bin:/bin" } again 2 times
+
+job ended(id: Id<Run>, how: Ended) uses db.write, programs {
+  if coder.again(how, id, ["--resume={id}"], heard, ended) { return }
+  let state = if how.ok() { RunState.Done } else { RunState.Failed }
+  db.update(Run any_owner where .id == id and .state == RunState.Working set .state = state, .why = how.why())
+}
+```
+
+- `coder.again(how, ...)` takes how it ended, and then the same as `start`. It gives `true` when it goes on, and then `ended` comes once more later. It gives `false`, and starts nothing, when the run ended in any other way than `lost()`, or has had its tries. One that someone has stopped is `stopped()`, also when its server was gone before that.
+- The numbers of its parts go on where they stopped, so what both tries said stays apart and in order, also with `unique .run, .part`. The last lines before the server stopped can be missing.
+- **Only do this with a program that knows what it has done already**, and can take that. Most cannot: one that pays or sends something does it twice.
 
 ## Habits from other languages that do not work here
 
@@ -1320,7 +1362,7 @@ test "an answer is on the page" {
 }
 ```
 
-`agent` is the name of the program here. `say` gives lines to its `heard`, and `end` with the number that it ends with calls its `ended`, with what it wrote as errors and the files that it `gives`, if you like: `as agent end 1 { errors: "no money left" }` or `as video end 0 { "out.mp4": "as text" }`. Right before that, and after it, the jobs run that are due. Both are about the oldest run of that program that has not ended.
+`agent` is the name of the program here. `say` gives lines to its `heard`, and `end` with the number that it ends with calls its `ended`, with what it wrote as errors and the files that it `gives`, if you like: `as agent end 1 { errors: "no money left" }` or `as video end 0 { "out.mp4": "as text" }`. `as agent lost` ends it as when its server has stopped, and with `agent.again` in `ended` it then goes on, with parts that are numbered further. Right before that, and after it, the jobs run that are due. Both are about the oldest run of that program that has not ended.
 
 **Rows that no form makes**, like those that a job gets from another service, are added by the test itself, before it opens a page:
 
@@ -1360,7 +1402,7 @@ enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "the
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
 service   = "service" name expr [ "{" { string ":" expr } "}" ] [ "sends" "to" string ] ;    (* expr: a string without values, or settings.name *)
-server_program = "program" name expr [ "{" { string ":" expr } "}" ] { "max" time | "silent" time | "input" | "terminal" | "memory" int ( "MB" | "GB" ) | "processors" int | "gives" string "max" int { "," string "max" int } } ;    (* as in service, a time is `90 minutes` or `2 hours`, and each at most once *)
+server_program = "program" name expr [ "{" { string ":" expr } "}" ] { "max" time | "silent" time | "input" | "terminal" | "memory" int ( "MB" | "GB" ) | "processors" int | "gives" string "max" int { "," string "max" int } | "again" int ( "time" | "times" ) } ;    (* as in service, a time is `90 minutes` or `2 hours`, and each at most once *)
 guest     = "guest" name string [ "own" "address" ] [ "light" "and" "dark" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
 visits    = "visits" Name "keep" int "days" ;
 field     = name ":" kind { limit | "unique" | "cascade" | "in" "any" "order" | "=" expr | "as" string | "bcrypt" | "pbkdf2" } ;
@@ -1380,7 +1422,8 @@ style     = "style" '"""' css '"""' ;
 test      = "test" string "{" { "assert" expr | statement
             | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ sent { "," sent } ] "}" ]
             | "as" name "say" expr
-            | "as" name "end" expr [ "{" sent { "," sent } "}" ] } "}" ;    (* the statement is no `return`, and `say` and `end` are for a `program` *)
+            | "as" name "end" expr [ "{" sent { "," sent } "}" ]
+            | "as" name "lost" } "}" ;    (* the statement is no `return`, and `say`, `end` and `lost` are for a `program` *)
 sent      = ( name | string ) ":" expr ;
 
 block     = "{" { statement } "}" ;
@@ -1436,4 +1479,4 @@ node      = "for" turns "{" { html | node } "}"
 
 ## Not in the language yet
 
-Input for a program that runs, or files for it and from it. Scripts of your own in the page itself (only in a cage), messages that arrive when the page is closed, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.
+Scripts of your own in the page itself (only in a cage), messages that arrive when the page is closed, packages. Tables of its own in another database than Postgres, and other programs' tables anywhere but in Postgres, MySQL and MariaDB.

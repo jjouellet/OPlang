@@ -263,7 +263,7 @@ class Calc:
             return f"[{', '.join(a for a, _ in all)}]", lambda x: [f(x) for _, f in all]
         def less():
             (l, lf), (v, vf) = s.e(t, d), s.e(of, d)
-            return f"{l}.without({v})", lambda x: [i for i in lf(x) if i != vf(x)]
+            return f"{l}.without({v})", lambda x: (lambda l, v: [i for i in l if i != v])(lf(x), vf(x))
         ways = [made, made, of_values, less, lambda: s.one(t, d, f"{{a}}.take({n})", lambda a: a[:n]), lambda: s.two(t, d, "{a}.concat({b})", lambda a, b: a + b)]
         if of == "Text": ways += [lambda: s.one("Text", d, '{a}.split(",")', lambda a: a.split(",")), lambda: s.keys(d)]
         return r.choice(ways)()

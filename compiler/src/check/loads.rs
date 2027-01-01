@@ -212,11 +212,18 @@ impl<'p> Gen<'p> {
             calls.iter().filter_map(|c| funcs.get(c.as_str())).for_each(|f| body.add(f));
             body
         };
-        // Nobody calls a job. It runs by itself, like a route.
+        // Nobody calls a job. It runs by itself, like a route. So does a function that gives a
+        // program its token: the worker calls it.
+        let gives: HashSet<&str> = self.p.programs.iter().flat_map(|p| &p.env).filter_map(|(_, _, e)| if let E::Name(f) = &e.k { Some(&f[..]) } else { None }).collect();
         let mut jobs = vec![];
         for f in &self.ordered {
             if let Some(body) = bodies.remove(&Place::Func(f.name.clone())) {
                 let body = with(body, &funcs);
+                if gives.contains(&f.name[..]) {
+                    let mut own = Body::default();
+                    own.add(&body);
+                    jobs.push(own);
+                }
                 if f.job.is_some() { jobs.push(body) } else { _ = funcs.insert(&f.name, body) }
             }
         }

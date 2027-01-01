@@ -1,7 +1,7 @@
 // The only script that runs in a page. It asks for the same page again when the server
 // says that something changed, and puts the new `live` parts in the place of the old.
 (() => {
-const page = document, LIVE = "data-op-live";
+const page = document, LIVE = "data-op-live", TIME = "data-op-time";
 // What the server put into a field that a cage has filled in since, and what each cage has.
 const given = new WeakMap(), fed = new WeakMap(), ready = new WeakSet();
 const parts = from => [...from.querySelectorAll(`[${LIVE}][id]`)];
@@ -28,9 +28,12 @@ function change(it, that) {
   const opens = n => n === "open" && /^(DETAILS|DIALOG)$/.test(old.nodeName) || ours(n);
   for (const { name } of [...old.attributes]) if (!now.hasAttribute(name) && !opens(name)) old.removeAttribute(name);
   // What a cage has filled in stays, until the server says something else.
+  // `tell` has written what is in such a time.
+  const told = old.hasAttribute(TIME) && [TIME, "datetime"].every(n => old.getAttribute(n) === now.getAttribute(n));
   const filledIn = given.has(it) && given.get(it) === now.getAttribute("value");
   if (!filledIn) given.delete(it);
   for (const { name, value } of now.attributes) if (!(filledIn && name === "value") && old.getAttribute(name) !== value && !opens(name)) old.setAttribute(name, value);
+  if (told) return;
   let at = old.firstChild;
   for (const next of [...now.childNodes]) {
     let found = at;
@@ -54,6 +57,7 @@ function show(text) {
   }
   arm();
   feed();
+  tell();
 }
 
 // Which server told us of a change, so that it can give us what others get too. Behind several
@@ -233,6 +237,43 @@ page.addEventListener("click", e => {
   }, () => { button.disabled = false; say(form, button.dataset.opLocate); }, { timeout: 20000, maximumAge: 60000 });
 });
 
+// ---- times ----
+// The server knows neither where someone is, nor how long they look at the page. What it has
+// written there stays for browsers without scripts.
+let ticks;
+function tell() {
+  clearTimeout(ticks);
+  let counts = false;
+  for (const time of page.querySelectorAll(`time[${TIME}]`)) {
+    const at = new Date(time.dateTime), two = n => String(n).padStart(2, "0");
+    let text;
+    if (time.getAttribute(TIME) === "since") {
+      counts = true;
+      // The clock of this computer can be behind the one of the server.
+      const s = Math.max(0, Math.floor((Date.now() - at) / 1000)), m = Math.floor(s / 60);
+      text = `${m < 60 ? m : `${Math.floor(m / 60)}:${two(m % 60)}`}:${two(s % 60)}`;
+    } else text = at.toLocaleString(page.documentElement.lang, { dateStyle: "medium", timeStyle: "short" });
+    if (time.textContent !== text) time.textContent = text;
+  }
+  if (counts) ticks = setTimeout(tell, 1000);
+}
+
+// ---- copying ----
+page.addEventListener("click", async e => {
+  const button = e.target.closest?.("button[data-op-copy]"), from = button && page.getElementById(button.dataset.opCopy);
+  if (!from) return;
+  e.preventDefault();
+  const field = /^(INPUT|TEXTAREA|SELECT)$/.test(from.nodeName), said = button.dataset.opCopied;
+  try { await navigator.clipboard.writeText(field ? from.value : from.textContent); }
+  // Without HTTPS, or when someone does not allow it. Then it only takes the keys for it.
+  catch { return field ? from.select?.() : getSelection().selectAllChildren(from); }
+  if (button.textContent === said) return;
+  const had = [...button.childNodes];
+  button.ariaLive = "polite";
+  button.textContent = said;
+  setTimeout(() => button.textContent === said && button.replaceChildren(...had), 2000);
+});
+
 // ---- lists that people put in order ----
 const SORT = "data-op-sort";
 let held, before;
@@ -316,5 +357,6 @@ addEventListener("message", e => {
   input.dispatchEvent(new Event("input", { bubbles: true }));
 });
 arm();
+tell();
 listen();
 })();

@@ -162,3 +162,14 @@ test "a run that someone stops" {
   as ann get "/runs/1"
   assert text contains "it was stopped"
 }
+
+test "a run whose server has stopped is over" {
+  let hash = password.hash("a long password")
+  db.insert(User { email: "ann@example.com", password: hash, may_run: true })?
+  as ann post "/login" { email: "ann@example.com", password: "a long password", new: "no" }
+  as ann post "/runs" { question: "What is new?", model: "Small" }
+  as agent say ["Let me see."]
+  as agent lost
+  as ann get "/runs/1"
+  assert text contains "Let me see." and text contains "Failed" and text contains "the server that it ran on stopped"
+}

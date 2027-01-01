@@ -1,6 +1,6 @@
 """Programs that jobs start: what comes out of them, how they end, and that nothing of them
 stays. Usage: starts.py program [parts], where that is examples/agent with tests/starts in it."""
-import concurrent.futures, itertools, json, os, re, signal, socket, subprocess, sys, time, traceback
+import concurrent.futures, http.server, itertools, json, os, re, signal, socket, subprocess, sys, threading, time, traceback
 from client import Line, Server, check, finish, token, until
 
 APP = sys.argv[1]
@@ -279,6 +279,47 @@ def broken():
     check("a run that someone deletes ends", until(lambda: "is over: lost" in w.said() and not alive(mark)), w.said()[-300:])
     w.stop(); s.stop()
 
+# ---- a token for each start, and going on after a worker that is gone ----
+def fresh():
+    asked, slow = [], threading.Event()
+    class Hub(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_POST(self):
+            sent = json.loads(self.rfile.read(int(self.headers["content-length"]))); sent["run"] = int(sent["run"]); asked.append(sent); n = len(asked)
+            if sent["for"] == "waits": slow.wait(30)
+            gives = {"refused": (403, b"{}"), "empty": (200, b'{"token": ""}')}.get(sent["for"], (200, json.dumps({"token": f"{KEY}-token-{n}"}).encode()))
+            if sent["for"] == "later" and [a["for"] for a in asked].count("later") < 3: gives = 503, b""
+            try: self.send_response(gives[0]); self.send_header("content-type", "application/json"); self.send_header("content-length", str(len(gives[1]))); self.end_headers(); self.wfile.write(gives[1])
+            except OSError: pass  # nobody waits for it any more
+    hub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub); threading.Thread(target=hub.serve_forever, daemon=True).start()
+    os.environ["APP_HUB_URL"] = f"http://127.0.0.1:{hub.server_port}"; s = Server(APP); w = Worker(s); ann = Person(s)
+    id = ann.run("key", "fresh"); x = ann.whole(id, 1)
+    check("a token of a service gets to the program, and never comes out of it", x == ["the key is [AGENT_KEY] !"] and ann.over(id) == "Failed it ended with an error 1\noh [AGENT_KEY]" and asked == [{"run": id, "for": "key"}], (x, ann.state(id), asked))
+    id = ann.run("about", "fresh"); env = json.loads(ann.whole(id, 1)[0])["env"]; check("next to a key that it is a longer one of", env["AGENT_KEY"] == "[AGENT_KEY]" and env["PLAIN"] == "[APP_AGENT_KEY]", env)
+    check("each start has a new one", len(asked) == 2, asked)
+    for what in "refused", "empty": id = ann.run(what, "fresh"); check(f"without one, it does not start: {what}", ann.over(id) == f"Failed it could not be started 1\n{AGENT}: `hub_token` gave no AGENT_KEY", ann.state(id))
+    id = ann.run("later", "fresh"); check("it asks more than once", ann.over(id) == "Done it ended well 1" and len(asked) == 11, (ann.state(id), asked))
+    id = ann.run("waits", "fresh"); until(lambda: asked[-1]["for"] == "waits"); before = time.time(); ann.s.sql("update op_program set stop = true"); end = ann.over(id, 8)
+    check("one that waits for its token can be stopped", end.startswith("Failed it was stopped") and time.time() - before < 5, end); slow.set()
+    # While it waits and while it runs, its row is there, and the server has its log.
+    id = ann.run("slow", "fresh"); until(lambda: ann.out(id)); rows = s.sql("select row_to_json(p)::text from op_program p")
+    check("its token is saved nowhere", "-token-" not in rows and '"slow"' in rows and "-token-" not in w.said() + s.said(), rows)
+    # Its worker is gone, twice. Then it has had its tries.
+    def gone(n):
+        nonlocal w
+        w.stop(signal.SIGKILL); s.sql("update op_program set seen = now() - interval '61 seconds'"); w = Worker(s); return until(lambda: len(ann.out(id)) == n, 20)
+    went = gone(2), gone(3); parts = ann.lines(id); check("one whose worker is gone goes on, and its parts too", went == (True, True) and parts == (["first"] * 3, [1, 2, 3]) and ann.state(id).startswith("Working"), (went, parts, ann.state(id)))
+    args = s.sql("select args[1] || ' ' || tries from op_program"); check("with other arguments, and it knows how often", args == f"--resume={id} 3", args)
+    check("each of them with a token of its own", [a["run"] for a in asked].count(id) == 3, asked)
+    w.stop(signal.SIGKILL); s.sql("update op_program set seen = now() - interval '61 seconds'"); w = Worker(s)
+    check("but only as often as the app says", ann.over(id) == "Failed the server that it ran on stopped 3" and waits(s) == 0 and len(ann.out(id)) == 3, (ann.state(id), ann.out(id)))
+    # Someone wanted it to stop, and then its server was gone.
+    id = ann.run("slow", "fresh"); until(lambda: ann.out(id)); w.stop(signal.SIGKILL); s.sql("update op_program set stop = true, seen = now() - interval '61 seconds'"); w = Worker(s)
+    check("one that someone has stopped does not go on after that", ann.over(id) == "Failed it was stopped 1" and waits(s) == 0, ann.state(id))
+    id = ann.run("slow", "fresh"); until(lambda: ann.out(id)); ann.s.sql("update op_program set stop = true"); check("one that someone stops does not go on", ann.over(id) == "Failed it was stopped 1" and waits(s) == 0, ann.state(id))
+    w.stop(); w = Worker(s, APP_HUB_URL="http://127.0.0.1:9"); id = ann.run("key", "fresh")
+    check("a service that is not there", ann.over(id, 40).startswith("Failed it could not be started") and not ann.out(id), (ann.state(id), w.said()[-500:])); w.stop(); s.stop(); hub.shutdown()
+
 # ---- two workers ----
 def two():
     if os.path.exists(STARTED): os.remove(STARTED)
@@ -314,7 +355,7 @@ def whole(f):
     try: f()
     except Exception: check(f"all of {f.__name__}", False, traceback.format_exc() + "".join(w.said()[-600:] for w in Worker.all))
 try:
-    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, [f for f in (limits, usual, reads, broken, service, two, spied) if f.__name__ in sys.argv[2:] or not sys.argv[2:]]))
+    with concurrent.futures.ThreadPoolExecutor() as p: list(p.map(whole, [f for f in (limits, usual, reads, broken, fresh, service, two, spied) if f.__name__ in sys.argv[2:] or not sys.argv[2:]]))
 finally:
     for w in Worker.all:
         if w.p.poll() is None: w.p.kill()

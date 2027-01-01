@@ -133,6 +133,9 @@ Then, how it gets to people:
 - [x] Pages that change by themselves only ask again for what they can show: the columns that they read, and the rows that a query picks with `==`, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Start programs of the server from a job, and follow what they say (`program agent "/usr/local/bin/agent"`, issue 22). `./app work` runs them, next to `./app serve`. They can read what the app tells them, use a terminal, get files and give some back, and have limits for memory and processors. `run --programs`, `demo --programs` and `deploy` start that worker, and a test makes up what a program says
+- [x] Give such a program a token that a service gives just before each start ([#28](https://github.com/labboy0276/OPlang/issues/28)), and go on with one whose server has stopped, as often as the app says ([#30](https://github.com/labboy0276/OPlang/issues/30))
+- [ ] A fresh token for a program that is running, through a file in its folder. Only when somebody needs it
+- [x] Small gaps in pages ([#29](https://github.com/labboy0276/OPlang/issues/29)): tables in Markdown, a button that copies a text, a time that counts up, and times in the zone of the visitor
 - [x] Database joins, by following a link: `.author.name`
 - [x] Migrations that rename or remove a column or a table (`as "old_name"`, `drop .column`, `drop table`)
 - [x] Existing databases that do not follow OPlang's own table layout (`table Customer existing "customers"`)

@@ -149,10 +149,10 @@ async function ready() {
   check("a chart has a bar for each number", await soon(() => within("chart", "document.querySelectorAll('rect').length === 2 && document.querySelector('table').innerText.includes('June')")));
   await p.send("Page.navigate", { url: A + "/write" });
   check("the editor shows the text", await soon(() => within("editor", "document.querySelector('[contenteditable] h2')?.textContent === 'Old'")));
-  await within("editor", `(() => { const e = document.querySelector('[contenteditable]'); e.innerHTML = '<h2>New *one*</h2><p>a <b>b</b> <i>c</i><script>x</scr' + 'ipt></p><ul><li>d</li></ul><p># e</p>'; e.dispatchEvent(new Event('input')); })()`);
+  await within("editor", `(() => { const e = document.querySelector('[contenteditable]'); e.innerHTML = '<h2>New *one*</h2><p>a <b>b</b> <i>c</i><script>x</scr' + 'ipt></p><ul><li>d</li></ul><p># e</p><table><tr><th>A</th><th>x|y</th></tr><tr><td><b>1</b></td><td></td></tr></table>'; e.dispatchEvent(new Event('input')); })()`);
   await p.until("document.querySelector('[data-op-given]').value.includes('New')"); await p.run("document.querySelector('button').click()"); await p.until("document.querySelector('article')");
   const html = await p.run("document.querySelector('article').innerHTML");
-  check("and the server makes the same page out of it", html === "<h2>New *one*</h2><p>a <strong>b</strong> <em>c</em>x</p><ul><li>d</li></ul><p># e</p>", html);
+  check("and the server makes the same page out of it", html === "<h2>New *one*</h2><p>a <strong>b</strong> <em>c</em>x</p><ul><li>d</li></ul><p># e</p><table><thead><tr><th>A</th><th>x|y</th></tr></thead><tbody><tr><td><strong>1</strong></td><td></td></tr></tbody></table>", html);
   return p;
 }
 async function people() {
@@ -242,6 +242,30 @@ async function drawn() {
   check("which follows what someone types", await p.until("[...document.querySelector('[name=q]').list.options].map(o => o.value).join() === 'longer text'") !== false && await p.run("document.querySelector('[name=q]').value") === "lon");
   return p;
 }
+// What a button copies, and times that only a browser knows.
+async function small() {
+  const html = await (await fetch(A + "/small")).text();
+  check("without the script, a time is what the program wrote", html.includes('datetime="2026-01-02T03:04:05Z">2026-01-02</time>'), html);
+  const p = await open("about:blank"); await p.send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Tokyo" });
+  await p.send("Page.navigate", { url: A + "/small" }); await p.until("document.readyState === 'complete' && document.querySelector('#since')?.textContent.includes(':')");
+  const is = id => p.run(`document.querySelector('#${id}').textContent`);
+  check("a time in the zone of the visitor", /^Jan 2, 2026, 12:04\sPM$/.test(await is("local")), await is("local"));
+  const first = await is("since"); check("a time that counts up", /^\d+:\d\d:\d\d$/.test(first) && await p.until(`document.querySelector('#since').textContent !== '${first}'`) !== false, first, await is("since"));
+  check("but not below zero", await is("soon") === "0:00", await is("soon"));
+  // The page comes again, with the text that the program wrote.
+  await p.run("window.wrote = []; new MutationObserver(all => all.forEach(m => wrote.push(m.target.textContent))).observe(document.querySelector('#local'), { childList: true, characterData: true, subtree: true })");
+  await p.run("document.querySelector('[name=n]').select()"); await p.send("Input.insertText", { text: "7" });
+  check("and a new page changes neither", await p.until("document.querySelector('#times').textContent.startsWith('7')") !== false && /PM$/.test(await is("local")) && /:/.test(await is("since")) && await p.run("wrote.length") === 0, await is("times"), await p.run("wrote"));
+  await p.send("Page.bringToFront"); await p.send("Browser.grantPermissions", { origin: A, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+  const button = n => `document.querySelectorAll('button')[${n}]`, click = n => p.run(`${button(n)}.click()`);
+  await click(0); check("a button copies a text, and says so", await p.until(`${button(0)}.textContent === 'Copied'`) !== false && await p.run("navigator.clipboard.readText()") === "a  b", await p.run("navigator.clipboard.readText()"));
+  await click(0); check("and then it is as it was", await p.until(`${button(0)}.innerHTML === '<b>Copy</b>'`, 5000) !== false, await p.run(`${button(0)}.outerHTML`));
+  await p.run("document.querySelector('#field').value = 'typed'"); await click(1);
+  check("also what someone typed", await p.until(`${button(1)}.textContent === 'Copied'`) !== false && await p.run("navigator.clipboard.readText()") === "typed");
+  await p.run("navigator.clipboard.writeText = () => Promise.reject(new Error('no'))"); await p.until(`${button(0)}.textContent === 'Copy' && ${button(1)}.textContent === 'Copy the field'`, 5000);
+  await click(0); check("without the clipboard, the text is selected", await p.until("getSelection().toString().trim() === 'a b'") !== false && await p.run(`${button(0)}.textContent`) === "Copy", await p.run("getSelection().toString()"));
+  return p;
+}
 // Names that a form has itself, and a server that has no answer for a moment.
 async function odd() {
   const p = await open(A + "/odd"); await p.until("document.readyState === 'complete'"); await sleep(500);
@@ -280,8 +304,8 @@ try {
   for (const end = Date.now() + 60000; !there && Date.now() < end && chrome.exitCode === null;) try { there = (await fetch("http://127.0.0.1:19447/json/version")).ok; } catch { await sleep(50); }
   if (!there) throw new Error(`Chrome does not answer. It ended with ${chrome.exitCode}, and said: ${chromeSaid.slice(-2000)}`);
   // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
-  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, themes, drawn, people, odd, edit_and_look })[n]);
-  for (const part of only.length ? only : [talk, sort, caged, pick, ready, themes, drawn, people, odd, edit_and_look, offline]) {
+  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, themes, drawn, people, small, odd, edit_and_look })[n]);
+  for (const part of only.length ? only : [talk, sort, caged, pick, ready, themes, drawn, people, small, odd, edit_and_look, offline]) {
     const { logs } = await part();
     // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
     // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.

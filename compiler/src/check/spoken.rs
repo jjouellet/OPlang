@@ -143,6 +143,15 @@ impl<'p> Gen<'p> {
                 self.err("OP502", format!("There is no `<datalist>` with the id `{list}`."), s).help = Some(help);
             }
         }
+        let (wanted, there) = std::mem::take(&mut self.copies);
+        let known: Vec<String> = there.iter().filter_map(|id| if let [Some(id)] = id[..] { Some(id.into()) } else { None }).collect();
+        for (id, s) in wanted {
+            if !there.iter().any(|t| may_match(t, &id)) {
+                let id: String = id.iter().map(|p| p.unwrap_or("{...}")).collect();
+                self.err("OP502", format!("Nothing has the id `{id}`, so there is nothing to copy."), s).help =
+                    Some(closest(&id, &known).map_or(format!("Give it to what the button copies, like `<code id=\"{id}\">`."), |n| format!("Did you mean `{n}`?")));
+            }
+        }
     }
     /// Looks for fields, buttons and links without words, in the whole program.
     pub(super) fn spoken(&mut self) {

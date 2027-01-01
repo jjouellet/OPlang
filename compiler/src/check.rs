@@ -247,6 +247,8 @@ pub(crate) struct Gen<'p> {
     drawn: Option<bool>,
     /// The lists that inputs suggest something from, and those that there are.
     lists: (Vec<(&'p str, Span)>, Vec<spoken::Id<'p>>),
+    /// The ids of what buttons copy, and all ids.
+    copies: (Vec<(spoken::Id<'p>, Span)>, Vec<spoken::Id<'p>>),
     /// The values in pages that are markup themselves.
     markup: HashSet<Span>,
     /// The route that the last `action` leads to.
@@ -263,6 +265,8 @@ pub(crate) struct Gen<'p> {
     mailing: HashSet<&'p str>,
     /// The same for those that start or stop a program of the server.
     running: HashSet<&'p str>,
+    /// The programs that some job starts again, by their place.
+    goes_on: HashSet<usize>,
     /// Who may send any number of them. Made when the first route asks.
     picks: Option<Picks<'p>>,
     /// What the program does with columns that have a choice in them. Made when the
@@ -3655,6 +3659,7 @@ impl<'p> Gen<'p> {
                 ("why", vec![], Text, "{s}.why()"),
                 ("errors", vec![], Text, "{s}.errors()"),
                 ("parts", vec![], Int, "{s}.parts()"),
+                ("tries", vec![], Int, "{s}.tries()"),
                 ("file", vec![Text], opt(File), "{s}.file({0})"),
             ],
             Text => vec![
@@ -4108,7 +4113,8 @@ impl<'p> Gen<'p> {
                 "script" => "Pages have no scripts of their own. Write `live` on the part that changes, or on a form that should not load a new page. A script of someone else runs in a `guest`.",
                 "embed" | "object" => "Link to it instead.",
                 "style" => "Use a top-level `style \"\"\"...\"\"\"` block.",
-                "html" | "head" | "body" | "title" | "meta" => "`page(title, body)` writes this for you.",
+                "meta" => "`page(title, body)` writes these for you. What search engines and shared links show, and `hidden: true` to keep search engines away, goes in a third value: `page(title, body, PageInfo { hidden: true })`.",
+                "html" | "head" | "body" | "title" => "`page(title, body)` writes this for you.",
                 _ if shape => "It goes in an `<svg>`.",
                 "link" => "`page(title, body)` links to the styles and the icon itself. Put CSS in a top-level `style \"\"\"...\"\"\"` block, and the icon in `public/favicon.svg`.",
                 _ => "Check the spelling, or use a `div`.",
@@ -4136,6 +4142,7 @@ impl<'p> Gen<'p> {
         if name == "datalist" {
             self.lists.1.extend(spoken::id_in(attrs, "id"));
         }
+        self.copies.1.extend(spoken::id_in(attrs, "id"));
         self.action = None;
         let mut seen = HashSet::new();
         for (n, ns, v) in attrs {
@@ -4165,6 +4172,40 @@ impl<'p> Gen<'p> {
                     }
                     _ => self.err("OP507", "`locate` is for a button, and has what it says when this does not work.", *ns).help =
                         Some("Like `<button type=\"button\" locate=\"We could not find out where you are.\">Use my location</button>`.".into()),
+                }
+                continue;
+            }
+            if n == "copy" || n == "copied" {
+                let words = |n: &str| attrs.iter().any(|a| a.0 == n && matches!(&a.2, Attr::Str(parts) if !parts.is_empty() && !matches!(&parts[..], [Part::Lit(l)] if l.trim().is_empty())));
+                match v {
+                    Attr::Str(parts) if name == "button" && words("copy") && words("copied") => {
+                        _ = write!(lit, " data-op-{n}=\"");
+                        self.attr_text(parts, *ns, o, c, lit);
+                        lit.push('"');
+                        if n == "copy" {
+                            self.copies.0.extend(spoken::id_in(attrs, "copy").map(|id| (id, *ns)));
+                            flush(o, c, lit);
+                            _ = writeln!(c, "cx.live();");
+                        }
+                    }
+                    // With both, one of them says it.
+                    _ if n == "copied" && attrs.iter().any(|a| a.0 == "copy") => {}
+                    _ => self.err("OP507", "`copy` is for a button. It has the id of what it copies, and `copied` has what the button says then.", *ns).help =
+                        Some("Like `<code id=\"key\">{key}</code> <button type=\"button\" copy=\"key\" copied=\"Copied\">Copy</button>`.".into()),
+                }
+                continue;
+            }
+            if n == "local" || n == "since" {
+                match v {
+                    Attr::Ex(e) if name == "time" && !kids.is_empty() && attrs.iter().filter(|a| ["local", "since", "datetime"].contains(&a.0.as_str())).count() == 1 => {
+                        let at = self.want(e, &Ty::Time);
+                        _ = write!(lit, " data-op-time=\"{n}\" datetime=\"");
+                        flush(o, c, lit);
+                        _ = writeln!(c, "cx.live(); {o}.push_str(({at}).iso(cx));");
+                        lit.push('"');
+                    }
+                    _ => self.err("OP507", format!("`{n}` is for a `<time>`, has a moment, and stands there without `datetime`. In the element is what browsers without scripts show."), *ns).help =
+                        Some(format!("Like `<time {n}={{r.created}}>{{r.created.date()}} {{r.created.time()}} UTC</time>`.")),
                 }
                 continue;
             }
@@ -5198,9 +5239,11 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         kept: vec![None; p.routes.len()],
         drawn: None,
         lists: (vec![], vec![]),
+        copies: (vec![], vec![]),
         mails: false,
         mailing: HashSet::new(),
         running: HashSet::new(),
+        goes_on: HashSet::new(),
         picks: None,
         moved: None,
         answered: None,
@@ -5301,7 +5344,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         g.names = Names::default();
         g.here = Some(loads::Place::Test(i));
         let mut b = String::new();
-        let first = lines.iter().find_map(|a| if let Check::Step { s, .. } | Check::Say { s, .. } | Check::End { s, .. } = a { Some(*s) } else { None });
+        let first = lines.iter().find_map(|a| if let Check::Step { s, .. } | Check::Say { s, .. } | Check::End { s, .. } | Check::Lost { s, .. } = a { Some(*s) } else { None });
         if let Some(s) = first {
             b.push_str("let w = w.as_mut().expect(\"a test that opens pages has a server\");\n");
             for (n, ty, none) in [("status", Ty::Int, "0i64"), ("text", Ty::Text, "\"\""), ("html", Ty::Text, "\"\""), ("leads_to", Ty::Text, "\"\"")] {
@@ -5333,6 +5376,11 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
                 Check::End { who, code, with, s } => {
                     at(*s, &one_line(src, &p.comments, (s.0, code.s.1)));
                     g.ends(who, code, with, *s, &mut b);
+                    unseen = Some(*s);
+                }
+                Check::Lost { who, s } => {
+                    at(*s, &one_line(src, &p.comments, *s));
+                    g.loses(who, *s, &mut b);
                     unseen = Some(*s);
                 }
                 Check::Do(line, s) => {
@@ -5379,8 +5427,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         _ = writeln!(out, "static V{i}: Service = Service::new({:?});", v.name);
     }
     for (i, v) in p.programs.iter().enumerate() {
-        _ = writeln!(out, "static G{i}: Runs = Runs::new({:?}, {}, {}, More {{ input: {}, terminal: {}, memory: {}, processors: {}, gives: &{:?} }});",
-            v.name, v.most * 60, v.silent * 60, v.input, v.terminal, v.memory, v.processors, v.gives.iter().map(|g| (&g.0, g.2)).collect::<Vec<_>>());
+        _ = writeln!(out, "static G{i}: Runs = Runs::new({:?}, {}, {}, More {{ input: {}, terminal: {}, memory: {}, processors: {}, gives: &{:?}, fresh: {} }});",
+            v.name, v.most * 60, v.silent * 60, v.input, v.terminal, v.memory, v.processors, v.gives.iter().map(|g| (&g.0, g.2)).collect::<Vec<_>>(), v.env.iter().any(|e| matches!(e.2.k, E::Name(_))));
     }
     for t in &p.tables {
         let (name, of) = (&t.name, Ty::Row(t.name.clone()));

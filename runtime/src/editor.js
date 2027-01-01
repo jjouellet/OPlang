@@ -1,7 +1,7 @@
 // An editor for text with markup. What it gives back is the text that `.markup()` shows.
 const css = document.createElement("style");
 css.textContent = `body { display: flex; flex-direction: column; font: 16px/1.5 system-ui; border: 1px solid #94a3b8; box-sizing: border-box } .tools { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px; border-bottom: 1px solid #94a3b8 }
-  .tools button { min-width: 32px; min-height: 32px; font: inherit } [contenteditable] { flex: 1; overflow: auto; padding: 8px; outline: none } [contenteditable]:focus { box-shadow: inset 0 0 0 2px #3b82f6 }`;
+  .tools button { min-width: 32px; min-height: 32px; font: inherit } [contenteditable] { flex: 1; overflow: auto; padding: 8px; outline: none } [contenteditable]:focus { box-shadow: inset 0 0 0 2px #3b82f6 } td, th { border: 1px solid #94a3b8; padding: 2px 6px }`;
 const text = document.createElement("div"); text.contentEditable = "true"; text.role = "textbox"; text.ariaMultiLine = "true"; text.ariaLabel = "Text";
 const run = (name, value) => { text.focus(); document.execCommand(name, false, value); changed(); };
 const TOOLS = [["B", "Bold", () => run("bold")], ["I", "Italic", () => run("italic")], ["H", "Heading", () => run("formatBlock", getSelection().anchorNode?.parentElement?.closest("h2") ? "p" : "h2")], ["•", "List", () => run("insertUnorderedList")], ["1.", "Numbered list", () => run("insertOrderedList")], ["❝", "Quote", () => run("formatBlock", "blockquote")]];
@@ -23,17 +23,20 @@ function line(node) {
   }
   return out;
 }
+// A `|` in a cell would end it.
+const cells = row => "| " + [...row.cells].map(c => line(c).replace(/\s+/g, " ").trim().replace(/\|/g, "\\|")).join(" | ") + " |";
 // At the start of a line, these would begin something else.
-const start = t => t.replace(/^(#{1,3} |- |> |\d+\. )/gm, "\\$1");
+const start = t => t.replace(/^(#{1,3} |- |> |\d+\. |\|)/gm, "\\$1");
 function read(from) {
   const out = []; let loose = "";
   const end = () => { if (loose.trim()) out.push(start(loose.trim())); loose = ""; };
   for (const n of from.childNodes) {
-    if (!/^(H[1-6]|UL|OL|BLOCKQUOTE|P|DIV|PRE)$/.test(n.nodeName)) { const one = document.createElement("i"); one.append(n.cloneNode(true)); loose += line(one); continue; }
+    if (!/^(H[1-6]|UL|OL|BLOCKQUOTE|P|DIV|PRE|TABLE)$/.test(n.nodeName)) { const one = document.createElement("i"); one.append(n.cloneNode(true)); loose += line(one); continue; }
     end();
     if (/^H/.test(n.nodeName)) out.push("#".repeat(Math.min(Math.max(n.nodeName[1] - 1, 1), 3)) + " " + line(n).replace(/\n/g, " ").trim());
     else if (/^[UO]L$/.test(n.nodeName)) out.push([...n.children].map((l, i) => (n.nodeName === "OL" ? i + 1 + ". " : "- ") + line(l).replace(/\n/g, " ").trim()).join("\n"));
     else if (n.nodeName === "BLOCKQUOTE") out.push(line(n).trim().split("\n").map(l => "> " + l).join("\n"));
+    else if (n.nodeName === "TABLE") { if (n.rows.length) out.push([cells(n.rows[0]), "|" + " --- |".repeat(n.rows[0].cells.length), ...[...n.rows].slice(1).map(cells)].join("\n")); }
     else if (n.nodeName === "PRE") out.push("```\n" + n.textContent.replace(/```/g, "") + "\n```");
     else if (n.querySelector("ul, ol, h2, h3, h4, blockquote, p, div")) out.push(read(n));
     else if (line(n).trim()) out.push(start(line(n).trim()));

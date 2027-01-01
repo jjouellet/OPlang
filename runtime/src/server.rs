@@ -126,6 +126,11 @@ pub trait App: 'static {
     fn programs(_: &Ctx) -> Result<(), String> {
         Ok(())
     }
+    /// What one of those gets just before it starts, for the row that the run is about.
+    #[cfg(feature = "programs")]
+    fn tokens<'a>(_: &'a Ctx<'a>, _program: &str, _whose: &'a str) -> impl Future<Output = Result<Vec<crate::Token<'a>>, Stop>> {
+        async { Ok(vec![]) }
+    }
     /// The databases of other programs that it uses, and the address of each.
     #[cfg(feature = "mysql")]
     const AWAY: &'static [crate::Away] = &[];
@@ -1300,7 +1305,16 @@ fn run<A: App>() -> Result<(), String> {
     }
     #[cfg(feature = "programs")]
     if command == "work" && !A::PROGRAMS.is_empty() {
-        return crate::programs::work::<A>(main, database, number("OP_PROGRAMS", 4)?);
+        let places = number("OP_PROGRAMS", 4)?;
+        // Only for the functions that give a program a token.
+        let pool = Pool::new(database.clone(), 1, 0, 1, 0);
+        #[cfg(feature = "mysql")]
+        if A::PROGRAMS.iter().any(|p| p.more.fresh) {
+            let (mut away, _) = main.block_on(crate::mysql::reach(A::AWAY, A::addresses()))?;
+            crate::mysql::divide(&mut away, 1, 0);
+            let _ = pool.away.set(crate::mysql::Pool::all(&Arc::new(away), None));
+        }
+        return crate::programs::work::<A>(main, database, pool, places);
     }
     // Only for tests, see `steps.rs`.
     #[cfg(feature = "programs")]

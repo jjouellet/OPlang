@@ -119,7 +119,7 @@ pub use outside::{as_form, as_json, basic, HttpAnswer, Sent, Service};
 #[cfg(feature = "patterns")]
 pub use pattern::*;
 #[cfg(feature = "programs")]
-pub use programs::{Ended, More, Runs, PROGRAMS_TABLE};
+pub use programs::{Ended, More, Runs, Token, PROGRAMS_TABLE};
 pub use reply::*;
 #[cfg(feature = "rs256")]
 pub use rsa::{in_private_key, PrivateKey};

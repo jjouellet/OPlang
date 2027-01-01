@@ -639,7 +639,7 @@ def rooms():
     def hears(does):
         """Who hears of this, on both servers: the page of the first room, of the second one, and the one of all."""
         # What came before this has to be over.
-        while any([l.news(.4 if n == 0 else .05) for n, l in enumerate(lines)]): pass
+        until(lambda: not any([l.news(.4 if n == 0 else .05) for n, l in enumerate(lines)]))
         does(); heard = [l.news(.6 if n == 0 else .15) for n, l in enumerate(lines)]
         return heard[:3] if heard[:3] == heard[3:] else heard
     seen = {what: hears(does) for what, does in {

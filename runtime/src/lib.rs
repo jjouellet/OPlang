@@ -198,8 +198,8 @@ pub struct Ctx<'a> {
     /// The path of its route, as the program has it, if visits are counted.
     pub route: Cell<&'static str>,
     pub(crate) print: Cell<u64>,
-    /// The tables that it has read, if it is for someone who waits for changes, and
-    /// those that it has changed.
+    /// What it has read, if it is for someone who waits for changes, and
+    /// what it has changed.
     pub(crate) read: RefCell<Option<live::Seen>>,
     pub(crate) wrote: RefCell<Vec<live::Change>>,
     /// Whether the answer depends on who asks, or on more than the address.

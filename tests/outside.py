@@ -427,7 +427,8 @@ def texts():
     check("a token for a number that they had before is worth nothing", enter(old)[0] == 404 and s.sql("select phone_ok from \"user\" where phone = '+31 6 2'") == "f")
     check("and one that came by mail goes on", Visitor(s)("POST", "/reset", {"token": by_mail, "password": "another password"})[0] == 200); ann = token(v("POST", "/login", {"email": "ann@example.com", "password": "another password"})[2])
     h.seen.clear()
-    codes = [w("POST", "/text", {"phone": "+31 6 9"}, eve)[1] for _ in range(12)]
+    # However they write the number, because for the service it is the same one.
+    codes = [w("POST", "/text", {"phone": phone}, eve)[1] for phone in ["+31 6 9", "+3169", "0031-6.9", "(+31) 6/9"] * 3]
     check("nobody fills the phone of someone else", codes == ["[201]"] * 10 + ["[0]"] * 2 and len(h.seen) == 10 and "already got 10 messages" in s.said() and "+31" not in s.said(), (codes, s.said()[-300:]))
     one = Visitor(s); codes = [one("POST", "/text/link", {"phone": f"+31 7 {i}"})[0] for i in range(12)]
     check("or asks for any number of them", codes == [200] * 10 + [429] * 2, codes)

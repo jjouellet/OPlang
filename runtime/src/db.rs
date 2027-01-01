@@ -182,8 +182,8 @@ pub struct Tx {
     /// What lets it wait for something else, from the first time until the end.
     aside: Option<(Place, OwnedSemaphorePermit)>,
     open: bool,
-    /// The tables that it has changed, once it is being saved. If nobody hears how that
-    /// went, they may be different all the same.
+    /// What it has changed, once it is being saved. If nobody hears how that went, it may
+    /// be different all the same.
     wrote: Vec<Change>,
     /// The number that the database gave it, and when it had not begun yet. To
     /// ask what became of it, in case the answer gets lost.

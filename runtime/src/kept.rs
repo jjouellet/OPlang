@@ -1,9 +1,9 @@
-//! Answers that are the same for everyone, kept until something changes in a table that
-//! they were made from. The compiler says for which routes that can be: those that anyone
+//! Answers that are the same for everyone, kept until something changes in the columns and
+//! rows that they were made from. The compiler says for which routes that can be: those that anyone
 //! may open, and that only look into tables of ours. Whoever is signed in, and whatever
 //! looks at the request itself, never gets here.
 //!
-//! An answer goes with the `count` of each table that it has read, taken before the query.
+//! An answer goes with the `count` of everything that it has read, taken before the query.
 //! It is given again only while all of them are the same. What this server does not hear
 //! of, like a change that someone makes by hand, shows up when the answer is too old.
 use crate::live::{self, Read, Seen};

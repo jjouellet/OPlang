@@ -269,6 +269,7 @@ table Visit existing "visits" {                // its rows have no id
 enum Kind { Person as "person", Company as "legal entity" }
 ```
 
+- **`oplang tables <folder>` writes them down for you.** It looks into the databases that the settings in the `.env` there name, changes nothing, and prints a `table` for each one that the program does not have yet, with its columns, links, choices and indexes. Take what you need, and leave out the rest. It cannot know who may see what, so the compiler still asks for `owned by` or lines. What it leaves out stands there as a comment: columns of a type that OPlang does not have, and those that sound like a secret.
 - **`migrate` changes nothing in such a table.** It compares it with the program, and says what does not fit and what to write in its place: a column that can be empty is a `Text?`, another number has other decimals. So run it early. `index` and `unique` only say what the database has already, and `migrate` says what is missing. When an insert leaves out a column that the database wants, it says that too.
 - Without a line for `id`, the ids are numbers in a column `id`. A table that points to people needs `owned by` or lines, like any other one.
 - What is in there can be anything, and the program does not start to trust it: a row with something that its type cannot have, like a choice that the `enum` does not know, ends the request with status 500, and the log says which column.
@@ -642,8 +643,9 @@ route GET "/room/{id: Id<Room>}" access signed_in(user) query { q: Text? max 40 
 
 You only write the word `live`. OPlang brings the one script that this takes, and the browser runs no other.
 
-- **`live` on an element with an `id`:** when a table that the page reads has changed, everyone who has it open sees the new content of that element, a moment later. What someone types, selects or has open in it stays. Every id is there once on a page, so inside a `for` it has something of the item in it. Give the items of a list an `id` too when they can move or go. Only put it on what changes, and not on the whole page.
+- **`live` on an element with an `id`:** when something changes that the page reads, everyone who has it open sees the new content of that element, a moment later. What someone types, selects or has open in it stays. Every id is there once on a page, so inside a `for` it has something of the item in it. Give the items of a list an `id` too when they can move or go. Only put it on what changes, and not on the whole page.
 - It is the same route that makes the new content, for the same person and with the same access rule. So nothing shows up that they could not see by loading the page again, and there is nothing else to write.
+- It goes by the columns that the page reads, and by the rows where a query asks for them with `==`: in a page with `db.all(Message where .room == id ...)`, a message in another room asks nobody again. When a route changes or deletes a row and only says its `.id`, nobody knows its room, so then the pages of all rooms ask again. Writing `where .id == id and .room == room` avoids that.
 - It notices what this program saves, on every server with the same database. It does not notice what another program changes in the tables, what another service would answer now, or that time goes by.
 - **`live` on a form with `method="post"`:** it is sent without loading a new page. The route stays as it is. `return redirect(...)` to the page where they are empties the form and brings the `live` parts up to date, and one to another page goes there. The message of `bad_request("...")` appears in the form, and what they typed stays.
 - **`live` on another form:** the `live` parts change while someone types, and the address goes along. The `action` has to be the page itself. For another page, leave out `live`.
@@ -661,14 +663,15 @@ You only write the word `live`. OPlang brings the one script that this takes, an
 - **The camera** needs no script: `<input type="file" name="photo" accept="image/*" capture="environment"/>` opens it on a phone.
 - **Without a connection:** if there is a `route GET "/offline" access public`, browsers keep that page, with its styles and pictures, and show it when they cannot reach the site. It is fetched without cookies, so it is the same for everyone. Nothing else works then, and nothing that someone fills in is kept for later.
 - In a browser without scripts, forms load the next page. Sorting, `locate`, `guest` and forms to a route with `work` do not work there.
-- Each open page is a connection, and every change makes each of them ask for the page again, at most about four times a second. Keep such pages cheap: few queries, with a `limit`.
+- Each open page is a connection, and every change that it hears of makes it ask for the page again, at most about four times a second. A page that is the same for everyone is then made once for all who have it open on the same server, and any other one for each of them. Keep such pages cheap: few queries, with a `limit`.
 
 ### Pages that are kept
 
-The server keeps what is the same for everyone, and gives it to the next one who asks the same, until something changes in a table that it came from. There is no word for it, so do not look for one, and do not build your own with a table. That is so for a `GET` with `access public` that uses nothing but `db.read`. With `public(visitor)`, it is so for people who are not signed in. `oplang explain` says it for each page: `kept:  for everyone who asks the same, until something in Post changes`, or why not.
+The server keeps what is the same for everyone, and gives it to the next one who asks the same, until something changes that it came from: a column that it reads, in a row that it can have. There is no word for it, so do not look for one, and do not build your own with a table. That is so for a `GET` with `access public` that uses nothing but `db.read`. With `public(visitor)`, it is so for people who are not signed in. `oplang explain` says it for each page: `kept:  for everyone who asks the same, until something in Post changes`, or why not.
 
 - `clock`, `random`, `request`, `log`, `secrets` and `http.read` end that, because then two people can get something different. So for a page that many people open, write the date, and not "3 minutes ago". A rule of a table that looks at the time, like `read by everyone where .until > time.now()`, ends it too.
 - `limit 5 per hour` and `visits` count every request, also one that gets what is kept.
+- A browser or a search engine that has the page already only hears that it is still the same (`ETag` and status 304). There is nothing to write for that either.
 - A change by hand in the database, or by another program, shows up after 10 seconds at the latest. A page that reads a table of another program is never kept.
 
 ### Maps, charts, editors and scripts of others
@@ -912,7 +915,7 @@ route POST "/enter" access public form { token: Text max 100, email: Email, reme
 - `auth.sign_in(user, remember)` signs in a `SignedIn`, which only a token gives, or the session that someone already has. The page says as whom, and because the address is part of what the token is for, that is always true. Otherwise someone could send people a link into an account of their own, and read what they write there.
 - For accounts that only work with such links, let people join in the same way, with `db.insert(User { email: form.email, password: password.none() })` in the place of `db.one(...)`. No password fits that one.
 - `auth.token(user.id, "what it is for", minutes)` makes a token for one person, for at most 30 days. Whoever sends it back got the message that it was in. `auth.redeem(token, "what it is for")` uses it up and gives that person, a `SignedIn?`. A token has 64 letters and digits, works once, and only for the thing in that text, which is written in place and the same on both sides. A new token does not end the ones before it. When a route ends in an error, its token still works.
-- Whoever has a token gets into that account. So it can only be written inside `mail.send(...)`, to the address of that account. It cannot go into a call to a `service`, because nothing shows to whom that passes it on, so there are no text messages with a link to sign in. And the id has to be the `.id` of a `User`, like the one that `db.one(User any_owner ...)` finds or `db.insert(User { ... })` gives, and not one from a form or another row.
+- Whoever has a token gets into that account. So it can only be written inside `mail.send(...)`, to the address of that account, or in a text message, see below. It cannot go into any other call to a `service`, because nothing shows to whom that passes it on. When the address has changed in the same request, load the account again before you send, or it goes to the old one: the compiler refuses that. And the id has to be the `.id` of a `User`, like the one that `db.one(User any_owner ...)` finds or `db.insert(User { ... })` gives, and not one from a form or another row.
 - When a token is about a value, put that in the text, and send it along. Only whoever reads the mail at a new address can then make it theirs:
 
 ```
@@ -991,6 +994,40 @@ route POST "/jobs/report" access public form { key: Secret } uses db.read, secre
 - Another key makes all earlier signatures useless, and so do other words in the text.
 - Use each key for one thing. A program that sends you a key also knows it, so it could sign links with it.
 - Only programs written in OPlang can check a signature of `sign`, and only with the same key. For what other services sign, see below.
+
+**A token in a text message** goes through a `service` that says which field has the receiver: `sends to "to"`. That field has to be a column of the account that the token is for:
+
+```
+table User { email: Email unique password: Password phone: Text? max 20 phone_confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_confirmed = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone {
+    let link = url.to("/phone?token={auth.token(user.id, "confirm by text", 15)}").full()
+    let sent = sms.post("/messages", {"to": phone, "text": "Is this your number? {link}"})
+    if not sent.ok() { return bad_request("No message went out. Try again later.") }
+  }
+  return redirect("/tasks")
+}
+route GET "/phone" access signed_in(me) query { token: Text max 100 } {
+  return page("Your number", <form method="post" action="/phone/confirm"><input type="hidden" name="token" value={query.token}/><button>Yes, {me.email}</button></form>)
+}
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_confirmed = true)
+  return redirect("/tasks")
+}
+```
+
+- Every `post` and `post_form` to such a service sends a message, with the receiver in a lookup table that is written in place, as a value with a name: a column, a setting or a field of a form. For its other calls, declare a second `service` with the same address and without `sends to`.
+- **A number that is confirmed says nothing about the mail address, and the other way around.** So give each its own column, and say something else in the token, like `"confirm by text"`. `auth.sign_in` with a token from a text message asks for that column first: `if not user.phone_confirmed { return forbidden() }`. Or it sets a new password. Anyone can fill in the number of someone else for an account of their own.
+- When the number changes, set its column to `false` in the same query, and load the account again before you send. Tokens that went to the number before are worth nothing then.
+- These messages count like mail, see Mail: 10 in 5 minutes to the same number, however someone writes it, 100 in all for each person, and in a `public` route 10 for each visitor. One that is too much is left out, and its `status()` is 0. Each one costs money, so give a `public` route that sends them a `limit` too. Such a route takes a little longer when the number has an account and the service is slow. Where nobody may find that out, start a job that sends it.
+- A code with six digits to type over is not there yet. A token only fits into a link.
 
 ## Other services
 
@@ -1322,7 +1359,7 @@ type      = "type" Name "{" { field } "}" ;
 enum      = "enum" Name [ "in" "any" "order" ] "{" { Name [ "as" string ] [ "then" Name { "or" Name } ] } "}" ;
 settings  = "settings" "{" { field } "}" ;
 database  = "database" name "mysql" "settings" "." name ;
-service   = "service" name expr [ "{" { string ":" expr } "}" ] ;          (* expr: a string without values, or settings.name *)
+service   = "service" name expr [ "{" { string ":" expr } "}" ] [ "sends" "to" string ] ;    (* expr: a string without values, or settings.name *)
 server_program = "program" name expr [ "{" { string ":" expr } "}" ] { "max" time | "silent" time | "input" | "terminal" | "memory" int ( "MB" | "GB" ) | "processors" int | "gives" string "max" int { "," string "max" int } } ;    (* as in service, a time is `90 minutes` or `2 hours`, and each at most once *)
 guest     = "guest" name string [ "own" "address" ] [ "light" "and" "dark" ] [ "takes" kind ] [ "reaches" string { "," string } ] ;
 visits    = "visits" Name "keep" int "days" ;

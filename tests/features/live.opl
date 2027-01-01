@@ -13,6 +13,26 @@ route POST "/wall" access public form { text: Text max 40 } uses db.write {
   return redirect("/wall")
 }
 route POST "/wall/clear" access public uses db.write { db.delete(Wall where .name == "one") return redirect("/wall") }
+// Many of the same kind, where a page shows one of them, and not everything of it.
+table Room { name: Text max 20 topic: Text max 40 = "" }
+table Saying { room: Id<Room> cascade text: Text max 40 likes: Int = 0 index .room, .id }
+route GET "/rooms/{id: Id<Room>}" access public uses db.read {
+  let room = db.one(Room where .id == id)?
+  return page(room.name, <ul id="words" live>{for w in db.all(Saying where .room == id order .id desc limit 50) { <li>{w.text}</li> }}</ul>)
+}
+// Those of all rooms.
+route GET "/sayings" access public uses db.read {
+  return page("All", <ul id="words" live>{for w in db.all(Saying order .id desc limit 5) { <li>{w.text}</li> }}</ul>)
+}
+route POST "/rooms" access public form { name: Text max 20 } uses db.write { return json(db.insert(Room { name: form.name }).id) }
+route POST "/rooms/{id: Id<Room>}" access public form { text: Text max 40 } uses db.write { return json(db.insert(Saying { room: id, text: form.text }).id) }
+route POST "/rooms/{id: Id<Room>}/name" access public form { name: Text max 20 } uses db.write { return json(db.update(Room where .id == id set .name = form.name)) }
+route POST "/rooms/{id: Id<Room>}/topic" access public form { topic: Text max 40 } uses db.write { return json(db.update(Room where .id == id set .topic = form.topic)) }
+route POST "/rooms/{id: Id<Room>}/clear" access public uses db.write { return json(db.delete(Saying where .room == id)) }
+route POST "/rooms/{id: Id<Room>}/delete" access public uses db.write { return json(db.delete(Room where .id == id)) }
+route POST "/sayings/{id: Id<Saying>}/like" access public uses db.write { return json(db.update(Saying where .id == id set .likes = .likes + 1)) }
+route POST "/sayings/{id: Id<Saying>}/text" access public form { text: Text max 40 } uses db.write { return json(db.update(Saying where .id == id set .text = form.text)) }
+route POST "/sayings/{id: Id<Saying>}/room" access public form { room: Id<Room> } uses db.write { return json(db.update(Saying where .id == id set .room = form.room)) }
 test "a wall" {
   as ann post "/wall" { text: "a <b>" }
   as bob get leads_to

@@ -408,8 +408,12 @@ fn alike(found: &str, wanted: &str) -> bool {
 }
 /// How a program writes the type of such a column.
 fn written(f: &Found) -> Option<String> {
-    let (one, many) = f.sql.strip_suffix("[]").map_or((f.sql.as_str(), false), |t| (t, true));
-    let decimals = || one.strip_prefix("numeric(")?.strip_suffix(')')?.split_once(',').map(|d| d.1.to_string());
+    Some(type_of(&f.sql)? + if f.null { "?" } else { "" })
+}
+/// The same for what Postgres calls it.
+pub(crate) fn type_of(sql: &str) -> Option<String> {
+    let (one, many) = sql.strip_suffix("[]").map_or((sql, false), |t| (t, true));
+    let decimals = || one.strip_prefix("numeric(")?.strip_suffix(')')?.split_once(',').and_then(|d| d.1.parse::<u32>().ok());
     let one = match one {
         "text" | "character varying" | "character" | "name" | "citext" | "enum" | "uuid" => "Text".into(),
         "bigint" | "integer" | "smallint" => "Int".into(),
@@ -419,10 +423,9 @@ fn written(f: &Found) -> Option<String> {
         "time without time zone" => "TimeOfDay".into(),
         t if t.starts_with("timestamp ") => "Time".into(),
         "numeric" => "Decimal<2>".into(),
-        _ => format!("Decimal<{}>", decimals()?),
+        _ => format!("Decimal<{}>", decimals().filter(|n| *n <= 12)?),
     };
-    let one = if many { format!("[{one}]") } else { one };
-    Some(if f.null { one + "?" } else { one })
+    Some(if many { format!("[{one}]") } else { one })
 }
 /// Indexes of other programs: (table, whether it keeps each value apart, what it is
 /// made of, and its name if Postgres may only look at it when a transaction ends).

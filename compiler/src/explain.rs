@@ -993,6 +993,9 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             let all: Vec<_> = v.headers.iter().map(|(n, _, e)| format!("{n}: {}", code(e))).collect();
             said.line(format!("every call says {}", all.join(", ")));
         }
+        if let Some((to, _)) = &v.to {
+            said.line(format!("sends messages to whoever `{to}` says, also with what lets them into an account"));
+        }
         for (name, e) in each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, ..) if matches!(&b.k, E::Name(n) if *n == v.name)))) {
             said.line(format!("{name}{}\n      {}", at(e.s.0), code(e)));
         }

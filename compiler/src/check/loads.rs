@@ -20,8 +20,9 @@ pub(super) struct Asked<'p> {
 /// What the Rust for a route or a function has in it.
 #[derive(Default)]
 pub(super) struct Body {
-    /// Fields of anything, by their names.
-    fields: BTreeSet<String>,
+    /// Fields by their names, each with the record that it is one of. Without that, it can
+    /// be one of any.
+    fields: BTreeSet<(Option<String>, String)>,
     /// Records that go out as they are, or are compared as a whole.
     whole: BTreeSet<String>,
     calls: BTreeSet<String>,
@@ -37,7 +38,19 @@ pub(super) struct Body {
     /// Columns that queries put in other types, or calculate with.
     pub given: BTreeSet<(String, String, Sight)>,
 }
+/// Puts behind a field in the Rust which record it is one of. `unmarked` takes that out again.
+pub(super) fn of(record: &str) -> String {
+    format!("\u{2}{record}\u{3}")
+}
+pub(crate) fn unmarked(rust: &str) -> String {
+    let mut parts = rust.split('\u{2}');
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |all, p| all + p.split_once('\u{3}').map_or(p, |p| p.1))
+}
 impl Body {
+    fn uses(&self, t: &str, col: &str) -> bool {
+        [None, Some(t.to_string())].into_iter().any(|of| self.fields.contains(&(of, col.into())))
+    }
     fn read(rust: &str) -> Body {
         let mut body = Body::default();
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -46,7 +59,12 @@ impl Body {
             let end = rest[at..].find(|c| !word(c)).map_or(rest.len(), |n| at + n);
             let name = &rest[at..end];
             if let Some(field) = name.strip_prefix("c_").filter(|_| rest[..at].ends_with('.')) {
-                body.fields.insert(field.into());
+                let of = rest[end..].strip_prefix('\u{2}').and_then(|r| r.split_once('\u{3}'));
+                body.fields.insert((of.map(|r| r.0.into()), field.into()));
+                if let Some((_, after)) = of {
+                    (before, rest) = (name, after);
+                    continue;
+                }
             } else if let Some(called) = name.strip_prefix("f_") {
                 body.calls.insert(called.into());
             } else if let Some(n) = name.strip_prefix('R').and_then(|n| n.parse().ok()) {
@@ -183,22 +201,6 @@ impl<'p> Gen<'p> {
     pub(super) fn watched(&self) -> Vec<&'p Table> {
         self.p.tables.iter().filter(|t| (self.live || self.keeps) && t.stored && t.place.is_none()).collect()
     }
-    /// Which of those a query reads and changes, as Rust. Better one too many than one
-    /// too few, or a page would go on showing what is gone.
-    fn touches(&self, sql: &str, all: &[&'p Table]) -> String {
-        let has = |t: &Table, before: &str| sql.contains(&format!("{before}{}", t.sql()));
-        let mut writes: BTreeSet<usize> = (0..all.len()).filter(|n| ["INSERT INTO ", "UPDATE ", "DELETE FROM "].iter().any(|w| has(all[*n], w))).collect();
-        // Rows that belong to one that is deleted go too. In tables of other programs,
-        // only the database knows whether they do.
-        let mut gone: Vec<usize> = (0..all.len()).filter(|n| has(all[*n], "DELETE FROM ")).collect();
-        while let Some(n) = gone.pop() {
-            let points = |t: &Table| t.cols.iter().any(|c| (c.cascade || t.theirs) && *bare(&c.ty) == Ty::Id(all[n].name.clone()));
-            gone.extend((0..all.len()).filter(|i| points(all[*i])).filter(|i| writes.insert(*i)));
-        }
-        let reads: Vec<usize> = (0..all.len()).filter(|n| has(all[*n], "")).collect();
-        format!("reads: &{reads:?}, writes: &{writes:?}").replace('{', "[").replace('}', "]")
-    }
-
     /// Writes the queries, and what reads their rows. Gives what each route gets that
     /// is not only for some people.
     pub(super) fn loads(&mut self, out: &mut String) -> Vec<Seen> {
@@ -229,10 +231,10 @@ impl<'p> Gen<'p> {
             for n in &body.loads {
                 let Some((t, _)) = &self.queries[*n].rows else { continue };
                 let need = needs.entry(*n).or_default();
-                need.0.extend(t.cols.iter().filter(|c| body.fields.contains(&c.name)).map(|c| c.name.clone()));
+                need.0.extend(t.cols.iter().filter(|c| body.uses(&t.name, &c.name)).map(|c| c.name.clone()));
                 need.1 |= body.whole.contains(&t.name);
                 if let Some(i) = route {
-                    let used = self.queries[*n].sight.iter().filter(|(c, _)| body.whole.contains(&t.name) || body.fields.contains(*c));
+                    let used = self.queries[*n].sight.iter().filter(|(c, _)| body.whole.contains(&t.name) || body.uses(&t.name, c));
                     seen.extend(used.map(|(c, by)| (i, t.name.clone(), c.to_string(), *by)));
                 }
             }
@@ -241,7 +243,7 @@ impl<'p> Gen<'p> {
             _ = writeln!(out, "const KEEP_{i}: bool = {};", matches!(kept, Some(Ok(_))));
         }
         // Where something has the same text, it is the same query for the database.
-        let (mut first, mut readers) = (HashMap::new(), BTreeMap::new());
+        let (mut first, mut readers, mut ready) = (HashMap::new(), BTreeMap::new(), vec![]);
         let (none, watched) = ((BTreeSet::new(), false), self.watched());
         for (i, Asked { sql, rows, away, .. }) in self.queries.iter().enumerate() {
             let mut sql = sql.clone();
@@ -254,12 +256,23 @@ impl<'p> Gen<'p> {
                 _ = writeln!(out, "use self::row_{}_{reader} as R{i};", t.name);
             }
             debug_assert!(!sql.contains(sql::MARKS), "What stands for something else is still in here: {sql}");
-            let id = first.entry((*away, sql.clone())).or_insert(i);
-            _ = match away {
-                None => writeln!(out, "static Q{i}: Query = Query {{ id: {id}, sql: {sql:?}, {} }};", self.touches(&sql, &watched)),
-                Some(_) => writeln!(out, "static Q{i}: Ask = Ask {{ id: {id}, parts: &[{}] }};", sql::parts(&sql)),
+            let id = *first.entry((*away, sql.clone())).or_insert(i);
+            let news = if away.is_none() { news::of(&sql, &watched) } else { news::News::default() };
+            ready.push((id, sql, news));
+        }
+        let news: Vec<&news::News> = ready.iter().map(|r| &r.2).collect();
+        let keys = news::keys(&news, watched.len());
+        for (i, ((id, sql, news), asked)) in ready.iter().zip(&self.queries).enumerate() {
+            _ = match asked.away {
+                None => writeln!(out, "static Q{i}: Query = Query {{ id: {id}, sql: {sql:?}, {} }};", news.rust(&keys)),
+                Some(_) => writeln!(out, "static Q{i}: Ask = Ask {{ id: {id}, parts: &[{}] }};", sql::parts(sql)),
             };
         }
+        let follows: String = watched.iter().zip(keys).map(|(t, keys)| {
+            let cols: Vec<&String> = t.cols.iter().map(|c| &c.name).collect();
+            format!("Follow {{ name: {:?}, cols: &{cols:?}, keys: &{keys:?} }}, ", t.called())
+        }).collect();
+        _ = writeln!(out, "const FOLLOWS: &[Follow] = &[{follows}];");
         for ((name, used), (n, t)) in &readers {
             _ = writeln!(out, "{}", row(&format!("row_{name}_{n}"), name, &sql::reads(t, used), sql::Home::of(t)));
         }

@@ -298,13 +298,13 @@ def used():
     there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", copied(said), re.M) or [""])[0] + mine)
     # Where SELinux watches over Caddy, it has to know that socket by then.
     check("and Caddy starts with what it says to put there", until(lambda: there("systemctl is-active caddy; ls /var/lib/caddy/admin.sock") == "active\n/var/lib/caddy/admin.sock", 10), there("systemctl status caddy | tail -n 5"))
-    # Whom the server asks for addresses, and who does not hear the first question. Fedora only asks for names with a dot.
+    # Whom the server asks for addresses, and who does not hear the first question about `near`. Others ask too, like what runs each day at midnight. Fedora only asks for names with a dot.
     # Where systemd answers for names, it would not ask the one here.
     there("systemctl stop 'systemd-resolved*'")
     there("cat >/root/names; cat /etc/resolv.conf >/root/resolv; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
 use IO::Socket::INET; my $s = IO::Socket::INET->new(Proto => "udp", LocalAddr => "127.0.0.1", LocalPort => 53) or die; my $heard = 0;
 while (my $from = $s->recv(my $q, 999)) {
-  next if !$heard++; my $a = unpack("n", substr $q, -4) == 1;
+  next if $q =~ /near/ && !$heard++; my $a = unpack("n", substr $q, -4) == 1;
   $s->send(pack("a2 n5", $q, 0x8580, 1, $a, 0, 0) . substr($q, 12) . ($a ? pack("n3 N n C4", 0xc00c, 1, 1, 0, 4, 127, 0, 0, 1) : ""), 0, $from);
 }
 """)
@@ -650,8 +650,10 @@ exec "/usr/bin/psql", @ARGV;
     # As after a day when the clock of the server was wrong: all others are from long ago. There are 14 of them, one for each month.
     storage = f"cd /; export RESTIC_REPOSITORY=/home/backups/all/{SHOP} RESTIC_PASSWORD={key}"
     said = there(storage + f"""; for ago in $(seq 20 33); do echo x | restic backup -q --stdin --stdin-filename {SHOP}.sql --host old --time "$(date -d "$(date +%Y-%m-15) $ago months ago" '+%F 03:00:00')"; done; chown -R backups /home/backups/all; systemctl start {daily}""")
-    left = there(storage + """; restic snapshots | awk '$2 ~ /^20/ { n[$4 == "old"]++ } END { print n[0], n[1] }'; chown -R backups /home/backups/all""")
-    check("old ones go, but never only because of the date", left == "3 11", (said, left))
+    left = there(storage + """; restic snapshots | awk '$2 ~ /^20/ { n[$4 == "old"]++; if ($4 != "old") m[substr($2, 1, 7)] = 1 } END { for (x in m) k++; print n[0], n[1], k }'; chown -R backups /home/backups/all""")
+    # One for each of 12 months stays. The new ones are of two months when midnight of the last day comes in between.
+    new, old, months = map(int, left.split())
+    check("old ones go, but never only because of the date", (new, old) == (3, 12 - months) and months in (1, 2), (said, left))
     pid = there(f"systemctl show -p MainPID --value oplang-{SHOP}@{current()}")
     check("whoever breaks into the program does not find them", there(f"cat /opt/oplang/{SHOP}/current/settings /proc/{pid}/environ | grep -c OP_BACKUP; for f in /opt/oplang/{SHOP}/backup /opt/oplang/{SHOP}/backup.key /var/cache/oplang/{SHOP}/server; do runuser -u {user} -- cat $f 2>&1 | grep -c denied; done") == "0\n1\n1\n1")
     check("nor can whoever has them read them", there("ls /home/backups/all; grep -rlE 'ann@example|CREATE TABLE|note' /home/backups/all | wc -l") == f"{SHOP}\n0")

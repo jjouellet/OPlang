@@ -1,5 +1,6 @@
 //! Postgres. SQL text is always a constant from the compiler; values are always
 //! bound parameters.
+use crate::live::{Change, Read, Write};
 use crate::key::{each, Unlike, Uuid};
 use crate::limits::{Held, Place, Places};
 use crate::tls::Database;
@@ -25,9 +26,9 @@ pub type Param<'p> = &'p (dyn ToSql + Sync);
 pub struct Query {
     pub id: usize,
     pub sql: &'static str,
-    /// The tables that it reads and changes, for pages that change by themselves.
-    pub reads: &'static [u16],
-    pub writes: &'static [u16],
+    /// What it reads and changes, for pages that change by themselves.
+    pub reads: &'static [Read],
+    pub writes: &'static [Write],
 }
 
 pub struct Conn {
@@ -181,9 +182,9 @@ pub struct Tx {
     /// What lets it wait for something else, from the first time until the end.
     aside: Option<(Place, OwnedSemaphorePermit)>,
     open: bool,
-    /// The tables that it has changed, once it is being saved. If nobody hears how that
-    /// went, they may be different all the same.
-    wrote: Vec<u16>,
+    /// What it has changed, once it is being saved. If nobody hears how that went, it may
+    /// be different all the same.
+    wrote: Vec<Change>,
     /// The number that the database gave it, and when it had not begun yet. To
     /// ask what became of it, in case the answer gets lost.
     number: Option<i64>,
@@ -413,7 +414,7 @@ impl Tx {
     /// Postgres only waits for the disk when there is something to keep. How long
     /// that takes would tell that something was saved, so for a `steady` answer
     /// there always is. After `limit`, it is asked again in another way.
-    pub(crate) async fn commit(mut self, steady: bool, limit: Duration, wrote: Vec<u16>) -> Result<(), Stop> {
+    pub(crate) async fn commit(mut self, steady: bool, limit: Duration, wrote: Vec<Change>) -> Result<(), Stop> {
         self.wrote = wrote;
         let sql = if steady { "SELECT pg_logical_emit_message(true, 'op', ''); COMMIT" } else { "COMMIT" };
         let why = match timeout(limit, self.conn.client.batch_execute(sql)).await {
@@ -652,25 +653,35 @@ impl<'a> Ctx<'a> {
         Ok(db.query_one(number, &[]).await?.get(0))
     }
 
-    fn note(&self, q: &Query) {
+    /// Before a query, or nobody would hear of what changes in between.
+    fn looks(&self, q: &Query, p: &[Param<'_>]) {
         if let Some(making) = self.making.borrow().as_ref() {
-            making.reads(q.reads);
+            making.reads(q.reads, p);
         }
+        if let Some(seen) = self.read.borrow_mut().as_mut() {
+            seen.add(q.reads, p);
+        }
+    }
+    /// After a query. `id` is that of a row that it has added.
+    fn changes(&self, q: &Query, p: &[Param<'_>], id: Option<i64>) {
         if !q.writes.is_empty() {
-            self.wrote.borrow_mut().extend(q.writes);
-        }
-        if let Some(read) = self.read.borrow_mut().as_mut() {
-            // Before the query, or nobody would hear of what changes in between.
-            read.extend(q.reads.iter().map(|n| (*n, crate::live::count(*n))));
+            crate::live::more(&mut self.wrote.borrow_mut(), q.writes.iter().map(|w| Change::of(w, p, id)));
         }
     }
     /// A page shows something of who is signed in, and not only what is theirs.
     pub fn shows(&self, q: &Query) {
-        self.note(q);
+        self.looks(q, &[]);
     }
     pub async fn rows(&self, q: &Query, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
-        self.note(q);
-        fetch(self.conn().await?, q, p, self.sure()).await
+        self.looks(q, p);
+        let rows = fetch(self.conn().await?, q, p, self.sure()).await?;
+        // It gives back what it adds. Without that, there was one like it already.
+        let adds = q.writes.iter().any(Write::gives);
+        let id = rows.first().filter(|_| adds).and_then(|r| r.try_get(0).ok());
+        if !adds || id.is_some() {
+            self.changes(q, p, id);
+        }
+        Ok(rows)
     }
     /// A read that does not open a transaction. Sign-in uses it, so that slow
     /// password hashing never sits on a write connection.
@@ -705,7 +716,7 @@ impl<'a> Ctx<'a> {
         let n = c.conn.client.execute(&s, p).await? as i64;
         // Nobody has to look again when it found nothing to change.
         if n > 0 {
-            self.note(q);
+            self.changes(q, p, None);
         }
         Ok(n)
     }

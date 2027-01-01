@@ -33,6 +33,9 @@ const HELP: &str = "oplang: a language and web framework for AI to write
                                          (with the settings in the file .env there;
                                          --programs also starts the programs of this
                                          computer that it names)
+  oplang tables [path]                   write down the tables of another program that are
+                                         in its database, as OPlang (with the settings
+                                         in the file .env there)
   oplang deploy you@server yourdomain.com [path]
                                          put it on a server, or update it there
                                          (with the settings in .env.yourdomain.com)
@@ -62,7 +65,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 52] = [
+const RUNTIME: [(&str, &str); 53] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -109,6 +112,7 @@ const RUNTIME: [(&str, &str); 52] = [
     ("src/server.rs", include_str!("../../runtime/src/server.rs")),
     ("src/settings.rs", include_str!("../../runtime/src/settings.rs")),
     ("src/steps.rs", include_str!("../../runtime/src/steps.rs")),
+    ("src/tables.rs", include_str!("../../runtime/src/tables.rs")),
     ("src/time.rs", include_str!("../../runtime/src/time.rs")),
     ("src/tls.rs", include_str!("../../runtime/src/tls.rs")),
     ("src/upload.rs", include_str!("../../runtime/src/upload.rs")),
@@ -936,7 +940,7 @@ fn run() -> Result<bool, String> {
         }
     }
     match command.as_str() {
-        "check" | "test" | "build" | "run" | "explain" | "notices" => {}
+        "check" | "test" | "build" | "run" | "explain" | "notices" | "tables" => {}
         // tool/run.sh gets the older version out of git.
         "changes" if paths.len() == 2 && paths.iter().all(|p| p.exists()) => {}
         "changes" => return Err("`changes` is a part of the script ./oplang, because it needs git. Run that, or give this the folders of both versions, the older one first".into()),
@@ -1017,6 +1021,13 @@ fn run() -> Result<bool, String> {
         "test" => {
             let app = build(&s, &made, false, None)?;
             return Ok(Command::new(app).arg("test").status().map_err(|e| e.to_string())?.success());
+        }
+        "tables" => {
+            // Without a table of its own, a program does not know yet how to encrypt that.
+            made.stores = true;
+            let local = settings_here(&s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
+            let app = build(&s, &made, false, None)?;
+            return Ok(Command::new(app).arg("tables").envs(local).status().map_err(|e| e.to_string())?.success());
         }
         "build" => {
             let app = build(&s, &made, true, None)?;
@@ -2429,6 +2440,117 @@ OTHER CODE
 ");
     }
 
+    /// Each query loads what its own table is asked for, and not what another one has under
+    /// the same name.
+    #[test]
+    fn loads_only_the_columns_of_its_own_table() {
+        let text = "table Author { name: Text max 50 bio: Text }
+            table Note { title: Text max 50 name: Text max 50 bio: Text }
+            type Card { bio: Text }
+            fn named(a: Author) -> Text { return a.name }
+            fn f(id: Id<Author>, n: Id<Note>, c: Card) -> Text? uses db.read {
+                let a = db.one(Author where .id == id)?
+                let b = db.one(Note where .id == n)?
+                return \"{named(a)} {b.title} {c.bio}\"
+            }
+            route GET \"/{a: Id<Author>}/{n: Id<Note>}\" access public uses db.read {
+                return page(\"x\", <p>{f(a, n, Card { bio: \"x\" }) ?? \"\"}</p>)
+            }";
+        let source = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (_, made, wrong) = analyze(&source);
+        assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| source.show(d)).collect::<String>());
+        let sql = |t: &str| made.rust.lines().find(|l| l.starts_with("static Q") && l.contains(&format!("FROM \\\"{t}\\\""))).unwrap().to_string();
+        let (author, note) = (sql("author"), sql("note"));
+        assert!(author.contains("name") && !author.contains("bio"), "{author}");
+        assert!(note.contains("title") && !note.contains("name\\") && !note.contains("bio"), "{note}");
+    }
+
+    /// What open pages follow, and what makes them ask again. What nobody can tell from the
+    /// query has to be everything.
+    #[test]
+    fn knows_what_a_query_looks_at_and_changes() {
+        let tables = "table Topic { name: Text }
+            table Room { name: Text }
+            table Message { room: Id<Room> cascade topic: Id<Topic> text: Text pinned: Bool = false index .room, .id }
+            table Post { slug: Text max 50 unique title: Text views: Int = 0 }
+            fn seen(id: Id<Room>) -> Html uses db.read { return <main live id=\"a\">{db.count(Room where .id == id)}</main> }";
+        let made = |body: &str, uses: &str| {
+            let text = format!("{tables} fn f(id: Id<Room>, n: Int, t: Text, who: Id<Topic>, p: Id<Post>, m: Id<Message>) uses {uses} {{ {body} }}");
+            let source = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+            let (_, made, mut wrong) = analyze(&source);
+            // Whether that is slow does not matter here.
+            wrong.retain(|d| d.code != "OP406");
+            assert!(wrong.is_empty(), "{body}: {}", wrong.iter().map(|d| source.show(d)).collect::<String>());
+            let rust = made.rust;
+            let query = rust.lines().rfind(|l| l.starts_with("static Q")).unwrap_or_else(|| panic!("{body}: no query")).to_string();
+            let follows = rust.lines().find(|l| l.starts_with("const FOLLOWS: ")).unwrap().to_string();
+            // By their names: `message(text rows room=1)`.
+            let table = |n: usize| follows.split("Follow { name: ").nth(n + 1).unwrap().to_string();
+            let list = |t: &str, what: &str| t.split_once(what).unwrap().1.split(']').next().unwrap().split(", ").map(|c| c.trim_matches('"').to_string()).collect::<Vec<_>>();
+            let one = |all: &str, writes: bool| all.split(" { table: ").skip(1).map(|r| {
+                let t = table(r.split(',').next().unwrap().parse().unwrap());
+                let cols = u64::from_str_radix(r.split_once("cols: 0x").unwrap().1.split(',').next().unwrap(), 16).unwrap();
+                let mut says: Vec<String> = if cols == u64::MAX { vec!["all".into()] } else { list(&t, "cols: &[").into_iter().enumerate().filter(|(i, _)| cols >> i & 1 == 1).map(|c| c.1).collect() };
+                says.extend((cols != u64::MAX && cols >> 63 == 1).then(|| "rows".into()));
+                let keys = list(&t, "keys: &[");
+                if writes {
+                    let all = r.split_once("Keys(").unwrap().1.split(')').next().unwrap().split(", ").map(str::to_string).collect::<Vec<_>>();
+                    says.extend(keys.iter().zip(all).filter(|k| k.1 != "0").map(|(k, n)| format!("{k}={n}")));
+                } else if let Some((n, v)) = r.split_once("Some((").and_then(|k| k.1.split(')').next()?.split_once(", ")) {
+                    says.push(format!("{}={v}", keys[n.parse::<usize>().unwrap()]));
+                }
+                format!("{}({})", t[1..].split('"').next().unwrap(), says.join(" "))
+            }).collect::<Vec<_>>().join(" ");
+            let (reads, writes) = query.split_once(", reads: ").unwrap().1.split_once(", writes: ").unwrap();
+            (one(reads, false), one(writes, true))
+        };
+        // These are there so that queries find rows by them.
+        let by = "let _k = [db.count(Message where .room == id), db.count(Message where .id == m), db.count(Post where .slug == t), db.count(Post where .id == p)]";
+        let mut wrong = vec![];
+        for (body, want) in [
+            ("let _x = db.count(Message where .room == id)", "message(room rows room=1)"),
+            ("let _x = db.count(Message where .room == id and .text == t)", "message(room text rows room=1)"),
+            ("let _x = db.count(Message where .room == id or .text == t)", "message(room text rows)"),
+            ("let _x = db.count(Message where not (.room == id))", "message(room rows)"),
+            ("let _x = db.count(Message where .room != id)", "message(room rows)"),
+            ("let _x = db.count(Message where .topic == who)", "message(topic rows topic=1)"),
+            ("let _x = db.count(Message where .id == m)", "message(rows id=1)"),
+            ("let _x = db.count(Post where .slug == t)", "post(slug rows slug=1)"),
+            // Nothing finds rows by a title, so that is no key.
+            ("let _x = db.count(Post where .title == t)", "post(title rows)"),
+            ("let _x = db.count(Post where .slug contains t)", "post(slug rows)"),
+            // Of the room, only its name, and not which rooms there are.
+            ("let _x = db.count(Message where .room.name == t)", "message(room rows) room(name)"),
+            ("let _x = db.sum(Post .views where true)", "post(views rows)"),
+        ] {
+            let is = made(body, "db.read").0;
+            if is != want {
+                wrong.push(format!("{body}: {is}, and not {want}"));
+            }
+        }
+        for (body, want) in [
+            ("db.insert(Message { room: id, topic: who, text: t })", "message(rows room=1)"),
+            ("let _x = db.insert(Message { room: id, topic: who, text: t }).id", "message(rows id=255 room=1)"),
+            ("db.update(Message where .id == m set .text = t)", "message(text id=2)"),
+            ("db.update(Message where .room == id set .pinned = true)", "message(pinned room=2)"),
+            // It was in another room before that.
+            ("db.update(Message where .id == m set .room = id)", "message(room id=2)"),
+            ("db.update(Message where .room == id set .room = id)", "message(room)"),
+            ("db.update(Post where .id == p set .views = .views + 1, .title = t)", "post(title views id=3)"),
+            ("db.delete(Message where .id == m)", "message(all id=1)"),
+            ("db.delete(Message where .room == id)", "message(all room=1)"),
+            ("db.delete(Message where .room == id or .id == m)", "message(all)"),
+            // Its messages go too.
+            ("db.delete(Room where .id == id)", "room(all id=1) message(all)"),
+        ] {
+            let is = made(&format!("{by} {body}"), "db.read, db.write").1;
+            if is != want {
+                wrong.push(format!("{body}: {is}, and not {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Only what is the same for everyone may be given to someone else.
     #[test]
     fn knows_what_can_be_kept() {
@@ -3023,7 +3145,7 @@ CROSSES ACCOUNTS (worth a human look)
     #[test]
     fn explains_the_outside() {
         let text = "settings { hub_url: Text = \"https://hub.example\" hub_key: SecretKey hook_key: SecretKey app_key: PrivateKey }
-service hub settings.hub_url { \"authorization\": \"Bearer {settings.hub_key}\" }
+service hub settings.hub_url { \"authorization\": \"Bearer {settings.hub_key}\" } sends to \"to\"
 service rates \"https://rates.example/v1\"
 type Event { kind: Text max 50 as \"type\" }
 table Photo { file: File }
@@ -3101,6 +3223,7 @@ SETTINGS OF THE SERVER
 OTHER SERVICES
   hub: APP_HUB_URL
     every call says authorization: \"Bearer {settings.hub_key}\"
+    sends messages to whoever `to` says, also with what lets them into an account
     POST /photos (a.opl:17)
       hub.post(\"/new\", {\"to\": form.to})
   rates: \"https://rates.example/v1\"

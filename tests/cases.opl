@@ -2541,6 +2541,115 @@ enum Step { Draft -> Sent, Sent => Paid and Lost, Paid, Lost }
 //# OP101 what may follow, where nothing says so
 enum Step { Draft, Sent }
 fn f(s: Step) -> [Step] { return s.next() }
+//# OP407 OP407 OP407 OP407 OP407 OP407 OP407 OP407 a lock that not everyone gets to, or that is not the same one
+table Course { code: Text max 40 unique day: Int = 0 }
+table Booking owned by nobody { who: Id<User> course: Id<Course> day: Int = 0 index .course index .who index .day }
+fn held(id: Id<Course>) -> Bool uses db.read, db.write { if let _ = db.one(Course where .id == id lock) { return true } return false }
+fn found(id: Id<Course>, fast: Bool) -> Course? uses db.read, db.write { if fast { return none } return db.one(Course where .id == id lock) }
+fn first(id: Id<Course>) -> Course? uses db.read { return db.one(Course where .id == id) }
+route POST "/a/{id: Id<Course>}" access signed_in(user) form { days: [Int min 0 max 9] max 9, day: Int min 0 max 9 } uses db.read, db.write {
+  for d in form.days { db.update(Course where .id == id set .day = d) }
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Course>}" access signed_in(user) form { fast: Bool } uses db.read, db.write {
+  if form.fast or held(id) { if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } db.insert(Booking { who: user.id, course: id }) }
+  
+  return redirect("/login")
+}
+route POST "/c/{id: Id<Course>}" access signed_in(user) form { fast: Bool } uses db.read, db.write {
+  if form.fast and held(id) { return bad_request("No.") }
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } db.insert(Booking { who: user.id, course: id })
+  return redirect("/login")
+}
+route POST "/d/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  let _c = first(id) ?? db.one(Course where .id == id lock)?
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/e/{id: Id<Course>}" access signed_in(user) form { fast: Bool, day: Int min 0 max 9 } uses db.read, db.write {
+  let _c = found(id, form.fast)
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/f/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  let _c = db.one(Course where .code == "c{user.id}" lock)?
+  if db.count(Booking where .day == form.day) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/g/{id: Id<Course>}" access signed_in(user) form { fast: Bool, day: Int min 0 max 9 } uses db.read, db.write {
+  let code = if form.fast { "a" } else { "b" } let _c = db.one(Course where .code == code lock)?
+  if db.count(Booking where .day == form.day) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/h/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } let _c = db.one(Course where .id == id lock)?
+  if db.count(Booking where .course == id and .day == form.day) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+//# ok a lock that everyone gets to, and a quick look before it
+table Course { code: Text max 40 unique day: Int = 0 }
+table Booking owned by nobody { who: Id<User> course: Id<Course> day: Int = 0 index .course index .who index .day }
+fn held(id: Id<Course>) -> Bool uses db.read, db.write { if let _ = db.one(Course where .id == id lock) { return true } return false }
+fn found(id: Id<Course>, fast: Bool) -> Course? uses db.read, db.write { if fast { return none } return db.one(Course where .id == id lock) }
+fn first(id: Id<Course>) -> Course? uses db.read { return db.one(Course where .id == id) }
+route POST "/a/{id: Id<Course>}" access signed_in(user) form { days: [Int min 0 max 9] max 9, day: Int min 0 max 9 } uses db.read, db.write {
+  for d in form.days { db.update(Course where .id == id set .day = d) } let _c = db.one(Course where .id == id lock)?
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/b/{id: Id<Course>}" access signed_in(user) form { fast: Bool } uses db.read, db.write {
+  if form.fast and held(id) { if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } db.insert(Booking { who: user.id, course: id }) }
+  
+  return redirect("/login")
+}
+route POST "/c/{id: Id<Course>}" access signed_in(user) form { fast: Bool } uses db.read, db.write {
+  if form.fast or not held(id) { return bad_request("No.") }
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } db.insert(Booking { who: user.id, course: id })
+  return redirect("/login")
+}
+route POST "/d/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  let _c = first(id)? let _d = db.one(Course where .id == id lock)?
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/e/{id: Id<Course>}" access signed_in(user) form { fast: Bool, day: Int min 0 max 9 } uses db.read, db.write {
+  let _c = found(id, form.fast)?
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/f/{id: Id<Course>}" access signed_in(user) form { fast: Bool } uses db.read, db.write {
+  if let _c = found(id, form.fast) { if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } db.insert(Booking { who: user.id, course: id }) }
+  
+  return redirect("/login")
+}
+route POST "/g/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  let _c = db.one(Course where .code == "c{form.day}" lock)?
+  if db.count(Booking where .day == form.day) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/h/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  let code = "c{form.day + 1}" let _c = db.one(Course where .code == code lock)?
+  if db.count(Booking where .day == form.day) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
+route POST "/i/{id: Id<Course>}" access signed_in(user) form { day: Int min 0 max 9 } uses db.read, db.write {
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") } let _c = db.one(Course where .id == id lock)?
+  if db.count(Booking where .course == id) > 9 { return bad_request("Full.") }
+  db.insert(Booking { who: user.id, course: id, day: form.day })
+  return redirect("/login")
+}
 //# OP407 OP407 OP407 a value that can still be what was there
 table Item { stock: Int = 0 place: Int = 0 }
 fn load(id: Id<Item>) -> Item? uses db.read { return db.one(Item where .id == id) }
@@ -6745,3 +6854,339 @@ type Sent { name: Text as "" }
 type Sent { name: Text as "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" }
 //# OP103 a field with a line break in its name
 type Sent { name: Text as "a\nb" }
+//# ok a token in a text message, to the number of that account (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(user.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_ok = true)
+  return json(1)
+}
+route POST "/enter" access public form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "sign in by text")? if not user.phone_ok { return forbidden() } auth.sign_in(user) return json(1) }
+route POST "/link" access public form { phone: Text max 20 } uses db.read, auth, http.write {
+  if let user = db.one(User any_owner where .phone == form.phone) { send(user) }
+  return json(1)
+}
+fn send(user: User) uses auth, http.write {
+  if let phone = user.phone { let token = auth.token(user.id, "sign in by text", 15) let _sent = sms.post_form("/messages", {"To": "x", "to": phone, "text": "Your link: {url.to("/enter?token={token}").full()}"}) }
+}
+route GET "/enter" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+//# ok or with a new password (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(user.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_ok = true)
+  return json(1)
+}
+route POST "/enter" access public form { token: Text max 100 } uses db.write, auth { let user = auth.redeem(form.token, "sign in by text")? db.update(User where .id == user.id set .password = password.none()) auth.sign_in(user) return json(1) }
+route POST "/link" access public form { phone: Text max 20 } uses db.read, auth, http.write {
+  if let user = db.one(User any_owner where .phone == form.phone) { send(user) }
+  return json(1)
+}
+fn send(user: User) uses auth, http.write {
+  if let phone = user.phone { let token = auth.token(user.id, "sign in by text", 15) let _sent = sms.post_form("/messages", {"To": "x", "to": phone, "text": "Your link: {url.to("/enter?token={token}").full()}"}) }
+}
+route GET "/enter" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+//# OP300 getting in with a number that nobody confirmed (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(user.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_ok = true)
+  return json(1)
+}
+route POST "/enter" access public form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "sign in by text")?  auth.sign_in(user) return json(1) }
+route POST "/link" access public form { phone: Text max 20 } uses db.read, auth, http.write {
+  if let user = db.one(User any_owner where .phone == form.phone) { send(user) }
+  return json(1)
+}
+fn send(user: User) uses auth, http.write {
+  if let phone = user.phone { let token = auth.token(user.id, "sign in by text", 15) let _sent = sms.post_form("/messages", {"To": "x", "to": phone, "text": "Your link: {url.to("/enter?token={token}").full()}"}) }
+}
+route GET "/enter" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+//# OP300 and an address that was confirmed says nothing about the number (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(user.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_ok = true)
+  return json(1)
+}
+route POST "/enter" access public form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "sign in by text")? if not user.confirmed { return forbidden() } auth.sign_in(user) return json(1) }
+route POST "/link" access public form { phone: Text max 20 } uses db.read, auth, http.write {
+  if let user = db.one(User any_owner where .phone == form.phone) { send(user) }
+  return json(1)
+}
+fn send(user: User) uses auth, http.write {
+  if let phone = user.phone { let token = auth.token(user.id, "sign in by text", 15) let _sent = sms.post_form("/messages", {"To": "x", "to": phone, "text": "Your link: {url.to("/enter?token={token}").full()}"}) }
+}
+route GET "/enter" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+//# OP300 a number that changes and stays confirmed (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(user.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_ok = true)
+  return json(1)
+}
+route POST "/enter" access public form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "sign in by text")? if not user.phone_ok { return forbidden() } auth.sign_in(user) return json(1) }
+route POST "/link" access public form { phone: Text max 20 } uses db.read, auth, http.write {
+  if let user = db.one(User any_owner where .phone == form.phone) { send(user) }
+  return json(1)
+}
+fn send(user: User) uses auth, http.write {
+  if let phone = user.phone { let token = auth.token(user.id, "sign in by text", 15) let _sent = sms.post_form("/messages", {"To": "x", "to": phone, "text": "Your link: {url.to("/enter?token={token}").full()}"}) }
+}
+route GET "/enter" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+//# OP300 the number from before the change (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = me.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(me.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .phone_ok = true)
+  return json(1)
+}
+//# OP300 a token to a number that someone sent (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses auth, http.write { let _all = [form.phone, form.id] let _sent = sms.post("/m", {"to": form.phone, "text": "{auth.token(me.id, "go", 9)}"}) return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+//# OP300 or to the number of someone else (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses db.read, auth, http.write { let _all = [form.phone, form.id] let other = db.one(User any_owner where .phone == form.phone)? if let phone = other.phone { let _sent = sms.post("/m", {"to": phone, "text": "{auth.token(me.id, "go", 9)}"}) } return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+//# OP105 a message to nobody (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses http.write { let _all = [form.phone, form.id] let _sent = sms.post("/m", {"text": "x"}) return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+route POST "/c" access signed_in(me) uses auth, mail { mail.send(me.email, "x", <p>{auth.token(me.id, "go", 9)}</p>) return json(1) }
+//# OP105 or to nobody who can be named (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses http.write { let _all = [form.phone, form.id] let _sent = sms.post("/m", {"to": "{form.phone}", "text": "x"}) return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+route POST "/c" access signed_in(me) uses auth, mail { mail.send(me.email, "x", <p>{auth.token(me.id, "go", 9)}</p>) return json(1) }
+//# OP105 or to a number that can be missing (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses http.write { let _all = [form.phone, form.id] let _sent = sms.post("/m", {"to": me.phone ?? "", "text": "x"}) return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+route POST "/c" access signed_in(me) uses auth, mail { mail.send(me.email, "x", <p>{auth.token(me.id, "go", 9)}</p>) return json(1) }
+//# OP302 OP302 a token in the path of a message, or in another call to that service (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses auth, http.write { let _all = [form.phone, form.id] if let phone = me.phone { let _sent = sms.post("/m/{auth.token(me.id, "go", 9)}", {"to": phone, "text": "x"}) } let _put = sms.put("/m", {"to": "x", "text": "{auth.token(me.id, "go", 9)}"}) return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+//# OP300 the same thing by text and by mail (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses auth, http.write { let _all = [form.phone, form.id] if let phone = me.phone { let _sent = sms.post("/m", {"to": phone, "text": "{auth.token(me.id, "go", 9)}"}) } return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+route POST "/c" access signed_in(me) uses auth, mail { mail.send(me.email, "x", <p>{auth.token(me.id, "go", 9)}</p>) return json(1) }
+//# OP300 a number that was confirmed says nothing about the address (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/phone" access signed_in(me) form { phone: Text max 20 } uses db.write, db.read, auth, http.write {
+  db.update(User where .id == me.id set .phone = form.phone, .phone_ok = false)
+  let user = db.one(User where .id == me.id)?
+  if let phone = user.phone { let _sent = sms.post("/messages", {"to": phone, "text": "Open {url.to("/phone/confirm?token={auth.token(user.id, "confirm by text", 15)}").full()}"}) }
+  return json(1)
+}
+route GET "/phone/confirm" access public query { token: Text max 100 } { let _token = query.token return json(1) }
+route POST "/phone/confirm" access signed_in(me) form { token: Text max 100 } uses db.write, auth {
+  let user = auth.redeem(form.token, "confirm by text")?
+  if user.id != me.id { return forbidden() }
+  db.update(User where .id == user.id set .confirmed = true)
+  return json(1)
+}
+settings { boss: Email }
+route GET "/office" access signed_in(me) when me.confirmed and me.email == settings.boss { return json(1) }
+//# ok a message without a token goes to anyone, also in JSON with more in it (alone)
+table User { email: Email unique password: Password phone: Text? max 20 phone_ok: Bool = false confirmed: Bool = false index .phone }
+settings { sms_url: Text sms_key: SecretKey }
+service sms settings.sms_url { "authorization": "Bearer {settings.sms_key}" } sends to "to"
+route GET "/login" access public { return not_found() }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/go" access signed_in(me) form { phone: Text max 20, id: Text max 9 } uses db.read, http.write { let _all = [form.phone, form.id] let user = db.one(User any_owner where .phone == form.phone)? if let phone = user.phone { let sent = sms.post("/m", {"to": phone, "text": "Hello"}) if not sent.ok() { return bad_request("Later") } } return json(1) }
+route POST "/back" access signed_in(me) form { token: Text max 100 } uses auth { let user = auth.redeem(form.token, "go")? return json(user.id == me.id) }
+route POST "/c" access signed_in(me) uses auth, mail { mail.send(me.email, "x", <p>{auth.token(me.id, "go", 9)}</p>) return json(1) }
+//# OP300 mail to the address from before the change (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.write, auth, mail {
+  db.update(User where .id == me.id set .email = form.email, .confirmed = false)
+  return json(mail.send(me.email, "Hi", <p>{auth.token(me.id, "confirm", 60)}</p>))
+}
+//# OP300 also under another name (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.write, auth, mail {
+  let old = me.email
+  db.update(User where .id == me.id set .email = form.email, .confirmed = false)
+  return json(mail.send(old, "Hi", <p>{auth.token(me.id, "confirm", 60)}</p>))
+}
+//# OP300 also when a function sends it (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.write, auth, mail {
+  db.update(User where .id == me.id set .email = form.email, .confirmed = false)
+  return json(again(me))
+}
+fn again(user: User) -> Bool uses auth, mail { return tell(user) }
+fn tell(user: User) -> Bool uses auth, mail { return mail.send(user.email, "Hi", <p>{auth.token(user.id, "confirm", 60)}</p>) }
+//# OP300 also when a function changes it (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.write, auth, mail {
+  move(me, form.email)
+  return json(mail.send(me.email, "Hi", <p>{auth.token(me.id, "confirm", 60)}</p>))
+}
+fn move(user: SignedIn, to: Email) uses db.write { db.update(User where .id == user.id set .email = to, .confirmed = false) }
+//# ok mail to the new address, or without a token (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.read, db.write, auth, mail {
+  db.update(User where .id == me.id set .email = form.email, .confirmed = false)
+  mail.send(me.email, "Your address has changed", <p>Not you? Tell us.</p>)
+  let user = db.one(User where .id == me.id)?
+  return json(tell(user))
+}
+fn tell(user: User) -> Bool uses auth, mail { return mail.send(user.email, "Hi", <p>{auth.token(user.id, "confirm", 60)}</p>) }
+//# ok another message when nothing changes (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.write, auth, mail {
+  if form.email != me.email {
+    db.update(User where .id == me.id set .email = form.email, .confirmed = false)
+    return json(1)
+  }
+  return json(mail.send(me.email, "Hi", <p>{auth.token(me.id, "confirm", 60)}</p>))
+}
+//# ok another change before the mail (alone)
+table User { email: Email unique password: Password confirmed: Bool = false }
+route POST "/join" access public form { email: Email, password: Secret min 10 } uses db.write, auth { return json(db.insert(User { email: form.email, password: password.hash(form.password) }) != none) }
+route POST "/confirm" access public form { token: Text max 100 } uses auth, db.write {
+  let user = auth.redeem(form.token, "confirm")?
+  return json(db.update(User where .id == user.id set .confirmed = true))
+}
+route POST "/email" access signed_in(me) form { email: Email } uses db.write, auth, mail {
+  db.update(User where .id == me.id and .email == form.email set .confirmed = false)
+  return json(mail.send(me.email, "Hi", <p>{auth.token(me.id, "confirm", 60)}</p>))
+}

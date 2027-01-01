@@ -992,7 +992,7 @@ for n in range(30):
     change(f"title {n}", open="on"); seen.append(all(f"title {n}" in feat("GET", p)[1] for p in (page_of, "/stories") for _ in range(2)))
 check("whoever saves something sees it at once, and so does everyone", all(seen), seen)
 s, t, r = feat("GET", page_of)
-check("a kept page has all that another one has", s == 200 and t.startswith("<!doctype html>") and "default-src 'none'" in r.getheader("content-security-policy") and "no-store" in r.getheader("cache-control") and r.getheader("content-type") == "text/html; charset=utf-8", r.getheaders())
+check("a kept page has all that another one has", s == 200 and t.startswith("<!doctype html>") and "default-src 'none'" in r.getheader("content-security-policy") and "private, no-cache" == r.getheader("cache-control") and r.getheader("etag") and r.getheader("content-type") == "text/html; charset=utf-8", r.getheaders())
 s, h, r2 = feat("HEAD", page_of)
 check("also when only its head is asked for", (s, h, r2.getheader("content-length")) == (200, "", str(len(t.encode()))), r2.getheaders())
 who = lambda cookie=None: [n for n in ("kim@", "lou@", "nobody") if n in feat("GET", page_of, cookie=cookie)[1]]

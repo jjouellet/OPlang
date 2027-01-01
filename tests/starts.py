@@ -292,9 +292,10 @@ def fresh():
             try: self.send_response(gives[0]); self.send_header("content-type", "application/json"); self.send_header("content-length", str(len(gives[1]))); self.end_headers(); self.wfile.write(gives[1])
             except OSError: pass  # nobody waits for it any more
     hub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub); threading.Thread(target=hub.serve_forever, daemon=True).start()
-    os.environ["APP_HUB_URL"] = f"http://127.0.0.1:{hub.server_port}"; s = Server(APP); w = Worker(s); ann = Person(s)
+    s = Server(APP, APP_HUB_URL=f"http://127.0.0.1:{hub.server_port}", OP_URL="https://site.example"); w = Worker(s); ann = Person(s)
     id = ann.run("key", "fresh"); x = ann.whole(id, 1)
-    check("a token of a service gets to the program, and never comes out of it", x == ["the key is [AGENT_KEY] !"] and ann.over(id) == "Failed it ended with an error 1\noh [AGENT_KEY]" and asked == [{"run": id, "for": "key"}], (x, ann.state(id), asked))
+    check("a token of a service gets to the program, and never comes out of it", x == ["the key is [AGENT_KEY] !"] and ann.over(id) == "Failed it ended with an error 1\noh [AGENT_KEY]" and [(a["run"], a["for"]) for a in asked] == [(id, "key")], (x, ann.state(id), asked))
+    check("the function that gives it knows the address of the site", asked[0]["from"] == f"https://site.example/runs/{id}", asked)
     id = ann.run("about", "fresh"); env = json.loads(ann.whole(id, 1)[0])["env"]; check("next to a key that it is a longer one of", env["AGENT_KEY"] == "[AGENT_KEY]" and env["PLAIN"] == "[APP_AGENT_KEY]", env)
     check("each start has a new one", len(asked) == 2, asked)
     for what in "refused", "empty": id = ann.run(what, "fresh"); check(f"without one, it does not start: {what}", ann.over(id) == f"Failed it could not be started 1\n{AGENT}: `hub_token` gave no AGENT_KEY", ann.state(id))

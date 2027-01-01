@@ -14,7 +14,7 @@ service hub settings.hub_url
 type Access { token: SecretKey }
 fn hub_token(id: Id<Run>) -> SecretKey? uses db.read, http.write {
   let r = db.one(Run any_owner where .id == id)?
-  return hub.post("/token", {"run": "{id}", "for": r.question}).read(Access)?.token
+  return hub.post("/token", {"run": "{id}", "for": r.question, "from": url.to("/runs/{id}").full()}).read(Access)?.token
 }
 program fresh settings.agent_path { "AGENT_KEY": hub_token, "PLAIN": "{settings.agent_key}" } again 2 times
 table Paper owned by run { run: Id<Run> cascade, file: File, made: Bool = false, index .run, .id }

@@ -1220,7 +1220,7 @@ fn hub_token() -> SecretKey? uses http.write, secrets {
 program coder "/usr/local/bin/coder" { "GH_TOKEN": hub_token, "PATH": "/usr/bin:/bin" }
 ```
 
-- `./app work` calls it just before each start, and the token goes from there into the environment. **It is never saved**, and in what the program says, `[GH_TOKEN]` stands in its place.
+- `./app work` calls it just before each start, and the token goes from there into the environment. **It is never saved**, and in what the program says, `[GH_TOKEN]` stands in its place. Only for the token of this start: an older one that the program has kept in a file of its own is not recognized.
 - The function takes nothing, or the id that the run is about: `fn hub_token(id: Id<Run>) -> SecretKey?`. It gives a `SecretKey` or a `SecretKey?`, and uses nothing but `db.read`, `secrets`, `clock`, `random`, `log`, `http.read` and `http.write`. It can be called more than once for one start.
 - It has a minute. When it gives `none` or goes wrong, it is called again, three times in all. Then the program does not start, and `ended` hears it, with why in `how.errors()`.
 - A test never calls it, because it starts no program.

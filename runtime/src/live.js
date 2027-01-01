@@ -27,9 +27,9 @@ function change(it, that) {
   const ours = n => /^(draggable|tabindex)$/.test(n) && old.parentElement?.hasAttribute(SORT);
   const opens = n => n === "open" && /^(DETAILS|DIALOG)$/.test(old.nodeName) || ours(n);
   for (const { name } of [...old.attributes]) if (!now.hasAttribute(name) && !opens(name)) old.removeAttribute(name);
-  // What a cage has filled in stays, until the server says something else.
   // `tell` has written what is in such a time.
   const told = old.hasAttribute(TIME) && [TIME, "datetime"].every(n => old.getAttribute(n) === now.getAttribute(n));
+  // What a cage has filled in stays, until the server says something else.
   const filledIn = given.has(it) && given.get(it) === now.getAttribute("value");
   if (!filledIn) given.delete(it);
   for (const { name, value } of now.attributes) if (!(filledIn && name === "value") && old.getAttribute(name) !== value && !opens(name)) old.setAttribute(name, value);

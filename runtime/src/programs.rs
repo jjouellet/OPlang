@@ -186,9 +186,17 @@ struct How {
     keys: Vec<(String, String)>,
 }
 impl How {
-    /// What is written in place of each key. A key can be a part of a longer one.
+    /// What is written in place of each key. A key can be a part of a longer one. What a program
+    /// says is looked at line by line, so of a key with more of them, each line counts as well.
+    /// Only not a short one, like a `}`, which can be anything.
     fn hides(&mut self, more: impl Iterator<Item = (String, String)>) {
-        self.keys.extend(more);
+        for (key, name) in more {
+            if key.contains(['\n', '\r']) {
+                let whole = key.trim();
+                self.keys.extend(key.split(['\n', '\r']).map(str::trim).filter(|l| l.len() >= 8 || !l.is_empty() && *l == whole).map(|l| (l.to_string(), name.clone())));
+            }
+            self.keys.push((key, name));
+        }
         self.keys.sort_by_key(|k| std::cmp::Reverse(k.0.len()));
     }
 }
@@ -1395,6 +1403,11 @@ mod tests {
         // The longer one first, or the end of it would come out.
         assert_eq!(without(b"abcdef abc".to_vec(), &how.keys), b"[GH_TOKEN] [APP_KEY]");
         assert_eq!(without(b"abcdef abc".to_vec(), &p.how.get().unwrap().keys), b"[APP_KEY]def [APP_KEY]");
+        // One of several lines comes out line by line. What is short in there can be anything.
+        how.hides([("-----BEGIN KEY-----\r\nMIIEvQIBADANBg\n}\n".to_string(), "[PEM]".to_string())].into_iter());
+        let (mut lines, mut said) = (Lines::new(&how.keys), vec![]);
+        lines.push(b"k=-----BEGIN KEY-----\r\nMIIEvQIBADANBg\n}\nabc\n", &mut said);
+        assert_eq!(said, ["k=[PEM]", "[PEM]", "}", "[APP_KEY]"]);
     }
     #[test]
     fn how_one_ended() {

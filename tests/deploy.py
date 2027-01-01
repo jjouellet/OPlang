@@ -650,8 +650,10 @@ exec "/usr/bin/psql", @ARGV;
     # As after a day when the clock of the server was wrong: all others are from long ago. There are 14 of them, one for each month.
     storage = f"cd /; export RESTIC_REPOSITORY=/home/backups/all/{SHOP} RESTIC_PASSWORD={key}"
     said = there(storage + f"""; for ago in $(seq 20 33); do echo x | restic backup -q --stdin --stdin-filename {SHOP}.sql --host old --time "$(date -d "$(date +%Y-%m-15) $ago months ago" '+%F 03:00:00')"; done; chown -R backups /home/backups/all; systemctl start {daily}""")
-    left = there(storage + """; restic snapshots | awk '$2 ~ /^20/ { n[$4 == "old"]++ } END { print n[0], n[1] }'; chown -R backups /home/backups/all""")
-    check("old ones go, but never only because of the date", left == "3 11", (said, left))
+    left = there(storage + """; restic snapshots | awk '$2 ~ /^20/ { n[$4 == "old"]++; if ($4 != "old") m[substr($2, 1, 7)] = 1 } END { for (x in m) k++; print n[0], n[1], k }'; chown -R backups /home/backups/all""")
+    # One for each of 12 months stays. The new ones are of two months when midnight of the last day comes in between.
+    new, old, months = map(int, left.split())
+    check("old ones go, but never only because of the date", (new, old) == (3, 12 - months) and months in (1, 2), (said, left))
     pid = there(f"systemctl show -p MainPID --value oplang-{SHOP}@{current()}")
     check("whoever breaks into the program does not find them", there(f"cat /opt/oplang/{SHOP}/current/settings /proc/{pid}/environ | grep -c OP_BACKUP; for f in /opt/oplang/{SHOP}/backup /opt/oplang/{SHOP}/backup.key /var/cache/oplang/{SHOP}/server; do runuser -u {user} -- cat $f 2>&1 | grep -c denied; done") == "0\n1\n1\n1")
     check("nor can whoever has them read them", there("ls /home/backups/all; grep -rlE 'ann@example|CREATE TABLE|note' /home/backups/all | wc -l") == f"{SHOP}\n0")

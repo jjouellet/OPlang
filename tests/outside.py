@@ -415,6 +415,7 @@ def texts():
     check("a token goes out in a message", said == "true" and [r[:2] for r in h.seen] == [("POST", "/v1/messages")] and h.seen[0][2]["x-version"] == "sms", (said, h.seen))
     link = lambda phone: (Visitor(s)("POST", "/text/link", {"phone": phone})[0], last(phone))[1]
     enter = lambda t: Visitor(s)("POST", "/enter/text", {"token": t})
+    v("POST", "/forgot", {"email": "ann@example.com"}); by_mail = key_in(mail_to(p, "ann@example.com", 2)[-1])
     first = link("+31 6 1")
     check("a number that nobody confirmed lets nobody in", enter(first)[0] == 403)
     check("what came by text is good for that alone", [Visitor(s)("POST", "/enter", {"token": first})[0], enter(proof)[0], w("POST", "/phone/confirm", {"token": proof}, eve)[0], v("POST", "/confirm", {"token": proof}, ann)[0]] == [404, 404, 403, 404])
@@ -424,6 +425,7 @@ def texts():
     # The number can have gone to someone else since.
     old = link("+31 6 1"); v("POST", "/phone", {"phone": "+31 6 2"}, ann)
     check("a token for a number that they had before is worth nothing", enter(old)[0] == 404 and s.sql("select phone_ok from \"user\" where phone = '+31 6 2'") == "f")
+    check("and one that came by mail goes on", Visitor(s)("POST", "/reset", {"token": by_mail, "password": "another password"})[0] == 200); ann = token(v("POST", "/login", {"email": "ann@example.com", "password": "another password"})[2])
     h.seen.clear()
     codes = [w("POST", "/text", {"phone": "+31 6 9"}, eve)[1] for _ in range(12)]
     check("nobody fills the phone of someone else", codes == ["[201]"] * 10 + ["[0]"] * 2 and len(h.seen) == 10 and "already got 10 messages" in s.said() and "+31" not in s.said(), (codes, s.said()[-300:]))

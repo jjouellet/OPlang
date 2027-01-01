@@ -13,7 +13,7 @@ struct Purpose<'p> {
     values: Rc<[Option<String>]>,
 }
 /// Two with the same words are for the same.
-fn alike(a: &[Part], b: &[Part]) -> bool {
+pub(super) fn alike(a: &[Part], b: &[Part]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|x| match x {
         (Part::Lit(a), Part::Lit(b)) => a == b,
         (Part::Ex(_), Part::Ex(_)) => true,
@@ -2206,13 +2206,13 @@ impl<'p> Gen<'p> {
                 }
                 let Some(Texted { to, sent }) = texted(p, e) else { return true };
                 let col = at.col(to);
-                self.receivers.extend(col.as_ref().map(|c| c.1));
                 within(sent, at, &mut HashSet::new(), 0, &mut |x, inside| {
                     let Some((id, why)) = token(x) else { return };
                     self.texted.insert(e.s);
                     match &col {
                         Some((w, c)) if inside.surely(id).is_some_and(|id| id.at == w.at) => {
                             ways.push((why, Some(c), x.s));
+                            self.receivers.push((why, c));
                         }
                         _ => wrong.push((to.s, "Whoever gets this message gets into the account that the token in it is for, and nothing shows that this is theirs.".into(), "Send it to a column of that account, written in place, like `user.phone` for `auth.token(user.id, ...)`. In a function, take the `User`, and not only the number. To confirm a new number, save it first, with `.phone_confirmed = false`.")),
                     }

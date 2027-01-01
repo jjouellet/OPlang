@@ -281,8 +281,9 @@ pub(crate) struct Gen<'p> {
     pub unused: bool,
     /// While checking what goes into a mail or to another service.
     sending: Option<Sending>,
-    /// The columns of an account that a service sends messages to, like `phone`.
-    receivers: BTreeSet<&'p str>,
+    /// The columns of an account that a service sends tokens to, like `phone`, and what each
+    /// of those is for.
+    receivers: Vec<(&'p [Part], &'p str)>,
     /// Which of those messages have a token in them that only goes to whom it is for.
     texted: HashSet<Span>,
     names: Names<'p, Var>,
@@ -3313,7 +3314,7 @@ impl<'p> Gen<'p> {
                 // a stranger can ask for as many as it takes. The last lines are for
                 // someone who is signed in: they have to be so until the token is
                 // there, or it could outlive a password that changes right now.
-                let u = self.people();
+                let u = self.people_for(if let E::Str(parts) = &a[at].k { Some(parts) } else { None });
                 let add = self.query(format!(
                     "WITH old AS (DELETE FROM op_token WHERE id IN (SELECT id FROM op_token WHERE expires < now() LIMIT 100 FOR UPDATE SKIP LOCKED)) \
                      INSERT INTO op_token (hash, user_id, purpose, expires, account) SELECT $1::bytea, {0}, $3::text, $4::timestamptz, {1} FROM {2} u WHERE {0} = $2::{3} \
@@ -3323,7 +3324,7 @@ impl<'p> Gen<'p> {
                 format!("cx.one_time(&Q{add}, {}, {}, {}).await?", code[0], code[1], code[2])
             }
             _ => {
-                let u = self.people();
+                let u = self.people_for(if let E::Str(parts) = &a[at].k { Some(parts) } else { None });
                 let take = self.user(format!(
                     "WITH gone AS (DELETE FROM op_token WHERE hash = $1 AND purpose = $2 AND expires > now() RETURNING user_id, account) \
                      SELECT {COLUMNS} FROM gone g JOIN {} u ON {} = g.user_id WHERE g.account = {}",
@@ -5166,7 +5167,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         by_func: p.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
         ordered: vec![],
         by_setting: p.settings.iter().enumerate().rev().map(|(i, c)| (c.name.as_str(), i)).collect(),
-        receivers: BTreeSet::new(),
+        receivers: vec![],
         texted: HashSet::new(),
         by_service: p.services.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
         by_program: p.programs.iter().enumerate().rev().map(|(i, v)| (v.name.as_str(), i)).collect(),
@@ -5679,6 +5680,10 @@ impl<'p> Gen<'p> {
     }
 
     fn people(&self) -> People {
+        self.people_for(None)
+    }
+    /// The same, for a token that is about this.
+    fn people_for(&self, about: Option<&[Part]>) -> People {
         let Some(t) = self.table("User") else {
             // That there is none has been said.
             return People { table: String::new(), id: String::new(), key: "", password: String::new(), email: String::new(), others: String::new(), typed: "" };
@@ -5686,7 +5691,8 @@ impl<'p> Gen<'p> {
         let of = |c: &str| format!("u.\"{}\"", t.column(c));
         let key = sql::pg_key(t.key.kind);
         // A token that went to a number is worth nothing once that is another one.
-        let others = self.receivers.iter().filter(|c| t.cols.iter().any(|x| x.name == **c)).map(|c| format!(" || ' ' || coalesce({}::text, '')", of(c))).collect();
+        let others = self.receivers.iter().filter(|(why, c)| about.is_some_and(|about| picked::alike(why, about)) && t.cols.iter().any(|x| x.name == *c)).map(|(_, c)| *c);
+        let others = others.collect::<BTreeSet<_>>().into_iter().map(|c| format!(" || ' ' || coalesce({}::text, '')", of(c))).collect();
         match t.theirs {
             // There, both can be missing. Then nothing fits the password.
             true => People {

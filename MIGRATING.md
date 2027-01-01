@@ -6,7 +6,7 @@ Most of it comes from one real move: a dashboard made with Laravel 12, Inertia, 
 
 That dashboard has no accounts, uploads, mail or payments. So what this page says about those comes from [GUIDE.md](GUIDE.md) or from a small trial, and says so. If you move an app that has them, please tell us what was different.
 
-The part about [Node](#node), and the one about [files](#from-files-and-sqlite), come from a second move that is still going on: a server in TypeScript with Hono and Vue. It has accounts, asks other services every minute, starts an agent for the command line, and keeps what it knows in JSON files, SQLite and memory. All its pages and jobs are there now in OPlang 0.4.0. It runs on one computer and not on a server, and the old one still does the work.
+The part about [Node](#node), and the one about [files](#from-files-and-sqlite), come from a second move that is still going on: a server in TypeScript with Hono and Vue. It has accounts, asks other services every minute, starts an agent for the command line, and keeps what it knows in JSON files, SQLite and memory. All its pages and jobs are there now in OPlang 0.4.0. It runs on one computer and not on a server, the old one still does the work, and the two have not been compared yet.
 
 [BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-another-language-or-framework) says how to decide whether an app fits, and [GUIDE.md](GUIDE.md) has the language.
 
@@ -210,24 +210,32 @@ job ended(id: Id<Run>, how: Ended) uses db.write {
 - **The script gets nothing by itself.** Its environment is only what stands in the braces, and it starts in an empty folder of its own, which is removed when it ends. The agent needed `HOME` and `PATH`. What has to stay, like a checkout, goes to a fixed place outside of that folder.
 - **Let the script check what it gets** as if a stranger had sent it: names of repositories against a list of its own, and no paths. And start other programs from it with `execFile` and a list, never with a line for a shell.
 - **Print short lines** that say what they are, such as `tool Read` or `say Done`, and not the raw JSON of an agent. After 10 MB or 200,000 lines, a run is ended.
-- **Someone has to start a lost run again.** When the worker is gone, `ended` comes with `how.lost()`, for us after about a minute. OPlang leaves it there, because it cannot know whether that is safe. If it is, set the run back to `Queued` and start it again, at most a few times. That is what `tries` is for.
+- **Someone has to start a lost run again.** When the worker is gone, `ended` comes with `how.lost()`, for us after about a minute. OPlang leaves it there, because it cannot know whether that is safe. If it is, set the run back to `Queued` and start it again, at most a few times. That is what `tries` is for in this short example. In the end we took a new row for each try, see below.
 - **A token that is good for an hour cannot go to a program** (`OP302`), and neither can a `PrivateKey`. Only a `SecretKey` from `settings` can.
 - **Let the script use the old modules.** Ours is a small file that reads the arguments and calls what was there for git and the agent. Look at what those modules do as soon as they are loaded: ours made folders and wrote to the old files. A switch in the environment turns that off.
+- **Pass on the signal to stop.** `session.stop(id)` ends the script, and the script has to end what it started. Ours listens for `SIGTERM`, ends the agent, and leaves about two seconds later.
 - **Give results a word of their own.** Ours prints `meta cost 0.12` or `meta outcome waiting` between its other lines. `heard` puts those into columns of the run, and only the other lines are kept as output.
 - **`ended` can come before the last `heard`.** So do not decide in `ended` what comes next. Keep `how.parts()`, and let a job that looks again every 2 seconds wait until that many parts are there, with a limit.
 - **Make a new row for a run that goes on,** with a link to the one before, instead of setting the old row back. Then each has its own output, time and cost, and a run that was lost does not count as an attempt. We killed the worker in the middle of a run, and it went on by itself about a minute later.
 - **Look at what the agent counts.** For a session that goes on from another, ours gave the cost since the start of the first one. Added up, that counts the first part twice.
 - **With Docker Desktop, `oplang run --programs` does not see the scripts on your computer.** It says so at its start. `oplang build -o app`, and then `./app migrate`, `./app serve` and `./app work` next to each other, do. The file cannot be replaced while it runs, so build under another name and then move it.
 - **The pages can be updated while a program runs.** We ended `serve` with `kill -9` in the middle of a run, and none of its 100 lines was missing. `work` is what has to go on.
+- **Tests can play the script.** `as session say ["meta outcome waiting"]` and then `as session end 0` go through `heard` and `ended` without starting anything. So the whole way, from the button to what follows after the run, has tests that take no agent and cost nothing. What they do not show is whether the script really prints those lines, so start it for real a few times too.
 
 ### Jobs that ask, decide and write
 
 - **One table for all that is written to other services,** and one job that sends it. Pages and jobs only add a row. That job is the one place that looks at a setting like `dry_run`, and then it notes what it would have sent. So the whole app can run on real data before it changes anything.
-- **Decide in functions without effects,** which get all that they need and give back the reason why something is left alone, or `none`. Tests can go through those, because they cannot start a job or answer for another service. Keep the order of the checks, since the first reason is the one that people read.
+- **Decide in functions without effects,** which get all that they need and give back the reason why something is left alone, or `none`. Tests can go through all the cases there, which is much harder in a job that also asks another service. Keep the order of the checks, since the first reason is the one that people read.
+- **Give those functions a `type` of their own, and not the row.** A test cannot make up a row: `Run { ... }` outside of `db.insert` is an error (`OP403`). With `type Facts { ... }`, each case is one line.
 - **Keep the newest reason for each thing** in a table with a page. The old app had it in its log, and nobody looked there.
+- **Look before a second try.** A job that failed is tried again, and so can write the same comment twice. Ours first reads the comments that are there, and takes "it was there already" for done.
+- **An empty list of filters takes nothing, and not everything.** Someone who has not filled in the settings yet does not want the app to start on all that there is. Check it before asking, and again on each answer.
 - **A query in a loop is an error** (`OP402`), also when it is in a function that the loop calls. Load what the function needs before the loop and hand it over.
 - **An `x?` in the middle of a job ends it without an error that anyone sees on a page.** We wrote `person(t.assignee)?.name.first(200)` in a list, and the job ended at the first ticket without a person. Use `if let` for what may be missing, and keep `?` for what has to be there.
 - **GraphQL answers with holes.** Where a token may not read something, GitHub gives status 200 and a `null` in a list. Then `answer.read` gives nothing at all. Ask again without that part, with `@include(if: $checks)`.
+- **Ask for less at a time.** A call ends after 10 seconds, and a large question to GraphQL can take longer. 20 pull requests with all their comments took 7, so we ask for 10 and then for the next page.
+- **Say when the other service did not answer.** With `?` on an answer, a page says "not found" when the service is only down. Look at `status()`, and show why.
+- **Figures over more than 10,000 rows** are for `db.sum`, `db.count` and `db.group`. `db.all` never gives more than that, so a sum over its list would be too small without saying so.
 
 ## Vue
 
@@ -240,6 +248,7 @@ The guide has [a table with what takes the place of what](GUIDE.md#coming-from-r
 | Panels that open when the mouse is over something | A button with `popovertarget`. They open on a click, which also works on a phone and with a keyboard. A short hint can stay on hover, with CSS alone |
 | A select with a search field | A `popover` with a `<form live>` and a list of links. Or an `<input list="...">` with a `<datalist>` |
 | Asking every two seconds how far a job is | `live` and an `id` on the list. What a job saves shows up by itself |
+| Dragging cards between columns | `sortable="cards"` on each list, all in one `<form live>`. The route gets one long list, so each column starts with a hidden input that names it. The route then knows where each card is now, and takes only names that it knows |
 | Icons of `lucide-vue-next` | A function that returns the `<svg>`, with `currentColor`. Its license comes along when you copy it |
 | Chart.js | First try `/_op/chart.js`, which comes with OPlang. To keep the exact look of the old charts, we put the file of Chart.js into `public`, with its license, and wrote a small script for a `guest` |
 | Whether a browser remembers the theme | A cookie that a `POST` route sets |
@@ -342,6 +351,8 @@ Each step ended with `oplang check`, `oplang test`, and a look at `oplang explai
 | Reading page after page took very long, because each page says where the next one begins | If the service allows it, list only the ids first, which is quick. Then several jobs can fetch the details at the same time. That was about seven times as fast for our largest list |
 | A page was only checked for status 200, and looked broken | Open every page in a browser, in a wide and a narrow window, each time that you change a style that several pages share |
 | The plan said that nobody signs in, and the compiler refused that for the part that starts programs | Write the riskiest part first, as a small program with the real access rules, and only then the plan. Ours was tried with a signed route, which is allowed, so the trial did not show it |
+| A form that should appear when a run asks something only came after loading the page again | Put `live` and the `id` on an element that is always there, and the `{if ...}` inside of it |
+| A test with `on: true` for a checkbox was refused (`OP105`) | Send what a browser sends: `on: "on"` |
 | Pages with `live` asked again all the time while a job was saving thousands of rows | Put `live` on small parts, with cheap queries. Keep how far a job is in a small table of its own |
 
 ## Before you switch the old one off

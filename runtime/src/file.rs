@@ -37,10 +37,15 @@ pub(crate) enum Part {
     /// The file ends before the part that was asked for.
     Beyond,
 }
+/// Whether whoever asks has what this `tag` stands for.
+pub(crate) fn has(tag: &str, asked: &HeaderMap) -> bool {
+    let all = asked.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    all.is_some_and(|all| all.split(',').any(|t| t.trim().trim_start_matches("W/") == tag || t.trim() == "*"))
+}
 /// `tag` changes with the content, and `len` is how long that is.
 pub(crate) fn part(tag: &str, len: usize, get: bool, asked: &HeaderMap) -> Part {
     let text = |h: header::HeaderName| asked.get(h).and_then(|v| v.to_str().ok());
-    if text(header::IF_NONE_MATCH).is_some_and(|all| all.split(',').any(|t| t.trim().trim_start_matches("W/") == tag || t.trim() == "*")) {
+    if has(tag, asked) {
         return Part::Same;
     }
     // Videos are loaded in parts. Only the old parts of a new file must not mix.

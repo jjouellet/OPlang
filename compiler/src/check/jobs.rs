@@ -251,12 +251,19 @@ impl<'p> Gen<'p> {
         let (all, mut found) = (&self.p.funcs, HashSet::new());
         let mut callers = vec![vec![]; calls.len()];
         calls.iter().enumerate().for_each(|(f, to)| to.iter().for_each(|g| callers[*g].push(f)));
-        let mut next: Vec<usize> = (0..all.len()).filter(|i| uses(&all[*i].uses, effect)).collect();
+        let mut next: Vec<usize> = (0..all.len()).filter(|i| uses(&all[*i].uses, effect) || effect == "mail" && self.texting(&all[*i].body)).collect();
         while let Some(i) = next.pop() {
             if found.insert(&all[i].name[..]) {
                 next.extend(&callers[i]);
             }
         }
+        found
+    }
+
+    /// Whether a service sends a message to someone in there.
+    pub(super) fn texting(&self, body: &'p [Stmt]) -> bool {
+        let mut found = false;
+        body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| found |= super::picked::texted(self.p, e).is_some()));
         found
     }
 

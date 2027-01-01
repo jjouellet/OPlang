@@ -400,6 +400,44 @@ def mailing(s, p):
     check("others go out all the same", Visitor(s)("POST", "/register", {"email": "cy@example.com", "password": "correct horse"})[0] == 200 and len(mail_to(p, "cy@example.com")) == 1)
     check("at some point it stops trying", until(lambda: "this was the last try" in s.said()) and until(lambda: s.sql("select recipient from op_mail order by 1") == "limit@example.com\nrelay@example.com"), s.said()[-500:])
 
+def texts():
+    """Messages to a phone, through a service. Whoever gets one with a token has shown that the number is theirs, and nothing about the address."""
+    h, p = hub(), post(); s = app(h.server_port, p.server_address[1])
+    def join(who):
+        v = Visitor(s); return v, token(v("POST", "/register", {"email": who, "password": "correct horse"})[2])
+    def last(to):
+        """The token in the last message to this number."""
+        for m, path, headers, body, _ in reversed(h.seen):
+            said = dict(U.parse_qsl(body.decode())) if "urlencoded" in headers["content-type"] else json.loads(body)
+            if said["To"] == to: return re.search("token=([0-9a-f]{64})", " ".join(said.values()))[1]
+    (v, ann), (w, eve) = join("ann@example.com"), join("eve@example.com")
+    said = v("POST", "/phone", {"phone": "+31 6 1"}, ann)[1]; proof = last("+31 6 1")
+    check("a token goes out in a message", said == "true" and [r[:2] for r in h.seen] == [("POST", "/v1/messages")] and h.seen[0][2]["x-version"] == "sms", (said, h.seen))
+    link = lambda phone: (Visitor(s)("POST", "/text/link", {"phone": phone})[0], last(phone))[1]
+    enter = lambda t: Visitor(s)("POST", "/enter/text", {"token": t})
+    v("POST", "/forgot", {"email": "ann@example.com"}); by_mail = key_in(mail_to(p, "ann@example.com", 2)[-1])
+    first = link("+31 6 1")
+    check("a number that nobody confirmed lets nobody in", enter(first)[0] == 403)
+    check("what came by text is good for that alone", [Visitor(s)("POST", "/enter", {"token": first})[0], enter(proof)[0], w("POST", "/phone/confirm", {"token": proof}, eve)[0], v("POST", "/confirm", {"token": proof}, ann)[0]] == [404, 404, 403, 404])
+    check("and then it is confirmed", v("POST", "/phone/confirm", {"token": proof}, ann)[1] == "1" and s.sql("select email, confirmed, phone_ok from \"user\" where phone is not null") == "ann@example.com|f|t")
+    r = enter(first); again = enter(first)
+    check("so now it lets them in, once", r[:2] == (200, '"in"') and token(r[2]) and again[0] == 404, (r[:2], again[:2]))
+    # The number can have gone to someone else since.
+    old = link("+31 6 1"); v("POST", "/phone", {"phone": "+31 6 2"}, ann)
+    check("a token for a number that they had before is worth nothing", enter(old)[0] == 404 and s.sql("select phone_ok from \"user\" where phone = '+31 6 2'") == "f")
+    check("and one that came by mail goes on", Visitor(s)("POST", "/reset", {"token": by_mail, "password": "another password"})[0] == 200); ann = token(v("POST", "/login", {"email": "ann@example.com", "password": "another password"})[2])
+    h.seen.clear()
+    # However they write the number, because for the service it is the same one.
+    codes = [w("POST", "/text", {"phone": phone}, eve)[1] for phone in ["+31 6 9", "+3169", "0031-6.9", "(+31) 6/9"] * 3]
+    check("nobody fills the phone of someone else", codes == ["[201]"] * 10 + ["[0]"] * 2 and len(h.seen) == 10 and "already got 10 messages" in s.said() and "+31" not in s.said(), (codes, s.said()[-300:]))
+    one = Visitor(s); codes = [one("POST", "/text/link", {"phone": f"+31 7 {i}"})[0] for i in range(12)]
+    check("or asks for any number of them", codes == [200] * 10 + [429] * 2, codes)
+    def takes(phone):
+        """The fastest of a few, because a busy computer only makes it slower."""
+        def one(): start = time.time(); Visitor(s)("POST", "/text/link", {"phone": phone}); return round((time.time() - start) / .3)
+        return min(one() for _ in range(4))
+    check("and nobody can tell from the time who has an account", (seen := [takes("+31 6 2"), takes("+31 6 3")]) == [1, 1], seen); s.stop()
+
 def much_mail():
     h, p = hub(), post(); p.pace = 0.05; s = app(h.server_port, p.server_address[1])
     def join(who):
@@ -931,7 +969,7 @@ def slow_lines():
 h, p = hub(), post()
 # Two of these look at who waits for a table, so nobody else may use theirs.
 s, s2, s3, s4 = [app(h.server_port, p.server_address[1]) for _ in range(4)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s3, p), lambda: signing_in(s4, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), headers_of_one_call, mail_server_down, mail_passwords, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s3, p), lambda: signing_in(s4, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), headers_of_one_call, mail_server_down, mail_passwords, texts, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

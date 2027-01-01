@@ -108,7 +108,12 @@ enum Word<'p> {
     Name(usize),
     Row(usize),
     Given(usize),
+    /// What was worked out from others, by its place in `Flow::recipes`. The same from the same
+    /// is the same.
+    Made(usize),
 }
+/// How a value was worked out, and what from.
+type Recipe<'p> = (String, Vec<Key<'p>>);
 /// Longer ones are not compared.
 const LONGEST: usize = 12;
 
@@ -123,6 +128,9 @@ struct Val<'p> {
     /// What a record has in each field. For a list of them only what does not
     /// come out of a row, because that is the same for each.
     fields: Option<Rc<[(&'p str, Val<'p>)]>>,
+    /// What is locked if this is not `none`. A function can give that before it gets to the
+    /// lock.
+    held: Locks,
 }
 impl<'p> Val<'p> {
     fn of(from: Origins<'p>) -> Self {
@@ -244,6 +252,8 @@ struct Does<'p> {
     /// Whether it changes any rows, and which ones others wait for from then on.
     writes: bool,
     locks: Locks,
+    /// And which ones also when it gives `none`.
+    sure: Locks,
 }
 /// What a route calls the input that it reads.
 const INPUTS: [&str; 3] = ["form", "query", "body"];
@@ -276,9 +286,15 @@ struct Flow<'a, 'p> {
     loops: usize,
     /// What the conditions around this place look at, and the ones before an `else`.
     asked: Vec<Origins<'p>>,
-    /// What is held where the function ends. Not where it gives `none`: whoever calls it
-    /// ends there too, just as without a row to lock.
+    /// What is held where the function ends, and where it gives `none`.
     ends: Vec<Locks>,
+    nones: Vec<Locks>,
+    /// What is held after a condition that was true, or was not. The second half of an `and`
+    /// can be what locks something, and it does not always run.
+    halves: HashMap<(Span, bool), Locks>,
+    /// Each with how much is in it, also deep inside.
+    recipes: Vec<(Recipe<'p>, usize)>,
+    cooked: HashMap<Recipe<'p>, usize>,
     /// How often the function returned so far, and what decides where it does.
     returns: usize,
     decides: Origins<'p>,
@@ -457,6 +473,10 @@ impl<'p> Gen<'p> {
             found: HashMap::new(),
             holds: vec![],
             carried: HashMap::new(),
+            nones: vec![],
+            halves: HashMap::new(),
+            recipes: vec![],
+            cooked: HashMap::new(),
         };
         functions.into_iter().for_each(|x| f.function(x));
         (f.route, f.fresh) = (true, true);
@@ -646,10 +666,12 @@ impl<'p> Flow<'_, 'p> {
             }
             f.body.iter().for_each(|s| me.stmt(s));
         });
-        let mut ends = std::mem::take(&mut self.ends);
+        let (mut ends, nones) = (std::mem::take(&mut self.ends), std::mem::take(&mut self.nones));
         if !Gen::returns(&f.body) {
             ends.push(self.does.locks);
         }
+        self.joined(None, ends.iter().copied().chain(nones).collect());
+        self.does.sure = self.does.locks;
         self.joined(None, ends);
         if self.fresh {
             self.once(Some(f).filter(|f| f.every().is_some()));
@@ -797,6 +819,7 @@ impl<'p> Flow<'_, 'p> {
             Stmt::For(l, body) => {
                 let over = self.value(&l.over);
                 self.loops += 1;
+                let locks = self.does.locks;
                 // What one turn leaves behind, the next one finds.
                 for _ in 0..if self.loops == 1 { 2 } else { 1 } {
                     let made = self.scoped(|f| {
@@ -811,14 +834,21 @@ impl<'p> Flow<'_, 'p> {
                     self.passed(&made);
                 }
                 self.loops -= 1;
+                // There can be nothing in that list.
+                self.does.locks = locks;
             }
             Stmt::Return(_, e) => {
                 self.returns += 1;
                 let v = e.as_ref().map(|e| self.value(e));
-                if !e.as_ref().is_some_and(|e| matches!(e.k, E::None)) {
+                if e.as_ref().is_some_and(|e| matches!(e.k, E::None)) {
+                    self.nones.push(self.does.locks);
+                } else if let Some(held) = v.as_ref().and_then(|v| v.held) {
+                    self.nones.push(self.does.locks);
+                    self.ends.push(Some(held));
+                } else {
                     self.ends.push(self.does.locks);
                 }
-                let Some(v) = v else { return };
+                let Some(v) = v.map(|v| Val { held: None, ..v }) else { return };
                 self.does.gives = Some(match &self.does.gives {
                     Some(before) => self.either(before, &v),
                     None => v,
@@ -831,6 +861,11 @@ impl<'p> Flow<'_, 'p> {
     fn cond<X>(&mut self, c: &'p Cond, yes: impl FnOnce(&mut Self) -> X) -> (Val<'p>, X) {
         let v = self.value(c.value());
         let found = if let Cond::If(e) = c { self.found_by(e) } else { vec![] };
+        let [yes_has, no_has] = match c {
+            Cond::If(e) => [true, false].map(|is| self.met(e, is)),
+            Cond::Let(..) => [self.also(v.held), self.does.locks],
+        };
+        self.does.locks = yes_has;
         let x = self.under(self.asks(&v.from), |f| f.scoped(|f| {
             if let Cond::Let(n, s, _) = c {
                 f.bind(n, *s, v.clone(), false);
@@ -838,7 +873,44 @@ impl<'p> Flow<'_, 'p> {
             yes(f)
         }));
         found.into_iter().for_each(|of| _ = self.sources[of].by.pop());
+        self.does.locks = no_has;
         (v, x)
+    }
+    /// What is held where this condition was true, or where it was not.
+    fn met(&self, e: &Expr, is: bool) -> Locks {
+        if let E::Not(x) = &e.k { self.met(x, !is) } else { self.halves.get(&(e.s, is)).copied().unwrap_or(self.does.locks) }
+    }
+    /// What is held with these as well.
+    fn also(&mut self, more: Locks) -> Locks {
+        let all: Vec<_> = self.held(more).map(|h| h.lock.clone()).collect();
+        all.into_iter().rev().fold(self.does.locks, |at, l| self.with(at, l))
+    }
+    /// Runs the second half of an `and`, an `or` or a `??`, which comes after the first one
+    /// was true, or was not.
+    fn half(&mut self, (whole, a, b): (Span, &'p Expr, &'p Expr), is: bool, f: impl FnOnce(&mut Self) -> Val<'p>) -> Val<'p> {
+        let locks = self.does.locks;
+        self.does.locks = self.met(a, is);
+        let v = f(self);
+        let both = self.met(b, is);
+        self.halves.insert((whole, is), both);
+        self.halves.insert((whole, !is), locks);
+        self.does.locks = locks;
+        v
+    }
+    /// What something is called that is worked out from these. None if one of them has no name.
+    fn cook(&mut self, how: String, of: &[Option<Key<'p>>]) -> Option<Key<'p>> {
+        let recipe = (how, of.iter().cloned().collect::<Option<Vec<_>>>()?);
+        let inside = |w: &Word| if let Word::Made(n) = w { self.recipes[*n].1 } else { 1 };
+        let much = recipe.1.iter().flatten().map(inside).sum::<usize>() + 1;
+        if much > MOST_ORIGINS {
+            return None;
+        }
+        let next = self.recipes.len();
+        let n = *self.cooked.entry(recipe.clone()).or_insert(next);
+        if n == next {
+            self.recipes.push((recipe, much));
+        }
+        Some(vec![Word::Made(n)])
     }
     /// Runs `then`, which only happens because of what is in these columns.
     fn under<X>(&mut self, cols: BTreeSet<Origin<'p>>, then: impl FnOnce(&mut Self) -> X) -> X {
@@ -947,6 +1019,7 @@ impl<'p> Flow<'_, 'p> {
             by: a.by.filter(|_| a.by == b.by),
             lists: a.lists || b.lists,
             fields: None,
+            held: None,
         }
     }
     fn worked(&self, all: impl IntoIterator<Item = Val<'p>>) -> Val<'p> {
@@ -966,13 +1039,17 @@ impl<'p> Flow<'_, 'p> {
                     return Val::fixed(format!("{l:?}"));
                 }
                 let all = self.values(parts.iter().filter_map(|p| if let Part::Ex(e) = p { Some(e) } else { None }));
-                self.worked(all)
+                let how = parts.iter().map(|p| if let Part::Lit(l) = p { format!("{l:?}") } else { "_".into() }).collect();
+                let key = self.cook(how, &all.iter().map(|v| v.key.clone()).collect::<Vec<_>>());
+                Val { key, ..self.worked(all) }
             }
             // `form`, `settings`, or the choices of an enum.
             E::Name(n) => self.names.find(n).map_or_else(|| Val { key: Some(vec![Word::Field(n)]), ..Val::default() }, |x| x.v.clone()),
             E::Col(_) => Val::default(),
             E::Try(x) => {
+                self.nones.push(self.does.locks);
                 let v = self.value(x);
+                self.does.locks = self.also(v.held);
                 // Without a row like that it stops here, or when a function gives
                 // `none` because of something. Not because of what the value is.
                 for o in v.from.iter().filter(|o| o.col.is_none()) {
@@ -994,14 +1071,23 @@ impl<'p> Flow<'_, 'p> {
                 let v = self.value(on);
                 self.field(v, n)
             }
-            E::Bin(Op::Else, a, b) => {
-                let a = self.value(a);
-                let b = self.under(self.asks(&a.from), |f| f.value(b));
+            E::Bin(Op::Else, first, b) => {
+                let a = self.value(first);
+                let b = self.half((e.s, first, b), false, |f| f.under(f.asks(&a.from), |f| f.value(b)));
                 self.either(&a, &b)
             }
             E::Bin(op, a, b) => {
                 let x = self.value(a);
-                let y = if matches!(op, Op::And | Op::Or) { self.under(self.asks(&x.from), |f| f.value(b)) } else { self.value(b) };
+                let y = if matches!(op, Op::And | Op::Or) {
+                    self.half((e.s, a, b), *op == Op::And, |f| f.under(f.asks(&x.from), |f| f.value(b)))
+                } else {
+                    self.value(b)
+                };
+                if let (Op::Eq | Op::Ne, Some(held)) = (op, x.held.filter(|_| matches!(b.k, E::None)).or(y.held.filter(|_| matches!(a.k, E::None)))) {
+                    let there = self.also(Some(held));
+                    self.halves.insert((e.s, *op == Op::Ne), there);
+                }
+                let key = self.cook(format!("{op:?}"), &[x.key.clone(), y.key.clone()]);
                 let all = [x, y];
                 // `settings.link_key.sign("post {id}") == sig`
                 let signed = |e: &Expr| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(key, m, _) if m == "sign" && server_says(key)));
@@ -1010,7 +1096,7 @@ impl<'p> Flow<'_, 'p> {
                         self.secret(&v.from);
                     }
                 }
-                self.worked(all)
+                Val { key, ..self.worked(all) }
             }
             E::Neg(x) | E::Not(x) => {
                 let v = self.value(x);
@@ -1078,10 +1164,12 @@ impl<'p> Flow<'_, 'p> {
                 Node::Ex(e) => _ = self.value(e),
                 Node::For(l, kids) => {
                     let over = self.value(&l.over);
+                    let locks = self.does.locks;
                     self.scoped(|f| {
                         f.turn(l, &over);
                         f.nodes(kids);
                     });
+                    self.does.locks = locks;
                 }
                 Node::If(all, no) => {
                     all.iter().for_each(|(c, yes)| _ = self.cond(c, |f| f.nodes(yes)));
@@ -1196,6 +1284,12 @@ impl<'p> Flow<'_, 'p> {
     }
 
     fn comp(&mut self, c: &'p Comp) -> Val<'p> {
+        let locks = self.does.locks;
+        let v = self.comp_of(c);
+        self.does.locks = locks;
+        v
+    }
+    fn comp_of(&mut self, c: &'p Comp) -> Val<'p> {
         self.scoped(|f| {
             let mut turns = vec![];
             for l in &c.turns {
@@ -1268,7 +1362,9 @@ impl<'p> Flow<'_, 'p> {
                     args.first().into_iter().for_each(|a| self.secret(&a.from));
                     return self.person(s);
                 }
-                return Val::default();
+                // Today is the same day for everyone. No two of them come at the same moment.
+                let key = if ns == "time" && m != "now" { self.cook(format!("time.{m}"), &args.iter().map(|a| a.key.clone()).collect::<Vec<_>>()) } else { None };
+                return Val { key, ..Val::default() };
             }
         }
         let v = self.value(on);
@@ -1293,6 +1389,10 @@ impl<'p> Flow<'_, 'p> {
             _ => {
                 let mut key = v.key.clone().filter(|_| args.is_empty());
                 key.iter_mut().for_each(|k| k.push(Word::Fixed(format!("{m}()"))));
+                if !args.is_empty() {
+                    let of: Vec<_> = [&v].into_iter().chain(&args).map(|a| a.key.clone()).collect();
+                    key = self.cook(format!("{m}()"), &of);
+                }
                 Val { key: key.filter(|k| k.len() <= LONGEST), ..self.worked([v].into_iter().chain(args)) }
             }
         }
@@ -1351,12 +1451,18 @@ impl<'p> Flow<'_, 'p> {
             self.twice(Twice { gate, ways, at, ..x.clone() });
         }
         let gives = does.gives.as_ref().map_or(Val::default(), |v| self.moved_val(v, args, s));
-        let locks: Vec<_> = self.held(does.locks).map(|h| h.lock.clone()).collect();
-        for l in locks.iter().rev() {
-            let l = self.moved_lock(l, args, s);
-            self.hold(l);
-        }
-        gives
+        let before = self.does.locks;
+        let [sure, all] = [does.sure, does.locks].map(|locks| {
+            self.does.locks = before;
+            let locks: Vec<_> = self.held(locks).map(|h| h.lock.clone()).collect();
+            for l in locks.iter().rev() {
+                let l = self.moved_lock(l, args, s);
+                self.hold(l);
+            }
+            self.does.locks
+        });
+        self.does.locks = sure;
+        Val { held: all.filter(|_| all != sure), ..gives }
     }
     /// Each call is another way there.
     fn moved_ways(&mut self, ways: &Ways, args: &[Val<'p>], s: Span) -> Ways {
@@ -1468,6 +1574,11 @@ impl<'p> Flow<'_, 'p> {
                     [Origin { of, col: None, how: How::Same }] => vec![Word::Row(of)],
                     _ => return None,
                 },
+                Word::Made(n) => {
+                    let (how, of) = self.recipes[*n].0.clone();
+                    let of: Vec<_> = of.iter().map(|k| self.moved_key(k, args, s)).collect();
+                    self.cook(how, &of)?
+                }
                 Word::Field(n) if !out.is_empty() => self.key_field(out, n)?,
                 w => {
                     out.push(w.clone());
@@ -1626,8 +1737,14 @@ impl<'p> Flow<'_, 'p> {
     fn compared(&mut self, e: &'p Expr, all: &mut Vec<Key<'p>>) {
         match &e.k {
             E::Bin(Op::And | Op::Or, a, b) => [a, b].into_iter().for_each(|x| self.compared(x, all)),
-            // Only a name, because there can be a whole query.
-            E::Bin(op, a, b) if *op != Op::Ne => all.extend([a, b].into_iter().filter(|x| spelled(x).is_some()).filter_map(|x| self.value(x).key)),
+            // Only a name, because there can be a whole query. What else is not in the row
+            // itself can be something else for everyone.
+            E::Bin(op, a, b) if *op != Op::Ne => for x in [a, b] {
+                let mut own = false;
+                crate::walk::expr(x, &mut |e| own |= matches!(e.k, E::Col(_)));
+                let key = if spelled(x).is_some() { self.value(x).key } else if own { None } else { Some(vec![Word::Name(self.number((x.s, 0)))]) };
+                all.extend(key);
+            },
             _ => {}
         }
     }
@@ -1673,8 +1790,8 @@ impl<'p> Flow<'_, 'p> {
     }
     fn shared(&self, lock: usize, behind: &Behind<'_, 'p>) -> bool {
         let row = &self.sources[lock];
-        // What was worked out is not followed.
-        let same = |k: Option<&Key<'p>>| k.is_none_or(|k| matches!(k[..], [Word::Name(_), ..])) || self.settled(k, behind, 4);
+        // What nobody can tell can be another one for each of them.
+        let same = |k: Option<&Key<'p>>| self.settled(k, behind, 4);
         let one = |c: &str| row.table.is_some_and(|t| self.g.only_one(t, c));
         // `.id in form.ids` can find other rows than those that someone else locks.
         row.by.iter().all(|b| same(b.1.as_ref())) && row.near.iter().all(|k| same(Some(k))) || row.by.iter().any(|b| one(b.0) && same(b.1.as_ref()))
@@ -1834,7 +1951,13 @@ impl<'p> Flow<'_, 'p> {
         // What a job has looked at itself was judged there. It can have looked at the same
         // as what started it, and at no less.
         let again = |o: &Origin| add.from.iter().filter(asks).any(|x| row(x).late && row(x).by.iter().all(|b| b.1.is_some() && row(o).by.contains(b)));
-        let seen = add.from.iter().filter(asks).find(|o| row(o).fresh && !self.only_there(o.of) && if add.later { !row(o).late && !again(o) } else { !self.waited(o.of, true, &add.gate) });
+        // Or it was a quick look, and the same one comes again after the lock.
+        let whole = |of: usize| {
+            let x = &self.sources[of];
+            x.near.is_empty() && x.q.is_some_and(|q| q.limit.is_none() && q.offset.is_none() && q.filter.as_ref().map_or(0, |e| crate::walk::row(Op::And, e).len()) <= x.by.len())
+        };
+        let once_more = |o: &Origin| add.from.iter().filter(asks).any(|x| x.of != o.of && whole(x.of) && row(x).by.iter().all(|b| b.1.is_some() && row(o).by.contains(b)) && self.waited(x.of, true, &add.gate));
+        let seen = add.from.iter().filter(asks).find(|o| row(o).fresh && !self.only_there(o.of) && if add.later { !row(o).late && !again(o) } else { !self.waited(o.of, true, &add.gate) && !once_more(o) });
         if let Some(o) = seen {
             if add.later {
                 self.g.err("OP407", format!("A job adds to `{}` here, after what started it has looked at what is in there. Others can do the same in between.", add.t.name), add.s).help =
@@ -2008,6 +2131,7 @@ impl<'p> Flow<'_, 'p> {
                 rows.iter().any(|x| self.once_more(*x, r)) || deep > 0 && one && self.sources[r].by.iter().all(|b| self.settled(b.1.as_ref(), behind, deep - 1))
             }
             Word::Given(i) => keys.iter().any(|k| matches!(k[..], [Word::Given(x), Word::Field("id")] if x == i)),
+            Word::Made(n) => deep > 0 && self.recipes[n].0 .1.iter().all(|k| self.settled(Some(k), behind, deep - 1)),
             Word::Name(_) | Word::Path(_) => false,
         }
     }

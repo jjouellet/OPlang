@@ -264,6 +264,8 @@ Decide this early, because it decides what the tables look like.
 
 **Before you count on fetching it again, look whether it is all still there.** For us, some of the rows had moved to another system in the meantime, without their history. Only the old database still had that.
 
+**For the second way,** `./oplang tables <folder>` prints the tables that are in the database already as OPlang, and changes nothing. Take over what the program needs, and add who may read and change what. It leaves out columns that sound like a secret.
+
 **The second way,** tried with OPlang 0.2.1-preview.10 on a small Postgres 17 database with the usual tables of Laravel:
 
 ```

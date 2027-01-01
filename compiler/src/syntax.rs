@@ -410,6 +410,8 @@ pub struct Service {
     pub address: Expr,
     /// What every call says.
     pub headers: Vec<(String, Span, Expr)>,
+    /// For one that sends messages to people: which field says to whom.
+    pub to: Option<(String, Span)>,
 }
 /// A program of the server that jobs start.
 #[derive(Debug, Clone)]
@@ -1146,7 +1148,13 @@ impl<'s> Parser<'s> {
                         self.eat(",");
                     }
                 }
-                p.services.push(Service { name, s, address, headers });
+                let mut to = None;
+                if self.eat("sends") {
+                    self.expect("to")?;
+                    let at = self.at;
+                    to = Some((self.plain("the field that says to whom, like \"to\"")?, at));
+                }
+                p.services.push(Service { name, s, address, headers, to });
             }
             "program" => {
                 let (name, s) = self.cased(false, "a name for the program")?;

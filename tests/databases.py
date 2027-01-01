@@ -128,6 +128,163 @@ route POST "/remarks" access public form { customer: Id<Customer>, text: Text ma
 type Said { text: Text name: Text? mail: Email? }
 route GET "/remarks" access public uses db.read { return json(db.all(Remark into Said { text: .text, name: .customer.name, mail: .mail } order .id limit 50)) }
 """
+# What `oplang tables` makes of tables that someone else has, with nothing changed: it has to pass `check`, and go with those tables.
+ODD_SQL = """
+create table "Order Items" ("ID" bigint generated always as identity primary key, "type" text, "orderNo" int not null, "class of" text not null, tags int[], codes int[] not null default '{}', at_ interval, raw bytea, unique ("orderNo", "type"));
+create table people_groups (person_id int not null, group_id int not null, since date not null default current_date, primary key (person_id, group_id));
+create table people (id serial primary key, boss_id int references people(id), user_pass text, api_key text, "say {hi}" text, name varchar(40) not null, rate numeric(30,20), size numeric);
+create index on people (name) where name <> ''; create index on people (lower(name)); create index on people (name, boss_id);
+alter table people_groups add foreign key (person_id) references people(id);
+create table app_users (id serial primary key, login varchar(60) not null unique, password text);
+create table "bad$name" (id int primary key); create table empty_one (); create table op_ed (id serial primary key, said text);
+create type mood as enum ('', 'very happy', 'very-happy', '7'); create table days (id smallint primary key, mood mood not null, moods mood[] not null);
+"""
+FOUND = {}
+FOUND["found"] = """
+// Made from the tables that are there. Leave out what the program does not need, and say who may see what.
+table OrderItem existing "Order Items" {
+  id: Int as "ID"
+  type_: Text? as "type"
+  order_no: Int as "orderNo"
+  class_of: Text as "class of"
+  codes: [Int]
+  unique .order_no, .type_
+  // Left out: `tags`, because a list in a table is never `none`, and this can be
+  // Left out: `at_`, because a program cannot use `interval`
+  // Left out: `raw`, because a program cannot use `bytea`
+}
+
+// If these are the people who can sign in, this table has to be called `User`: see "Accounts of another program" in the guide.
+table AppUser existing "app_users" {
+  id: Int
+  login: Text max 60 unique
+  // Left out: `password`, which sounds like a secret
+}
+
+// Left out, because a program cannot say its name: `bad$name`
+
+enum InvoiceState { Pending as "pending", Paid as "paid", ItsOff as "it's off" }
+enum InvoiceWas { Pending as "pending", Paid as "paid", ItsOff as "it's off" }
+table Invoice existing "billing.invoices" {
+  id: Uuid
+  customer: Id<Customer> as "customer_id"
+  state: InvoiceState
+  total: Decimal<2>
+  due: Date?
+  note: Text? max 10
+  was: InvoiceWas?
+  word: Text
+  index .customer
+  // Left out: `data`, which is json. To use it, write a `type` for what is in there
+}
+
+table Busy existing "busy" {
+  id: none
+  customer: Int?
+  n: Int?
+}
+
+table Customer existing "customers" {
+  id: Int
+  email: Text unique
+  full_name: Text max 80
+  created_at: Time as "created at"
+  plan: Text? max 4
+  labels: [Text]
+  // Left out: `secret`, which sounds like a secret
+}
+
+table Day existing "days" {
+  id: Int
+  mood: Text
+  moods: [Text]
+}
+
+// Left out, because there is no column in it: `empty_one`
+
+table Log existing "log" {
+  id: none
+  at: Time
+  line: Text
+}
+
+table People existing "people" {
+  id: Int
+  boss: Id<People>? as "boss_id"
+  name: Text max 40
+  size: Decimal<2>?
+  index .name, .boss
+  // Left out: `user_pass`, which sounds like a secret
+  // Left out: `api_key`, which sounds like a secret
+  // Left out: `say {hi}`, because a program cannot say its name
+  // Left out: `rate`, because a program cannot use `numeric(30,20)`
+}
+
+table PeopleGroup existing "people_groups" {
+  id: none
+  person: Id<People> as "person_id"
+  group_id: Int
+  since: Date
+  unique .person, .group_id
+}
+"""
+FOUND["foundaway"] = """
+// Made from the tables that are there. Leave out what the program does not need, and say who may see what.
+enum BillState { Pending as "pending", Paid as "paid", ItsOff as "it's off" }
+table Bill existing "bills" in market {
+  id: Uuid
+  customer: Id<Customer> as "customer_id"
+  state: BillState
+  total: Decimal<2>
+  due: Date?
+  note: Text? max 10
+  sent: Time?
+  index .customer
+  // Left out: `data`, which is json. To use it, write a `type` for what is in there
+}
+
+table Busy existing "busy" in market {
+  id: none
+  customer: Int
+  n: Int
+}
+
+table Customer existing "customers" in market {
+  id: Int
+  email: Text max 190 unique
+  full_name: Text max 80
+  created_at: Time as "created at"
+  plan: Text? max 4
+  active: Bool
+  vip: Bool
+  score: Float?
+  born: Date?
+  wakes: TimeOfDay?
+  points: Int
+  before_that: Int
+  index .full_name
+  index .plan
+  // Left out: `labels`, which is json. To use it, write a `type` for what is in there
+  // Left out: `secret`, which sounds like a secret
+}
+
+table Log existing "log" in market {
+  id: none
+  at: Time
+  line: Text
+  index .at
+}
+
+table Word existing "words" in market {
+  id: Text max 40 as "key"
+  value: Text
+}
+"""
+AWAY = 'settings { market_db: SecretKey }\ndatabase market mysql settings.market_db\n'
+def with_pages(tables):
+    """The same with a page for each table, which reads all of it."""
+    all = re.findall(r"^table (\w+) .*\n  (\w+):(.*)\n(?:  (\w+):)?", tables, re.M)
+    return tables + "".join(f'route GET "/{name}" access public uses db.read {{ return json(db.all({name} order .{first if kind != " none" else second} limit 50)) }}\n' for name, first, kind, second in all if name not in ("Busy", "Log"))
 # The same tables, and hardly anything of it is right.
 WRONG = """
 enum Stage { Pending as "pending", Paid as "paid", Sent as "sent" }
@@ -619,7 +776,8 @@ route POST "/quick" access public uses db.read { return json(db.count(Token)) }
 """
 PROGRAMS = {
     "there": THERE,
-    "shop": SHOP, "days": DAYS, "desk": DESK, "misdesk": MISDESK,
+    "shop": SHOP, "looks": 'table Setting existing "settings" { id: Text max 40 as "key" value: Text }\nroute GET "/" access public uses db.read { return json(db.count(Setting)) }', "found": with_pages(FOUND["found"]), "foundaway": AWAY + with_pages(FOUND["foundaway"]), "looksaway": AWAY + 'route GET "/" access public { return json(1) }',
+    "days": DAYS, "desk": DESK, "misdesk": MISDESK,
     "members": ACCOUNTS.format(table=MEMBERS.format("Password bcrypt")),
     "plain": ACCOUNTS.format(table=MEMBERS.format("Password")),
     "django": ACCOUNTS.format(table=DJANGO),
@@ -1485,6 +1643,32 @@ def secret():
         check(f"someone in between{', who hides what the database can do' if less else ''}", control.stdout.strip() == "read by them" and passed > 200 and all(s.startswith("exit 1") for s in said) and words in said[0] and "nobody known has signed it" in said[1], (control, said))
         middle.shutdown()
 
+def described():
+    """What `oplang tables` says about tables that another program has."""
+    db = database(SHOP_SQL, ODD_SQL); before = psql(db, LOOKS); name = f"databases{next(numbers)}"
+    def look(name, *args, **env):
+        r = subprocess.run([app(name), "tables"], env={**os.environ, "DATABASE_URL": f"postgres://postgres:test@{PG}/{db}", **env}, capture_output=True, text=True, timeout=60); return r.returncode, r.stdout, r.stderr
+    code, said, wrong = look("looks")
+    check("the tables that are there, as OPlang", (code, said.strip(), wrong) == (0, FOUND["found"].strip(), "") and psql(db, LOOKS) == before, said + wrong)
+    def pages(name, **more):
+        """What a page that reads all of a table says, for each of them."""
+        s = Server(app(name), **more); all = {t: s.ask("GET", f"/{t}")[:2] for t in re.findall(r"GET \"/(\w+)\"", PROGRAMS[name])}; s.stop(); return all, s.said()
+    # What it wrote also is what `migrate` wants, and can read what is there.
+    said = migrate("found", db); all, more = pages("found", db=db)
+    check("a program with those tables goes with them", "[note]" in said and "does not" not in said and all["Invoice"][0] == 200 and "it's off" in all["Invoice"][1] and "Ann" in all["Customer"][1] and {c for c, _ in all.values()} == {200}, (said, all, more))
+    only = subprocess.run([app("looks"), "tables"], env={n: v for n, v in os.environ.items() if n != "DATABASE_URL"}, capture_output=True, text=True, timeout=60)
+    check("without a database it says what is missing", only.returncode == 1 and "DATABASE_URL is not set" in only.stderr and not only.stdout, only)
+    check("only what a program does not have yet", re.findall("^table .*", look("found")[1], re.M) == ['table Setting existing "settings" {'], look("found"))
+    for which in MYSQLS:
+        mysql(which, "", f"create database {name}"); mysql(which, name, MARKET_SQL); there = {"APP_MARKET_DB": f"mysql://root:test@{MYSQLS[which]}/{name}{SENDS}"}
+        code, said, wrong = look("looksaway", DATABASE_URL="", **there)
+        # MariaDB has no type of its own for JSON.
+        differs = sorted(set(said.splitlines()) ^ set(FOUND["foundaway"].strip().splitlines())) if which == "mariadb" else said.strip() == FOUND["foundaway"].strip()
+        want = ["  // Left out: `data`, which is json. To use it, write a `type` for what is in there", "  // Left out: `labels`, which is json. To use it, write a `type` for what is in there", "  data: Text?", "  labels: Text"] if which == "mariadb" else True
+        check(f"the same for {which}", (code, differs, wrong) == (0, want, ""), said + wrong)
+        migrate("foundaway", db, **there); all, more = pages("foundaway", db=db, **there)
+        check(f"and a program with those of {which}", {c for c, _ in all.values()} == {200} and "Ann" in all["Customer"][1] and "it's off" in all["Bill"][1] and "dark" in all["Word"][1], (all, more))
+
 def waits():
     """Jobs are still there after a restart, also when none of them runs by itself."""
     db = database(); migrate("waits", db); more = {"db": db, "OP_THREADS": 1}
@@ -1496,7 +1680,7 @@ def waits():
     done = lambda: psql(db, "select string_agg(text, ' ' order by text) from done"); left = lambda: psql(db, "select string_agg(input->>'text', ' ' order by id) from op_job")
     check("jobs that wait are still there after a restart", codes == [200] * 3 and until(lambda: done() == "new now") and until(lambda: left() == "later never"), (codes, done(), left(), on.said()[-500:])); on.stop()
 
-CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
+CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (described, "looks", "looksaway", "found", "foundaway"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
 if __name__ == "__main__":
     # `build` only makes the programs, and `run` takes the ones that are there.
     only = sys.argv[1] if sys.argv[1:] in (["build"], ["run"]) else None

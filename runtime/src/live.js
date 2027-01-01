@@ -56,7 +56,11 @@ function show(text) {
   feed();
 }
 
-const ask = (to, more = {}) => fetch(to, { cache: "no-store", ...more, headers: { "Op-Live": "1", ...more.headers } });
+// Which server told us of a change, so that it can give us what others get too. Behind several
+// ones, another can have what this browser has just sent, so then none of them may.
+let from = "", sent = -1e9;
+const heard = () => from && performance.now() - sent > 5000 ? from : "1";
+const ask = (to, more = {}) => fetch(to, { cache: "no-store", ...more, headers: { "Op-Live": heard(), ...more.headers } });
 const print = from => from.querySelector("meta[name=op-live]")?.content;
 let shown = print(page);
 const here = () => location.pathname + location.search;
@@ -100,7 +104,7 @@ function listen() {
   if (line || page.hidden || !parts(page).length) return;
   line = new EventSource(here());
   // The first one comes at once, and says what is in the page by now.
-  line.onmessage = e => { tries = 0; if (!e.data || e.data !== shown) refresh(); };
+  line.onmessage = e => { tries = 0; from = e.lastEventId; if (!e.data || e.data !== shown) refresh(); };
   line.onerror = async () => {
     hush();
     await later(500, 1000 * 2 ** Math.min(tries++, 6));
@@ -156,9 +160,10 @@ async function send(it, button) {
   if (works && !globalThis.crypto?.subtle) return say(it, "This only works over HTTPS.");
   if (form.dataset.opBusy) return void (lists(it).length && (form.dataset.opBusy = "2"));
   const files = form.enctype === "multipart/form-data", all = new FormData(it, button);
-  const sent = filled(it);
+  const had = filled(it);
   form.dataset.opBusy = "1";
   sends++;
+  sent = performance.now();
   try {
     const at = button?.hasAttribute("formaction") ? button.formAction : form.action;
     const post = async () => ask(at, { method: "POST", body: files ? all : new URLSearchParams(all), headers: { Accept: "application/json", ...works && { "Op-Work": await work(new URL(at).pathname) } } });
@@ -168,12 +173,13 @@ async function send(it, button) {
     if (now) { off = now - Date.now() / 1000; r = await post(); }
     // Whatever was asked for until now can still be from before this was saved.
     sends++;
+    sent = performance.now();
     const to = r.headers.get("Op-To");
     if (!r.ok) return say(it, (await r.json()).error);
     form.querySelector(":scope > [data-op-said]")?.remove();
     if (to && new URL(to, location).href.split("#")[0] !== location.href.split("#")[0]) return location.assign(to);
     // Someone can have begun with the next one by now.
-    if (filled(it) === sent) {
+    if (filled(it) === had) {
       form.reset();
       for (const input of form.querySelectorAll("input[data-op-given]")) if (given.has(input)) {
         input.value = given.get(input);

@@ -135,8 +135,8 @@ It has to be written again, whatever it was made with: OPlang runs no code of ot
 
 **Pages that change by themselves**
 
-- `live` goes on the part that changes, and not on the whole page. Every open page asks again when anything in its tables changes, so give it few queries, each with a `limit`.
-- Whoever has such a page open can notice that something was saved in one of its tables, also when they may not see that row. Where that already says too much, leave `live` out.
+- `live` goes on the part that changes, and not on the whole page. Every open page asks again when something changes in what it reads, so give it few queries, each with a `limit`.
+- Whoever has such a page open can notice that something was saved in what it reads, also when they may not see that row. Where that already says too much, leave `live` out.
 - A list that people sort sends all its ids. Look whose each of them is, as with any other form.
 
 **Pages that many people open**

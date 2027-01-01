@@ -130,7 +130,7 @@ Then, how it gets to people:
 - [x] Run `tests/deploy.sh` on all 13 systems again, because the scripts for the server changed a lot after that was last done. All of them passed on GitHub on 2026-12-28. This found three mistakes, which are repaired: every update on relatives of Red Hat shut visitors out for a moment, someone who saved something just when a move ended could get an error, and a program that was stopped while people used it could stand still, and once kept them waiting for 30 seconds
 - [x] Browser interactivity, without scripts of one's own: `live` forms and searches, `sortable` lists, menus and dialogs
 - [x] Live updates (server-sent events): `live` on a part of a page
-- [ ] Pages that change by themselves ask again when anything in their tables changes. For busy sites, only do that for rows that the page can show, like the messages of one room
+- [x] Pages that change by themselves only ask again for what they can show: the columns that they read, and the rows that a query picks with `==`, like the messages of one room
 - [x] Background and scheduled jobs (`job clean_up every day at ...`, `jobs.start(remind(visit.id))`)
 - [x] Start programs of the server from a job, and follow what they say (`program agent "/usr/local/bin/agent"`, issue 22). `./app work` runs them, next to `./app serve`. They can read what the app tells them, use a terminal, get files and give some back, and have limits for memory and processors. `run --programs`, `demo --programs` and `deploy` start that worker, and a test makes up what a program says
 - [x] Database joins, by following a link: `.author.name`
@@ -139,15 +139,15 @@ Then, how it gets to people:
 - [x] Database rules for the limits inside lists and stored types, and for the form of an `Email`
 - [x] Encrypted connections to databases
 - [x] Tables of other programs in MySQL and MariaDB
-- [ ] A command that looks into the database of another program and writes down its tables as OPlang. Now `migrate` says for each column what does not fit, and what to write
-- [ ] Together with two-factor codes, in [part 9](#9-later-on-items): a token in a text message. A `service` then says which field has the receiver, and that has to be a column of the account that the token is for. A number that is confirmed does not confirm the mail address of that account, nor the other way around
+- [x] A command that looks into the database of another program and writes down its tables as OPlang (`oplang tables`), in Postgres, MySQL and MariaDB. A test puts odd tables into each, and checks that the program that comes out of it fits
+- [x] A token in a text message. A `service` says which field has the receiver (`sends to "to"`), and that has to be a column of the account that the token is for. Codes to type over come with two-factor codes, in [part 9](#9-later-on-items). A number that is confirmed does not confirm the mail address of that account, nor the other way around
 - [x] Sharing as a part of the table: who may read a row and who may change it, next to who owns it (`read by everyone where .public`, `change .text by Share.person`, `owned by paper`)
 - [x] An `Id` that the visitor sends, for a column that no line in its table names, like a task that points to the project of someone else
 - [x] More ways to say who may do what: some columns only (`read .name by ...`), people with a role (`by User where .is_staff`), and everyone who has a secret link (`read by .code`)
 - [x] An error for a route that lets people set a column of their own account that a line goes by, such as `role`. One of our own test programs did that
-- [ ] A quick look before the `lock`, when the same one comes again after it. Where a row is changed that is accepted, and where one is added it is refused
-- [ ] The rule about `lock` does not see everything yet. The compiler takes a lock as enough where a value that was worked out picks the row, where a loop or only the second half of an `and`, `or` or `??` takes it, and where a function gives `none` before it gets to it. Two requests at once could still use something twice there, and nothing says so. The next point is one way to close that
-- [ ] Maybe: a route in which the compiler cannot follow what decides runs so that Postgres itself refuses two at once (SERIALIZABLE, and again when it was refused). Measured with a gift code and 16 requests at a time: as fast as without on a large table, up to ten times slower on a small one, and a few gave up after 100 tries. And the papers on programs that are safe with READ COMMITTED (Vandevoort and others, 2021 to 2025) have a way to prove it instead of looking for known mistakes
+- [x] A quick look before the `lock`, when the same one comes again after it, is accepted, also where a row is added
+- [x] The rule about `lock` also looks at a lock that not every way takes: one on a row that a value picks which was worked out, one in a loop or in the second half of an `and`, `or` or `??`, and one after a function has given `none`. Of eight such routes that are not safe, it found one before and all of them now. One lock in a loop does not count for a second loop, so there it can still ask for one too many
+- [x] Decided against it, see `SPEC.md`: a route in which the compiler cannot follow what decides runs so that Postgres itself refuses two at once (SERIALIZABLE, and again when it was refused). Measured with a gift code and 16 requests at a time: as fast as without on a large table, up to ten times slower on a small one, and a few gave up after 100 tries. And the papers on programs that are safe with READ COMMITTED (Vandevoort and others, 2021 to 2025) have a way to prove it instead of looking for known mistakes
 - [x] Asking only once for a right. After a page has found a paper `for user`, the queries for its files and for who else sees it no longer ask whether this person may see that paper
 - [x] An error for a field in a form that nothing uses. In the test against TypeScript, one of the planted mistakes went online that way
 - [x] The visitor's real address behind a proxy, for the login limit
@@ -155,11 +155,11 @@ Then, how it gets to people:
 - [x] A search for any number of words in the database, and one `where` for a list, its count and its sum (`all(.title contains w for w in words)`, `let found = Paper for user where ...`)
 - [x] A limit of its own for any route, such as how many accounts one address can make in an hour: `limit 5 per hour`
 - [x] Reading only the columns that a page uses
-- [ ] A page that uses `user.name` also loads the `name` of every note, because the compiler only goes by the name of a column. First measure what that costs, best with a long text. Then keep the table with each name, and compare with what it finds now: a column that is left out by mistake would be empty without an error
+- [x] A page that uses `user.name` no longer loads the `name` of every note. Measured with 20 rows per query: a short name costs nothing that can be measured, and a text of 9,600 letters that nobody uses made it 20 times slower (54,209 against 2,624 queries per second)
 - [x] A read that comes while a connection is being opened no longer ends up behind a slow one. It opens one of its own. What is left is the first 20 ms, in which nobody knows yet that the other one is slow (see `SPEC.md`)
 - [x] Answers that are the same for everyone are kept, with nothing to write for it. The compiler finds out which pages that can be, `explain` says so for each and why not for the others, and a change in one of their tables ends that at once
-- [ ] A browser or a search engine that has a page already gets a short "nothing has changed" instead of all of it (ETag and 304)
-- [ ] An answer that is kept goes when anything in its tables changes. A new account then clears every blog post, because each shows the name of its author. Only do that for the columns and the rows that the page shows. This and the point above about pages that change by themselves are one piece of work. It can also let everyone who has the same page open share one answer, which has to be as new as the change they heard of
+- [x] A browser or a search engine that has a page already gets a short "nothing has changed" instead of all of it (ETag and 304), for every page that is kept
+- [x] An answer that is kept only goes when something changes in the columns and rows that it shows, so a new account no longer clears every blog post. Everyone who has the same page open on the same server shares one answer. A test makes 120 random changes on two servers, and no page may miss one
 - [x] SELinux in the tests of the servers. Containers have none, so nothing noticed when it forbade something that `deploy` does. Now GitHub also puts sites on virtual machines with AlmaLinux 9 and 10 and Fedora 45, where it is on, with all that the other servers are tried with. In the end, SELinux may not have forbidden anything that a site or `deploy` does. This found a mistake, which is repaired: where Caddy was there already, `deploy` says what to put into its settings, and Caddy did not start with that (`./test servers 'almalinux:10 and SELinux'`, on a computer with `/dev/kvm`)
 - [x] The compiler no longer needs four times as long when twice as many lines of one function change the same variable: 0.18 s for 3,600 lines, and 0.67 s for 14,400
 
@@ -180,25 +180,13 @@ Three things need real accounts or a real site to try them, so they come later, 
 
 Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 
-## 6b. On a Mac
-What was tried on a Mac, what still has to be, and what only a Mac needs. GitHub has Macs with an Intel processor, where Docker runs with Colima, and with an Apple processor, where no Docker runs. It tries both when a change can matter there, and once a week.
-
-- [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
-- [x] With an Intel processor and Colima: `run`, `test`, `demo`, `build`, `notices` and `changes` (`tests/apart.sh`, `a Mac` in the tests)
-- [x] Try what needs no Docker on a Mac with an Apple processor: the compiler with its own tests, `check`, `explain`, `changes`, `guide`, `new`, and the installer (`tests/apple.sh`, `a Mac with an Apple processor` in the tests)
-- [ ] The rest with an Apple processor: `run`, `test`, `demo`, `build` and `notices`. This takes someone who has such a Mac
-- [ ] The same with Docker Desktop. For `run`, with its setting for the network of the computer switched on: that works with WSL, and nobody has tried it on a Mac
-- [ ] `deploy` and its relatives from a Mac to a real server. GitHub's Macs do not try that at all
-- [ ] The pages in Safari: all of the script for browsers, the cage, and whether a chart is dark on a dark page. Its makers say so since April 2026, and nobody has looked
-- [ ] Install it with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
-
 ## 7. Tools
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them ([#13](https://github.com/labboy0276/OPlang/pull/13))
 - [x] JSON in such tests, and what a service signs
 - [ ] Send files in such tests, and add rows with a file in them
 - [ ] When an `assert` about a page fails, say what the page has instead. Now it only says which line it was
-- [ ] Try all of the script for browsers in Firefox too. The tests have Chrome, and Firefox only for the cage. Safari is in [part 6b](#6b-on-a-mac)
+- [ ] Try all of the script for browsers in Firefox too. The tests have Chrome, and Firefox only for the cage. Safari is in [part 9a](#9a-on-a-mac)
 - [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
 - [ ] A way to put the first rows in a new database of a real site, like its first pages. For tests, there is one
 - [x] Live reload while writing (`./oplang run`)
@@ -242,6 +230,18 @@ Bigger apps:
 - [ ] Tables of other programs in SQL Server, Oracle or SQLite. First ask who needs that
 - [ ] Sign-in with Google and others, two-factor codes, API keys
 - [ ] Someone who starts a program again by hand (`systemctl restart`) can give an error to whoever is saving something at that very moment: 82 of 320 times, with 12 people who save all the time. Updates and moves no longer do this, because they never start a program again that has visitors
+
+## 9a. On a Mac
+What was tried on a Mac, what still has to be, and what only a Mac needs. GitHub has Macs with an Intel processor, where Docker runs with Colima, and with an Apple processor, where no Docker runs. It tries both when a change can matter there, and once a week.
+
+- [x] `oplang`, `demo` and `deploy` without the commands that a Mac does not have, like `timeout` and `sha256sum`, and with its old bash
+- [x] With an Intel processor and Colima: `run`, `test`, `demo`, `build`, `notices` and `changes` (`tests/apart.sh`, `a Mac` in the tests)
+- [x] Try what needs no Docker on a Mac with an Apple processor: the compiler with its own tests, `check`, `explain`, `changes`, `guide`, `new`, and the installer (`tests/apple.sh`, `a Mac with an Apple processor` in the tests)
+- [ ] The rest with an Apple processor: `run`, `test`, `demo`, `build` and `notices`. This takes someone who has such a Mac
+- [ ] The same with Docker Desktop. For `run`, with its setting for the network of the computer switched on: that works with WSL, and nobody has tried it on a Mac
+- [ ] `deploy` and its relatives from a Mac to a real server. GitHub's Macs do not try that at all
+- [ ] The pages in Safari: all of the script for browsers, the cage, and whether a chart is dark on a dark page. Its makers say so since April 2026, and nobody has looked
+- [ ] Install it with Homebrew. That takes a repository of its own, `homebrew-…`. First look whether the name is free
 
 ## Project
 - [ ] Test whether AI can change an app that is there already, as most work is that. Until now it only built new ones. The same change, such as folders for papers that can be shared as a whole, in the OPlang app and in the TypeScript one of `bench/ai/base`, by two models, three times each: 12 runs. Count what works, what broke, who sees what they should not, and minutes and tokens. It needs a new task and new hidden checks

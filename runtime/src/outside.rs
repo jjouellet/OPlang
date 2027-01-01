@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use unicode_normalization::UnicodeNormalization;
 
 const CONNECT_TIME: Duration = Duration::from_secs(5);
 /// To find out where a server is. When that question gets lost on the way, the
@@ -352,6 +353,17 @@ impl To {
     }
 }
 
+/// What a receiver counts as. `+1 555 01`, `+1-555-01` and `00155501` are the same phone, so
+/// only letters and digits say who it is, without the zeros in front.
+fn receiver(to: &str) -> String {
+    if to.contains('@') {
+        return to.to_lowercase();
+    }
+    // There are wide digits too, and some services take those.
+    let all: String = to.nfkc().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    all.trim_start_matches('0').to_string()
+}
+
 impl<'a> Ctx<'a> {
     /// Takes the places that this request needs to call a service.
     fn may_call(&self) -> Result<Place, Stop> {
@@ -361,6 +373,17 @@ impl<'a> Ctx<'a> {
         let place = Place::take(&CALLS, self.req.visitor(), 1, MAY_CALL.load(Relaxed)).ok_or(Stop::Busy)?;
         self.step_aside()?;
         Ok(place)
+    }
+    /// A message to someone, which a service sends. Counts like a mail to `to`, so that nobody
+    /// can fill someone's phone with them, or cost the owner of the site any amount of money.
+    /// One that is too much is left out, as if the service had not answered.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn message(&self, to: &str, ours: bool, s: &'static Service, method: Method, path: &str, sent: Option<Sent>, own: &[(&'static str, &str)]) -> Result<HttpAnswer<'a>, Stop> {
+        if !ours && !self.signed.get() && (self.mails_before()?.is_none() || !self.may_mail(&receiver(to))) {
+            log!("[service] {}: not called, because the same person already got 10 messages in 5 minutes, or caused too many", s.name);
+            return Ok(HttpAnswer { service: s.name, status: 0, text: None });
+        }
+        self.ask(s, method, path, sent, own).await
     }
     pub async fn ask(&self, s: &'static Service, method: Method, path: &str, sent: Option<Sent>, own: &[(&'static str, &str)]) -> Result<HttpAnswer<'a>, Stop> {
         let own = headers(own)?;
@@ -403,6 +426,15 @@ mod tests {
 
     fn run<T>(f: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+    #[test]
+    fn a_number_is_the_same_however_someone_writes_it() {
+        for to in ["+1 555 01", "+1-555-01", "(1) 555.01", "0015 5501", "\u{a0}+1\u{2009}55501", "+\u{ff11} 555 01"] {
+            assert_eq!(receiver(to), "155501", "{to}");
+        }
+        assert_eq!(receiver("WhatsApp:+1 555 01"), receiver("whatsapp:+155501"));
+        assert_ne!(receiver("+1 555 02"), receiver("+1 555 01"));
+        assert_ne!(receiver("a.b@example.com"), receiver("ab@example.com"));
     }
     async fn listening() -> (tokio::net::TcpListener, SocketAddr) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

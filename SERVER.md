@@ -87,7 +87,7 @@ When the log says `[later] changes by other servers do not show up in open pages
 
 ## Answers that are kept
 
-What anyone may open and what is the same for everyone, like a blog post, is made once, and then given to all who ask, until something in its tables changes. The app needs nothing for that, and `oplang explain` says for each page whether it is so. All of them together take at most a sixteenth of the memory. Several servers with one database tell each other, in the same way as above. Behind a connection pooler where that does not work, a change through another server can take up to 10 seconds to show up, or as long as `OP_KEEP_SECONDS` says.
+What anyone may open and what is the same for everyone, like a blog post, is made once, and then given to all who ask, until something changes that it shows. A browser that has it already only hears that it is still the same. The app needs nothing for that, and `oplang explain` says for each page whether it is so. All of them together take at most a sixteenth of the memory. Several servers with one database tell each other, in the same way as above. Behind a connection pooler where that does not work, a change through another server can take up to 10 seconds to show up, or as long as `OP_KEEP_SECONDS` says.
 
 ## Settings of a server
 

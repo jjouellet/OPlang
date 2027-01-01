@@ -50,7 +50,7 @@ with_docker() {
   run=(docker run --rm -i "${more[@]}" -u "$who")
   # What builds nothing only reads the program: no settings, no network, and nothing to write to.
   case $1 in
-    build | demo | deploy | move | notices | run | test) ;;
+    build | demo | deploy | move | notices | run | tables | test) ;;
     *)
       each=:ro; [ "$1" != check ] || [[ " $* " != *' --fix '* ]] || each=
       run+=(--network none -v "$PWD":/work$each)
@@ -309,6 +309,7 @@ case ${1:-} in
         *) with_programs "$@"; exit ;;
       esac
     fi ;;
+  tables) folder "$@"; kept_out_of_git "$at/.env" ;;
   test) folder "$@"; if opens_pages; then trap no_db EXIT; with_db "$@"; exit; fi ;;
 esac
 exec "${run[@]}" "$toolchain" "$@"

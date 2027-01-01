@@ -80,6 +80,8 @@ mod schema;
 mod server;
 mod settings;
 mod steps;
+#[cfg(debug_assertions)]
+mod tables;
 mod time;
 #[cfg(feature = "tls")]
 mod tls;
@@ -106,6 +108,7 @@ pub use jobs::{Days, Every, JOBS_TABLE};
 pub use json::*;
 pub use key::*;
 pub use language::*;
+pub use live::{Follow, Keys, Read, Write};
 #[cfg(feature = "outside")]
 pub use mail::MAIL_TABLE;
 pub use map::*;
@@ -195,10 +198,10 @@ pub struct Ctx<'a> {
     /// The path of its route, as the program has it, if visits are counted.
     pub route: Cell<&'static str>,
     pub(crate) print: Cell<u64>,
-    /// The tables that it has read, if it is for someone who waits for changes, and
-    /// those that it has changed.
-    pub(crate) read: RefCell<Option<Vec<(u16, u64)>>>,
-    pub(crate) wrote: RefCell<Vec<u16>>,
+    /// What it has read, if it is for someone who waits for changes, and
+    /// what it has changed.
+    pub(crate) read: RefCell<Option<live::Seen>>,
+    pub(crate) wrote: RefCell<Vec<live::Change>>,
     /// Whether the answer depends on who asks, or on more than the address.
     pub(crate) mine: Cell<bool>,
     /// If this request makes an answer for others too, and if it has got one of those.

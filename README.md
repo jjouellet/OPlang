@@ -59,6 +59,7 @@ When Bob shares a note with Alice, she can read it. She can edit the title and b
 You can check who has access without reading every line of code.
 
 - `oplang explain` describes what data the app stores, who can read or change it, and who receives email. It lists, column by column, what anyone can see without an account.
+- `oplang tables` looks into the database of a program that you have already, and writes down its tables as OPlang.
 - `oplang changes` compares versions so you can spot changes in behavior, including newly granted permissions.
 - `oplang test` runs the tests that the AI wrote. They can open pages as different people, and show that Bob gets nothing when he tries Alice's note.
 
@@ -207,7 +208,7 @@ Read this with care. These are three small read-only pages, measured by the auth
 
 **Accounts**
 
-- **Sign in with Google** or another account from elsewhere, and **two-factor codes**. There are passwords, and links by mail.
+- **Sign in with Google** or another account from elsewhere, and **two-factor codes**. There are passwords, and links by mail or in a text message.
 - **A ready-made admin area.** You can have one built, like any other page.
 
 **In the browser**

@@ -69,11 +69,11 @@ As root on the server:
 | | |
 | --- | --- |
 | Read the log | `journalctl -u 'oplang-example.com@*'` |
-| Find what made it crash | `journalctl -u 'oplang-example.com@*' -g panicked`. Each line says which line of the `.opl` file it was |
+| Find what made it crash | `journalctl -u 'oplang-example.com@*' -g panicked`. Each line says which line of the `.opl` file it was. In a statement over several lines, that is the one where it begins |
 | Read what starts its programs says, if it has any | `journalctl -u 'oplang-work_example.com@*'` |
 | Read what its backups say | `journalctl -u oplang-backup-example.com` |
 | Look into the database | `cd / && runuser -u op_example_com -- psql` |
-| Make someone the first admin, if the app has them | `cd / && runuser -u op_example_com -- psql -c "update \"user\" set admin = true where email = 'ann@example.com'"` |
+| Make someone the first admin, if the app has them and no `first_rows` that add one | `cd / && runuser -u op_example_com -- psql -c "update \"user\" set admin = true where email = 'ann@example.com'"` |
 | Take the site offline, but keep its data. Another `deploy` brings it back | `systemctl disable --now oplang-example.com@{a,b}.{socket,service}`, then `rm /etc/caddy/oplang/example.com` and `systemctl reload caddy`. If it starts programs, also `systemctl disable --now oplang-work_example.com@{a,b}.service` |
 
 ## Pages that change by themselves

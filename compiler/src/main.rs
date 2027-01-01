@@ -361,19 +361,24 @@ impl Source {
     /// (file, line, column), counting from 1.
     fn place(&self, at: usize) -> (&Path, usize, usize) {
         let at = self.text.floor_char_boundary(at);
+        let (path, line, start) = self.row(at);
+        (path, line, self.text[start..at].chars().count() + 1)
+    }
+    /// The file, the line in it, and where that begins. The column takes longer in a long line.
+    fn row(&self, at: usize) -> (&Path, usize, usize) {
         let (path, start) = &self.files[self.files.partition_point(|f| f.1 <= at).max(1) - 1];
         let line = self.lines.partition_point(|l| *l <= at);
         let above = self.lines.partition_point(|l| l < start);
-        (path, line - above, self.text[self.lines[line - 1]..at].chars().count() + 1)
+        (path, line - above, self.lines[line - 1])
     }
     fn line(&self, at: usize) -> String {
-        let (f, l, _) = self.place(at);
+        let (f, l, _) = self.row(at);
         format!("{}:{l}", name(f))
     }
     /// The same, from the folder of the program on: this goes into a program that other
     /// people get, and where it was made is nobody's business.
     fn within(&self, at: usize) -> String {
-        let (f, l, _) = self.place(at);
+        let (f, l, _) = self.row(at);
         format!("{}:{l}", name(f.strip_prefix(&self.root).unwrap_or(f)))
     }
     fn explain(&self, p: &Program) -> explain::Said {
@@ -3066,6 +3071,20 @@ job ended(id: Id<Run>, how: Ended) {{ let _all = \"{{id}} {{how.why()}}\" }}
 route GET \"/login\" access public {{ return not_found() }}"));
             assert_eq!(said.contains("takes the `--` after it"), says, "{args}: {said}");
         }
+    }
+    /// A right counts however many functions are between it and the route.
+    #[test]
+    fn explains_a_right_that_is_asked_for_far_away() {
+        let far: String = (0..9).map(|n| format!("fn f{n}(u: User, n: Int) -> Bool {{ return f{}(u, n) and f{}(u, n) }}\n", n + 1, n + 1)).collect();
+        let text = format!("table User {{ email: Email unique password: Password admin: Bool = false }}
+{far}fn f9(u: User, n: Int) -> Bool {{ return n > 1 and u.admin }}
+route GET \"/login\" access public {{ return not_found() }}
+route GET \"/a\" access signed_in(user) when f0(user, 1) {{ return json(1) }}");
+        let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, wrong) = analyze(&s);
+        assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+        let said = s.explain(&p).to_string();
+        assert!(said.contains("User.admin, which GET /a asks for"), "{said}");
     }
     /// What `check` cannot know to be wrong, and a person can see.
     #[test]

@@ -6871,6 +6871,18 @@ route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { ret
 fn boss(u: SignedIn) -> Bool { return u.admin }
 route GET "/all" access signed_in(user) when boss(user) { return json(1) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
+//# OP300 a route that asks through many functions
+fn asks_0(u: SignedIn) -> Bool { return asks_1(u) }
+fn asks_1(u: SignedIn) -> Bool { return asks_2(u) }
+fn asks_2(u: SignedIn) -> Bool { return asks_3(u) }
+fn asks_3(u: SignedIn) -> Bool { return asks_4(u) }
+fn asks_4(u: SignedIn) -> Bool { return asks_5(u) }
+fn asks_5(u: SignedIn) -> Bool { return asks_6(u) }
+fn asks_6(u: SignedIn) -> Bool { return asks_7(u) }
+fn asks_7(u: SignedIn) -> Bool { return asks_8(u) }
+fn asks_8(u: SignedIn) -> Bool { return u.admin }
+route GET "/all" access signed_in(user) when asks_0(user) { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }
 //# OP300 a route that writes something down before it refuses
 route GET "/all" access signed_in(user) uses log { if not user.admin { log.info("no") return forbidden() } return json(1) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { return json(db.update(User where .id == user.id set .admin = form.admin)) }

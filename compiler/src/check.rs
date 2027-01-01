@@ -252,6 +252,8 @@ pub(crate) struct Gen<'p> {
     copies: (Vec<(spoken::Id<'p>, Span)>, Vec<spoken::Id<'p>>),
     /// The values in pages that are markup themselves.
     markup: HashSet<Span>,
+    /// Where the statement or the part of a page begins that is being made.
+    from: usize,
     /// The route that the last `action` leads to.
     action: Option<&'p Route>,
     /// Whether a part of a page changes by itself.
@@ -1817,6 +1819,7 @@ impl<'p> Gen<'p> {
             Stmt::For(l, _) => l.over.s.0,
             Stmt::Ex(e) => e.s.0,
         };
+        self.from = at;
         lines::from(at) + &self.stmt_code(s)
     }
     fn stmt_code(&mut self, s: &'p Stmt) -> String {
@@ -1883,9 +1886,9 @@ impl<'p> Gen<'p> {
             },
             Stmt::If(all, no) => {
                 let mut out = String::new();
-                for (c, yes) in all {
+                for (i, (c, yes)) in all.iter().enumerate() {
                     let (open, y) = self.cond(c, |g| g.block(yes));
-                    _ = write!(out, "{open} {{\n{y}}} else ");
+                    _ = write!(out, "{} {{\n{y}}} else ", later(i, c, open));
                 }
                 out + &format!("{{\n{}}}\n", self.block(no))
             }
@@ -2291,12 +2294,12 @@ impl<'p> Gen<'p> {
                         self.err("OP507", format!("A `live` part is found by its `id`, {why}."), s).help = Some(if turns { format!("Give each its own, like `id=\"{id}-{{item.id}}\"`.") } else { "Give one of them another `id`.".into() });
                     }
                 }
-                let old = std::mem::replace(&mut self.xml, xml);
+                let (old, from) = (std::mem::replace(&mut self.xml, xml), self.from);
                 self.nodes(nodes, &o, &mut c, &mut lit);
-                self.xml = old;
+                (self.xml, self.from) = (old, from);
                 flush(&o, &mut c, &mut lit);
                 let t = if xml { Ty::Xml } else { Ty::Html };
-                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}(rt::done({o})) }}");
+                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}(rt::done({o})){} }}", lines::from(from));
                 (t, code)
             }
             E::Db(op, q) => self.db(op, q, e.s),
@@ -4054,6 +4057,7 @@ impl<'p> Gen<'p> {
             match n {
                 Node::Text(t) => lit.push_str(t),
                 Node::Ex(e) => {
+                    self.from = e.s.0;
                     let (t, v) = self.expr(e, None);
                     if matches!(t, Ty::Html | Ty::Err) {
                         self.markup.insert(e.s);
@@ -4083,9 +4087,9 @@ impl<'p> Gen<'p> {
                 Node::If(all, no) => {
                     flush(o, c, lit);
                     c.push_str(&all.first().map_or(String::new(), |a| lines::from(a.0.value().s.0)));
-                    for (cond, yes) in all {
+                    for (i, (cond, yes)) in all.iter().enumerate() {
                         let (open, y) = self.cond(cond, |g| g.inner(yes, o));
-                        _ = write!(c, "{open} {{\n{y}}} else ");
+                        _ = write!(c, "{} {{\n{y}}} else ", later(i, cond, open));
                     }
                     let n = self.scoped(|g| g.inner(no, o));
                     _ = write!(c, "{{\n{n}}}\n");
@@ -4233,7 +4237,7 @@ impl<'p> Gen<'p> {
             if n == "local" || n == "since" {
                 match v {
                     Attr::Ex(e) if name == "time" && !kids.is_empty() && attrs.iter().filter(|a| ["local", "since", "datetime"].contains(&a.0.as_str())).count() == 1 => {
-                        let at = self.want(e, &Ty::Time);
+                        let at = lines::from(e.s.0) + &self.want(e, &Ty::Time);
                         _ = write!(lit, " data-op-time=\"{n}\" datetime=\"");
                         flush(o, c, lit);
                         _ = writeln!(c, "cx.live(); {o}.push_str(({at}).iso(cx));");
@@ -4294,7 +4298,7 @@ impl<'p> Gen<'p> {
                 match v {
                     Attr::Str(p) => self.link(p, *ns, if post { "POST" } else { "GET" }, n, o, c, lit),
                     Attr::Ex(e) => {
-                        let v = self.want(e, &Ty::Url);
+                        let v = lines::from(e.s.0) + &self.want(e, &Ty::Url);
                         flush(o, c, lit);
                         _ = writeln!(c, "{{ let t = {v}; rt::put_url(&mut {o}, t); }}");
                     }
@@ -4312,6 +4316,7 @@ impl<'p> Gen<'p> {
                 }
                 Attr::Ex(e) => {
                     let (t, v) = self.expr(e, None);
+                    let v = lines::from(e.s.0) + &v;
                     if t == Ty::Bool && FLAGS.contains(&format!(" {n} ")) {
                         flush(o, c, lit);
                         _ = writeln!(c, "if {v} {{ {o}.push_str(\" {n}\"); }}");
@@ -4385,7 +4390,7 @@ impl<'p> Gen<'p> {
         let (t, v) = self.expr(e, None);
         if self.printable(&t, e.s, "an attribute") {
             flush(o, c, lit);
-            _ = writeln!(c, "{{ let t = {v}; Put::{}(&t, &mut {o}); }}", if self.xml { "xml" } else { "html" });
+            _ = writeln!(c, "{{ let t = {}{v}; Put::{}(&t, &mut {o}); }}", lines::from(e.s.0), if self.xml { "xml" } else { "html" });
         }
     }
     /// `srcset="/small.jpg 480w, /large.jpg 1200w"`
@@ -4507,6 +4512,7 @@ impl<'p> Gen<'p> {
                 }
                 Part::Ex(e) => {
                     let (t, v) = self.expr(e, None);
+                    let v = lines::from(e.s.0) + &v;
                     // The name of the parameter that this is the value of, like `&tag=`.
                     let name = before.rfind(['?', '&']).map(|n| &before[n + 1..]).filter(|n| !in_path && n.len() > 1 && n.find('=') == Some(n.len() - 1));
                     before = "";
@@ -4794,6 +4800,10 @@ impl AddressPath {
             _ = writeln!(c, "rt::end_path(&mut {o}, {o}_at, {});", self.here);
         }
     }
+}
+/// An `else if` has a line of its own. That of the first `if` is there already.
+fn later(i: usize, c: &Cond, open: String) -> String {
+    if i == 0 { open } else { open.replacen("if ", &format!("if {}", lines::from(c.value().s.0)), 1) }
 }
 fn flush(o: &str, c: &mut String, lit: &mut String) {
     if !lit.is_empty() {
@@ -5273,6 +5283,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         full: false,
         xml: false,
         markup: HashSet::new(),
+        from: 0,
         action: None,
         live: false,
         keeps: p.routes.iter().any(|r| matches!(Gen::keeps(r), Some(Ok(())))),

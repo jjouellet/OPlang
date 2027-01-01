@@ -288,6 +288,10 @@ where = lambda what: re.findall(rf"\[error\] {what}.*: the handler panicked: (\w
 def line(file, n): return open(f"tests/features/{file}").read().split("\n")[int(n) - 1]
 check("the log says which line of the program crashed", where("GET /overflow") and all("query.n" in line(*w) for w in where("GET /overflow")) and where("POST /crash"), where("(GET|POST)"))
 check("also where the compiler could have known", [feat("GET", f"/never?n={n}")[0] for n in (0, 1)] == [500, 500])
+answers = [feat("GET", f"/overflow/{n}?n=9999999999")[0] for n in range(8)]
+crashes = open(f"/tmp/t{FEATURES}.log").read()
+found = {n: [f"CRASH {n}" in line(*w) for w in where(f"GET /overflow/{n}")] for n in range(1, 7)}
+check("also in an `else if` and in an attribute", answers == [200, *[500] * 6, 200] and all(f == [True] for f in found.values()), (answers, found, where("GET /overflow/")))
 # These databases sort text like people do, as most do outside of Docker.
 sql("insert into word (text, low) values ('b', 'x'), ('B', null), ('a', 'X'), ('Zoe', '-x'), ('_', 'x'), ('-a', null), ('été', 'y'), ('A b', 'Y')", FEATURES)
 check("this database has another order of its own", sql("select string_agg(t, ' ' order by t) from unnest('{b,B,a,_}'::text[]) t", FEATURES) == "_ a b B")

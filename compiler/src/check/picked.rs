@@ -1379,25 +1379,29 @@ impl<'p> Picks<'p> {
         self.picks(&at, e, true, 0)
     }
     /// The columns of `who` that a condition asks for, also in a function that it calls.
-    fn asks_of(&self, e: &'p Expr, who: &str, deep: u8, out: &mut Vec<&'p str>) {
+    fn asks_of(&self, e: &'p Expr, who: &str, out: &mut Vec<&'p str>) {
+        self.asks_in(e, who, &mut HashSet::new(), out);
+    }
+    /// `seen` is the same as in `looks_into`.
+    fn asks_in(&self, e: &'p Expr, who: &str, seen: &mut HashSet<(&'p str, &'p str)>, out: &mut Vec<&'p str>) {
         let of = |e: &'p Expr| match &e.k {
             E::Field(on, c, _) if matches!(&on.k, E::Name(n) if n == who) => Some(c.as_str()),
             _ => None,
         };
         let bool_or_enum = |c: &str| self.column(c).is_some_and(chooses);
         compared(e, &of, &mut |c, fixed| if fixed || bool_or_enum(c) { out.push(c) });
-        if deep >= DEEP {
-            return;
-        }
         crate::walk::expr(e, &mut |e| {
             let E::Call(f, args) = &e.k else { return };
             let E::Name(n) = &f.k else { return };
             let Some(f) = self.all.funcs.get(n.as_str()) else { return };
             for (param, _) in f.params.iter().zip(args).filter(|(_, a)| matches!(&a.k, E::Name(n) if n == who)) {
+                if !seen.insert((&f.name, &param.0)) {
+                    continue;
+                }
                 for s in &f.body {
                     // Only what it gives back is known to matter.
                     if let Stmt::Return(_, Some(e)) = s {
-                        self.asks_of(e, &param.0, deep + 1, out);
+                        self.asks_in(e, &param.0, seen, out);
                     }
                 }
             }
@@ -1405,19 +1409,26 @@ impl<'p> Picks<'p> {
     }
     /// The columns of an account that this condition looks at, also in the functions that it
     /// calls. In a line of a table, there is no name in front of them.
-    pub(crate) fn looks_at(&self, e: &'p Expr, who: Option<&str>, deep: u8, out: &mut BTreeSet<&'p str>) {
+    pub(crate) fn looks_at(&self, e: &'p Expr, who: Option<&str>, out: &mut BTreeSet<&'p str>) {
+        self.looks_into(e, who, &mut HashSet::new(), out);
+    }
+    /// `seen` has the functions that this was in already, with the parameter that is the account.
+    fn looks_into(&self, e: &'p Expr, who: Option<&str>, seen: &mut HashSet<(&'p str, &'p str)>, out: &mut BTreeSet<&'p str>) {
         crate::walk::expr(e, &mut |e| match (&e.k, who) {
             (E::Col(c), None) => _ = out.insert(c),
             (E::Field(on, c, _), Some(who)) if matches!(&on.k, E::Name(n) if n == who) => _ = out.insert(c),
-            (E::Call(f, args), Some(who)) if deep < DEEP => {
+            (E::Call(f, args), Some(who)) => {
                 let E::Name(n) = &f.k else { return };
                 let Some(f) = self.all.funcs.get(n.as_str()) else { return };
                 for (param, _) in f.params.iter().zip(args).filter(|(_, a)| matches!(&a.k, E::Name(n) if n == who)) {
+                    if !seen.insert((&f.name, &param.0)) {
+                        continue;
+                    }
                     f.body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| {
                         // What is in there has been walked through by this already.
                         match &e.k {
                             E::Field(on, c, _) if matches!(&on.k, E::Name(n) if *n == param.0) => _ = out.insert(c),
-                            E::Call(..) => self.looks_at(e, Some(&param.0), deep + 1, out),
+                            E::Call(..) => self.looks_into(e, Some(&param.0), seen, out),
                             _ => {}
                         }
                     }));
@@ -1457,7 +1468,7 @@ impl<'p> Picks<'p> {
             let looks = self.all.p.routes.iter().find(|r| {
                 let Some(Access::SignedIn(who, ..)) = &r.access else { return false };
                 let mut asked = vec![];
-                asking(&r.body, &mut |e| self.asks_of(e, who, 0, &mut asked));
+                asking(&r.body, &mut |e| self.asks_of(e, who, &mut asked));
                 asked.contains(&c)
             });
             out.extend(looks.map(|r| format!("everyone chooses their own `.{c}` here, and `{} {}` asks for it", r.method, r.path)).filter(|s| !out.contains(s)));
@@ -1928,8 +1939,8 @@ impl<'p> Gen<'p> {
         for r in &self.p.routes {
             let Some(Access::SignedIn(who, _, when)) = &r.access else { continue };
             let mut asked = vec![];
-            when.iter().for_each(|e| picks.asks_of(e, who, 0, &mut asked));
-            refusing(&r.body, &mut |e| picks.asks_of(e, who, 0, &mut asked));
+            when.iter().for_each(|e| picks.asks_of(e, who, &mut asked));
+            refusing(&r.body, &mut |e| picks.asks_of(e, who, &mut asked));
             for c in asked {
                 // Someone's age or their points are often what they say themselves.
                 if picks.column(c).is_some_and(|c| *bare(&c.ty) != Ty::Int) {

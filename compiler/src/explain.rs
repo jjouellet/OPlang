@@ -453,7 +453,7 @@ fn rights<'p>(p: &'p Program, said: &mut Said, picks: &Picks<'p>, opens: &[Strin
     let mut asked: Vec<(&Column, Vec<String>)> = user.cols.iter().map(|c| (c, vec![])).collect();
     let mut ask = |e: &'p Expr, who: Option<&str>, by: String| {
         let mut all = BTreeSet::new();
-        picks.looks_at(e, who, 0, &mut all);
+        picks.looks_at(e, who, &mut all);
         for (c, by_all) in &mut asked {
             if all.contains(c.name.as_str()) && !by_all.contains(&by) {
                 by_all.push(by.clone());

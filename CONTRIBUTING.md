@@ -44,7 +44,7 @@ You need Linux and Docker. The tests in a browser also need Chrome and Node 22, 
 ```sh
 ./test                    # everything
 ./test code               # only the own tests of the compiler, the runtime and ./oplang
-./test live               # only the test programs, attacked while they run, and opened in Chrome
+./test live               # only the test programs, attacked while they run, and opened in Chrome and Firefox
 ./test programs           # only random programs, and what they calculate, and random rights
 ./test servers            # only putting sites on throwaway servers, with Debian 13, Ubuntu 26.04 and AlmaLinux 9
 ./test servers fedora:43  # or with another system. .github/needed.sh has all of them

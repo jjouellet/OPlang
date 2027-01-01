@@ -1,10 +1,12 @@
 # Moving an app to OPlang
 
-How to rewrite an app that was made with another language or framework, and what to watch out for. The plan, the order of work and the comparing are the same for all of them. What takes the place of what is there for [Laravel](#laravel) and [Vue](#vue) so far, and others can get a part of their own next to those.
+How to rewrite an app that was made with another language or framework, and what to watch out for. The plan, the order of work and the comparing are the same for all of them. What takes the place of what is there for [Laravel](#laravel), [Node](#node) and [Vue](#vue) so far, and others can get a part of their own next to those.
 
-All of it comes from one real move: a dashboard made with Laravel 12, Inertia, Vue 3 and Tailwind, written again in OPlang by AI. It has 11 pages, most of them with filters and figures, and jobs that fetch rows from two other services. So far it runs on one computer, and not on a server.
+Most of it comes from one real move: a dashboard made with Laravel 12, Inertia, Vue 3 and Tailwind, written again in OPlang by AI. It has 11 pages, most of them with filters and figures, and jobs that fetch rows from two other services. So far it runs on one computer, and not on a server.
 
 That dashboard has no accounts, uploads, mail or payments. So what this page says about those comes from [GUIDE.md](GUIDE.md) or from a small trial, and says so. If you move an app that has them, please tell us what was different.
+
+The part about [Node](#node), and the one about [files](#from-files-and-sqlite), come from a second move that is still going on: a server in TypeScript with Hono and Vue. It has accounts, asks other services every minute, starts an agent for the command line, and keeps what it knows in JSON files, SQLite and memory. So far it has its tables, its accounts, its first pages and its data in OPlang 0.4.0, and the programs that it starts were tried in a trial of their own.
 
 [BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-another-language-or-framework) says how to decide whether an app fits, and [GUIDE.md](GUIDE.md) has the language.
 
@@ -143,6 +145,75 @@ job fetch_rate(code: Text) uses db.write, http.read, clock {
 
 **One call in each job.** In Laravel, one long job can walk through a thousand pages. Here, a job makes one call, saves what came out of it, and starts the next one. Then an error only repeats one step, people can see how far it is, and the work can be stopped in between.
 
+## Node
+
+What we have not tried ourselves here comes from the guide: jobs that look for work every minute, the limit on what is under way, and starting a lost run again.
+
+| There | Here |
+| --- | --- |
+| Express, Hono or Fastify, and its middleware | A `route`, with `access`, its fields and its page in one place |
+| `zod` or `joi` | The types behind `form`, `query` and `body` |
+| A session in a JWT, with `jose` or `jsonwebtoken` | `auth.login`. The session is a row in the database, so it can be ended at once, and there is no key to sign with |
+| `bcrypt.compare` | `password: Password bcrypt`, and the old hashes stay good. We tried it with cost 12 |
+| `if (!user.active)` in a middleware | `read by User where .active` in each table, and a look before `auth.login`. So someone who is switched off also sees nothing with a session that is still open |
+| `process.env`, `dotenv` | `settings`. The program does not start without what it needs |
+| `setInterval` that looks for work | `job look every minute`. That is the shortest time there is |
+| A `Set` or a `Map` in memory for what is going on | Rows with a state, `unique` and `lock`. Then it is also right after a restart |
+| A queue with a limit in memory | Count the rows that are under way, after taking a `lock` on the one row with the limit |
+| Server sent events, WebSocket, asking every few seconds | `live` and an `id` on the part that changes |
+| `fetch` | A `service`. It gives up after 10 seconds, also where the old code would have waited for minutes |
+| `child_process.spawn` | A `program`, see below |
+| Reading and writing files, `fs` | There is none of that. What the app knows goes into tables, and what has to be a file stays in a script that a `program` starts |
+| A package from npm | What OPlang has, a call to another service, your own functions, or a script that a `program` starts |
+
+### What starts programs, or needs files
+
+**Look for `child_process` and `fs` before you plan anything else.** They decide how much of the app can move. In ours, it was about 5,800 lines that work with git, files and an agent for the command line. Those stay scripts in Node, which do one thing and then end. All that decides something, and all that is kept, moves.
+
+Shortened, this is how the two meet. The script is started by the worker, gets its work as arguments, and prints lines:
+
+```
+settings { session_path: Text, session_key: SecretKey, home: Text }
+program session settings.session_path { "SESSION_KEY": "{settings.session_key}", "HOME": "{settings.home}", "PATH": "/usr/local/bin:/usr/bin:/bin" } max 60 minutes silent 30 minutes
+
+enum RunState { Queued then Running, Running then Queued or Done or Failed, Done, Failed }
+table Run {
+  branch: Text max 250
+  state: RunState = RunState.Queued
+  tries: Int = 0
+  read by User where .active
+}
+table Output { run: Id<Run> cascade part: Int lines: [Text] unique .run, .part read by User where .active }
+
+route POST "/runs" access signed_in(user) when user.active and user.admin form { branch: Text min 1 max 250 } uses db.write, jobs {
+  let r = db.insert(Run { branch: form.branch })
+  jobs.start(begin(r.id))
+  return redirect("/")
+}
+job begin(id: Id<Run>) uses db.read, db.write, programs {
+  let r = db.one(Run any_owner where .id == id)?
+  session.start(r.id, ["--branch={r.branch}"], heard, ended)
+  db.update(Run any_owner where .id == id and .state == RunState.Queued set .state = RunState.Running, .tries = .tries + 1)
+}
+job heard(id: Id<Run>, part: Int, lines: [Text]) uses db.write {
+  db.insert(Output any_owner { run: id, part: part, lines: lines })?
+}
+job ended(id: Id<Run>, how: Ended) uses db.write {
+  let state = if how.ok() { RunState.Done } else { RunState.Failed }
+  db.update(Run any_owner where .id == id and .state == RunState.Running set .state = state)
+}
+```
+
+(It also needs `table User` with `active` and `admin`, and the `/login` routes from the guide.)
+
+- **Decide about accounts first.** Our plan was an app without any, because it only runs on one computer. But a `public` route cannot start, stop or answer a program (`OP510`), also not through a job. We found that out after the plan was done, and it changes every route and every table. So an app that starts programs has accounts from its first day, and one is enough.
+- **The script gets nothing by itself.** Its environment is only what stands in the braces, and it starts in an empty folder of its own, which is removed when it ends. The agent needed `HOME` and `PATH`. What has to stay, like a checkout, goes to a fixed place outside of that folder.
+- **Let the script check what it gets** as if a stranger had sent it: names of repositories against a list of its own, and no paths. And start other programs from it with `execFile` and a list, never with a line for a shell.
+- **Print short lines** that say what they are, such as `tool Read` or `say Done`, and not the raw JSON of an agent. After 10 MB or 200,000 lines, a run is ended.
+- **Someone has to start a lost run again.** When the worker is gone, `ended` comes with `how.lost()`, for us after about a minute. OPlang leaves it there, because it cannot know whether that is safe. If it is, set the run back to `Queued` and start it again, at most a few times. That is what `tries` is for.
+- **A token that is good for an hour cannot go to a program** (`OP302`), and neither can a `PrivateKey`. Only a `SecretKey` from `settings` can.
+- **The pages can be updated while a program runs.** We ended `serve` with `kill -9` in the middle of a run, and none of its 100 lines was missing. `work` is what has to go on.
+
 ## Vue
 
 The guide has [a table with what takes the place of what](GUIDE.md#coming-from-react-vue-or-plain-javascript). This is what we learned on top of that:
@@ -204,6 +275,21 @@ People sign in with the password that they have, because `bcrypt` is what Larave
 - A row with `deleted_at` is still a row. If the model has `SoftDeletes`, add `deleted: Time? as "deleted_at"`, and ask for `.deleted == none` in every query.
 - Make a backup first, and try it with a copy.
 
+### From files and SQLite
+
+A program in OPlang reads no files, so a script in the old language brings the rows over, while it still has the functions that read them. Run `migrate` first, and let the script write into the tables that it has made.
+
+**What the tables look like from outside:** names are in small letters, with `_` between the words. A choice is text, the way that it is written outside of the code. A list of texts or numbers is an array of Postgres, a `type` or a list of them is `jsonb`, a link is the number of the other row, and `User` is `"user"`, in quotes. Defaults are only for rows that the program adds, so give every column a value.
+
+- **Keep the old id** in a column of its own, like `old_code: Text? max 100 unique`, and use `on conflict (old_code) do update`. Then the script can run again on the day of the switch, and old links can still be followed.
+- **All of it in one transaction,** which ends with a comparison: how many rows of each kind, and the sum of what is money. If that is not right, nothing was changed.
+- **Say what was left out, and why.** Ours lists each kind of row with how many it read and wrote.
+- **Stop at a damaged file.** The old app took one for an empty one. A script that uses its functions does the same, and brings over nothing without saying so.
+- **Let what runs by itself arrive switched off,** whatever the old settings say. Otherwise both apps do the same work.
+- **Look for keys.** Settings in a file often have one in them, and so does the output of programs. They do not belong in a table.
+- Write addresses for signing in with small letters, or nobody finds that account. Take the character NUL out of texts, because Postgres refuses it. Send money as text with a fixed number of decimals.
+- Open pages do not notice what a script writes, so load them again.
+
 ## The order that we would take again
 
 Each step ended with `oplang check`, `oplang test`, and a look at `oplang explain`.
@@ -238,6 +324,7 @@ Each step ended with `oplang check`, `oplang test`, and a look at `oplang explai
 | The other service stopped answering while two copies of our program were reading from it. We do not know whether that was because of us | Try it against a small made up service first. Read the real one with few jobs at a time, and `OP_JOBS` sets how many run at once |
 | Reading page after page took very long, because each page says where the next one begins | If the service allows it, list only the ids first, which is quick. Then several jobs can fetch the details at the same time. That was about seven times as fast for our largest list |
 | A page was only checked for status 200, and looked broken | Open every page in a browser, in a wide and a narrow window, each time that you change a style that several pages share |
+| The plan said that nobody signs in, and the compiler refused that for the part that starts programs | Write the riskiest part first, as a small program with the real access rules, and only then the plan. Ours was tried with a signed route, which is allowed, so the trial did not show it |
 | Pages with `live` asked again all the time while a job was saving thousands of rows | Put `live` on small parts, with cheap queries. Keep how far a job is in a small table of its own |
 
 ## Before you switch the old one off

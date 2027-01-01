@@ -117,7 +117,9 @@ one_commit() {
   # What `git describe` says ends with one too.
   [[ ! $called =~ $like ]] || number=${BASH_REMATCH[1]}
   number=$(printf %s "$number" | tr A-F a-f)
-  found=$(ours rev-parse -q --verify "$called" 2>/dev/null) || true
+  # A short number can also be how that of a file begins, and then git only knows which one
+  # is meant when it is told that this is a commit.
+  found=$(ours rev-parse -q --verify "$called" 2>/dev/null) || found=$(ours rev-parse -q --verify "$called^{commit}" 2>/dev/null) || true
   # Git takes a whole number for nothing else.
   [ -z "$number" ] || [ "$found" != "$number" ] || return 0
   for each in "refs/$called" "refs/tags/$called" "refs/heads/$called" "refs/remotes/$called" "refs/remotes/$called/HEAD"; do

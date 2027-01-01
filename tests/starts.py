@@ -137,7 +137,8 @@ def usual():
     # How soon a line is there.
     id = ann.run("count 300"); until(lambda: ann.out(id)); seen = []
     while ann.state(id).startswith("Working") and len(seen) < 400: seen.append((time.time(), len(ann.out(id)))); time.sleep(.02)
-    news = [t for (t, n), (_, m) in zip(seen[1:], seen) if n != m]; gaps = [b - a for a, b in zip(news, news[1:])]
+    # A line came between two looks, and on a busy computer there is a second between those too. So this is how long nothing came for certain.
+    news = [(before, t) for (t, n), (before, m) in zip(seen[1:], seen) if n != m]; gaps = [b[0] - a[1] for a, b in zip(news, news[1:])]
     check("lines come within about a second", len(gaps) >= 3 and max(gaps) < 1.5, gaps)
     # Nothing stays, however it ends.
     marks = [f"starts-mark-{s.port}-{i}" for i in range(2)]

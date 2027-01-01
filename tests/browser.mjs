@@ -10,18 +10,33 @@ const chrome = spawn(chromeAt, ["--headless=new", "--remote-debugging-port=19447
 let chromeSaid = "";
 chrome.stderr.on("data", d => chromeSaid = (chromeSaid + d).slice(-9000));
 let bad = 0, all = 0; const check = (name, ok, ...more) => { all++; if (!ok) { bad++; console.log("FAIL", `${using}:`, name, ...more); } };
+// Whoever does not answer at all has to be named. Otherwise this only stops at the limit of tests/browser.sh, and nobody knows why.
+let doing = "";
+// What was asked of a browser, by number, until it has answered.
+function questions(ws, who) {
+  let n = 0, gone = false; const waits = new Map(), end = why => { gone = true; for (const w of waits.values()) w.no(Object.assign(new Error(`${who} is gone: ${why}`), { late: true, gone })); waits.clear(); };
+  ws.onclose = () => end("its connection was closed"); ws.onerror = () => end("its connection broke");
+  const ask = (method, params) => new Promise((yes, no) => {
+    if (gone) return no(Object.assign(new Error(`${who} is gone, before ${method}`), { late: true }));
+    const id = ++n, late = setTimeout(() => { waits.delete(id); no(Object.assign(new Error(`${who} gave no answer in 60 s to ${method} ${JSON.stringify(params).slice(0, 400)}`), { late: true })); }, 60000);
+    waits.set(id, { yes: d => { clearTimeout(late); waits.delete(id); yes(d); }, no: e => { clearTimeout(late); no(e); } });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  return { ask, got: d => waits.get(d.id)?.yes(d) };
+}
+const fetch = (to, how = {}) => globalThis.fetch(to, { signal: AbortSignal.timeout(20000), ...how });
 const post = (at, path, body = "") => fetch(at + path, { method: "POST", body, redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" } });
 const until = run => async (e, ms = 3000) => { const from = performance.now(); while (performance.now() - from < ms) { if (await run(e)) return Math.round(performance.now() - from); await sleep(10); } return false; };
 const open = url => using === "Chrome" ? openChrome(url) : openFirefox(url);
 async function openChrome(url) {
   const t = await (await fetch(`http://127.0.0.1:19447/json/new?${encodeURIComponent(url)}`, { method: "PUT" })).json();
   const ws = new WebSocket(t.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  let n = 0; const waits = new Map(), logs = [], asked = [];
-  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) waits.get(d.id)?.(d.result ?? d.error);
+  const all = questions(ws, "Chrome"), logs = [], asked = [];
+  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) all.got(d);
     else if (d.method === "Runtime.exceptionThrown") logs.push(d.params.exceptionDetails.exception?.description ?? "?");
     else if (d.method === "Log.entryAdded") logs.push(`${d.params.entry.text} ${d.params.entry.url ?? ""}`);
     else if (d.method === "Network.requestWillBeSent") asked.push(d.params.request.method + " " + d.params.request.url); };
-  const send = (method, params = {}) => new Promise(r => { waits.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); });
+  const send = async (method, params = {}) => { const d = await all.ask(method, params); return d.result ?? d.error; };
   for (const d of ["Runtime", "Log", "Network", "Page"]) await send(d + ".enable");
   const run = async e => (await send("Runtime.evaluate", { expression: e, awaitPromise: true, returnByValue: true })).result?.value;
   return { send, run, until: until(run), logs, asked };
@@ -34,17 +49,18 @@ async function startFirefox() {
   // Without these two, nobody can read what a page has copied, or say how dark the computer is.
   writeFileSync(S + "/firefox/user.js", 'user_pref("dom.events.testing.asyncClipboard", true);\nuser_pref("intl.accept_languages", "en-US");\n');
   const it = spawn("firefox", ["--headless", "--no-remote", "--remote-debugging-port=19449", "--profile", S + "/firefox", "about:blank"], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: "1" } });
-  let said = "", n = 0; it.stderr.on("data", d => said = (said + d).slice(-9000));
+  let said = ""; it.stderr.on("data", d => said = (said + d).slice(-9000));
   for (const end = Date.now() + 60000; !said.includes("BiDi listening") && Date.now() < end && it.exitCode === null;) await sleep(50);
   if (!said.includes("BiDi listening")) { it.kill(); throw new Error(`Firefox does not answer. It ended with ${it.exitCode}, and said: ${said.slice(-2000)}`); }
-  const ws = new WebSocket("ws://127.0.0.1:19449/session"), waits = new Map(), tabs = new Map(); await new Promise((r, no) => { ws.onopen = r; ws.onerror = no; });
-  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) return waits.get(d.id)?.(d);
+  const ws = new WebSocket("ws://127.0.0.1:19449/session"), tabs = new Map(); await new Promise((r, no) => { ws.onopen = r; ws.onerror = no; });
+  const all = questions(ws, "Firefox");
+  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) return all.got(d);
     const at = d.params?.context ?? d.params?.source?.context, tab = tabs.get(at); if (!tab) return;
     if (d.method === "log.entryAdded" && d.params.level === "error") tab.logs.push(d.params.text);
     if (d.method === "network.beforeRequestSent") tab.asked.push(d.params.request.method + " " + d.params.request.url); };
-  const ask = async (method, params = {}) => { const d = await new Promise(r => { waits.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); }); if (d.type === "error") throw new Error(`${method}: ${d.error}: ${d.message}`); return d.result; };
+  const ask = async (method, params = {}) => { const d = await all.ask(method, params); if (d.type === "error") throw new Error(`${method}: ${d.error}: ${d.message}`); return d.result; };
   // A page that goes away in between has no answer, as in Chrome.
-  const run = async (context, e) => { const d = await ask("script.evaluate", { target: { context }, expression: `(async () => JSON.stringify(await (0, eval)(${JSON.stringify(e)})))()`, awaitPromise: true }).catch(() => undefined); return d?.result?.type === "string" ? JSON.parse(d.result.value) : undefined; };
+  const run = async (context, e) => { const d = await ask("script.evaluate", { target: { context }, expression: `(async () => JSON.stringify(await (0, eval)(${JSON.stringify(e)})))()`, awaitPromise: true }).catch(e => { if (e.late) throw e; }); return d?.result?.type === "string" ? JSON.parse(d.result.value) : undefined; };
   await ask("session.new", { capabilities: {} }); await ask("session.subscribe", { events: ["log.entryAdded", "network.beforeRequestSent"] });
   const settings = (await ask("browsingContext.getTree", { "moz:scope": "chrome" })).contexts[0].context;
   const dark = on => ask("script.evaluate", { target: { context: settings }, expression: `Services.prefs.setIntPref("layout.css.prefers-color-scheme.content-override", ${on ? 0 : 1})`, awaitPromise: false });
@@ -166,9 +182,9 @@ async function within(name, expression, nth = 0) {
   const all = (await (await fetch("http://127.0.0.1:19447/json")).json()).filter(t => t.type === "iframe" && is(t.url));
   if (!all[nth]) return;
   const ws = new WebSocket(all[nth].webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  const got = new Promise(r => ws.onmessage = m => r(JSON.parse(m.data).result?.result?.value));
-  ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
-  const v = await got; ws.close(); return v;
+  const all_of = questions(ws, "a frame in Chrome"); ws.onmessage = m => all_of.got(JSON.parse(m.data));
+  // One that goes away in between has no answer.
+  const v = await all_of.ask("Runtime.evaluate", { expression, returnByValue: true }).then(d => d.result?.result?.value, e => { if (!e.gone) throw e; }); ws.close(); return v;
 }
 const soon = async f => { for (let i = 0; i < 100; i++) { const v = await f(); if (v) return v; await sleep(50); } };
 async function ready() {
@@ -362,8 +378,8 @@ try {
   for (const n of asked) if (!parts[n] && !browsers.includes(n)) throw new Error(`there is no part ${n}, or no such browser here`);
   if (browsers.includes("Firefox")) fox = await startFirefox();
   for (using of browsers) for (const name of only.length ? only : Object.keys(parts)) {
-    const p = await parts[name](); fine(name, p.logs); await p.close?.();
+    doing = `in ${name}`; const p = await parts[name](); fine(name, p.logs); await p.close?.();
   }
-  if (!asked.length) await offline(browsers);
-} catch (e) { check("the test itself", false, e); } finally { chrome.kill(); fox?.it.kill(); await sleep(300); }
+  doing = "in offline"; if (!asked.length) await offline(browsers);
+} catch (e) { check("the test itself", false, doing, e); } finally { chrome.kill(); fox?.it.kill(); await sleep(300); }
 console.log(`${all - bad} of ${all} checks in a browser passed`); process.exit(bad ? 1 : 0);

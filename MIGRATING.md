@@ -6,7 +6,7 @@ Most of it comes from one real move: a dashboard made with Laravel 12, Inertia, 
 
 That dashboard has no accounts, uploads, mail or payments. So what this page says about those comes from [GUIDE.md](GUIDE.md) or from a small trial, and says so. If you move an app that has them, please tell us what was different.
 
-The part about [Node](#node), and the one about [files](#from-files-and-sqlite), come from a second move that is still going on: a server in TypeScript with Hono and Vue. It has accounts, asks other services every minute, starts an agent for the command line, and keeps what it knows in JSON files, SQLite and memory. So far it has its tables, its accounts, its first pages and its data in OPlang 0.4.0, and the programs that it starts were tried in a trial of their own.
+The part about [Node](#node), and the one about [files](#from-files-and-sqlite), come from a second move that is still going on: a server in TypeScript with Hono and Vue. It has accounts, asks other services every minute, starts an agent for the command line, and keeps what it knows in JSON files, SQLite and memory. All its pages and jobs are there now in OPlang 0.4.0. It runs on one computer and not on a server, and the old one still does the work.
 
 [BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-another-language-or-framework) says how to decide whether an app fits, and [GUIDE.md](GUIDE.md) has the language.
 
@@ -147,7 +147,7 @@ job fetch_rate(code: Text) uses db.write, http.read, clock {
 
 ## Node
 
-What we have not tried ourselves here comes from the guide: jobs that look for work every minute, the limit on what is under way, and starting a lost run again.
+All of this is from an app that runs now, on one computer. Its jobs look for work every minute, but have not worked through a busy week yet.
 
 | There | Here |
 | --- | --- |
@@ -212,7 +212,22 @@ job ended(id: Id<Run>, how: Ended) uses db.write {
 - **Print short lines** that say what they are, such as `tool Read` or `say Done`, and not the raw JSON of an agent. After 10 MB or 200,000 lines, a run is ended.
 - **Someone has to start a lost run again.** When the worker is gone, `ended` comes with `how.lost()`, for us after about a minute. OPlang leaves it there, because it cannot know whether that is safe. If it is, set the run back to `Queued` and start it again, at most a few times. That is what `tries` is for.
 - **A token that is good for an hour cannot go to a program** (`OP302`), and neither can a `PrivateKey`. Only a `SecretKey` from `settings` can.
+- **Let the script use the old modules.** Ours is a small file that reads the arguments and calls what was there for git and the agent. Look at what those modules do as soon as they are loaded: ours made folders and wrote to the old files. A switch in the environment turns that off.
+- **Give results a word of their own.** Ours prints `meta cost 0.12` or `meta outcome waiting` between its other lines. `heard` puts those into columns of the run, and only the other lines are kept as output.
+- **`ended` can come before the last `heard`.** So do not decide in `ended` what comes next. Keep `how.parts()`, and let a job that looks again every 2 seconds wait until that many parts are there, with a limit.
+- **Make a new row for a run that goes on,** with a link to the one before, instead of setting the old row back. Then each has its own output, time and cost, and a run that was lost does not count as an attempt. We killed the worker in the middle of a run, and it went on by itself about a minute later.
+- **Look at what the agent counts.** For a session that goes on from another, ours gave the cost since the start of the first one. Added up, that counts the first part twice.
+- **With Docker Desktop, `oplang run --programs` does not see the scripts on your computer.** It says so at its start. `oplang build -o app`, and then `./app migrate`, `./app serve` and `./app work` next to each other, do. The file cannot be replaced while it runs, so build under another name and then move it.
 - **The pages can be updated while a program runs.** We ended `serve` with `kill -9` in the middle of a run, and none of its 100 lines was missing. `work` is what has to go on.
+
+### Jobs that ask, decide and write
+
+- **One table for all that is written to other services,** and one job that sends it. Pages and jobs only add a row. That job is the one place that looks at a setting like `dry_run`, and then it notes what it would have sent. So the whole app can run on real data before it changes anything.
+- **Decide in functions without effects,** which get all that they need and give back the reason why something is left alone, or `none`. Tests can go through those, because they cannot start a job or answer for another service. Keep the order of the checks, since the first reason is the one that people read.
+- **Keep the newest reason for each thing** in a table with a page. The old app had it in its log, and nobody looked there.
+- **A query in a loop is an error** (`OP402`), also when it is in a function that the loop calls. Load what the function needs before the loop and hand it over.
+- **An `x?` in the middle of a job ends it without an error that anyone sees on a page.** We wrote `person(t.assignee)?.name.first(200)` in a list, and the job ended at the first ticket without a person. Use `if let` for what may be missing, and keep `?` for what has to be there.
+- **GraphQL answers with holes.** Where a token may not read something, GitHub gives status 200 and a `null` in a list. Then `answer.read` gives nothing at all. Ask again without that part, with `@include(if: $checks)`.
 
 ## Vue
 

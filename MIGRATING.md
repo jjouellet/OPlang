@@ -163,7 +163,7 @@ All of this is from an app that runs now, on one computer. Its jobs look for wor
 | Server sent events, WebSocket, asking every few seconds | `live` and an `id` on the part that changes |
 | `fetch` | A `service`. It gives up after 10 seconds, also where the old code would have waited for minutes |
 | `child_process.spawn` | A `program`, see below |
-| Reading and writing files, `fs` | There is none of that. What the app knows goes into tables, and what has to be a file stays in a script that a `program` starts |
+| Reading and writing files, `fs` | There is none of that. What the app knows goes into tables, and uploads into a column with a `File`. What has to work with files stays in a script that a `program` starts. It can get a file from a column, and give one back with `gives` |
 | A package from npm | What OPlang has, a call to another service, your own functions, or a script that a `program` starts |
 
 ### What starts programs, or needs files
@@ -176,11 +176,10 @@ Shortened, this is how the two meet. The script is started by the worker, gets i
 settings { session_path: Text, session_key: SecretKey, home: Text }
 program session settings.session_path { "SESSION_KEY": "{settings.session_key}", "HOME": "{settings.home}", "PATH": "/usr/local/bin:/usr/bin:/bin" } max 60 minutes silent 30 minutes
 
-enum RunState { Queued then Running, Running then Queued or Done or Failed, Done, Failed }
+enum RunState { Queued then Running, Running then Done or Failed, Done, Failed }
 table Run {
   branch: Text max 250
   state: RunState = RunState.Queued
-  tries: Int = 0
   read by User where .active
 }
 table Output { run: Id<Run> cascade part: Int lines: [Text] unique .run, .part read by User where .active }
@@ -193,7 +192,7 @@ route POST "/runs" access signed_in(user) when user.active and user.admin form {
 job begin(id: Id<Run>) uses db.read, db.write, programs {
   let r = db.one(Run any_owner where .id == id)?
   session.start(r.id, ["--branch={r.branch}"], heard, ended)
-  db.update(Run any_owner where .id == id and .state == RunState.Queued set .state = RunState.Running, .tries = .tries + 1)
+  db.update(Run any_owner where .id == id and .state == RunState.Queued set .state = RunState.Running)
 }
 job heard(id: Id<Run>, part: Int, lines: [Text]) uses db.write {
   db.insert(Output any_owner { run: id, part: part, lines: lines })?
@@ -210,8 +209,8 @@ job ended(id: Id<Run>, how: Ended) uses db.write {
 - **The script gets nothing by itself.** Its environment is only what stands in the braces, and it starts in an empty folder of its own, which is removed when it ends. The agent needed `HOME` and `PATH`. What has to stay, like a checkout, goes to a fixed place outside of that folder.
 - **Let the script check what it gets** as if a stranger had sent it: names of repositories against a list of its own, and no paths. And start other programs from it with `execFile` and a list, never with a line for a shell.
 - **Print short lines** that say what they are, such as `tool Read` or `say Done`, and not the raw JSON of an agent. After 10 MB or 200,000 lines, a run is ended.
-- **Someone has to start a lost run again.** When the worker is gone, `ended` comes with `how.lost()`, for us after about a minute. OPlang leaves it there, because it cannot know whether that is safe. If it is, set the run back to `Queued` and start it again, at most a few times. That is what `tries` is for in this short example. In the end we took a new row for each try, see below.
-- **A token that is good for an hour cannot go to a program** (`OP302`), and neither can a `PrivateKey`. Only a `SecretKey` from `settings` can.
+- **Say whether a lost run may go on.** When the worker is gone, `ended` comes with `how.lost()`, for us after about a minute. OPlang starts nothing twice by itself, because it cannot know whether that is safe. If it is, write `again 2 times` behind the `program`, and begin `ended` with `if session.again(how, id, ["--resume={id}"], heard, ended) { return }`. That job then also needs `uses programs`, and the script has to know what it has done already. The guide has [more about it](GUIDE.md#going-on-after-a-server-that-stopped). This was not there yet when we moved, so we start lost runs again ourselves, with a new row for each try, see below.
+- **A token that is good for an hour comes from a function.** Write its name in the environment, like `"GH_TOKEN": hub_token`, and the worker calls it just before each start. The guide has [an example with an app of GitHub](GUIDE.md#a-token-for-each-start). A `PrivateKey` itself never goes to a program (`OP302`), but that function can sign with it.
 - **Let the script use the old modules.** Ours is a small file that reads the arguments and calls what was there for git and the agent. Look at what those modules do as soon as they are loaded: ours made folders and wrote to the old files. A switch in the environment turns that off.
 - **Pass on the signal to stop.** `session.stop(id)` ends the script, and the script has to end what it started. Ours listens for `SIGTERM`, ends the agent, and leaves about two seconds later.
 - **Give results a word of their own.** Ours prints `meta cost 0.12` or `meta outcome waiting` between its other lines. `heard` puts those into columns of the run, and only the other lines are kept as output.

@@ -43,6 +43,7 @@ mod markup;
 mod offline;
 mod visits;
 mod work;
+mod crash;
 mod db;
 mod decimal;
 mod file;
@@ -97,7 +98,8 @@ pub use cage::{guest, Guest, READY_CHART, READY_EDITOR, READY_MAP};
 pub use markup::markup;
 pub use visits::Visits;
 pub use db::*;
-pub use steps::{ended, nothing, untrue, Sends, World};
+pub use crash::Made;
+pub use steps::{ended, nothing, unlike, untrue, Seen, Sends, World};
 pub use decimal::*;
 pub use file::File;
 pub use hyper::Method;
@@ -295,6 +297,7 @@ impl<'a> Ctx<'a> {
 
     /// Called once per loop iteration, so no request can spin forever.
     #[inline]
+    #[track_caller]
     pub fn tick(&self) {
         let left = self.budget.get().wrapping_sub(1);
         self.budget.set(left);
@@ -305,6 +308,7 @@ impl<'a> Ctx<'a> {
     }
     /// Before something that can take this many steps at once.
     #[cfg(feature = "patterns")]
+    #[track_caller]
     pub(crate) fn search(&self, steps: usize) {
         self.tick();
         if steps > 1000 {
@@ -312,6 +316,7 @@ impl<'a> Ctx<'a> {
         }
     }
     #[cold]
+    #[track_caller]
     fn look(&self, left: u64) {
         if left == 0 {
             panic!("loop budget exceeded");

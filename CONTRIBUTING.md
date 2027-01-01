@@ -39,7 +39,7 @@ cd OPlang
 
 ## Running the tests
 
-You need Linux and Docker. The tests in a browser also need Chrome and Node 22, and Firefox for the one that tries to get out of a cage. Without Chrome or Node, `./test` says that it leaves them out, and GitHub runs them for your pull request.
+You need Linux and Docker. The tests in a browser also need Chrome and Node 22, and they run in Firefox too if that is there. Without Chrome or Node, `./test` says that it leaves them out, and GitHub runs them for your pull request.
 
 ```sh
 ./test                    # everything

@@ -272,10 +272,15 @@ fn inside<'p>(p: &'p Program, cols: &'p [Column], found: &mut Vec<&'p Table>) {
     }
 }
 
+/// What puts the first rows in a new database, as `each` calls it.
+const FIRST: &str = "first_rows";
 /// Every value in the program that `find` picks: what it is in, and its place.
 fn each<'p>(p: &'p Program, find: &dyn Fn(&'p Expr) -> bool) -> Vec<(String, &'p Expr)> {
     let mut out = vec![];
     let bodies = p.routes.iter().map(|r| (format!("{} {}", r.method, r.path), &r.body)).chain(p.funcs.iter().map(|f| (format!("{} {}", f.kind(), f.name), &f.body)));
+    for (s, _) in p.first.iter().flat_map(|f| &f.1) {
+        crate::walk::stmt(s, &mut |e| if find(e) { out.push((FIRST.into(), e)) });
+    }
     for (name, body) in bodies {
         for s in body {
             crate::walk::stmt(s, &mut |e| if find(e) { out.push((name.clone(), e)) });
@@ -438,6 +443,63 @@ fn others<'p>(p: &'p Program, t: &'p Table, code: &dyn Fn(&Expr) -> String, pick
         out.push((if hangs || !people(t).is_empty() { "nobody may add one" } else { "every route may add one" }.into(), t.s.0));
     }
     out
+}
+
+/// How someone gets a right: every place that sets a column of an account that an `access` or
+/// a line of a table asks for. `opens` says who can open each route.
+fn rights<'p>(p: &'p Program, said: &mut Said, picks: &Picks<'p>, opens: &[String], code: &dyn Fn(&Expr) -> String, at: &dyn Fn(usize) -> String) {
+    let Some(user) = p.tables.iter().find(|t| t.stored && t.name == "User") else { return };
+    // What asks for each of them.
+    let mut asked: Vec<(&Column, Vec<String>)> = user.cols.iter().map(|c| (c, vec![])).collect();
+    let mut ask = |e: &'p Expr, who: Option<&str>, by: String| {
+        let mut all = BTreeSet::new();
+        picks.looks_at(e, who, 0, &mut all);
+        for (c, by_all) in &mut asked {
+            if all.contains(c.name.as_str()) && !by_all.contains(&by) {
+                by_all.push(by.clone());
+            }
+        }
+    };
+    for r in &p.routes {
+        if let Some(Access::SignedIn(who, _, Some(e))) = &r.access {
+            ask(e, Some(who), format!("{} {}", r.method, r.path));
+        }
+    }
+    for t in &p.tables {
+        for r in &t.rules {
+            if let (By::Account(_), Some(e)) = (&r.by, &r.when) {
+                ask(e, None, format!("a line in {}", t.name));
+            }
+        }
+    }
+    let saves = each(p, &|e| matches!(&e.k, E::Db(op, q) if (op == "update" || op == "insert") && q.table == "User"));
+    for (c, mut by) in asked.into_iter().filter(|a| !a.1.is_empty()) {
+        let more = by.len().saturating_sub(3);
+        if more > 1 {
+            by.truncate(3);
+            by.push(format!("{more} more"));
+        }
+        said.entry(format!("User.{}", c.name), format!(", which {} {} for", listed(&by), if by.len() == 1 { "asks" } else { "ask" }));
+        if let Some(d) = &c.default {
+            said.line(format!("a new account has `{}`", code(d)));
+        }
+        let mut set = false;
+        for (who, e) in &saves {
+            let E::Db(op, q) = &e.k else { continue };
+            let new = op == "insert";
+            let to = q.fields.iter().find(|f| f.0 == c.name).map(|f| code(&f.2));
+            let part = q.paths.iter().any(|x| x.names[0].0 == c.name);
+            let Some(to) = to.map(|to| format!(" {} `{to}`", if new { "adds one with" } else { "sets" })).or(part.then(|| " changes a part of it".into())) else { continue };
+            let open = if who == FIRST { ", once, in a new database".into() } else { p.routes.iter().position(|r| *who == format!("{} {}", r.method, r.path)).map_or(String::new(), |i| format!(", for {}", opens[i])) };
+            said.line(format!("{who}{}{to}{open}", at(e.s.0)));
+            set = true;
+        }
+        if user.theirs {
+            said.line("the other program can set it too");
+        } else if !set {
+            said.line("nothing in the program sets it, so only whoever can write in the database gives it to someone");
+        }
+    }
 }
 
 /// Which setting `e` is.
@@ -975,6 +1037,12 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             said.line(format!("takes: {}", all.join(", ")));
         }
     }
+    said.part("FIRST ROWS (what `migrate` adds, once, if these tables are empty)", None);
+    for (_, s) in p.first.iter().flat_map(|f| &f.1) {
+        let line = one_line(src, &p.comments, *s);
+        let cut = line.char_indices().nth(160).map_or(line.clone(), |(n, _)| format!("{}...", &line[..n]));
+        said.entry(cut, at(s.0));
+    }
     said.part("SETTINGS OF THE SERVER", None);
     for c in &p.settings {
         let mut notes = notes(c);
@@ -1132,6 +1200,8 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     show(&mut said, each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, m, _) if m == "send" && matches!(&b.k, E::Name(n) if n == "mail")))));
     said.part("LETS WHOEVER GETS A MESSAGE INTO AN ACCOUNT (worth a human look)", None);
     show(&mut said, each(p, &|e| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(b, m, _) if m == "token" && matches!(&b.k, E::Name(n) if n == "auth")))));
+    said.part("HOW SOMEONE GETS A RIGHT (every place that sets what an account is asked for, worth a human look)", None);
+    rights(p, &mut said, picks.get_or_insert_with(|| Picks::new(p)), &opens, &code, &at);
     said.part("WHO ELSE MAY DO WHAT (worth a human look)", None);
     for t in p.tables.iter().filter(|t| !t.rules.is_empty()) {
         said.entry(&t.name, "");

@@ -6440,6 +6440,65 @@ test "a" { db.insert(User { email: "ann", password: password.none(), name: "x" }
 test "a" { return }
 //# OP001 a value alone, which says nothing
 test "a" { 1 == 2 }
+//# ok files that a test makes up
+table Photo { title: Text max 9 file: File }
+route POST "/photos" access public form { title: Text max 9, picture: Image max 1000 } uses db.write { let _a = db.insert(Photo { title: form.title, file: form.picture }) return redirect("/login") }
+route POST "/papers" access public form { papers: [Upload max 1000] max 3, cover: Image? max 1000 } { return json(form.papers.len() + if form.cover == none { 0 } else { 1 }) }
+test "a" {
+  db.insert(Photo { title: "x", file: sample_image("a.png") })
+  as ann post "/photos" { title: "x", picture: sample_image("a.png") }
+  as ann post "/photos" { title: "x", picture: sample_file("a.png", "text") }
+  as ann post "/papers" { papers: [sample_file("a.txt", "a"), sample_file("b.txt", "b")] }
+  assert status == 200
+}
+//# OP101 a made-up file outside of a test
+fn f() -> Text { let a = sample_file("a.txt", "a") return "x" }
+//# OP105 OP506 a text for a file, and a file that is left out
+route POST "/photos" access public form { picture: Upload max 1000 } { return json(form.picture.size()) }
+test "a" { as ann post "/photos" { picture: "a.png" } as bob post "/photos" { } }
+//# ok first rows, with a setting and a function
+settings { owner: Email }
+table Page { title: Text max 9 unique state: State = State.Draft }
+enum State { Draft then Live, Live }
+fn add(t: Text) -> Id<Page>? uses db.write { let p = db.insert(Page { title: t })? return p.id }
+first_rows {
+  let a = db.insert(User { email: settings.owner, password: password.none(), name: "x", admin: true })?
+  db.insert(Note { owner: a.id, title: "x" })
+  for t in ["a", "b"] { add(t)? }
+  db.insert(Page { title: "c", state: State.Live })?
+}
+test "a" { first_rows as ann get "/login" assert status == 404 }
+//# OP302 a password for everyone in the first rows
+first_rows { db.insert(User { email: "a@example.com", password: password.hash("a long password"), name: "x" })? }
+//# OP204 OP204 first rows that change something
+first_rows { db.insert(Tag { name: "a" })? db.update(Tag where .name == "a" set .name = "b") let n = db.count(Tag) }
+//# OP204 first rows without any
+first_rows { let a = 1 }
+//# OP102 first rows twice
+first_rows { db.insert(Tag { name: "a" })? }
+first_rows { db.insert(Tag { name: "b" })? }
+//# OP107 a first row that can be there already
+first_rows { db.insert(Tag { name: "a" }) }
+//# OP101 a file in the first rows
+table Photo { file: File }
+first_rows { db.insert(Photo { file: sample_image("a.png") }) }
+//# OP204 mail from the first rows
+first_rows { db.insert(Tag { name: "a" })? let m = mail.send("a@example.com", "x", <p>y</p>) }
+//# OP204 a session in the first rows
+first_rows { db.insert(Tag { name: "a" })? auth.logout() }
+//# OP204 first rows in a table of another program
+table Old existing "old" { name: Text max 9 }
+first_rows { db.insert(Old { name: "a" }) }
+//# OP101 a test with first rows that are not there
+test "a" { first_rows as ann get "/login" }
+//# OP204 a test with first rows after others
+first_rows { db.insert(Tag { name: "a" })? }
+test "a" { db.insert(Tag { name: "b" })? first_rows as ann get "/login" }
+//# OP204 a test with first rows that no page shows
+first_rows { db.insert(Tag { name: "a" })? }
+test "a" { first_rows }
+//# OP001 first rows that give something back
+first_rows { return 1 }
 
 //# ok the scripts that come with OPlang, and what they give back
 type Place { name: Text lat: Float lng: Float? }

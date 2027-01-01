@@ -47,7 +47,7 @@ pub fn check<'p>(c: &'p Check, f: &mut dyn FnMut(&'p Expr)) {
         Check::Step { to, fields, .. } => [to].into_iter().chain(fields.iter().map(|x| &x.2)).for_each(|e| expr(e, f)),
         Check::Say { lines, .. } => expr(lines, f),
         Check::End { code, with, .. } => [code].into_iter().chain(with.iter().map(|x| &x.2)).for_each(|e| expr(e, f)),
-        Check::Lost { .. } => {}
+        Check::Lost { .. } | Check::First(_) => {}
         Check::Do(s, _) => stmt(s, f),
     }
 }

@@ -297,8 +297,9 @@ pub trait Divide: Copy {
     fn rest(self, by: Self) -> Option<Self>;
 }
 impl Divide for i64 {
+    #[track_caller]
     fn over(self, by: i64) -> Option<i64> {
-        (by != 0).then(|| self / by)
+        if by == 0 { None } else { Some(self / by) }
     }
     fn rest(self, by: i64) -> Option<i64> {
         // Nothing is left of the smallest number after dividing it by -1, though
@@ -307,13 +308,15 @@ impl Divide for i64 {
     }
 }
 impl Divide for f64 {
+    #[track_caller]
     fn over(self, by: f64) -> Option<f64> {
-        (by != 0.0).then(|| finite(self / by))
+        if by == 0.0 { None } else { Some(finite(self / by)) }
     }
     fn rest(self, by: f64) -> Option<f64> {
         (by != 0.0).then(|| self % by)
     }
 }
+#[track_caller]
 pub fn over<T: Divide>(a: T, b: T) -> Option<T> {
     a.over(b)
 }
@@ -322,6 +325,7 @@ pub fn rest<T: Divide>(a: T, b: T) -> Option<T> {
 }
 /// What arithmetic on Floats gave. A result that is too large to be a number
 /// ends the request, like a whole number that is too large does.
+#[track_caller]
 pub fn finite(n: f64) -> f64 {
     if !n.is_finite() {
         panic!("attempt to calculate a Float that is too large");
@@ -330,6 +334,7 @@ pub fn finite(n: f64) -> f64 {
 }
 /// The whole number nearest to a Float. An Int cannot hold all of them: `as`
 /// would quietly give the largest one that there is.
+#[track_caller]
 pub fn round(n: f64) -> i64 {
     let n = n.round();
     // 2 to the power 63 is the first that is too large. Its negative still fits.

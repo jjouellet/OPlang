@@ -139,7 +139,7 @@ class Writer:
     """Each method gives a piece of a program. `d` is how much deeper it may go, and `known`
     says that its place already tells the type, so that `[]`, `{}` and `none` are fine there."""
     def __init__(s, r):
-        s.r, s.names, s.functions, s.unset = r, 0, [], set()
+        s.r, s.names, s.functions, s.unset, s.first = r, 0, [], set(), False
         s.table, s.new, s.looping = "Item", "Part", False  # what `where` is about, and where new rows go
         s.scope = [(f"settings.{n}", t) for n, t in SETTINGS.items()] if r.random() < .5 else []  # every name that can be used here, with its type
     def name(s):
@@ -852,14 +852,20 @@ route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 
         def turns(): again, more = s.loops(2); return f"{again} {{ {s.within(more, row)}? }}"
         def person():
             v, mail, word = s.name(), s.r.choice(['"A@example.com"', f'"{{{s.e("Text", 1)}}}@example.com"']), s.r.choice(["none()", f"hash({s.e('Text', 1)})"])
-            return f"let {v} = db.insert(User {{ email: {mail}, password: password.{word}, stage: {s.r.choice(['Stage.Old', 'Stage.Gone'])} }})?\n  db.insert(Mine {{ who: {v}.id, name: {s.e('Text', 1)}, n: {s.e('Int', 1)} }})"
-        def adds():
-            return s.pick(lambda: row() + "?", lambda: new(s.r.choice(TYPES)), turns, person, lambda: f"if {s.condition(1)} {{ {row()}? }} else {{ {row()}? }}", lambda: f"if let {s.name()} = {row()} {{ {row()}? }}",
+            return f"let {v} = db.insert(User {{ email: {mail}, password: password.{'none()' if s.first else word}, stage: {s.r.choice(['Stage.Old', 'Stage.Gone'])} }})?\n  db.insert(Mine {{ who: {v}.id, name: {s.e('Text', 1)}, n: {s.e('Int', 1)} }})"
+        def file(): return s.pick(lambda: f"sample_file({s.e('Text', 1)}, {s.e('Text', 1)})", lambda: f"sample_image({s.e('Text', 1)})")
+        def kept(): return f"db.insert(Kept {{ title: {s.e('Text', 1)}, file: {file()}{s.r.choice(['', ', more: ' + file(), ', more: none'])} }})"
+        def adds(new_site=False):
+            return s.pick(*[kept] * (not new_site), lambda: row() + "?", lambda: new(s.r.choice(TYPES)), turns, person, lambda: f"if {s.condition(1)} {{ {row()}? }} else {{ {row()}? }}", lambda: f"if let {s.name()} = {row()} {{ {row()}? }}",
                           lambda: (lambda v: f"var {v} = {s.e('Int', 1)}\n  {v} = {v} + {s.e('Int', 1)}")(s.name()))
         out = [adds() for _ in range(s.r.randrange(4))] + [step()] + [s.r.choice([step, line])() for _ in range(s.r.randrange(5))]
         if s.r.random() < .3: out += [adds(), step()]
-        s.scope, s.functions = before, all_of_them
-        return 'test "opened" {\n  ' + "\n  ".join(out) + "\n}"
+        # What a new site starts with, and a test that has it.
+        s.scope, s.first = [], True
+        first = [person()] + [adds(True) for _ in range(s.r.randrange(4))]
+        s.scope, s.functions, s.first = before, all_of_them, False
+        if s.r.random() < .5: out.insert(0, "first_rows")
+        return "first_rows {\n  " + "\n  ".join(first) + '\n}\ntest "opened" {\n  ' + "\n  ".join(out) + "\n}"
 
 # ---- judging them ----
 def run(args, **more): return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", **more)

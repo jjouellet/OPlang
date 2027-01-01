@@ -24,10 +24,12 @@ pub fn now() -> Time {
 }
 
 impl Time {
+    #[track_caller]
     pub fn plus_seconds(self, n: i64) -> Time {
         let t = n.checked_mul(SECOND).and_then(|n| self.0.checked_add(n));
         Time(t.filter(|t| (FIRST_DAY * DAY..(LAST_DAY + 1) * DAY).contains(t)).expect(OUTSIDE))
     }
+    #[track_caller]
     pub fn plus_days(self, n: i64) -> Time {
         self.plus_seconds(n.checked_mul(86_400).expect(OUTSIDE))
     }
@@ -94,10 +96,12 @@ impl Date {
     pub fn weekday_name(self) -> &'static str {
         WEEKDAYS[self.weekday() as usize - 1]
     }
+    #[track_caller]
     pub fn plus_days(self, n: i64) -> Date {
         Date(self.0.checked_add(n).filter(|d| (FIRST_DAY..=LAST_DAY).contains(d)).expect(OUTSIDE))
     }
     /// The same day of another month, or its last day if it is shorter.
+    #[track_caller]
     pub fn plus_months(self, n: i64) -> Date {
         let (y, m, d) = self.civil();
         let months = (y * 12 + m - 1).checked_add(n).filter(|m| (12..10_000 * 12).contains(m)).expect(OUTSIDE);

@@ -283,6 +283,10 @@ until(lambda: sql(f"select count(*) from pg_stat_activity where datname = 't{FEA
 check("nothing left behind", "undone" not in feat("GET", "/items/all")[1] and "crashed" not in feat("GET", "/items/all")[1])
 check("same route works after", feat("POST", "/crash", {"by": 0})[1] == "0")
 check("overflow is an error", feat("GET", "/overflow?n=9999999999")[0] == 500)
+crashes = open(f"/tmp/t{FEATURES}.log").read()
+where = lambda what: re.findall(rf"\[error\] {what}.*: the handler panicked: (\w+\.opl):(\d+): ", crashes)
+def line(file, n): return open(f"tests/features/{file}").read().split("\n")[int(n) - 1]
+check("the log says which line of the program crashed", where("GET /overflow") and all("query.n" in line(*w) for w in where("GET /overflow")) and where("POST /crash"), where("(GET|POST)"))
 check("also where the compiler could have known", [feat("GET", f"/never?n={n}")[0] for n in (0, 1)] == [500, 500])
 # These databases sort text like people do, as most do outside of Docker.
 sql("insert into word (text, low) values ('b', 'x'), ('B', null), ('a', 'X'), ('Zoe', '-x'), ('_', 'x'), ('-a', null), ('été', 'y'), ('A b', 'Y')", FEATURES)

@@ -1403,6 +1403,29 @@ impl<'p> Picks<'p> {
             }
         });
     }
+    /// The columns of an account that this condition looks at, also in the functions that it
+    /// calls. In a line of a table, there is no name in front of them.
+    pub(crate) fn looks_at(&self, e: &'p Expr, who: Option<&str>, deep: u8, out: &mut BTreeSet<&'p str>) {
+        crate::walk::expr(e, &mut |e| match (&e.k, who) {
+            (E::Col(c), None) => _ = out.insert(c),
+            (E::Field(on, c, _), Some(who)) if matches!(&on.k, E::Name(n) if n == who) => _ = out.insert(c),
+            (E::Call(f, args), Some(who)) if deep < DEEP => {
+                let E::Name(n) = &f.k else { return };
+                let Some(f) = self.all.funcs.get(n.as_str()) else { return };
+                for (param, _) in f.params.iter().zip(args).filter(|(_, a)| matches!(&a.k, E::Name(n) if n == who)) {
+                    f.body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| {
+                        // What is in there has been walked through by this already.
+                        match &e.k {
+                            E::Field(on, c, _) if matches!(&on.k, E::Name(n) if *n == param.0) => _ = out.insert(c),
+                            E::Call(..) => self.looks_at(e, Some(&param.0), deep + 1, out),
+                            _ => {}
+                        }
+                    }));
+                }
+            }
+            _ => {}
+        });
+    }
     /// The columns that people fill in themselves in their own account, or in one that they
     /// make: where, which one, with what, and what they send for it.
     fn own_choices(&self) -> Vec<(&str, &'p str, &'p Expr, String)> {

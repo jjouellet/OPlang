@@ -69,6 +69,7 @@ As root on the server:
 | | |
 | --- | --- |
 | Read the log | `journalctl -u 'oplang-example.com@*'` |
+| Find what made it crash | `journalctl -u 'oplang-example.com@*' -g panicked`. Each line says which line of the `.opl` file it was |
 | Read what starts its programs says, if it has any | `journalctl -u 'oplang-work_example.com@*'` |
 | Read what its backups say | `journalctl -u oplang-backup-example.com` |
 | Look into the database | `cd / && runuser -u op_example_com -- psql` |
@@ -91,7 +92,7 @@ What anyone may open and what is the same for everyone, like a blog post, is mad
 
 ## Settings of a server
 
-Without `deploy`, the program that `build` makes is all a server needs, next to Postgres. Run it with `migrate`, which makes and updates its tables, and then with `serve`. For an update without a break, run the new program with `migrate add` first, which leaves what the old one needs in the database, and with `migrate` once the old one has stopped. With `check` it only says whether its settings are right. It takes them from the environment:
+Without `deploy`, the program that `build` makes is all a server needs, next to Postgres. Run it with `migrate`, which makes and updates its tables and puts the `first_rows` into a new database, and then with `serve`. For an update without a break, run the new program with `migrate add` first, which leaves what the old one needs in the database, and with `migrate` once the old one has stopped. `migrate tables` leaves out the `first_rows`, for a database that gets its rows from somewhere else. With `check` it only says whether its settings are right. It takes them from the environment:
 
 | Setting | |
 | --- | --- |

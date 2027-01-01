@@ -65,7 +65,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 53] = [
+const RUNTIME: [(&str, &str); 54] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -84,6 +84,7 @@ const RUNTIME: [(&str, &str); 53] = [
     ("src/hold.rs", include_str!("../../runtime/src/hold.rs")),
     ("src/programs.rs", include_str!("../../runtime/src/programs.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
+    ("src/crash.rs", include_str!("../../runtime/src/crash.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
     ("src/file.rs", include_str!("../../runtime/src/file.rs")),
@@ -331,7 +332,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
     let mut made = Made::default();
     // Otherwise the rest of the program would only produce confusing follow-ups.
     if !all.iter().chain(&s.problems).any(|d| d.code == "OP001") {
-        let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
+        let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at), &|at| s.within(at));
         made = rust;
         p.seen = std::mem::take(&mut made.seen);
         p.answers = std::mem::take(&mut made.answers);
@@ -368,6 +369,12 @@ impl Source {
     fn line(&self, at: usize) -> String {
         let (f, l, _) = self.place(at);
         format!("{}:{l}", name(f))
+    }
+    /// The same, from the folder of the program on: this goes into a program that other
+    /// people get, and where it was made is nobody's business.
+    fn within(&self, at: usize) -> String {
+        let (f, l, _) = self.place(at);
+        format!("{}:{l}", name(f.strip_prefix(&self.root).unwrap_or(f)))
     }
     fn explain(&self, p: &Program) -> explain::Said {
         explain::explain(p, &self.text, &self.public, &|at| self.line(at))
@@ -3100,6 +3107,17 @@ WHAT CAN BECOME WHAT
     POST /work/{id: Id<Work>} (a.opl:20) changes it
 
 PAGES", "
+HOW SOMEONE GETS A RIGHT (every place that sets what an account is asked for, worth a human look)
+  User.role, which a line in User asks for
+    a new account has `Role.New`
+    POST /owner (a.opl:11) sets `Role.Owner`, for signed-in users
+  User.boss, which POST /boss/{id: Id<User>} and a line in User ask for
+    a new account has `false`
+    POST /boss/{id: Id<User>} (a.opl:10) sets `true`, for signed-in users when user.boss
+  User.confirmed, which a line in User asks for
+    a new account has `false`
+    POST /confirm (a.opl:15) sets `true`, for signed-in users
+
 WHO ELSE MAY DO WHAT (worth a human look)
   User
     whoever has an account with `.role == Role.Owner`, which anyone can get with POST /owner, may read it (a.opl:2)

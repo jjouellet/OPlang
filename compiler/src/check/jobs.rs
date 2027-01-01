@@ -110,6 +110,7 @@ impl<'p> Gen<'p> {
         let p = self.p;
         let jobs = p.funcs.iter().filter(|f| f.job.is_some() && uses(&f.uses, "auth")).map(|f| (f.body.iter().collect::<Vec<_>>(), false));
         let lines = p.tests.iter().map(|t| (t.1.iter().filter_map(|c| if let Check::Do(s, _) = c { Some(s) } else { None }).collect(), true));
+        let lines = lines.chain(p.first.iter().map(|f| (f.1.iter().map(|l| &l.0).collect(), true)));
         for (body, test) in jobs.chain(lines) {
             // What is left to look at, and where the first of them is called.
             let (mut next, mut seen) = (vec![(body, None::<(Span, &String)>)], HashSet::new());

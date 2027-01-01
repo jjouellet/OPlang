@@ -1943,6 +1943,10 @@ impl<'p> Gen<'p> {
         let bad = (Ty::Err, String::new());
         let unused = std::mem::take(&mut self.unused);
         if self.not_in_tests(op) {
+            if self.for_new() {
+                self.err("OP204", "`first_rows` only adds rows, each on a line of its own.", s).help = Some("There is nothing to look up or to change in a new database. An insert can give the row that it has made: `let menu = db.insert(Menu { ... })`.".into());
+                return bad;
+            }
             let d = self.err("OP204", "A test only adds rows, on a line of its own, and then looks at pages.", s);
             d.help = Some(if op == "insert" { "Write it before the `assert`, like `let note = db.insert(...)`." } else { "Open the page that shows this, like `as ann get \"/notes\"`, and look at its `text`." }.into());
             return bad;

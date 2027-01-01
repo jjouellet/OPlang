@@ -128,10 +128,6 @@ route GET "/drawn" access public query { q: Text? max 40 } uses db.read {
     <form action="/drawn" live><input name="q" value={q} list="found" aria-label="Search"/><datalist id="found" live>{for m in all { <option value={m.text}/> }}</datalist></form>
   </main>)
 }
-// The same attack in a browser that nobody looks into: what it found ends up in an address.
-route GET "/spy" access public query { report: Text? max 5_000 } {
-  return page("Spy", <form action="/spy" live><guest is="steal" title="Attack" takes={Loot { secret: "only-this" }} name="report" value={query.report ?? ""}/></form>)
-}
 route POST "/empty" access public uses db.write { db.delete(Task where .place >= 0) return redirect("/board") }
 route POST "/drop" access public form { title: Text max 40 } uses db.write { db.delete(Task where .title == form.title) return redirect("/board") }
 // Fields with the names of what a form can do itself.

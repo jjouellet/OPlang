@@ -187,14 +187,14 @@ Not possible: ads of Google AdSense, because its rules forbid them in a frame.
 - [x] Tests that request whole pages (`as ann post "/notes" { ... }`)
 - [x] Rows that a test adds itself before it opens a page. The program that goes online has nothing of them ([#13](https://github.com/labboy0276/OPlang/pull/13))
 - [x] JSON in such tests, and what a service signs
-- [ ] Send files in such tests, and add rows with a file in them
-- [ ] When an `assert` about a page fails, say what the page has instead. Now it only says which line it was
-- [ ] Try all of the script for browsers in Firefox too. The tests have Chrome, and Firefox only for the cage. Safari is in [part 9a](#9a-on-a-mac)
-- [ ] The line in the `.opl` file for a crash in the log. Now it is a line of the Rust code that was made from it
-- [ ] A way to put the first rows in a new database of a real site, like its first pages. For tests, there is one
+- [x] Send files in such tests, and add rows with a file in them (`sample_file`, `sample_image`)
+- [x] When an `assert` about a page fails, say what the page has instead
+- [x] Try all of the script for browsers in Firefox too. Safari is in [part 9a](#9a-on-a-mac)
+- [x] The line in the `.opl` file for a crash in the log
+- [x] A way to put the first rows in a new database of a real site, like its first pages (`first_rows`)
 - [x] Live reload while writing (`./oplang run`)
 - [x] Say in plain words what a change did: what the program can do now that it could not do before, for people who do not read the code (`./oplang changes`, an idea from Brass)
-- [ ] `explain` says how someone gets a right: every place that sets a column of an account that an `access` or a line asks for, like `.admin`. Now it only does that when anyone can get it. An AI that built a site with nothing but the README missed that most
+- [x] `explain` says how someone gets a right: every place that sets a column of an account that an `access` or a line asks for, like `.admin`. An AI that built a site with nothing but the README missed that most
 - [ ] An outline of a program in one call: every table, function and page with its place, without the code in it, and where each is used. In Brass's own test, that made the work of AI cheaper. Measure with `bench/ai` whether it does here
 - [ ] Only the part of the guide that is asked for, like `oplang guide mail`. The guide has 100 KB. In a test of the language Tacit, AI did better with a longer guide up to a point, and then worse. So first measure with `bench/ai` whether a short one and looking things up do as well
 - [ ] Code formatter and editor support

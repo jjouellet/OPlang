@@ -102,6 +102,14 @@ route GET "/near" access public query { lat: Float? min -90 max 90, lng: Float? 
   return page("Near", <form action="/near" live><input type="hidden" name="lat"/><input type="hidden" name="lng"/>
     <button type="button" locate="We could not find out.">Near me</button><p id="is" live>{query.lat ?? 0.0} {query.lng ?? 0.0}</p></form>)
 }
+// What copies, and times that the browser writes.
+route GET "/small" access public query { n: Int? min 0 max 9 } {
+  let then = date("2026-01-02").at(time_of_day("03:04:05"), zone("UTC"))
+  return page("Small", <main><code id="key">a  b</code> <button type="button" copy="key" copied="Copied"><b>Copy</b></button>
+    <input id="field" value="in a field" aria-label="Field"/> <button type="button" copy="field" copied="Copied">Copy the field</button>
+    <form action="/small" live><input name="n" type="number" value={query.n ?? 0} aria-label="N"/></form>
+    <p id="times" live>{query.n ?? 0} <time id="local" local={then}>{then.date()}</time> <time id="since" since={then}>{then.date()}</time> <time id="soon" since={then.plus_days(9_999)}>later</time></p></main>)
+}
 route GET "/offline" access public { return page("Offline", <h1>No connection</h1>) }
 style """ .box { width: 500px; height: 300px } .night { color-scheme: dark; background: #111827; color: #e5e7eb } .day { color-scheme: light; background: #fff; color: #111 } .icon { color: rgb(1, 2, 3) } """
 // A chart in a dark part of a page and in a light one, whatever the visitor's system is set to.

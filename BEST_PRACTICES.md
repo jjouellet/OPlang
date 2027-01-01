@@ -121,6 +121,7 @@ It has to be written again, whatever it was made with: OPlang runs no code of ot
 
 - Call a service last, and save what came out of it before anything else can go wrong. Give it an id of your own, so that it recognizes the same order when it gets that twice.
 - What nobody waits for belongs in a job. A job can run a second time after a crash, so doing it twice must not do harm.
+- Write `again 2 times` only for a program that knows what it has done already, like an agent with a saved session. And give a program a token that can do as little as possible: it can do with it all that the token can.
 - Services send their messages again, and in another order. Look at what the message says, and not at how many there were.
 
 **What people send, and what the site keeps**

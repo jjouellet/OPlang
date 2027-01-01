@@ -232,6 +232,10 @@ impl World {
     pub async fn ends<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs, code: i64, errors: &str, files: &[(&str, &str)]) -> Result<(), Stop> {
         self.play::<A>(cx, p, crate::programs::Play::Ends { code, errors, files }).await
     }
+    #[cfg(feature = "programs")]
+    pub async fn loses<A: App>(&mut self, cx: &Ctx<'_>, p: &crate::Runs) -> Result<(), Stop> {
+        self.play::<A>(cx, p, crate::programs::Play::Lost).await
+    }
     fn ask<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, sends: Sends<'_>, signed: Signed) -> Result<Seen<'a>, String> {
         let to = to.split('#').next().unwrap_or("");
         let own = format!("http://127.0.0.1:{}", self.port);

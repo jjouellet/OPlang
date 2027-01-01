@@ -67,7 +67,11 @@ table Sheet owned by who { who: Id<User> cascade title: Text max 900 secret: Tex
   read .title, .n by signed_in where .n > 2 read .title, .secret, .n by .see read, change .title, .n, delete by .edit read, change .title, .secret, .n, delete by User where .admin and not (.points < 3) }
 table Row owned by sheet { sheet: Id<Sheet> cascade who: Id<User>? text: Text max 900 n: Int = 0 read by .sheet to read .title, .n add, change .text by .sheet to change .title add by .sheet to read read by .who where .n > 1 }
 service hub settings.hub_url { "authorization": "Bearer {settings.link_key}", "x-n": "{settings.size} of {settings.shop}", "x-key": basic("{settings.job_key}:") }
-program tool "/usr/bin/tool" { "NAME": "{settings.mail}" } max 2 hours input gives "out.txt" max 900, "b-2" max 1 silent 1 minute memory 1 GB terminal processors 2
+fn own_key(id: Id<Item>) -> SecretKey? uses db.read, http.write, secrets { let item = db.one(Item where .id == id)? if let a = hub.post("/key", {"id": "{item.id}"}).read(Access) { return a.token } return settings.link_key }
+fn a_key() -> SecretKey uses secrets { return settings.link_key }
+program tool "/usr/bin/tool" { "NAME": "{settings.mail}", "OWN": own_key, "KEY": a_key } again 3 times max 2 hours input gives "out.txt" max 900, "b-2" max 1 silent 1 minute memory 1 GB terminal processors 2
+job tool_said(id: Id<Item>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job tool_ended(id: Id<Item>, how: Ended) uses programs { if tool.again(how, id, ["--resume={how.tries()}"], tool_said, tool_ended) { return } }
 service near "http://localhost:8080/api/"
 service talk settings.hub_url { "x-n": "{settings.size}" } sends to "to"
 route POST "/talk" access signed_in(me) uses auth, http.write { let nick = me.nick let t = auth.token(me.id, "by text {nick}", 5) return json([talk.post("/m", {"to": nick, "text": "x {t}"}).ok(), talk.post_form("/m", {"b": "{t}", "to": me.nick}).ok()]) }
@@ -649,11 +653,11 @@ class Writer:
             more = r.sample([f"tool.tell(id, {s.e('Text', 1)})", f"if {s.condition(1)} {{ tool.close(id) }}"], r.randrange(3))
             return [r.choice([start, f"if {s.condition(1)} {{ {start} }} else {{ tool.stop(id) }}"]), *more]
         ends = ["how.ok()", "how.stopped()", "how.lost()", "how.code() == none", "how.parts() > 0", 'how.file("out.txt") == none']
-        def ended(): return [f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(ends, 3))}]"]
+        def ended(): return [f"if tool.again(how, id, [{', '.join(argument(False) for _ in range(r.randrange(3)))}], heard{n}, ended{n}) {{ return }}"] * (r.random() < .5) + ["let _n = how.tries()", f"log.info({r.choice(['how.why()', 'how.errors()', s.e('Text', 1)])})", f"let _x = [{', '.join(r.sample(ends, 3))}]"]
         nl = "\n  "
         return f"""job begin{n}(id: Id<Item>, t: Text, k: Int, o: Text?, f: Id<Kept>?) uses db.read, programs {{\n  let kept = db.one(Kept where .id == f?)?\n  {nl.join(s.within(there, begin))}\n}}
 job heard{n}(id: Id<Item>, part: Int, lines: [Text]) uses log {{ log.info("{{id}} {{part}} {{lines.len()}}") }}
-job ended{n}(id: Id<Item>, how: Ended) uses log {{\n  {nl.join(ended())}\n}}
+job ended{n}(id: Id<Item>, how: Ended) uses db.read, log, programs {{\n  {nl.join(ended())}\n}}
 route POST "/run/{n}/{{id: Id<Item>}}" access signed_in(me) form {{ t: Text max 60 }} uses jobs {{ jobs.start(begin{n}(id, form.t, 1, none, none)) return json(1) }}"""
 
     # ---- whole programs
@@ -950,7 +954,7 @@ def tables(code):
     # The tables of the runtime itself, which tests/live.py and tests/outside.py use.
     out[:0] = [f"CREATE TABLE op_session (token bytea, user_id {person}, expires timestamptz, password bytea);", f"CREATE TABLE op_token (id bigint, hash bytea, user_id {person}, purpose text, expires timestamptz, account bytea);",
                 "CREATE TABLE op_file (id bigint PRIMARY KEY, name text, kind text, created timestamptz, data bytea);", "CREATE TABLE op_mail (recipient text, subject text, html text, due timestamptz);",
-                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);", "CREATE TABLE op_program (id bigint, name text, whose text, args text[], heard text[], ended text[], starter text, called text[], files bigint[], input text[], closed boolean, UNIQUE (name, whose));"]
+                "CREATE TABLE op_job (id bigint, name text, input jsonb, starter text, due timestamptz);", "CREATE TABLE op_program (id bigint, name text, whose text, args text[], heard text[], ended text[], starter text, called text[], files bigint[], input text[], closed boolean, parts bigint, tries integer, UNIQUE (name, whose));"]
     return out, later
 
 # What a table in MySQL or MariaDB can have where a program has this.

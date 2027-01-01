@@ -38,10 +38,26 @@ pub fn markup<'a>(cx: &Ctx<'a>, text: &str) -> Html<'a> {
                     next = lines.next_if(|l| l.starts_with("> "));
                 }
             });
+        } else if let Some(n) = lines.peek().and_then(|next| columns(line, next)) {
+            lines.next();
+            wrap(&mut o, "table", |o| {
+                wrap(o, "thead", |o| cells(o, "th", line, n));
+                if lines.peek().is_some_and(|l| l.starts_with('|')) {
+                    wrap(o, "tbody", |o| while let Some(l) = lines.next_if(|l| l.starts_with('|')) {
+                        cells(o, "td", l, n);
+                    });
+                }
+            });
         } else {
             wrap(&mut o, "p", |o| {
                 words(o, line, 0);
-                while let Some(l) = lines.next_if(|l| !l.is_empty() && !begins(l)) {
+                while let Some(l) = lines.peek().copied().filter(|l| !l.is_empty() && !begins(l)) {
+                    let mut after = lines.clone();
+                    after.next();
+                    if after.next().is_some_and(|next| columns(l, next).is_some()) {
+                        break;
+                    }
+                    lines.next();
                     o.push_str("<br>");
                     words(o, l, 0);
                 }
@@ -66,6 +82,37 @@ fn item(l: &str) -> Option<(&'static str, &str)> {
     }
     let (n, rest) = l.split_once(". ")?;
     ((1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).then_some(("ol", rest))
+}
+/// How many columns a table has that begins with this line, if the next one is the `|---|---|`
+/// that makes it one.
+fn columns(line: &str, next: &str) -> Option<usize> {
+    let rule = |c: &str| {
+        let c = c.trim();
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        !c.is_empty() && c.bytes().all(|b| b == b'-')
+    };
+    let all = next.strip_prefix('|').filter(|_| line.starts_with('|'))?;
+    let n = split(all).try_fold(0, |n, c| rule(c).then_some(n + 1))?;
+    (n > 0 && split(&line[1..]).count() == n).then_some(n)
+}
+/// What stands between the `|` in there, except one with a `\` in front of it.
+fn split(mut row: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if row.is_empty() {
+            return None;
+        }
+        let (cell, rest) = closing(row, "|").map_or((row, ""), |at| (&row[..at], &row[at + 1..]));
+        row = rest;
+        Some(cell)
+    })
+}
+/// One row. It has no more cells than the first one has, and can have less. Those are not filled
+/// up: with many columns and many short rows, that would be much more than someone has written.
+fn cells(o: &mut Buf, kind: &str, row: &str, n: usize) {
+    wrap(o, "tr", |o| for cell in split(&row[1..]).take(n) {
+        wrap(o, kind, |o| words(o, &cell.trim().replace("\\|", "|"), 0));
+    });
 }
 fn begins(l: &str) -> bool {
     item(l).is_some() || ["# ", "## ", "### ", "> ", "```"].iter().any(|s| l.starts_with(s))
@@ -174,6 +221,10 @@ mod tests {
             ("[a](https://b.c/?d=1&e) [f](/g)", "<p><a rel=\"nofollow ugc\" href=\"https://b.c/?d=1&amp;e\">a</a> <a rel=\"nofollow ugc\" href=\"/g\">f</a></p>"),
             ("[a [b](x y) [c](/d)", "<p>[a [b](x y) <a rel=\"nofollow ugc\" href=\"/d\">c</a></p>"), ("[a](/b [c](/d)", "<p>[a](/b <a rel=\"nofollow ugc\" href=\"/d\">c</a></p>"),
             ("** ** é*", "<p><strong> </strong> é*</p>"),
+            ("a\n| A | *B* |\n|---|:-:|\n| 1 | `x\\|y` | 3 |\n|\n| [l](/a) |\nb", "<p>a</p><table><thead><tr><th>A</th><th><em>B</em></th></tr></thead><tbody><tr><td>1</td><td><code>x|y</code></td></tr><tr></tr><tr><td><a rel=\"nofollow ugc\" href=\"/a\">l</a></td></tr></tbody></table><p>b</p>"),
+            ("|a|\n|-|", "<table><thead><tr><th>a</th></tr></thead></table>"), ("|a|b|\n|-|", "<p>|a|b|<br>|-|</p>"), ("| a |\n| b |", "<p>| a |<br>| b |</p>"), ("|\n|", "<p>|<br>|</p>"),
+            (r"|a\\|b|
+|-|-|", r"<table><thead><tr><th>a\</th><th>b</th></tr></thead></table>"),
             ("", ""), ("```", "<pre><code></code></pre>"), ("\\", "<p>\\</p>"),
         ] {
             assert_eq!(is(text), want, "{text}");
@@ -181,9 +232,9 @@ mod tests {
     }
     #[test]
     fn nothing_else_gets_out() {
-        for text in ["<script>x</script>", "[a](javascript:x)", "[a](//evil.example)", "[a](/\\evil.example)", "[a](https://a\"onclick=x)", "[a](data:x)", "[<img>](/a)", "**<b>**", "`<b>`", "# <i>", "[a](https://b c)", "[a]( javascript:x)"] {
+        for text in ["<script>x</script>", "[a](javascript:x)", "[a](//evil.example)", "[a](/\\evil.example)", "[a](https://a\"onclick=x)", "[a](data:x)", "[<img>](/a)", "**<b>**", "`<b>`", "# <i>", "[a](https://b c)", "[a]( javascript:x)", "|<b>|\n|-|\n|<i onclick=x>|"] {
             let out = is(text);
-            let known = ["<p>", "</p>", "<strong>", "</strong>", "<code>", "</code>", "<h2>", "</h2>", "<a rel=\"nofollow ugc\" href=\"/a\">", "</a>"];
+            let known = ["<p>", "</p>", "<strong>", "</strong>", "<code>", "</code>", "<h2>", "</h2>", "<a rel=\"nofollow ugc\" href=\"/a\">", "</a>", "<table>", "</table>", "<thead>", "</thead>", "<tbody>", "</tbody>", "<tr>", "</tr>", "<th>", "</th>", "<td>", "</td>"];
             let left = known.iter().fold(out.clone(), |o, k| o.replace(k, ""));
             assert!(!left.contains(['<', '>']) && !out.contains("href=\"j") && !out.contains("href=\"//"), "{text}: {out}");
         }
@@ -203,6 +254,10 @@ mod tests {
         }
         for sign in ["[a](/", "[a](x", "[a](/b ", "[a](/b\\"] {
             is(&(sign.repeat(200_000 / sign.len()) + " )"));
+        }
+        // Wide tables with short rows, and lines that could each begin one.
+        for text in ["|a".repeat(50_000) + "\n" + &"|-".repeat(50_000) + &"\n|".repeat(50_000), "|a\n|-x\n".repeat(30_000), "|\\".repeat(100_000) + "\n|-"] {
+            assert!(is(&text).len() < 10 * text.len());
         }
         let took = computed() - from;
         // Usually 2 seconds, and up to 12 when the processor is slow because all of it is busy. When

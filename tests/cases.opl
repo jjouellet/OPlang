@@ -1900,6 +1900,60 @@ program tool "/bin/tool" max 25 hours
 program tool "/bin/tool"
 fn f(id: Id<Note>) uses programs { tool.stop(id) }
 test "x" { f(db.insert(Note { owner: db.insert(User { email: "a@b.cd", password: password.hash("a long password"), name: "a" })?.id, title: "x" }).id) as ann get "/login" }
+//# ok a token that a service gives just before each start, and one for what the run is about
+settings { app_key: PrivateKey }
+service hub "https://api.example.com"
+type Access { token: SecretKey }
+fn hub_token() -> SecretKey? uses http.write, clock, secrets { return hub.post("/token", {"a": 1}, {"authorization": "Bearer {settings.app_key.token({"iss": "{time.now().iso()}"}, 9)}"}).read(Access)?.token }
+fn own_token(id: Id<Note>) -> SecretKey? uses db.read, secrets { if db.one(Note any_owner where .id == id)?.title == "x" { return none } return settings.link_key }
+program agent "/bin/agent" { "GH_TOKEN": hub_token, "OWN": own_token, "PATH": "/bin" }
+job begin(id: Id<Note>) uses programs { agent.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP510 OP510 OP105 OP105 OP105 OP204 what cannot give a program its token
+fn words() -> Text { return "a" }
+fn two(x: Id<Note>, y: Id<Note>) -> SecretKey uses secrets { let _a = [x, y] return settings.link_key }
+fn saves() -> SecretKey uses db.write, secrets { db.delete(Tag where .name == "x") return settings.link_key }
+fn fine() -> SecretKey uses secrets { return settings.link_key }
+program a "/bin/a" { "A": nothing, "B": "x{fine}", "C": words, "D": two, "E": ended, "F": saves }
+job begin(id: Id<Note>) uses programs { a.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# OP105 a token for another kind of row than the run is about
+fn tag_token(id: Id<Tag>) -> SecretKey uses secrets { let _id = id return settings.link_key }
+program tool "/bin/tool" { "A": tag_token }
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log { log.info("{id} {how.why()}") }
+//# ok a program that goes on when its server has stopped
+program tool "/bin/tool" again 2 times
+program once "/bin/tool" again 1 time max 2 hours
+job begin(id: Id<Note>, f: Text) uses programs { tool.start(id, ["--", f], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses log, programs {
+  if tool.again(how, id, ["--resume"], heard, ended) { return }
+  let _on = once.again(how, id, [], heard, ended)
+  log.info("{id} {how.why()} {how.tries()}")
+}
+//# OP510 OP510 OP105 OP510 OP105 a program that goes on without a limit, and one that never does
+program tool "/bin/tool"
+program other "/bin/other" again 2 times
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses programs {
+  if tool.again(how, id, [], heard, ended) { return }
+  if tool.again(id, [], heard, ended) { return }
+  if tool.again("lost", id, [], heard, ended) { return }
+}
+//# OP510 what a visitor typed, when it goes on
+program tool "/bin/tool" again 2 times
+job begin(id: Id<Note>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Note>, part: Int, lines: [Text]) uses log { log.info("{id} {part} {lines.len()}") }
+job ended(id: Id<Note>, how: Ended) uses db.read, programs { let n = db.one(Note any_owner where .id == id)? if tool.again(how, id, [n.title], heard, ended) { return } }
+//# OP001 no limit at all
+program tool "/bin/tool" again 0 times
+//# OP101 a visitor who is lost in a test
+test "x" { as ann lost as ann get "/login" assert status == 200 }
 //# ok a program that reads, gets files and gives some, with limits
 table Clip owned by person { person: Id<User> original: File small: File? }
 settings { word: Text }
@@ -6475,6 +6529,21 @@ route GET "/" access public query { lat: Float? min -90 max 90, lng: Float? min 
     <form action="/" live><input type="hidden" name="lat"/><input type="hidden" name="lng"/><button type="button" locate="Not found.">Near me</button></form></main>)
 }
 route POST "/" access public work form { a: Text max 9 } { let _a = form.a return redirect("/") }
+
+//# ok a button that copies, and times that the browser writes
+route GET "/" access public uses db.read { let all = db.all(Note any_owner order .id limit 9)
+  return page("x", <main><code id="key">a</code><button type="button" copy="key" copied="Copied">Copy</button>
+    {for n in all { <p id="n{n.id}"><time local={n.created}>{n.created.date()}</time> <time since={n.created} class="a">{n.created.date()}</time></p><button copy="n{n.id}" copied="Copied {n.title}"><b>x</b></button> }}</main>)
+}
+
+//# OP507 OP507 OP507 OP502 OP507 buttons that copy nothing
+route GET "/" access public { return page("x", <main><p id="key">a</p><button copy="key">x</button><a href="/" copy="key" copied="y">x</a><button copied="y">x</button><button copy="kye" copied="y">x</button><button copy={"key"} copied="y">x</button></main>) }
+
+//# OP507 OP507 OP507 OP507 OP105 times that the browser cannot write
+route GET "/" access public uses clock { let t = time.now() return page("x", <main><p local={t}>x</p><time local={t}/><time since="2026-01-01">x</time><time since={t} datetime="2026-01-01">x</time><time local={t.date()}>x</time></main>) }
+
+//# OP501 a page that hides with an element of its own
+route GET "/" access public { return page("x", <main><meta name="robots"/></main>) }
 
 //# OP506 work needs our script
 route GET "/" access public { return page("x", <form method="post" action="/"><input name="a" aria-label="A"/></form>) }

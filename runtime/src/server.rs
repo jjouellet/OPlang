@@ -126,6 +126,11 @@ pub trait App: 'static {
     fn programs(_: &Ctx) -> Result<(), String> {
         Ok(())
     }
+    /// What one of those gets just before it starts, for the row that the run is about.
+    #[cfg(feature = "programs")]
+    fn tokens<'a>(_: &'a Ctx<'a>, _program: &str, _whose: &'a str) -> impl Future<Output = Result<Vec<crate::Token<'a>>, Stop>> {
+        async { Ok(vec![]) }
+    }
     /// The databases of other programs that it uses, and the address of each.
     #[cfg(feature = "mysql")]
     const AWAY: &'static [crate::Away] = &[];
@@ -1109,6 +1114,17 @@ fn site() -> Result<Option<String>, String> {
         Err(_) => Ok(None),
     }
 }
+fn listens() -> Result<SocketAddr, String> {
+    Ok(SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, number("PORT", 8080)? as u16))
+}
+/// What `site` says, or where this listens when nobody has said it.
+fn own_address<A: App>(addr: SocketAddr) -> Result<String, String> {
+    let given = site()?;
+    if given.is_none() && A::FULL {
+        log!("[note] OP_URL is not set, so full addresses start with http://{addr}. Set it to what people type, like https://example.com.");
+    }
+    Ok(given.unwrap_or_else(|| format!("http://{addr}")))
+}
 /// What the server itself can be told, apart from the program's own settings.
 /// `check` looks at this too: a deploy asks it before it changes the database.
 fn own_settings() -> Result<(), String> {
@@ -1300,7 +1316,19 @@ fn run<A: App>() -> Result<(), String> {
     }
     #[cfg(feature = "programs")]
     if command == "work" && !A::PROGRAMS.is_empty() {
-        return crate::programs::work::<A>(main, database, number("OP_PROGRAMS", 4)?);
+        let places = number("OP_PROGRAMS", 4)?;
+        // Only for the functions that give a program a token. They can say where the site is.
+        if A::PROGRAMS.iter().any(|p| p.more.fresh) {
+            let _ = crate::reply::SITE.set(own_address::<A>(listens()?)?);
+        }
+        let pool = Pool::new(database.clone(), 1, 0, 1, 0);
+        #[cfg(feature = "mysql")]
+        if A::PROGRAMS.iter().any(|p| p.more.fresh) {
+            let (mut away, _) = main.block_on(crate::mysql::reach(A::AWAY, A::addresses()))?;
+            crate::mysql::divide(&mut away, 1, 0);
+            let _ = pool.away.set(crate::mysql::Pool::all(&Arc::new(away), None));
+        }
+        return crate::programs::work::<A>(main, database, pool, places);
     }
     // Only for tests, see `steps.rs`.
     #[cfg(feature = "programs")]
@@ -1319,16 +1347,8 @@ fn run<A: App>() -> Result<(), String> {
     let (mut away, there) = main.block_on(crate::mysql::reach(A::AWAY, A::addresses()))?;
     #[cfg(not(feature = "mysql"))]
     let there = usize::MAX;
-    let addr = SocketAddr::new(setting("HOST", IpAddr::from([127, 0, 0, 1]))?, number("PORT", 8080)? as u16);
-    let site = match site()? {
-        Some(site) => site,
-        None => {
-            if A::FULL {
-                log!("[note] OP_URL is not set, so full addresses start with http://{addr}. Set it to what people type, like https://example.com.");
-            }
-            format!("http://{addr}")
-        }
-    };
+    let addr = listens()?;
+    let site = own_address::<A>(addr)?;
     let apart = crate::cage::start(A::GUESTS, std::env::var("OP_GUESTS").ok(), &site)?;
     let _ = crate::reply::SITE.set(site);
     MEMORY.store(number("OP_MEMORY_MB", memory() >> 20)? << 20, Relaxed);

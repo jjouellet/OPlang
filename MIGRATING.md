@@ -249,6 +249,7 @@ The guide has [a table with what takes the place of what](GUIDE.md#coming-from-r
 | A select with a search field | A `popover` with a `<form live>` and a list of links. Or an `<input list="...">` with a `<datalist>` |
 | Asking every two seconds how far a job is | `live` and an `id` on the list. What a job saves shows up by itself |
 | Dragging cards between columns | `sortable="cards"` on each list, all in one `<form live>`. The route gets one long list, so each column starts with a hidden input that names it. The route then knows where each card is now, and takes only names that it knows |
+| `navigator.clipboard` behind a button, "running for 3:12", `toLocaleString()` | `copy` on a button, and `<time since={...}>` and `<time local={...}>` |
 | Icons of `lucide-vue-next` | A function that returns the `<svg>`, with `currentColor`. Its license comes along when you copy it |
 | Chart.js | First try `/_op/chart.js`, which comes with OPlang. To keep the exact look of the old charts, we put the file of Chart.js into `public`, with its license, and wrote a small script for a `guest` |
 | Whether a browser remembers the theme | A cookie that a `POST` route sets |

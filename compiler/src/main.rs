@@ -1210,6 +1210,16 @@ mod tests {
         let less = accounts.replace("  if not user.confirmed { db.update(User where .id == user.id set .confirmed = true, .password = password.none()) }\n", "").replace("  if user.id != me.id { return forbidden() }\n", "");
         let who = |text: String| codes(text).into_iter().filter(|c| c.starts_with("OP300: ")).count();
         assert_eq!((who(less.clone()), who(less + office)), (2, 3));
+        // Programs of the server: one that starts, one with a token, and one that goes on.
+        let runs = accounts_start.to_string() + "enum RunState in any order { Waiting, Working, Done, Failed }
+table Run owned by person { person: Id<User> cascade question: Text max 900 model: Text max 9 state: RunState = RunState.Waiting why: Text max 900 = \"\" }
+table Output owned by run { run: Id<Run> cascade part: Int lines: [Text] unique .run, .part }
+route GET \"/login\" access public { return not_found() }\n";
+        let (begin, heard) = ("job begin(id: Id<Run>) uses programs { coder.start(id, [], heard, ended) }\n", "job heard(id: Id<Run>, part: Int, lines: [Text]) uses log { log.info(\"{id} {part} {lines.len()}\") }\n");
+        let ended = "job ended(id: Id<Run>, how: Ended) uses log { log.info(\"{id} {how.why()}\") }\n";
+        for app in [whole("settings { agent_key").to_string(), [whole("settings { hub_app"), begin, heard, ended].concat(), [whole("program coder"), begin, heard].concat()] {
+            assert_eq!(codes(runs.clone() + &app), Vec::<String>::new());
+        }
         // Who may do what: the tables, a route that starts a team, and every query in a route of its own.
         let tables = accounts_start.to_string() + whole("table Paper owned") + whole("table Team {") + "\nroute GET \"/teams\" access public { return not_found() }\n";
         assert_eq!(codes(tables.clone()), Vec::<String>::new());
@@ -2302,6 +2312,24 @@ job ended(id: Id<Bill>, how: Ended) uses log {{ log.info(\"{{id}} {{how.why()}}\
       tool.stop(id)
     POST /bills/{id: Id<Bill>} can get it started, for signed-in users when user.may_run");
         assert!(text.contains("the program tool, from job begin (a.opl:9), starts it at the end") && text.contains("used by program tool, which can do with it what it likes"), "{text}");
+        // A service gives its token, and it can go on.
+        let text = of("table User { email: Email unique password: Password }
+table Bill owned by owner { owner: Id<User> title: Text max 99 }
+settings { hub_key: SecretKey }
+service hub \"https://hub.example.com\"
+type Access { token: SecretKey }
+fn asks(t: Text) -> SecretKey? uses http.write { return hub.post(\"/token\", {\"for\": t}).read(Access)?.token }
+fn token(id: Id<Bill>) -> SecretKey? uses db.read, http.write { return asks(db.one(Bill any_owner where .id == id)?.title) }
+program tool \"/bin/tool\" { \"HUB_TOKEN\": token } again 2 times
+route GET \"/login\" access public { return not_found() }
+route POST \"/go/{id: Id<Bill>}\" access signed_in(user) uses db.read, jobs { let b = db.one(Bill for user where .id == id)? jobs.start(begin(b.id)) return json(1) }
+job begin(id: Id<Bill>) uses programs { tool.start(id, [], heard, ended) }
+job heard(id: Id<Bill>, part: Int, lines: [Text]) uses log { log.info(\"{id} {part} {lines.len()}\") }
+job ended(id: Id<Bill>, how: Ended) uses programs { if tool.again(how, id, [\"--resume\"], heard, ended) { return } }").to_string();
+        let tool = text.split("  tool: /bin/tool\n").nth(1).unwrap().split("\n\n").next().unwrap();
+        for says in ["HUB_TOKEN: what `token` gives just before each start", "`token` asks hub for it", "when its server stops, a job can start it again, at most 2 times", "tool.again(how, id, [\"--resume\"], heard, ended)"] {
+            assert!(tool.contains(says), "{says}: {tool}");
+        }
         // What a program tells a job leads on from there, to another program and to mail.
         let text = of("table User { email: Email unique password: Password }
 table Bill owned by owner { owner: Id<User> title: Text max 99 }

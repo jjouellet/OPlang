@@ -1,9 +1,13 @@
 //! Programs of the server that a job starts: `program agent "/usr/local/bin/agent"`.
-//! Which one, and what is in its environment, only the program itself and the settings of
-//! the server say. What a visitor typed can only ever be one argument, and never an option.
+//! Which one, and what is in its environment, only the program itself, the settings of
+//! the server and a service that gives a token say. What a visitor typed can only ever be one argument, and never an option.
 
 use super::jobs::uses;
 use super::*;
+
+/// What a function can do that gives a token just before a program starts. That can happen more
+/// than once for the same run, and nobody hears of it, so it changes nothing here.
+const GIVES: [&str; 7] = ["db.read", "secrets", "clock", "random", "log", "http.read", "http.write"];
 
 /// What a text is made of: what is written there, and values.
 fn pieces(e: &Expr) -> Vec<Result<&str, &Expr>> {
@@ -34,14 +38,15 @@ fn ours(e: &Expr) -> bool {
 impl<'p> Gen<'p> {
     /// `agent.start(run.id, ["--print", "--", run.question], heard, ended)` and `agent.stop(run.id)`.
     pub(super) fn run_program(&mut self, i: usize, m: &str, a: &'p [Expr], s: Span) -> Typed {
-        let (none, name) = ((Ty::Unit, String::new()), &self.p.programs[i].name);
+        let (none, name) = ((if m == "again" { Ty::Err } else { Ty::Unit }, String::new()), &self.p.programs[i].name);
         let like = match m {
             "start" => format!("{name}.start(run.id, [\"--print\", \"--\", run.question], heard, ended)"),
+            "again" => format!("{name}.again(how, run.id, [\"--print\", \"--\", run.question], heard, ended)"),
             "stop" => format!("{name}.stop(run.id)"),
             "tell" => format!("{name}.tell(run.id, answer)"),
             "close" => format!("{name}.close(run.id)"),
             _ => {
-                self.unknown("OP101", "function", &format!("{name}.{m}"), s, &["start", "stop", "tell", "close"].map(|m| format!("{name}.{m}")));
+                self.unknown("OP101", "function", &format!("{name}.{m}"), s, &["start", "again", "stop", "tell", "close"].map(|m| format!("{name}.{m}")));
                 self.visit(a);
                 return none;
             }
@@ -55,24 +60,46 @@ impl<'p> Gen<'p> {
         self.use_effect("programs", s);
         let fits = match m {
             "start" => (4..=5).contains(&a.len()),
+            "again" => (5..=6).contains(&a.len()),
             "tell" => a.len() == 2,
             _ => a.len() == 1,
         };
         if !fits {
             self.err("OP105", format!("Write it like `{like}`."), s).help =
                 (m == "start").then(|| "What it takes: the id of the row that this run is about, the arguments, the job that gets its output, and the job that hears how it ended. After that can come files for it, like `{ \"in.jpg\": run.photo }`.".into());
-            self.visit(a);
+            // The jobs are in the right place, only something before them is not.
+            for e in a {
+                if !matches!(&e.k, E::Name(n) if self.by_func.contains_key(n.as_str())) {
+                    self.expr(e, None);
+                }
+            }
             return none;
+        }
+        // The same as `start`, and before that how it ended.
+        let (how, a) = match m {
+            "again" => (Some(self.want(&a[0], &Ty::Ended)), &a[1..]),
+            _ => (None, a),
+        };
+        let times = self.p.programs[i].again;
+        if how.is_some() {
+            self.goes_on.insert(i);
+            if times == 0 {
+                self.err("OP510", format!("How often `{name}` can be started again has to be known."), s).help =
+                    Some(format!("Write it behind the program: `program {name} \"/usr/local/bin/{name}\" again 2 times`."));
+            }
         }
         let (t, id) = self.expr(&a[0], None);
         if !matches!(t, Ty::Id(_) | Ty::Err) {
             self.err("OP105", format!("This is the id of the row that the run is about, and not {}.", show(&t)), a[0].s).help = Some(format!("Write it like `{like}`."));
         }
+        if let Ty::Id(n) = &t {
+            self.gives_for(i, n, a[0].s);
+        }
         let whose = format!("let id = {id}; let mut o = cx.buf(); id.json(&mut o, true); let id = rt::done(o);");
         if m == "stop" {
             return (Ty::Unit, format!("{{ {whose} cx.stop_program({name:?}, id).await? }}"));
         }
-        if m != "start" {
+        if m == "tell" || m == "close" {
             if !self.p.programs[i].input {
                 self.err("OP510", format!("`{name}` gets nothing to read, because it is declared without `input`."), s).help =
                     Some(format!("Write `input` behind it: `program {name} \"/usr/local/bin/{name}\" input`. Then it does not hear by itself that nothing more comes, so end that with `{name}.close(run.id)`."));
@@ -98,12 +125,54 @@ impl<'p> Gen<'p> {
         let heard = self.hears(&a[2], "heard", &[id.clone(), Ty::Int, list(Ty::Text)], &["id", "part", "lines"], known);
         let ended = self.hears(&a[3], "ended", &[id, Ty::Ended], &["id", "how"], known);
         let files = a.get(4).map_or(String::new(), |e| self.its_files(i, e));
+        if let Some(how) = how {
+            // It takes the place of one that counted already.
+            let q = self.query("INSERT INTO op_program (name, whose, args, heard, ended, starter, called, files, parts, tries) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (name, whose) DO NOTHING".into());
+            return (Ty::Bool, format!("{{ let how = {how}; {whose} let args: Vec<String> = vec![{given}]; cx.start_again(&Q{q}, {name:?}, id, &args, &{heard:?}, &{ended:?}, &[{files}], how, {times}).await? }}"));
+        }
         let q = self.query(format!(
             "INSERT INTO op_program (name, whose, args, heard, ended, starter, called, files) SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
              WHERE $6::text IS NULL OR (SELECT count(*) FROM (SELECT FROM op_program WHERE starter = $6 LIMIT {MOST_RUNS}) waits) < {MOST_RUNS} \
              ON CONFLICT (name, whose) DO NOTHING"
         ));
         (Ty::Unit, format!("{{ {whose} let args: Vec<String> = vec![{given}]; cx.start_program(&Q{q}, {name:?}, id, &args, &{heard:?}, &{ended:?}, &[{files}]).await? }}"))
+    }
+
+    /// The functions that give this program a token, each with the name that it has there.
+    fn givers(&self, i: usize) -> Vec<(&'p str, &'p str, Span)> {
+        self.p.programs[i].env.iter().filter_map(|(n, _, e)| if let E::Name(f) = &e.k { Some((&n[..], &f[..], e.s)) } else { None }).collect()
+    }
+    /// A function that takes the id of a run has to get the id that the run is about.
+    fn gives_for(&mut self, i: usize, table: &str, s: Span) {
+        for (_, f, _) in self.givers(i) {
+            let takes = self.by_func.get(f).and_then(|f| f.params.first()).map(|p| &p.2);
+            if let Some(Ty::Id(t)) = takes.filter(|t| **t != Ty::Id(table.into())) {
+                self.err("OP105", format!("`{f}` gives this program a token for an Id<{t}>, and this is an Id<{table}>."), s).help = Some("Declare a second program with the same path, and a function of its own.".into());
+            }
+        }
+    }
+    /// `"GH_TOKEN": github_token`, a function that the worker asks just before each start. Gives the
+    /// Rust for that.
+    fn token(&mut self, program: &str, n: &str, f: &'p str, s: Span) -> String {
+        let like = "fn github_token() -> SecretKey? uses http.write, clock, secrets { ... }";
+        let Some(f) = self.by_func.get(f).copied() else {
+            self.err("OP510", "What is in the environment of a program is fixed, comes from `settings`, or is what a function of yours gives.", s).help =
+                Some(format!("Write it like `\"AGENT_KEY\": \"{{settings.agent_key}}\"`. For a token that a service gives for an hour, name a function without parentheses: `\"{n}\": github_token`, with `{like}`."));
+            return String::new();
+        };
+        if f.job.is_some() || !matches!(bare(&f.ret), Ty::SecretKey) || !matches!(&f.params[..], [] | [(_, _, Ty::Id(_))]) {
+            self.err("OP105", format!("`{}` cannot give {program} a token.", f.name), s).help =
+                Some(format!("That is a function that takes nothing, or the id that the run is about, and gives a `SecretKey` or a `SecretKey?`, like `{like}`."));
+            return String::new();
+        }
+        if let Some((e, at)) = f.uses.names.iter().find(|u| !GIVES.contains(&u.0.as_str())) {
+            self.err("OP204", format!("`{}` gives a program its token, so it cannot use `{e}`.", f.name), *at).help =
+                Some("It runs just before each start, and more than once if something goes wrong. Save what there is to save in the job that starts the program.".into());
+        }
+        let id = f.params.first().map_or(String::new(), |p| format!(", cx.whose(whose, {})?", from_json(&p.2, &Limits::default())));
+        let (wait, some) = (if awaits(&f.uses) { ".await?" } else { "" }, matches!(f.ret, Ty::Opt(_)));
+        let call = format!("f_{}(cx{id}){wait}", f.name);
+        format!("({n:?}, {:?}, {}), ", f.name, if some { call } else { format!("Some({call})") })
     }
 
     /// The files that it finds in its folder: `{ "in.jpg": run.photo }`.
@@ -164,6 +233,12 @@ impl<'p> Gen<'p> {
         let v = self.want(lines, &list(Ty::Text));
         if let Some(i) = self.plays(who, s) {
             _ = writeln!(b, "{{ let lines = {v}; w.says::<Program>(cx, &G{i}, lines).await?; }}");
+        }
+    }
+    /// The worker that ran it is gone, in a test.
+    pub(super) fn loses(&mut self, who: &str, s: Span, b: &mut String) {
+        if let Some(i) = self.plays(who, s) {
+            _ = writeln!(b, "w.loses::<Program>(cx, &G{i}).await?;");
         }
     }
     pub(super) fn ends(&mut self, who: &str, code: &'p Expr, with: &'p [(Option<String>, Span, Expr)], s: Span, b: &mut String) {
@@ -259,7 +334,7 @@ impl<'p> Gen<'p> {
 
     /// Rust that gets the programs ready when the server starts.
     pub(super) fn programs(&mut self, out: &mut String) {
-        let mut all = String::new();
+        let (mut all, mut tokens) = (String::new(), String::new());
         out.push_str("fn programs(cx: &Ctx) -> Result<(), String> {\n");
         let mut seen = HashSet::new();
         for (i, v) in self.p.programs.iter().enumerate() {
@@ -298,12 +373,21 @@ impl<'p> Gen<'p> {
                     String::new()
                 }
             };
+            if v.again > 0 && !self.goes_on.contains(&i) {
+                self.err("OP510", format!("Nothing starts `{}` again, so this does nothing.", v.name), v.s).help =
+                    Some(format!("It does not happen by itself. The job that hears how it ended does that: `if {}.again(how, id, [\"--resume\"], heard, ended) {{ return }}`.", v.name));
+            }
+            let mut fresh = String::new();
             let (mut given, mut keys, mut names) = (String::new(), BTreeSet::new(), HashSet::new());
             for (n, s, e) in &v.env {
                 if n.is_empty() || n.starts_with(|c: char| c.is_ascii_digit()) || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                     self.err("OP105", "A name in the environment has letters, digits and `_`, like `\"AGENT_KEY\"`.", *s);
                 } else if !names.insert(n) {
                     self.err("OP102", format!("`{n}` is set twice."), *s);
+                }
+                if let E::Name(f) = &e.k {
+                    fresh += &self.token(&v.name, n, f, e.s);
+                    continue;
                 }
                 let mut here = BTreeSet::new();
                 let code = self.environment(e, &mut here);
@@ -318,10 +402,16 @@ impl<'p> Gen<'p> {
             }
             let keys: String = keys.into_iter().map(|i| format!("({:?}, S{i}.get()), ", env_name(&self.p.settings[i].name))).collect();
             _ = writeln!(out, "G{i}.ready({path}, vec![{given}], vec![{keys}])?;");
+            if !fresh.is_empty() {
+                _ = writeln!(tokens, "{:?} => vec![{fresh}],", v.name);
+            }
         }
         // Declaring a program says all of this already.
         self.used.clear();
         _ = write!(out, "Ok(())\n}}\nconst PROGRAMS: &'static [&'static Runs] = &[{all}];\n");
+        if !tokens.is_empty() {
+            _ = write!(out, "async fn tokens<'a>(cx: &'a Ctx<'a>, program: &str, whose: &'a str) -> Result<Vec<Token<'a>>, Stop> {{ Ok(match program {{\n{tokens}_ => vec![] }}) }}\n");
+        }
     }
     /// What one name in the environment stands for, and the keys in it.
     fn environment(&mut self, e: &'p Expr, keys: &mut BTreeSet<usize>) -> String {
@@ -335,7 +425,8 @@ impl<'p> Gen<'p> {
                 Err(x) => x,
             };
             let (E::Field(_, n, _), true) = (&x.k, server_says(x)) else {
-                self.err("OP510", "What is in the environment of a program is fixed, or comes from `settings`.", x.s).help = Some("Write it like `\"AGENT_KEY\": \"{settings.agent_key}\"`. What is different each time is an argument.".into());
+                self.err("OP510", "What is in the environment of a program is fixed, comes from `settings`, or is what a function of yours gives.", x.s).help =
+                    Some("Write it like `\"AGENT_KEY\": \"{settings.agent_key}\"`. What is different each time is an argument. Only a token that a service gives for an hour comes from a function, whose name stands there alone: `\"GH_TOKEN\": github_token`.".into());
                 continue;
             };
             let (t, v) = self.setting(n, x.s);

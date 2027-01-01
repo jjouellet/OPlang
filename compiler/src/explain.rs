@@ -664,6 +664,24 @@ fn touches<'p>(p: &'p Program, uses: &'p Uses, body: &'p [Stmt], funcs: &HashMap
     }
     (does, if sends(uses) { Some("sends") } else { later.then_some("leads to") })
 }
+/// The services that a function calls, also through others.
+fn services(p: &Program, f: &Func) -> Vec<String> {
+    let (mut next, mut seen, mut found) = (vec![f], HashSet::new(), BTreeSet::new());
+    while let Some(f) = next.pop() {
+        if !seen.insert(&f.name) {
+            continue;
+        }
+        f.body.iter().for_each(|s| crate::walk::stmt(s, &mut |e| {
+            next.extend(crate::walk::names(e).iter().filter_map(|n| p.funcs.iter().find(|f| f.name == n.0)));
+            if let E::Call(c, _) = &e.k {
+                if let E::Field(on, ..) = &c.k {
+                    found.extend(p.services.iter().filter(|v| matches!(&on.k, E::Name(n) if *n == v.name)).map(|v| v.name.clone()));
+                }
+            }
+        }));
+    }
+    found.into_iter().collect()
+}
 /// What a route or a job does besides that, with what there is to say about mail. If
 /// only its jobs send that, this comes first, right after their names.
 fn effects(u: &Uses, mut mail: Option<String>) -> Vec<String> {
@@ -933,7 +951,9 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
             this.then(|| format!("{who}{} starts it{from}", at(e.s.0)))
         }).chain(runs.iter().filter_map(|(v, who, e)| {
             let E::Call(_, args) = &e.k else { return None };
-            let named = |i: usize| args.get(i).is_some_and(|a| matches!(&a.k, E::Name(n) if *n == f.name));
+            // `again` has one more before that.
+            let more = usize::from(matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "again")));
+            let named = |i: usize| args.get(i + more).is_some_and(|a| matches!(&a.k, E::Name(n) if *n == f.name));
             let what = if named(2) { "gives it what comes out" } else if named(3) { "starts it at the end" } else { return None };
             Some(format!("the program {}, from {who}{}, {what}", v.name, at(e.s.0)))
         })).collect();
@@ -1004,8 +1024,22 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     for v in &p.programs {
         said.entry(&v.name, format!(": {}", key_name(&v.path).map_or_else(|| code(&v.path).trim_matches('"').to_string(), env_name)));
         said.line(format!("for at most {}, and {} without a word", minutes(v.most), minutes(v.silent)));
-        let env: Vec<_> = v.env.iter().map(|(n, _, e)| format!("{n}: {}", code(e))).collect();
+        let env: Vec<_> = v.env.iter().map(|(n, _, e)| match &e.k {
+            E::Name(f) => format!("{n}: what `{f}` gives just before each start"),
+            _ => format!("{n}: {}", code(e)),
+        }).collect();
         said.line(if env.is_empty() { "gets nothing in its environment".into() } else { format!("gets in its environment {}", env.join(", ")) });
+        for f in v.env.iter().filter_map(|(_, _, e)| if let E::Name(n) = &e.k { p.funcs.iter().find(|f| f.name == *n) } else { None }) {
+            let (mut does, _) = touches(p, &f.uses, &f.body, &funcs);
+            let asks = services(p, f);
+            if !asks.is_empty() {
+                does.insert(0, format!("asks {} for it", listed(&asks)));
+            }
+            said.line(format!("`{}` {}", f.name, if does.is_empty() { "asks no service for it".into() } else { does.join(", ") }));
+        }
+        if v.again > 0 {
+            said.line(format!("when its server stops, a job can start it again, at most {} {}", v.again, if v.again == 1 { "time" } else { "times" }));
+        }
         if v.terminal {
             said.line("has a terminal of its own");
         }
@@ -1019,12 +1053,13 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
         let mut from = BTreeSet::new();
         for (_, who, e) in runs.iter().filter(|r| r.0.name == v.name) {
             said.line(format!("{who}{}\n      {}", at(e.s.0), code(e)));
-            if matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "start")) {
+            let more = usize::from(matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "again")));
+            if more == 1 || matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if m == "start")) {
                 from.insert(who.as_str());
             }
             // Only the program knows which of its options take the next argument.
             if let E::Call(_, args) = &e.k {
-                let all = args.get(1).map_or(&[][..], |a| if let E::List(all) = &a.k { all } else { &[] });
+                let all = args.get(1 + more).map_or(&[][..], |a| if let E::List(all) = &a.k { all } else { &[] });
                 let before = all.windows(2).find(|w| crate::check::literal(&w[1]) == Some("--")).and_then(|w| crate::check::literal(&w[0]));
                 if let Some(o) = before.filter(|o| o.starts_with('-') && !o.contains('=') && *o != "--") {
                     said.line(format!("note: if `{o}` takes a value, it takes the `--` after it, and what comes then can be an option"));

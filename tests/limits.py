@@ -329,8 +329,12 @@ def database_trouble():
         r = save(how, how)
         check(f"{why}: then nobody is told that it failed, or that it worked", r[0] == 500 and "does not know whether this was saved" in r[1] and r[2] == "1" and "it does not say whether this is saved" in r[3] and "nobody knows whether this is saved" in r[3], r)
     # Whoever only waits for an answer hears nothing when the computer of the database is gone. So the system has to ask.
+    def leads(f):
+        """What something open leads to. The server can have closed it just now."""
+        try: return os.readlink(f"/proc/{s.p.pid}/fd/{f}")
+        except FileNotFoundError: return ""
     def timers():
-        ours = {os.readlink(f"/proc/{s.p.pid}/fd/{f}") for f in os.listdir(f"/proc/{s.p.pid}/fd") if os.path.lexists(f"/proc/{s.p.pid}/fd/{f}")}
+        ours = {leads(f) for f in os.listdir(f"/proc/{s.p.pid}/fd")}
         lines = [l.split() for l in open("/proc/net/tcp").read().splitlines()[1:]]
         return [(int(when, 16) / 100, kind) for l in lines if f"socket:[{l[9]}]" in ours and l[2].endswith(f":{door.getsockname()[1]:04X}") for kind, when in [l[5].split(":")]]
     # One that says something just now has another timer, so this looks until none does. One that nobody asks about has none, forever.

@@ -15,7 +15,7 @@ let doing = "";
 // What was asked of a browser, by number, until it has answered.
 function questions(ws, who) {
   let n = 0, gone = false; const waits = new Map(), end = why => { gone = true; for (const w of waits.values()) w.no(Object.assign(new Error(`${who} is gone: ${why}`), { late: true, gone })); waits.clear(); };
-  ws.onclose = () => end("its connection was closed"); ws.onerror = () => end("its connection broke");
+  ws.onclose = e => end(`its connection was closed, ${e.code} ${e.reason}`); ws.onerror = e => end(`its connection broke, ${e.message ?? ""}`);
   const ask = (method, params) => new Promise((yes, no) => {
     if (gone) return no(Object.assign(new Error(`${who} is gone, before ${method}`), { late: true }));
     const id = ++n, late = setTimeout(() => { waits.delete(id); no(Object.assign(new Error(`${who} gave no answer in 60 s to ${method} ${JSON.stringify(params).slice(0, 400)}`), { late: true })); }, 60000);
@@ -64,18 +64,23 @@ async function startFirefox() {
   await ask("session.new", { capabilities: {} }); await ask("session.subscribe", { events: ["log.entryAdded", "network.beforeRequestSent"] });
   const settings = (await ask("browsingContext.getTree", { "moz:scope": "chrome" })).contexts[0].context;
   const dark = on => ask("script.evaluate", { target: { context: settings }, expression: `Services.prefs.setIntPref("layout.css.prefers-color-scheme.content-override", ${on ? 0 : 1})`, awaitPromise: false });
-  return { it, ask, run, tabs, dark };
+  // How it ended is known a moment later.
+  return { it, ask, run, tabs, dark, last: async () => { await sleep(1000); return `Firefox ended with ${it.exitCode ?? it.signalCode ?? "nothing yet"}, and said: ${said.slice(-6000)}`; } };
 }
+// One tab at a time comes to the front. When two want that at once, Firefox 161 sometimes never answers one of them.
+let front = Promise.resolve();
+const inFront = make => { const mine = front.then(make); front = mine.catch(() => {}); return mine; };
 async function openFirefox(url) {
-  const { ask, tabs, dark } = fox, { context } = await ask("browsingContext.create", { type: "tab" }), contexts = [context], tab = { logs: [], asked: [] }; tabs.set(context, tab);
+  const { ask, tabs, dark } = fox, context = await inFront(async () => { const { context } = await ask("browsingContext.create", { type: "tab" }); await ask("browsingContext.activate", { context }); return context; }), contexts = [context], tab = { logs: [], asked: [] }; tabs.set(context, tab);
   const keys = { ArrowUp: "\uE013", ArrowDown: "\uE015" }, type = actions => ask("input.performActions", { context, actions: [{ type: "key", id: "keys", actions }] });
   const press = key => [{ type: "keyDown", value: key }, { type: "keyUp", value: key }];
   const does = {
     "Input.insertText": p => type([...p.text].flatMap(press)),
     "Input.dispatchKeyEvent": p => { if (p.modifiers !== 1 || !keys[p.key]) throw new Error(`no such key here: ${p.key}`); return type([{ type: "keyDown", value: "\uE00A" }, ...press(keys[p.key]), { type: "keyUp", value: "\uE00A" }]); },
-    "Page.navigate": p => ask("browsingContext.navigate", { context, url: p.url, wait: "interactive" }),
+    // Whoever leaves before the styles are there makes Firefox say that they failed. So a page gets to its end first.
+    "Page.navigate": async p => { await until(run)("document.readyState === 'complete'"); return ask("browsingContext.navigate", { context, url: p.url, wait: "interactive" }); },
     "Page.reload": () => ask("browsingContext.reload", { context, wait: "interactive" }),
-    "Page.bringToFront": () => ask("browsingContext.activate", { context }),
+    "Page.bringToFront": () => inFront(() => ask("browsingContext.activate", { context })),
     "Browser.setPermission": p => ask("permissions.setPermission", { descriptor: p.permission, state: p.setting, origin: p.origin }),
     "Browser.grantPermissions": () => {},
     "Emulation.setGeolocationOverride": p => ask("emulation.setGeolocationOverride", { coordinates: p, contexts }),
@@ -84,7 +89,7 @@ async function openFirefox(url) {
   };
   const send = async (method, params = {}) => { if (!does[method]) throw new Error(`nothing does ${method} in Firefox`); return does[method](params); }, run = e => fox.run(context, e);
   // Going there can fail, and then a check says so.
-  await ask("browsingContext.activate", { context }); await ask("browsingContext.navigate", { context, url, wait: "interactive" }).catch(() => {});
+  await ask("browsingContext.navigate", { context, url, wait: "interactive" }).catch(() => {});
   return { send, run, until: until(run), ...tab, close: () => ask("browsingContext.close", { context }) };
 }
 async function talk() {
@@ -381,5 +386,5 @@ try {
     doing = `in ${name}`; const p = await parts[name](); fine(name, p.logs); await p.close?.();
   }
   doing = "in offline"; if (!asked.length) await offline(browsers);
-} catch (e) { check("the test itself", false, doing, e); } finally { chrome.kill(); fox?.it.kill(); await sleep(300); }
+} catch (e) { check("the test itself", false, doing, e, e.gone && using === "Firefox" ? await fox.last() : ""); } finally { chrome.kill(); fox?.it.kill(); await sleep(300); }
 console.log(`${all - bad} of ${all} checks in a browser passed`); process.exit(bad ? 1 : 0);

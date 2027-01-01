@@ -1,5 +1,5 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import base64, concurrent.futures, glob, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
+import base64, concurrent.futures, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, token
 from client import Holding, Line, until
@@ -184,9 +184,9 @@ with concurrent.futures.ThreadPoolExecutor(60) as ex:
 guessed = sum("wrong" in t.result()[1] for t in tries)
 check("parallel guessing is limited too", guessed == 10, guessed)
 check("guessing holds no transactions", open_tx == 0, open_tx)
+def server(file, how="r"): return open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/{file}", how)
 def memory():
-    pid = next(p for p in glob.glob("/proc/[0-9]*") if open(p + "/cmdline").read().startswith(f"/tmp/t{NOTES}\0serve"))
-    return int(next(l for l in open(pid + "/status") if l.startswith("VmHWM")).split()[1]) // 1024
+    return int(next(l for l in server("status") if l.startswith("VmHWM")).split()[1]) // 1024
 for i in range(300):
     b = f"name=a&email=gone{i}@example.com&password=correcthorse"
     with socket.create_connection(("127.0.0.1", NOTES)) as c:
@@ -195,7 +195,6 @@ for i in range(300):
 print("peak memory after 300 abandoned sign-ups:", memory(), "MB")
 check("hanging up does not pile up memory", memory() < 400, f"{memory()} MB")
 # A password that another program stored can ask for more memory or work than ours: PHP for 64 MB and 3 rounds.
-def server(file, how="r"): return open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/{file}", how)
 def most():
     """The most memory that it had since the last time, in MB. It gives back what a password took as soon as that is done."""
     had = int(next(l for l in server("status") if l.startswith("VmHWM")).split()[1]) // 1024

@@ -522,7 +522,10 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     hold.stdin.close()
     check("one at a time", "Waiting for that" in told)
     for f in glob.glob("/proc/[0-9]*/comm"):
-        if open(f).read() == "ssh\n" and int(f.split("/")[2]) != hold.pid: os.kill(int(f.split("/")[2]), signal.SIGKILL)
+        # Any other program can end while this looks at it.
+        try:
+            if open(f).read() == "ssh\n" and int(f.split("/")[2]) != hold.pid: os.kill(int(f.split("/")[2]), signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError): pass
     p.kill(); p.wait()
     check("when the line breaks, it goes on to its end", until(lambda: motto() == "Three" and current() != now, 20), (motto(), current()))
     # After Ctrl-C the line is still there, and this computer tidies up on the server.

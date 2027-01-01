@@ -138,7 +138,7 @@ Both only answer to `localhost` and to numbers like `192.168.1.5`, so that no ot
 
 An app in another language or framework has to be written again, page by page. OPlang runs none of its code, but the old app tells the AI what you want. What people have saved can stay where it is, if that is Postgres, MySQL or MariaDB, and they can often keep their passwords.
 
-**[MIGRATING.md](MIGRATING.md)** says how to go about it: the plan, the order of work, what takes the place of what in Laravel and Vue, how to compare the figures of both apps, and what went wrong when a real dashboard was moved. Read [this part of BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-another-language-or-framework) first, to see whether your app fits.
+**[MIGRATING.md](MIGRATING.md)** says how to go about it: the plan, the order of work, what takes the place of what in Laravel, Node and Vue, how to compare the figures of both apps, and what went wrong when a real dashboard was moved. Read [this part of BEST_PRACTICES.md](BEST_PRACTICES.md#if-you-have-the-app-already-in-another-language-or-framework) first, to see whether your app fits.
 
 ## Put it online
 

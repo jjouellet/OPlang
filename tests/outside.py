@@ -432,7 +432,9 @@ def texts():
     one = Visitor(s); codes = [one("POST", "/text/link", {"phone": f"+31 7 {i}"})[0] for i in range(12)]
     check("or asks for any number of them", codes == [200] * 10 + [429] * 2, codes)
     def takes(phone):
-        start = time.time(); Visitor(s)("POST", "/text/link", {"phone": phone}); return round((time.time() - start) / .3)
+        """The fastest of a few, because a busy computer only makes it slower."""
+        def one(): start = time.time(); Visitor(s)("POST", "/text/link", {"phone": phone}); return round((time.time() - start) / .3)
+        return min(one() for _ in range(4))
     check("and nobody can tell from the time who has an account", (seen := [takes("+31 6 2"), takes("+31 6 3")]) == [1, 1], seen); s.stop()
 
 def much_mail():

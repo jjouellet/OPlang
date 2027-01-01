@@ -298,13 +298,13 @@ def used():
     there("cat >/etc/caddy/Caddyfile; systemctl restart caddy", input=(re.search(r"^\{\n.*\n\}\n", copied(said), re.M) or [""])[0] + mine)
     # Where SELinux watches over Caddy, it has to know that socket by then.
     check("and Caddy starts with what it says to put there", until(lambda: there("systemctl is-active caddy; ls /var/lib/caddy/admin.sock") == "active\n/var/lib/caddy/admin.sock", 10), there("systemctl status caddy | tail -n 5"))
-    # Whom the server asks for addresses, and who does not hear the first question. Fedora only asks for names with a dot.
+    # Whom the server asks for addresses, and who does not hear the first question about `near`. Others ask too, like what runs each day at midnight. Fedora only asks for names with a dot.
     # Where systemd answers for names, it would not ask the one here.
     there("systemctl stop 'systemd-resolved*'")
     there("cat >/root/names; cat /etc/resolv.conf >/root/resolv; systemd-run -q --unit names perl /root/names; printf 'nameserver 127.0.0.1\nsearch internal\n' >/etc/resolv.conf", input="""
 use IO::Socket::INET; my $s = IO::Socket::INET->new(Proto => "udp", LocalAddr => "127.0.0.1", LocalPort => 53) or die; my $heard = 0;
 while (my $from = $s->recv(my $q, 999)) {
-  next if !$heard++; my $a = unpack("n", substr $q, -4) == 1;
+  next if $q =~ /near/ && !$heard++; my $a = unpack("n", substr $q, -4) == 1;
   $s->send(pack("a2 n5", $q, 0x8580, 1, $a, 0, 0) . substr($q, 12) . ($a ? pack("n3 N n C4", 0xc00c, 1, 1, 0, 4, 127, 0, 0, 1) : ""), 0, $from);
 }
 """)

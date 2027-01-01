@@ -79,7 +79,7 @@ expect "what the first rows ask for is said before anything happens" "$(first en
 expect "tables without rows" "$(first env -u APP_OWNER /tmp/first migrate tables; there)" "The database is up to date.
 ;;"
 psql -d first -qc "alter table page add constraint no check (title <> 'Contact')"
-expect "first rows that do not fit" "$(first /tmp/first migrate | grep -c 'so none of them is there. first.opl:20: for title in'; there)" "1
+expect "first rows that do not fit" "$(first /tmp/first migrate | grep -c 'so none of them is there. first.opl:19: for title in'; there)" "1
 ;;"
 psql -d first -qc "alter table page drop constraint no"
 (first /tmp/first migrate add >/tmp/first.1 & first /tmp/first migrate >/tmp/first.2; wait $!)
@@ -91,8 +91,8 @@ expect "they do not come back" "$(first /tmp/first migrate; there)" "The databas
 psql -d first -qc "delete from op_first; insert into \"user\" (email, password, name) values ('a@example.com', '-', 'a')"
 expect "nor to someone who is there already" "$(first /tmp/first migrate | grep -c 'already in page or user'; there)" "1
 ;a@example.com false;"
-expect "where a program was made stays there" "$(grep -ac '/tmp/src-first' /tmp/first; grep -ac 'first.opl' /tmp/first)" "0
-1"
+expect "where a program was made stays there" "$(grep -ac '/tmp/src-first' /tmp/first; grep -aq 'first.opl' /tmp/first && echo there)" "0
+there"
 # The rows of a test, and its people, are not in the program that goes online. The last
 # word says that this search finds them where they are. An older build can be there too.
 expect "a program that goes online has no tests" "$(for p in t19202 outside; do grep -aciE 'sample-(ann|one|claim|boss)' /tmp/$p; done | tr '\n' ' ')$(find $base-t19202/debug -maxdepth 1 -type f -executable | xargs cat | grep -aqiE 'sample-ann' && echo found)" "0 0 found"

@@ -605,10 +605,10 @@ check("a job gets what it was given", until(lambda: ran("everything")) == want, 
 job("tries", name="t done", how="done")
 check("a job runs, and what it started too", until(lambda: ran("t done went on") is not None) and ran("t done") == "done" and waits("t done") == waits("t done went on") == "", waits("t done"))
 sql("insert into ran (name) values ('taken')", FEATURES)
-for how, why in {"later": r'not \"ready\"\nyet', "crash": "the handler panicked", "taken": "this conflicts with a change that already happened"}.items():
+for how, why in {"later": re.escape(r'not \"ready\"\nyet'), "crash": r"the handler panicked: jobs\.opl:\d+: attempt to add with overflow", "taken": "this conflicts with a change that already happened"}.items():
     job("tries", name=f"t {how}", how=how)
     check(f"undone and tried again: {how}", until(lambda: waits(f"t {how}") == "1 1") and ran(f"t {how}") is None and ran(f"t {how} went on") is None and waits(f"t {how} went on") == "", waits(f"t {how}"))
-    check(f"and the log says why: {how}", until(lambda: any(l.startswith("[job] tries ") and l.endswith(f"did not work, and will run again in 1 minute: {why}") for l in about("tries"))), about("tries"))
+    check(f"and the log says why: {how}", until(lambda: any(re.fullmatch(rf"\[job\] tries .*did not work, and will run again in 1 minute: {why}", l) for l in about("tries"))), about("tries"))
 job("tries", name="t nothing", how="nothing")
 check("something that is not there ends it", until(lambda: about("is over, because something is not there")) and ran("t nothing") is None and waits("t nothing") == "", waits("t nothing"))
 sql("update op_job set tries = 3 where input->>'name' = 't later'; update op_job set tries = 9 where input->>'name' = 't taken'", FEATURES)

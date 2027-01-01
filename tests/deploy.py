@@ -487,8 +487,9 @@ while (accept my $c, $s) { while (<$c>) { last if /^\\r?$/ } DOES; close $c }
     rules = lambda: sql("select string_agg(conname, ' ' order by conname) from pg_constraint where conname ~ '^op_ck_.*_note_'")
     long = lambda: ask("/notes", "POST", {"body": "y" * 250}, cookie)[0]
     # While someone keeps the table busy, the old version's `migrate` cannot take the new rules out again. Here the version that fails does that itself.
-    busy = "select count(*) from pg_locks where relation = 'note'::regclass and mode = 'AccessShareLock'"
-    reads = 'psql "$DATABASE_URL" -qc "begin; select from note; select pg_sleep(40)" >/dev/null 2>&1 & until [ "$(psql "$DATABASE_URL" -qtAXc "' + busy + '")" != 0 ]; do sleep 0.1; done'
+    # Others can have this lock for a moment too, and no answer is none either: only the one that stays counts.
+    busy = "select count(*) from pg_locks join pg_stat_activity using (pid) where relation = 'note'::regclass and mode = 'AccessShareLock' and granted and query like '%pg_sleep(40)%'"
+    reads = 'psql "$DATABASE_URL" -qc "begin; select from note; select pg_sleep(40)" >/dev/null 2>&1 & until [ "$(psql "$DATABASE_URL" -qtAXc "' + busy + '")" = 1 ]; do sleep 0.1; done'
     def free(): sql("select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(40)%' and pid <> pg_backend_pid()"); return until(lambda: sql(busy) == "0")
     old, said = rules(), update('[ "$1" != serve ] || { ' + reads + '; echo out of order >&2; exit 1; }'); freed = free()
     check("when the database cannot be put back for the old version, it says so", "kept a table busy" in said and "could not be put back for it" in said and "goes on" not in said and said.endswith("code 1") and current() == now and motto() == "Two" and freed, said)
@@ -716,7 +717,9 @@ def move():
     check("also when the old server cannot get to the new one at the last moment", motto() == "One", motto())
     half("close", SHOP, "12"); reboot()
     check("also when the server starts again in the meantime", until(lambda: motto() == "One", 40), motto())
-    p, said = begin("Closing the site", "move", *going); there("systemctl stop postgresql", at=SECOND); told, code = rest(p); said += told
+    p, said = begin("Closing the site", "move", *going)
+    # It waits while the database there stops. Otherwise it can be done before that.
+    os.killpg(p.pid, signal.SIGSTOP); there("systemctl stop postgresql", at=SECOND); os.killpg(p.pid, signal.SIGCONT); told, code = rest(p); said += told
     check("when the new server fails, the old one goes on", code == 1 and f"{SHOP} goes on where it was." in said and motto() == "One" and ask("/notes", cookie=cookie)[1] == b"1", said)
     there("systemctl start postgresql", at=SECOND)
 

@@ -94,7 +94,7 @@ def long_loop():
     check("a loop with costly turns is stopped", status == 500 and took < 9, (status, took))
     check("a loop that ends in time is not", s.ask("GET", "/scan?n=500")[:2] == (200, "0"))
     few, many = s.ask("GET", "/crawl?n=2"), s.ask("GET", "/crawl?n=200", timeout=120)
-    check("a loop with few turns that are each very slow is stopped too", few[:2] == (200, "2") and many[0] == 500 and s.said().count("a loop ran for more than") == 2, (few[:2], many[:2], s.said()))
+    check("a loop with few turns that are each very slow is stopped too", few[:2] == (200, "2") and many[0] == 500 and len(re.findall(r"\[error\] GET /(?:scan|crawl): the handler panicked: features\.opl:\d+: a loop ran for more than", s.said())) == 2, (few[:2], many[:2], s.said()))
     # A column that someone made required while the server runs is not the visitor's fault.
     s.sql("alter table vote add column old text not null")
     r = s.ask("POST", "/vote", {"item": "a", "voter": 1, "tag": ""})
@@ -364,10 +364,13 @@ def few_database_connections():
     seen, done, said = rush(2)
     check("during an update, both versions have enough connections, also for jobs", set(seen) == {200} and done[0] and said.count("with 2 threads") == 2 and "[later]" not in said and "did not work" not in said, (seen, done, said))
     # One that was just closed still counts for a moment, and here others hold all of them.
-    held = [subprocess.Popen(["psql", "-qc", "select pg_sleep(1.5)", f"postgres://few:few@{PG}/few"], stdout=subprocess.DEVNULL) for _ in range(14)]
+    # Those of the servers from before count too, so they have to be gone first.
+    gone = until(lambda: psql("postgres", "select count(*) from pg_stat_activity where usename = 'few'") == "0")
+    held = [subprocess.Popen(["psql", "-qc", "select pg_sleep(60)", f"postgres://few:few@{PG}/few"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(14)]
     full = until(lambda: psql("postgres", "select count(*) from pg_stat_activity where usename = 'few' and state = 'active'") == "14", 5)
-    s = Server(FEATURES, user="few:few", db="few"); seen = s.ask("GET", "/items/all")[0]; s.stop()
-    check("a program waits a moment for a connection that is not free yet", full and seen == 200 and "53300" not in s.said() and [h.wait(9) for h in held] == [0] * 14, (full, seen, s.said()))
+    threading.Timer(1.5, psql, ("postgres", "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'few' and query like '%pg_sleep(60)%'")).start()
+    s = Server(FEATURES, user="few:few", db="few"); seen = s.ask("GET", "/items/all")[0]; s.stop(); [h.wait(9) for h in held]
+    check("a program waits a moment for a connection that is not free yet", gone and full and seen == 200 and "53300" not in s.said(), (gone, full, seen, s.said()))
     seen, done, said = rush(1, OP_THREADS=9)
     check("too few connections is busy, not broken", 200 in seen and set(seen) <= {200, 503} and done[1] and "database allows 14" in said, (seen, done, said))
 

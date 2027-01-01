@@ -71,7 +71,8 @@ FAIL  too large: crashed: a.opl:13: attempt to multiply with overflow
 pass  right
 1 passed, 6 failed'
 # The first rows come once, all together or not at all, and not where something is already.
-first() { DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/first "$@" 2>&1; }
+# The others are for tests/features, and `migrate` would say that this one has no such settings.
+first() { env -u APP_LINK_KEY -u APP_JOB_KEY DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/first "$@" 2>&1; }
 there() { psql -d first -qtAXc "select string_agg(title || ' ' || state, ', ' order by path) from page" -c "select string_agg(email || ' ' || admin, ', ') from \"user\"" | tr '\n' ';'; }
 psql -qc "drop database if exists first" -c "create database first" 2>/dev/null
 expect "what the first rows ask for is said before anything happens" "$(first env -u APP_OWNER /tmp/first migrate | tail -1; psql -d first -qtAXc "select count(*) from pg_class where relname = 'page'")" "  APP_OWNER is required.

@@ -250,6 +250,7 @@ The guide has [a table with what takes the place of what](GUIDE.md#coming-from-r
 | Asking every two seconds how far a job is | `live` and an `id` on the list. What a job saves shows up by itself |
 | Dragging cards between columns | `sortable="cards"` on each list, all in one `<form live>`. The route gets one long list, so each column starts with a hidden input that names it. The route then knows where each card is now, and takes only names that it knows |
 | `navigator.clipboard` behind a button, "running for 3:12", `toLocaleString()` | `copy` on a button, and `<time since={...}>` and `<time local={...}>` |
+| One form with many buttons, where Vue called a function for each | Enter in a field presses the first button of the form. For us that was the one that deletes a row. So the first button is now a hidden one that saves, or one that the route answers by doing nothing |
 | Icons of `lucide-vue-next` | A function that returns the `<svg>`, with `currentColor`. Its license comes along when you copy it |
 | Chart.js | First try `/_op/chart.js`, which comes with OPlang. To keep the exact look of the old charts, we put the file of Chart.js into `public`, with its license, and wrote a small script for a `guest` |
 | Whether a browser remembers the theme | A cookie that a `POST` route sets |
@@ -259,6 +260,8 @@ A script in a `guest` is not a module, so it has no `import` and no `await` outs
 ## CSS
 
 - **Tailwind does not come along, and neither does a build step.** Styles are plain CSS in a `style` block, and there are no `style` attributes. Look up what the classes in use stand for, and write those values. That was less than it seemed: about 200 lines for the whole dashboard.
+- **To keep the exact look, Tailwind can stay as a tool.** In a second app the pages had to look the same as before, so we kept the class names. A small Node script runs Tailwind over the `.opl` files and writes the result as a `style` block into a file of its own, which is committed. Run it again after using a class that no page had before. It was about 50 kB.
+- **Tabs, pills and "Read more" need no script.** A hidden radio button or checkbox keeps the state, and `has-[:checked]`, `group-has-[...]` and `peer-checked` of Tailwind, or `:has(:checked)` in plain CSS, show what belongs to it.
 - **Make the colors variables** at the top: `--page`, `--line`, `--text`, `--brand`. A dark theme is then one more list of values. Put `color-scheme` next to them, because the fields of the browser and the chart of OPlang go by that.
 - **Nothing keeps a style inside of its component.** With Tailwind or `<style scoped>`, you never had to think about that. Our rule for `nav`, meant for the menu at the side, also made the tabs on another page as tall as the window. So begin each rule with where it belongs: `.app > nav`, and not `nav`.
 

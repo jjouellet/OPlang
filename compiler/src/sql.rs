@@ -1552,8 +1552,8 @@ impl<'p> Gen<'p> {
         }
         let nullable = matches!(ta, Ty::Opt(_)) || matches!(tb, Ty::Opt(_));
         let away = ps.away.is_some();
-        // The choices of an enum are known, so nobody can write one in another way.
-        let exact = away && matches!(op, Op::Eq | Op::Ne | Op::In) && texty(self.p, base) && !matches!(base, Ty::Enum(_)) && !ps.level.contains(&s);
+        // Also for an enum: the other program can have written a choice with other capitals or accents.
+        let exact = away && matches!(op, Op::Eq | Op::Ne | Op::In) && texty(self.p, base) && !ps.level.contains(&s);
         let mail = *base == Ty::Email || *bare(&tb) == Ty::Email;
         // Plain `=` can use an index, so keep it unless both sides can be empty.
         let word = match op {
@@ -2269,6 +2269,8 @@ impl<'p> Gen<'p> {
                 _ => {
                     let Some((_, ty, raw)) = self.reached(t, e, &mut ps) else { continue };
                     self.sortable(&ty, e.s);
+                    // There, anything but 0 is true, and the numbers themselves have another order.
+                    let raw = if away.is_some() && *bare(&ty) == Ty::Bool { format!("({raw} <> 0)") } else { raw };
                     if self.leaves_out_none(q, e) {
                         (ty, raw, None)
                     } else {

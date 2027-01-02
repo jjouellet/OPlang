@@ -315,6 +315,7 @@ table Pin { customer: Id<Customer> text: Text max 99 index .customer }
 - No index there has `none` at the end. To sort many rows by a column that can be `none`, leave those out: `where .seen != none order .seen desc`. And an index has to have all that a query is sorted by, except for `.id` at the end: `index .name` helps with `order .name, .id` and with `order .name desc, .id desc`.
 - One query takes at most 65,535 values, and each text in a list counts twice. With more, the request ends in 400.
 - A `datetime` says nothing about its time zone, and counts as UTC.
+- A `float` there keeps about 7 digits, and a `Float` has more. So `.score == 0.1` finds no row in such a column, not even one that shows `0.1`. Compare with `>=` and `<=`, or make the column a `double`.
 - A day of zeros, `0000-00-00`, is `none`. So there, a `Time?` or a `Date?` also fits a column that is never empty, but then nothing can save `none` in it.
 
 ## Who may do what

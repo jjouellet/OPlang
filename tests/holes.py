@@ -21,14 +21,16 @@ for f in sorted(glob.glob("**/package-lock.json", recursive=True)):
 if len(used) < 100: sys.exit(f"Only {len(used)} packages were found, so something is wrong with this search.")
 
 # If it finds nothing in old versions with well-known holes, its other answers mean nothing.
-for e, p, v in (("crates.io", "time", "0.1.42"), ("npm", "lodash", "4.17.15")):
-    if not ask("query", {"package": {"ecosystem": e, "name": p}, "version": v}).get("vulns"): sys.exit(f"osv.dev knows no hole in {p} {v}, so something is wrong with this search.")
+# So they are asked together with the others, each time, and in the same way.
+KNOWN = [("crates.io", "time", "0.1.42"), ("npm", "lodash", "4.17.15")]
 names, holes = list(used), {}
 for n in range(0, len(names), 500):
-    some = names[n:n + 500]
+    some = [*KNOWN, *names[n:n + 500]]
     answers = ask("querybatch", {"queries": [{"package": {"ecosystem": e, "name": p}, "version": v} for e, p, v in some]})["results"]
     if len(answers) != len(some) or any("next_page_token" in a for a in answers): sys.exit("osv.dev did not answer everything.")
-    for who, a in zip(some, answers):
+    for (e, p, v), a in zip(KNOWN, answers):
+        if not a.get("vulns"): sys.exit(f"osv.dev knows no hole in {p} {v}, so something is wrong with this search.")
+    for who, a in zip(some[len(KNOWN):], answers[len(KNOWN):]):
         for v in a.get("vulns", []): holes.setdefault(v["id"], []).append(who)
 bad = 0
 for id, who in sorted(holes.items()):

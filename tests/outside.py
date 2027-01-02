@@ -977,6 +977,6 @@ def run(f):
     if "-v" in sys.argv: print(f"{f.__code__.co_names[0]}: {time.time() - start:.1f} s")
 with concurrent.futures.ThreadPoolExecutor(len(all_of_them)) as ex: list(ex.map(run, all_of_them))
 run(lambda: mailing(s, p))
-check("nothing went wrong unseen", "panicked" not in s.said() and "error" not in s.said().lower().replace("an error", ""), s.said()[-600:])
+check("nothing went wrong unseen", not (unseen := {each.port: each.said()[-600:] for each in (s, s2, s3, s4) if "panicked" in each.said() or "error" in each.said().lower().replace("an error", "")}), unseen)
 check("it ends in time", [each.stop() for each in (s, s2, s3, s4)] == [0] * 4)
 finish("checks of what is outside")

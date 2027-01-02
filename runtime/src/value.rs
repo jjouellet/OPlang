@@ -361,6 +361,11 @@ pub fn ordered<'a, K, T: Copy>(cx: &Ctx<'a>, mut l: List<'a, (K, T)>, by: impl F
 pub fn sum<T: Add<Output = T> + Copy + Default>(l: &[T]) -> T {
     l.iter().fold(T::default(), |a, b| a + *b)
 }
+/// Whole numbers, of which only the sum has to fit: `[big, 1, -2]` is not too large on the way.
+#[track_caller]
+pub fn sum_whole(l: &[i64]) -> i64 {
+    i64::try_from(l.iter().map(|n| i128::from(*n)).sum::<i128>()).expect("The sum is too large for an Int.")
+}
 pub fn lowest<T: Order + Copy>(l: &[T]) -> Option<T> {
     l.iter().copied().min_by(|a, b| a.order(b))
 }

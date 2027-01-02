@@ -2,6 +2,12 @@
 import atexit, http.client, itertools, json, os, socket, subprocess, sys, threading, time, urllib.parse as U
 
 bad, count, one_at_a_time = [], 0, threading.Lock()
+# The ports that something was asked on: those of servers that a script started, and not a test.
+asked = set()
+# Crashes that a check of such a server makes on purpose and looks at itself, by port. Only for those about which
+# the server writes no line of its own, like one in the page for errors.
+meant = {}
+def on_purpose(port, crashes=1): meant[port] = meant.get(port, 0) + crashes
 
 def check(name, ok, detail=""):
     global count
@@ -13,6 +19,7 @@ def check(name, ok, detail=""):
 
 def ask(port, method, path, form=None, cookie=None, headers={}, raw=None, js=None, timeout=40):
     h, body = {"Accept": "text/html", **headers}, raw  # like a browser
+    asked.add(port)
     if form is not None:
         body = U.urlencode(form, doseq=True); h.setdefault("Content-Type", "application/x-www-form-urlencoded")
     if js is not None:
@@ -146,9 +153,13 @@ class Server:
     def stop(self):
         self.stopped = True; self.p.terminate(); self.end = self.p.wait(20); return self.end
     def trouble(self):
-        """What went wrong in it unseen: a bad end, or a crash of which no visitor heard. A handler that crashes is caught, and says so in a line of its own."""
-        said = self.said(); crashed = said.count(" panicked at ") - said.count("the handler panicked")
+        """What went wrong in it unseen: a bad end, or a crash of which no visitor heard."""
+        said = self.said(); crashed = crashes(said)
         return [f"it ended with {self.end}"] * (self.end not in (0, None) and "Listening" in said) + [f"{crashed} crashes that nobody caught"] * (crashed > 0)
+
+def crashes(said):
+    """How many crashes are in what a program said, of which nobody heard. A handler that crashes is caught, and says so in a line of its own."""
+    return said.count(" panicked at ") - said.count("the handler panicked")
 
 @atexit.register
 def nobody_stays():
@@ -160,6 +171,12 @@ def finish(what):
     # `lost` is for a check that takes something away from a server, so that it has to crash.
     for s in Server.all:
         if (wrong := s.trouble()) and not getattr(s, "lost", False): check(f"the server on port {s.port} has no trouble that no check looks at", False, (wrong, s.said()[-900:]))
+    # What was started in another way writes down what it says too: the servers of live.sh in a file by their port,
+    # and what a test keeps in `all` of a class of its own, like a worker, in its `log`.
+    logs = {o.log: 0 for c in list(vars(sys.modules["__main__"]).values()) if isinstance(c, type) for o in getattr(c, "all", ()) if isinstance(getattr(o, "log", None), str) and not getattr(o, "lost", False)} | {f"/tmp/t{p}.log": meant.get(p, 0) for p in asked}
+    for log, ours in sorted(logs.items()):
+        if log not in {s.log for s in Server.all} and os.path.exists(log) and (n := crashes(said := open(log, errors="replace").read()) - ours) > 0:
+            check(f"what wrote {log} has no crash that no check looks at", False, (n, [l for l in said.split("\n") if " panicked at " in l][-40:]))
     if not count: print("FAIL there was no check at all"); sys.exit(1)
     print(f"{count - len(bad)} of {count} {what} passed")
     sys.exit(bool(bad))

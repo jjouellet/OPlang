@@ -390,11 +390,12 @@ def silent_visitors():
 
 def proxies():
     s, unaware = Server(NOTES, OP_THREADS=1, OP_PROXIES=1), Server(NOTES, OP_THREADS=1)
-    def tries(server, *callers): return ["wrong" in server.ask("POST", "/login", {"email": "a@example.com", "password": "x"}, headers={"X-Forwarded-For": c})[1] for c in callers]
-    check("visitors behind a proxy count one by one", tries(s, *["198.51.100.1"] * 11, "198.51.100.2") == [True] * 10 + [False, True])
-    check("what a visitor adds does not count", tries(s, "198.51.100.3, 198.51.100.1", "8.8.8.8,198.51.100.1:80") == [False] * 2)
-    check("one network counts as one visitor", tries(s, *(f"2001:db8:0:1::{i}" for i in range(11)), "2001:db8:0:2::1") == [True] * 10 + [False, True])
-    check("nobody can hide behind a made-up proxy", tries(unaware, *(f"198.51.100.{i}" for i in range(11))) == [True] * 10 + [False])
+    # True for a try that got as far as the password, and else the status: another page without that word is no refusal.
+    def tries(server, *callers): return [status != 429 and "wrong" in text or status for status, text, _ in (server.ask("POST", "/login", {"email": "a@example.com", "password": "x"}, headers={"X-Forwarded-For": c}) for c in callers)]
+    check("visitors behind a proxy count one by one", (seen := tries(s, *["198.51.100.1"] * 11, "198.51.100.2")) == [True] * 10 + [429, True], seen)
+    check("what a visitor adds does not count", (seen := tries(s, "198.51.100.3, 198.51.100.1", "8.8.8.8,198.51.100.1:80")) == [429] * 2, seen)
+    check("one network counts as one visitor", (seen := tries(s, *(f"2001:db8:0:1::{i}" for i in range(11)), "2001:db8:0:2::1")) == [True] * 10 + [429, True], seen)
+    check("nobody can hide behind a made-up proxy", (seen := tries(unaware, *(f"198.51.100.{i}" for i in range(11)))) == [True] * 10 + [429], seen)
     check("a proxy we do not know of is mentioned once", unaware.said().count("OP_PROXIES") == 1, unaware.said())
     s.stop(); unaware.stop()
 
@@ -539,7 +540,8 @@ def own_address():
     s = Server(FEATURES, OP_THREADS=1)
     feed = lambda **h: s.ask("GET", "/feed.xml?text=a", headers=h)[1]
     check("without OP_URL, the server says so", "OP_URL is not set" in s.said() and f"<link>http://127.0.0.1:{s.port}/files/a/x</link>" in feed(), (s.said(), feed()))
-    check("a request cannot choose the address of the site", "evil" not in feed(**{"Host": "evil.example", "X-Forwarded-Host": "evil.example", "Forwarded": "host=evil.example"}))
+    status, text, _ = s.ask("GET", "/feed.xml?text=a", headers={"Host": "evil.example", "X-Forwarded-Host": "evil.example", "Forwarded": "host=evil.example"})
+    check("a request cannot choose the address of the site", status == 200 and text == feed() and "evil" not in text, (status, text))
     s.stop()
     starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
     check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)

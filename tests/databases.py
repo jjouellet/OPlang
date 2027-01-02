@@ -951,7 +951,7 @@ def twice():
     check("its own accounts by another name", all(x.startswith("exit 1") for x in said) and "public.user and user are two names" in said[0] and "op_session and public.op_session are two names" in said[1] and "are two names" in s.said() and "Listening" not in s.said(), (said, s.said()))
     # The names of two schemas only look the same.
     psql(db, "create schema other; create table other.user (id int primary key, email text not null, password text not null); alter database " + db + " set search_path = other, public; create table other.op_session (user_id int not null)")
-    check("another table with the same name is fine", "are two names" not in refused("peeks", db), refused("peeks", db))
+    check("another table with the same name is fine", "are two names" not in (said := refused("peeks", db)) and "the people who sign in are now those in user, and op_session is about others" in said, said)
     links = "create extension citext; create table docs (slug text primary key); create table pages (id int primary key, doc citext not null, sheet text not null); create index on pages (doc); create index on pages (sheet);"
     said = refused("links", database(links))
     check("a link that takes two ids for the same", said.startswith("exit 1") and "pages.doc takes different texts for the same, like `A` and `a` (citext), and docs.slug does not" in said and "pages.sheet" not in said, said)
@@ -1467,7 +1467,7 @@ def signs(which, get, s, said):
         check(f"{which}: working with a number that is never below 0 there, and {by}", get("/visits/worked", by=by) == [want], (get("/visits/worked", by=by), s.said()))
     check(f"{which}: anything but 0 is true", get("/visits/flags") == [3, 0, 3, 3] and get("/visits/per-flag") == [{"flag": True, "n": 3}], (get("/visits/flags"), get("/visits/per-flag"), s.said()))
     ids = [get(f"/tokens/{c}cdef00-0000-4000-8000-00000000000{n}") for c, n in (("ab", 1), ("ab", 2), ("AB", 2))]
-    check(f"{which}: a uuid in capitals, where that is another one", ids[1:] == ["small"] * 2 and (ids[0] == "big" or "tokens.id: 1 row has a uuid with capitals there" in said), (ids, said, s.said()))
+    check(f"{which}: a uuid in capitals, where that is another one", ids == [404, "small", "small"] and "tokens.id: 1 row has a uuid with capitals there" in said, (ids, said, s.said()))
     check(f"{which}: nor links that are written in another way", all(f"{table}.paper_id: 1 row has the id of a row of papers there, but written in another way" in said for table in ("helpers", "notes")) and said.count("[note]") == 4, said)
 
 def many(which, post, s):
@@ -1515,7 +1515,7 @@ def accounts():
           and psql(db, f"select crypt('eve pass word', password_hash) = password_hash, crypt('eve', password_hash) = password_hash from auth.members where mail = 'eve@example.com'") == "t|f", (stored("eve"), s.said()))
     check("the address is taken", post(s, "/join", email="eve@example.com", name="Eve", password="other pass word") is False and len(signs(s, "eve@example.com", "eve pass word")) == 64, s.said())
     check("a password that bcrypt would cut off", s.ask("POST", "/join", {"email": "long@example.com", "name": "L", "password": "é" * 37})[0] == 400 and stored("long") == "", s.said())
-    check("another password ends what was open", post(s, "/password", ann, password="ann has a new one") == 1 and get(s, "/me", ann) != 200 and len(signs(s, "ann@example.com", "ann has a new one")) == 64, s.said())
+    check("another password ends what was open", post(s, "/password", ann, password="ann has a new one") == 1 and get(s, "/me", ann) == 401 and len(signs(s, "ann@example.com", "ann has a new one")) == 64, s.said())
     ann = signs(s, "ann@example.com", "ann has a new one")
     psql(db, "update auth.members set password_hash = crypt('from the other', gen_salt('bf', 5)) where mail = 'ann@example.com'")
     check("also when the other program changes it", type(get(s, "/me", ann)) is int and len(signs(s, "ann@example.com", "from the other")) == 64, s.said())
@@ -1686,7 +1686,7 @@ def waits():
     done = lambda: psql(db, "select string_agg(text, ' ' order by text) from done"); left = lambda: psql(db, "select string_agg(input->>'text', ' ' order by id) from op_job")
     check("jobs that wait are still there after a restart", codes == [200] * 3 and until(lambda: done() == "new now") and until(lambda: left() == "later never"), (codes, done(), left(), on.said()[-500:])); on.stop()
 
-CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (described, "looks", "looksaway", "found", "foundaway"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
+CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (described, "looks", "looksaway", "found", "foundaway"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links", "othertags"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
 if __name__ == "__main__":
     # `build` only makes the programs, and `run` takes the ones that are there.
     only = sys.argv[1] if sys.argv[1:] in (["build"], ["run"]) else None

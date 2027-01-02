@@ -151,7 +151,11 @@ pub fn service(s: &str) -> Result<Where<'_>, &'static str> {
     };
     let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
     let named = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-    if !(named || host.starts_with('[') && ip.is_some()) {
+    // The system reads such a name as an address that is written as one number:
+    // 2130706433 and 0x7f000001 are 127.0.0.1. So it can be any computer on the
+    // internet, and is no name inside a network.
+    let number = ip.is_none() && (host.bytes().all(|b| b.is_ascii_digit()) || host.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("0x")));
+    if !(named && !number || host.starts_with('[') && ip.is_some()) {
         return Err("has no valid name of a server");
     }
     // Names without a dot only mean something inside a network.
@@ -290,6 +294,8 @@ mod tests {
             ("https://api.example.com:8443/v1/", true, "api.example.com", 8443, "api.example.com:8443", "/v1"),
             ("https://203.0.113.7/", true, "203.0.113.7", 443, "203.0.113.7", ""),
             ("http://hub/a/b", false, "hub", 80, "hub", "/a/b"),
+            ("http://9hub2:81", false, "9hub2", 81, "9hub2:81", ""),
+            ("https://0.example.com", true, "0.example.com", 443, "0.example.com", ""),
             ("http://10.1.2.3:81", false, "10.1.2.3", 81, "10.1.2.3:81", ""),
             ("http://[::1]:9/", false, "[::1]", 9, "[::1]:9", ""),
         ] {
@@ -300,6 +306,8 @@ mod tests {
             "https://a.example:", "https://a.example:0", "https://a.example:x", "https://a.example:99999", "https://a.example?q", "https://a.example/?q", "https://a.example/#x",
             "https://a.example//b", "https://a.example/../x", "https://a.example/a/..", "https://a.example/./x", "https://a.example/\r\nX: 1", "https://a.example\r\n", "https://[::1", "https://::1", "https://[::1]x", "https://[a]",
             "http://a.example", "http://203.0.113.7", "http://[2001:db8::1]", "http://127.0.0.1.example",
+            // Numbers that the system would read as an address.
+            "http://2130706433:19500", "http://017700000001", "http://0", "https://2130706433", "http://0x7f000001", "http://0X7F000001:81", "https://0x7f.1", "http://127.1",
         ] {
             assert!(service(s).is_err(), "{s}");
         }

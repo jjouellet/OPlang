@@ -466,6 +466,13 @@ def much_mail():
     check("one that takes long does not hold up others either", seen == [1, 0] and len(mail_to(p, "slow@example.com")) == 1, seen)
     plan = s.sql("select indexdef from pg_indexes where tablename = 'op_mail'")
     check("there is an index to find the next one with", "(due, id)" in plan, plan)
+    # After an hour without a mail server, a lot of mail waits for its next try. Nobody reads all of that for each new one.
+    s.sql("insert into op_mail (recipient, subject, html, tries, due) select 'w' || n || '@example.com', 'x', '<p>x</p>', 1, now() + interval '20 minutes' from generate_series(1, 20000) n; analyze op_mail")
+    read = lambda: int(s.sql("select (select sum(idx_tup_read) from pg_stat_user_indexes where relname = 'op_mail') + seq_tup_read from pg_stat_user_tables where relname = 'op_mail'"))
+    asked = lambda: int(s.sql("select idx_scan + seq_scan from pg_stat_user_tables where relname = 'op_mail'"))
+    before = read(), asked(); join("last@example.com")
+    went = len(mail_to(p, "last@example.com")) == 1 and until(lambda: s.sql("select count(*) from op_mail where tries = 0") == "0") and until(lambda: asked() > before[1])
+    check("mail that waits for its next try is not read for each new one", went and read() - before[0] < 2000 and "WHERE (tries = 0)" in plan and "(created)" in plan, (went, read() - before[0], plan))
     s.stop()
 
 def mail_from_jobs():
@@ -548,6 +555,18 @@ def mail_server_down():
     s = Server(APP, db=s.db, **{k: v for k, v in s.env.items() if k.startswith(("OP_", "APP_"))})
     done = until(lambda: "2 did not go out in two days" in s.said() and mail_to(p, "47@example.com"))
     check("what is older than two days does not go out", done and [m[0] for m in p.got if m[0][0] == "4"] == ["47@example.com"] and until(lambda: s.sql("select count(*) from op_mail where recipient like '4%'") == "0"), s.said())
+    s.stop(); p.shutdown()
+
+def mail_while_the_database_is_away():
+    """The mail server has the message. That it is gone from the table can wait, but not for the next try."""
+    p = post(); s = app(1, p.server_address[1])
+    code = Visitor(s)("POST", "/register", {"email": "slow@example.com", "password": "correct horse"})[0]
+    held = until(lambda: "DATA" in p.heard)
+    cut = s.sql("select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and query like '%op_mail%'")
+    check("the connection for mail is gone while the mail server thinks", code == 200 and held and cut == "1" and s.sql("select tries from op_mail") == "1", (code, cut, p.heard, s.said()))
+    p.go_on.set()
+    gone = until(lambda: s.sql("select count(*) from op_mail") == "0")
+    check("a mail that went out is not kept for another try", gone and len(mail_to(p, "slow@example.com")) == 1 and "is not saved yet" in s.said(), (s.sql("select id, tries, due - now() from op_mail"), s.said()))
     s.stop(); p.shutdown()
 
 def secure_connections():
@@ -969,7 +988,7 @@ def slow_lines():
 h, p = hub(), post()
 # Two of these look at who waits for a table, so nobody else may use theirs.
 s, s2, s3, s4 = [app(h.server_port, p.server_address[1]) for _ in range(4)]
-all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s3, p), lambda: signing_in(s4, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), headers_of_one_call, mail_server_down, mail_passwords, texts, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
+all_of_them = [lambda: headers_and_cookies(s), lambda: hooks(s, p), lambda: accounts(s, p), lambda: passwords(s3, p), lambda: signing_in(s4, p), lambda: other_letters(s2, p), lambda: uploads(s2, p), lambda: services(s, h), headers_of_one_call, mail_server_down, mail_while_the_database_is_away, mail_passwords, texts, much_mail, mail_from_jobs, paying_in_a_job, secure_connections, silent_mail_server, starting, busy_service, large_answers, few_files, payments, limits_of_the_database, waiting_after_paying, no_memory_after_paying, no_connection_after_paying, two_calls, stopping, an_older_version, nobody_reads_the_log, slow_files, slow_lines]
 def run(f):
     start = time.time()
     try: f()

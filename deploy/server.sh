@@ -278,8 +278,8 @@ trouble() {
 # ---- the database ----
 # As the one who may do everything there, so with nothing that a site could have put
 # into a database: only what Postgres comes with.
-sql() { (cd / && runuser -u postgres -- env PGOPTIONS='-c client_min_messages=error -c search_path=pg_catalog' psql -qtAX -v ON_ERROR_STOP=1 -c "$1"); }
-# Does what comes in, in database $1, as the one who owns it. A backup can be from
+sql() { (cd / && runuser -u postgres -- env PGOPTIONS='-c client_min_messages=error -c search_path=pg_catalog' psql -qtAX -v ON_ERROR_STOP=1 ${2:+-d "$2"} -c "$1"); }
+# Does what comes in, in database $1, as the one who owns it, or as $as. A backup can be from
 # someone who broke into another server, and have commands for psql in it, which start
 # programs, read files and go elsewhere. psql is told to take none, see `load`. And should
 # it still do so, this is the user of the place that nobody uses now, who gets into the
@@ -291,7 +291,10 @@ PrivateNetwork=yes
 ProtectSystem=no
 TemporaryFileSystem=/:ro
 BindReadOnlyPaths=/usr -/bin -/lib -/lib64 -/etc/alternatives -/etc/postgresql -/etc/postgresql-common -/run/postgresql -/run/postgresql:/var/run/postgresql'
-own_sql() { within "User=$(user $spare)"$'\n'"$shut_in" psql -qX -v ON_ERROR_STOP=1 -o /dev/null -U "$name" -d "$1" "${@:2}" -f -; }
+own_sql() { within "User=$(user $spare)"$'\n'"$shut_in" psql -qX -v ON_ERROR_STOP=1 -o /dev/null -U "${as:-$name}" -d "$1" "${@:2}" -f -; }
+# A backup goes in as this one, who has the new database and nothing else. As the one who has the
+# database of the site, it could end the one transaction that it is in, and then take that one away.
+loader=$name.load
 # Whether that is on this server. With a DATABASE_URL, it can be anywhere, and a
 # program without tables has none.
 stored() { grep -qs '^DATABASE_URL=' "$home/${1:-$old}/own"; }
@@ -305,9 +308,9 @@ exists() {
   said=$(sql "select 1 from pg_database where datname = '$1'") || fail "Postgres does not say whether there is a database $1, for the reason above."
   [ -n "$said" ]
 }
-# Makes database $1, which only this site gets into.
+# Makes database $1, which only this site gets into, or only $2.
 database() {
-  sql "create database \"$1\" owner \"$name\" template template0 encoding 'UTF8' locale 'C.UTF-8'"
+  sql "create database \"$1\" owner \"${2:-$name}\" template template0 encoding 'UTF8' locale 'C.UTF-8'"
   sql "revoke all on database \"$1\" from public"
 }
 # Takes database $1 away, also when the program is in there. It can get into all
@@ -317,26 +320,28 @@ drop() { sql "drop database if exists \"$1\" with (force)"; }
 # no password.
 address() { echo "DATABASE_URL=postgres://$name@%2Fvar%2Frun%2Fpostgresql:$(sql 'show port')/$1"; }
 # Gives a file of Postgres the content of file $2, all of it or nothing, also when the
-# power fails.
-rewrite() { same "$2" "$1" || { cp -p "$1" "$1.oplang" && cat "$2" >"$1.oplang" && sync "$1.oplang" && mv "$1.oplang" "$1"; }; }
+# power fails. As the user of Postgres, who has that folder: a link in there could lead root anywhere.
+rewrite() { same "$2" "$1" || (cd / && runuser -u postgres -- sh -c 'rm -f "$1.oplang" && cp -p "$1" "$1.oplang" && cat >"$1.oplang" && sync "$1.oplang" && mv "$1.oplang" "$1"' sh "$1") <"$2"; }
 # Lets all users of this site in as the one who has its database. With `out`, there is
 # no such site any more.
 let_in() {
   local each people rules all workers
   people=$(sql 'show ident_file') rules=$(sql 'show hba_file')
   if [ "${1:-}" = out ]; then
-    sed "/^oplang [^ ]* $name\$/d" "$people" >people
+    sed "/^oplang [^ ]* $name\$/d; /^oplang [^ ]* ${loader//./\\.}\$/d" "$people" >people
   else
     # The first one ends a last line that has no end.
-    { sed '$a\' "$people"; for each in "$name" "$(user a)" "$(user b)"; do grep -qx "oplang $each $name" "$people" || echo "oplang $each $name"; done; } >people
+    { sed '$a\' "$people"; for each in "$name $name" "$(user a) $name" "$(user b) $name" "$(user a) $loader" "$(user b) $loader"; do grep -qx "oplang $each" "$people" || echo "oplang $each"; done; } >people
   fi
   # Each site has a line of its own, for its own databases. One for all of them, as in
   # older versions, has to name a group. Before Postgres 15, a site could put anyone into
   # that, such as `postgres`, who then got in nowhere.
-  all=$(sed -n 's/^oplang [^ ]* \(op_[^ ]*\)$/local \1,\1.new,\1.before \1 peer map=oplang/p' people | sort -u)
+  # No role of a site has a dot in its name, so these are the ones that put a backup into its new database.
+  all=$(sed -n -e 's/^oplang [^ ]* \(op_[^ .]*\)$/local \1,\1.new,\1.before \1 peer map=oplang/p' -e 's/^oplang [^ ]* \(op_[^ .]*\)\.load$/local \1.new \1.load peer map=oplang/p' people | sort -u)
   # What starts programs has a password. By its user, those programs would get in too, and with any
   # database they could give it another password.
-  workers=$(sql "select format('local all %s scram-sha-256 # oplang', rolname) from pg_roles where rolname like 'opw\\_%' order by 1")
+  # Only names as this makes them. Whoever may make roles in this Postgres could give one a name that is a line of its own here.
+  workers=$(sql "select format('local all %s scram-sha-256 # oplang', rolname) from pg_roles where rolname ~ '^opw_[a-z0-9_-]+\$' order by 1")
   all+=${workers:+$'\n'$workers}
   # The first line that fits counts, so these have to be at the top.
   {
@@ -354,9 +359,24 @@ let_in() {
 # gone out is of another day, and has gone out since. So have jobs run whose time has
 # come by now. And who was signed in then may have signed out, or have been thrown out,
 # and a link that works once may have been used.
+# What a backup can still get at outside its own database, once the program works with it: the
+# password and the settings of the site's role, and what the database of the site is set to.
+role_is() { sql "select rolpassword is null, array(select setconfig::text from pg_db_role_setting where setrole = r.oid and setdatabase = 0) from pg_authid r where rolname = '$name'"; }
+set_to() { sql "select datconnlimit, datallowconn, datistemplate, datacl, array(select setrole::text || setconfig::text from pg_db_role_setting where setdatabase = d.oid order by 1) from pg_database d where datname = '$name'"; }
+# Whether the first is as $role_was says, and with `all` the second as $set_was says. If not, this
+# takes away what the backup gave them, and says so.
+unchanged() {
+  local ok=yes
+  [ "$(role_is)" = "$role_was" ] || { ok=; sql "alter role \"$name\" password null; alter role \"$name\" reset all"; }
+  [ -z "${1:-}" ] || [ "$(set_to)" = "$set_was" ] || { ok=; sql "alter database \"$name\" reset all; alter role \"$name\" in database \"$name\" reset all; alter database \"$name\" connection limit -1 allow_connections true is_template false"; }
+  [ -z "$ok" ] || return 0
+  say "Note: this backup changed who gets into the database of $domain, or what that is set to. The password and the settings that it gave them are gone again." >&2 || true
+  [ "$(role_is)" = "$role_was" ] && { [ -z "${1:-}" ] || [ "$(set_to)" = "$set_was" ]; } || say "Note: not all of that is as it was before. To look at it: sudo -u postgres psql -c '\\du $name' -c '\\l $name' -c '\\drds'" >&2 || true
+  return 1
+}
 # No other site has a name like these two.
 load() {
-  local next=$name.new before=$name.before word why
+  local next=$name.new before=$name.before word why role_was set_was
   id -u "$(user a)" >/dev/null 2>&1 || fail "an older version of OPlang put $domain here. Run ./oplang deploy first."
   [[ $(gzip -dc saved | tail -c 2000) = *'PostgreSQL database dump complete'* ]] || fail "this backup is not whole, or has no database in it. Nothing was changed."
   # Versions from before August 2025 cannot be told to take nothing else from a backup.
@@ -366,9 +386,13 @@ load() {
   [ ! -e "$home/coming" ] || drop "$before"
   ! exists "$before" || fail "what $domain had before its last restore is still here, and nobody has got it yet. Run this again, which gets it first."
   say "Putting it into the database..."
+  let_in
+  role_was=$(role_is) set_was=$(set_to)
   drop "$next"
-  database "$next"
-  spoiled() { rm -f "${home:?}/other"; drop "$next"; fail "$1, for the reason above. Nothing was changed."; }
+  sql "drop role if exists \"$loader\""
+  sql "create role \"$loader\" login"
+  database "$next" "$loader"
+  spoiled() { rm -f "${home:?}/other"; drop "$next"; sql "drop role if exists \"$loader\""; unchanged all || true; fail "$1, for the reason above. Nothing was changed."; }
   # After this word, psql takes only what is for the database. Newer backups say a word of
   # their own for that, at their head and at their end, but that is known to whoever wrote
   # them.
@@ -377,10 +401,13 @@ load() {
     printf '\\restrict %s\n' "$word"
     # Nor does a Postgres older than the one that it is from know the first of these.
     gzip -dc saved | sed -e '1,/^SET client_encoding/{/^SET transaction_timeout/d;/^\\restrict /d}' -e '/^-- PostgreSQL database dump complete$/,${/^\\unrestrict /d}'
-  } | own_sql "$next" -1 || spoiled "the database does not take this backup"
+  } | as=$loader own_sql "$next" -1 || spoiled "the database does not take this backup"
   for each in op_mail op_session op_token 'op_job where due <= now()'; do
-    [ "${1:-}" = all ] || own_sql "$next" <<<"do \$\$ begin if to_regclass('${each%% *}') is not null then delete from $each; end if; end \$\$"
+    [ "${1:-}" = all ] || as=$loader own_sql "$next" <<<"do \$\$ begin if to_regclass('${each%% *}') is not null then delete from $each; end if; end \$\$" || spoiled "the database does not take this backup"
   done
+  # From here on it is a database of the site. This runs nothing that is in there.
+  sql "reassign owned by \"$loader\" to \"$name\"; drop owned by \"$loader\"" "$next" || spoiled "the database does not give this backup to the site"
+  sql "alter database \"$next\" owner to \"$name\"; alter database \"$next\" reset all; drop role \"$loader\"" || spoiled "the database does not give this backup to the site"
   # The program can be newer than what was saved. Where SELinux is on, systemd
   # reads nothing in /var/tmp.
   other=$home/other
@@ -388,22 +415,26 @@ load() {
   run "$old" migrate >/dev/null || spoiled "the program does not go with this backup"
   rm "${other:?}"; other=
   # Until it has looked at the new tables, Postgres takes long ways through them.
-  own_sql "$next" <<<'set client_min_messages = error; analyze'
+  own_sql "$next" <<<'set client_min_messages = error; analyze' || spoiled "the database cannot look at this backup"
+  # Before the program starts again: what it is told when it gets in stays for as long as it is in.
+  unchanged all || spoiled "this backup is not put back"
   # Whoever comes now waits until the program is back.
   ! starts "$old" || systemctl stop "$works$old.service"
   systemctl stop "$unit$old".{socket,service}
-  swap "$next" "$before" || { systemctl start "$unit$old.service" || true; again; spoiled "someone keeps the database busy"; }
+  swap "$next" "$before" || { unchanged all || true; systemctl start "$unit$old.service" || true; again; spoiled "someone keeps the database busy"; }
   why=$(trouble "$old")
   if [ -n "$why" ]; then
     heard "$unit$old.*" | tail -n 15 >&2 || true
     systemctl stop "$unit$old".{socket,service}
     swap "$before" "$next"
+    unchanged all || true
     systemctl start "$unit$old.service" || true
     again
     drop "$next"
     fail "with this backup, $why. So the site has the data again that it had before."
   fi
   again
+  unchanged || true
   [ ! -e "$home/coming" ] || drop "$before"
 }
 # The programs can start again too. While a site moves here, they only do so on the old server.
@@ -514,10 +545,15 @@ END
 }
 # Scripts of others can have an address of their own, which leads to the same program.
 # The compiler only lets a plain name through, but a server where it was before does not.
-guests() {
+guest() {
   local at
   at=$(setting OP_GUESTS "$home/$1/settings") at=${at#https://}
   [[ $at =~ ^([a-z0-9-]+\.)+[a-z0-9-]+$ && $at != "$domain" && $at != "$twin" && ! -e $sites/$at ]] || return 0
+  echo "$at"
+}
+guests() {
+  local at
+  at=$(guest "$1"); [ -n "$at" ] || return 0
   printf 'https://%s {\n%s\n\tvars place {file.%s}\n\treverse_proxy unix/%s.{vars.place} {\n\t\theader_up X-Forwarded-For {vars.visitor}\n\t\ttransport http {\n\t\t\tkeepalive 10s\n\t\t}\n\t}\n}\n' "$at" "$(visitor "$1")" "$home/current/place" "$door"
 }
 # What Caddy has to know about the site, with the program in place $1. It looks up
@@ -548,9 +584,10 @@ $(visitor "$1")
 END
   guests "$1"
 }
-# The same while the site is moving. On the new server too, because what someone saves
-# there would be gone when the last copy comes.
+# The same while the site is moving, with the program in place $1. On the new server too, because
+# what someone saves there would be gone when the last copy comes. Scripts of others hear it too.
 closed() {
+  local at
   cat <<END
 $domain {
 $(asked)
@@ -559,6 +596,28 @@ $(asked)
 	respond \`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="10"><title>$domain</title></head><body><p>This site is moving to another server. It is back in a minute.</p></body></html>\` 503
 }
 END
+  at=$(guest "$1"); [ -z "$at" ] || printf 'https://%s {\n\theader Retry-After 20\n\trespond 503\n}\n' "$at"
+}
+# The same once it has moved to the server at $1: everyone who still comes here gets there. The new one
+# knows both names, and has a certificate for the first one for sure.
+moved() {
+  local each
+  echo '# It is on another server now, since `oplang move`.'
+  for each in "$domain" $(guest "$old"); do
+    [ "$each" = "$domain" ] || each=https://$each
+    cat <<END
+$each {
+$(visitor "$old")
+	reverse_proxy https://$1 {
+		header_up Host {host}
+		header_up X-Forwarded-For {vars.visitor}
+		transport http {
+			tls_server_name $domain
+		}
+	}
+}
+END
+  done
 }
 # Has Caddy look at its settings again. While it is just starting, systemd would do
 # nothing, and call that a success. And when its port is taken, Caddy first says that it
@@ -589,13 +648,17 @@ tell() {
 # Whether the site answers here, with HTTPS. Without a certificate, it does not.
 certified() { curl -sk -o /dev/null -m 9 --resolve "$domain:443:127.0.0.1" -H "Oplang-Deploy: $id" "https://$domain/"; }
 # Where Caddy keeps its certificates, and which of those in folder $1 are of this
-# site. The one with or without www. can be a site too. Caddy only makes plain names.
+# site, with the program in place $2. The one with or without www. can be a site too, and
+# so can the address for scripts of others, or the www. of one: a certificate that comes
+# from another server must not take the place of theirs. Caddy only makes plain names.
 # Any other is from someone who broke into the server where the site was, and wants
 # `tar` to take it for something to do.
 storage=/var/lib/caddy/.local/share/caddy
 certificates() {
   local all=("$domain") one at
   [ -e "$sites/$twin" ] || all+=("$twin")
+  one=$(guest "$2")
+  [ -z "$one" ] || grep -rqsxF --exclude="$domain" -e "$one {" -e "https://$one {" $sites || all+=("$one")
   (cd "$1" 2>/dev/null && for one in "${all[@]}"; do
     for at in certificates/*/"$one"; do ! [[ -d $at && $at =~ ^[A-Za-z0-9/_@.-]+$ ]] || echo "$at"; done
   done) || true
@@ -679,7 +742,7 @@ case $does in
     [ "$id" = saved ] || ! exists "$name" || fail "$domain has a database now, and nobody has a copy of it. Run this again, which makes one first."
     say "Taking it off..."
     shut
-    certificates $storage | while read -r each; do rm -rf "${storage:?}/${each:?}"; done
+    certificates $storage "$old" | while read -r each; do rm -rf "${storage:?}/${each:?}"; done
     rm -f "${units:?}/${works:?}.service" "${units:?}/${unit:?}".{socket,service} "${units:?}/${daily:?}".{service,timer}
     systemctl daemon-reload
     systemctl reset-failed "$daily.service" "$works"{a,b}.service "$unit"{a,b}.{socket,service} 2>/dev/null || true
@@ -689,6 +752,7 @@ case $does in
       # What it had before its last restore is not among these. If that is here after all,
       # nobody has it, and then the role cannot go either.
       for each in "$name"{,.new}; do drop "$each"; done
+      sql "drop role if exists \"$loader\""
       sql "drop role if exists \"$worker\""
       sql "drop role if exists \"$name\""
       let_in out
@@ -710,7 +774,7 @@ case $does in
     [ -e "$home/backup" ] || secret "$home/backup" "$name" </dev/null
     all=(-C "$home/$old" settings -C "$home" backup)
     [ ! -e "$home/backup.key" ] || all+=(backup.key backup.key.pub)
-    mapfile -t those < <(certificates $storage)
+    mapfile -t those < <(certificates $storage "$old")
     [ ${#those[@]} = 0 ] || all+=(-C $storage "${those[@]}")
     # With -z, half of it is not taken for all of it.
     tar -czf - "${all[@]}"
@@ -746,7 +810,7 @@ END
     for each in service timer; do place $each "$units/$opener.$each"; done
     systemctl daemon-reload
     systemctl -q enable --now "$opener.timer"
-    { others "$home/site"; closed; } >page
+    { others "$home/site"; closed "$old"; } >page
     tell page || { rm "${home:?}/site"; settled; fail "Caddy does not take the page that says so. So $domain goes on here."; }
     # First, because how its programs ended has to come along too.
     ! starts "$old" || systemctl stop "$works$old.service"
@@ -757,19 +821,7 @@ END
   leave)
     [ -e "$home/site" ] || fail "copying it took too long, so $domain went on here by itself, and people may have saved something since. Try again when it is less busy."
     at=$3; [[ $at != *:* ]] || at="[$at]"
-    { others "$home/site"; cat <<END; } >gone
-# It is on another server now, since \`oplang move\`.
-$domain {
-$(visitor "$old")
-	reverse_proxy https://$at {
-		header_up Host {host}
-		header_up X-Forwarded-For {vars.visitor}
-		transport http {
-			tls_server_name $domain
-		}
-	}
-}
-END
+    { others "$home/site"; moved "$at"; } >gone
     if ! tell gone || [ "$(curl -sk -m 20 --resolve "$domain:443:127.0.0.1" -H "Oplang-Deploy: $4" "https://$domain/")" != "here $4" ]; then
       # When it is the network, nobody can tell it to go on either.
       goes_on
@@ -988,7 +1040,8 @@ if [ -n "$ours" ]; then
     # Not as an argument, because others on the server could see that. All that it makes is of the
     # one who has the database.
     (cd / && runuser -u postgres -- psql -qtAX -v ON_ERROR_STOP=1 >/dev/null) <<<"set password_encryption = 'scram-sha-256'; alter role \"$worker\" password '$(<"$home/worker.word")'; alter role \"$worker\" set role = '$name'"
-    address "$name" | sed "s|//$name@|//$worker:$(<"$home/worker.word")@|" | secret "$home/worker"
+    line=$(address "$name")
+    printf '%s\n' "${line/\/\/$name@/\/\/$worker:$(<"$home/worker.word")@}" | secret "$home/worker"
   fi
   let_in
   # The others still need some, whatever this one does.
@@ -1119,20 +1172,29 @@ if [ -n "$why" ]; then
 fi
 
 # ---- visitors ----
-if [ -n "$moving" ]; then closed >site; else site $new >site; fi
+if [ -n "$moving" ]; then closed $new >site; else site $new >site; fi
 mkdir -p "$sites"
 where() { getent ahosts "$1" | cut -d' ' -f1 | sort -u; }
-leads=$(where "$domain" || true)
+leads=$(where "$domain" || true) also=$(where "$twin" || true)
+# The addresses of this server itself. On some systems its own name leads to 127.0.1.1 here, whatever
+# the rest of the world is told, and then the two names never lead to the same place. Not every
+# system has `ip`, and the kernel itself only lists the ones of the older kind in a way that fits.
+mine=$({ ip -o addr 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }'; awk '/32 host LOCAL/ { print last } { last = $2 }' /proc/net/fib_trie 2>/dev/null; } | sort -u || true)
+www() { printf '%s {\n\tredir https://%s{uri} permanent\n}\n' "$twin" "$domain" >>site; }
 if [ -e "$sites/$twin" ]; then
   # That is a site too. Up to now, it had this name for that.
   cp "$sites/$twin" twin
   sed "/^$domain {\$/,/^}\$/d" twin >alone
   place alone "$sites/$twin"
-elif [ -n "$leads" ] && [ "$leads" = "$(where "$twin" || true)" ]; then
-  printf '%s {\n\tredir https://%s{uri} permanent\n}\n' "$twin" "$domain" >>site
+elif [ -n "$also" ] && { [ "$also" = "$leads" ] || [ -z "$(grep -vxFf <(echo "$mine") <<<"$also")" ]; }; then
+  www
+elif { [ -z "$also" ] || [ -z "$leads" ]; } && grep -qsxF "$twin {" "$sites/$domain"; then
+  # Not knowing where a name leads is no reason to take away what works.
+  www
+  say "Note: this server cannot find out right now where $twin leads. It led here before, so it still goes on to $domain."
 fi
 # From another server that it was on, until Caddy has to get a new one here.
-mapfile -t those < <(certificates .)
+mapfile -t those < <(certificates . $new)
 if [ ${#those[@]} -gt 0 ]; then
   tar -cf - "${those[@]}" | runuser -u "$(systemctl show -p User --value caddy)" -- sh -c "umask 077; mkdir -p $storage && tar -xf - --no-same-owner -C $storage"
 fi

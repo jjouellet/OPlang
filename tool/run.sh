@@ -11,11 +11,14 @@ unseen=(
   $'\xef\xb8[\x80-\x8f]' $'\xef\xbb\xbf' $'\xef\xbe\xa0' $'\xef\xbf[\xb0-\xbb]'
   $'\xf0\x9b\xb2[\xa0-\xa3]' $'\xf0\x9d\x85[\x99\xb3-\xba]' $'\xf3\xa0[\x80-\xbf][\x80-\xbf]'
 )
+# Text in UTF-8. Some terminals take a byte that is no part of a character for a command of its own.
+utf8=$'^([\x01-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xef][\x80-\xbf][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf][\x80-\xbf]|[\xf1-\xf3][\x80-\xbf][\x80-\xbf][\x80-\xbf]|\xf4[\x80-\x8f][\x80-\xbf][\x80-\xbf])*$'
 # Puts a ? for each of them in $line, which someone else wrote. People and their AI read it.
 cover() {
   local LC_ALL=C each
   line=${line//[[:cntrl:]]/?}
   [[ $line = *[$'\x80'-$'\xff']* ]] || return 0
+  [[ $line =~ $utf8 ]] || { line=${line//[$'\x80'-$'\xff']/?}; return 0; }
   for each in "${unseen[@]}"; do line=${line//$each/?}; done
 }
 new_folder() { mktemp -d "${TMPDIR:-/tmp}/oplang.XXXXXXXXXX"; }

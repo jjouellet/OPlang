@@ -87,7 +87,8 @@ def half(*args, files={}, more=[], at=SERVER, deaf=False):
 def reboot():
     # In a container, the first process is another one. In a virtual machine, it can have begun after just as long, but Linux is another one.
     born = there(which := "cut -d' ' -f22 /proc/1/stat; cat /proc/sys/kernel/random/boot_id"); there("systemctl reboot", away=True); LINE.clear()
-    until(lambda: re.fullmatch(r"\d+\n[0-9a-f-]{36}", now := there(which, away=True)) and now != born, 60); there("systemctl is-system-running --wait")
+    if not until(lambda: re.fullmatch(r"\d+\n[0-9a-f-]{36}", now := there(which, away=True)) and now != born, 60): raise RuntimeError("The server did not start again.")
+    there("systemctl is-system-running --wait")
 def theirs():
     """What a site says that is not from `deploy`."""
     c = http.client.HTTPConnection(SERVER, timeout=9); c.request("GET", "/", headers={"Host": "near"}); return c.getresponse().read()

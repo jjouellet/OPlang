@@ -106,6 +106,9 @@ route GET "/invoices" access public query { stage: Stage? } uses db.read {
   let all = db.all(Invoice into Bill { id: .id, name: .customer.name, stage: .stage, total: .total, due: .due, vip: .more } order .total limit 50)
   return json([b for b in all if query.stage == none or b.stage == query.stage])
 }
+route POST "/customers/{id: Id<Customer>}/since" access public form { day: Date, at: TimeOfDay, zone: Zone } uses db.write {
+  return json(db.update(Customer where .id == id set .since = form.day.at(form.at, form.zone)))
+}
 route GET "/invoices/paid" access public uses db.read { return json([i.total for i in db.all(Invoice where .stage == Stage.Paid order .id limit 50)]) }
 type PerStage { stage: Stage n: Int total: Decimal<2> }
 route GET "/invoices/totals" access public uses db.read { return json(db.group(Invoice into PerStage { stage: .stage, n: count(), total: sum(.total) } order .total limit 9)) }
@@ -563,6 +566,9 @@ route GET "/posts" access public uses db.read {
   return json([[p.title, if let o = p.out { "{o.date()}" } else { "-" }, if let d = p.due { "{d}" } else { "-" }] for p in db.all(Post order .id limit 100)])
 }
 route GET "/made" access public uses db.read { return json([p.made for p in db.all(Post order .id limit 100)]) }
+route POST "/posts/{id: Id<Post>}/made" access public form { day: Date, at: TimeOfDay, zone: Zone } uses db.write {
+  return json(db.update(Post where .id == id set .made = form.day.at(form.at, form.zone)))
+}
 route GET "/due" access public query { day: Date? } uses db.read, clock {
   let day = query.day ?? date("2026-04-01")
   return json(Found {
@@ -1098,6 +1104,9 @@ def theirs():
     check("ids that are texts", [get("/settings/theme"), get("/settings/no"), post("/settings", name="size", value="9"), post("/settings", name="size", value="8"), get("/settings/size")] == ["dark", 404, True, False, "9"], s.said())
     check("a view, and rows without an id", get("/busy") == [{"customer": 1, "n": 2}, {"customer": 2, "n": 1}] and post("/log", text="hello") == 1, (get("/busy"), s.said()))
     check("a new customer", [post("/customers", mail="Cat@Example.com", name="Cat"), post("/customers", mail="CAT@example.com", name="Other")] == [3, 404], s.said())
+    # That table would keep a day of the year 10000, and then no page could list it any more.
+    moved = [post("/customers/2/since", day=day, at=at, zone=zone) for day, at, zone in (("9999-12-31", "18:59", "America/New_York"), ("9999-12-31", "19:00", "America/New_York"), ("0001-01-01", "00:00", "Asia/Tokyo"))]
+    check("a moment outside the years 1 to 9999 is not saved", moved == [1, 500, 500] and get("/customers")[1]["since"] == 253402300740 and psql(db, 'select "created at" from customers where id = 2') == "9999-12-31 23:59:00", (moved, get("/customers"), s.said()))
     check("a row of ours that points to one of theirs", [post("/remarks", customer=1, text="nice"), post("/remarks", customer=99, text="who")] == [1, 404] and get("/remarks") == [{"text": "nice", "name": "Ann", "mail": "ann@example.com"}], (get("/remarks"), s.said()))
     psql(db, "delete from customers where id = 1")
     check("never keeps that from going", get("/remarks") == [{"text": "nice", "name": None, "mail": "ann@example.com"}], (get("/remarks"), s.said()))
@@ -1300,6 +1309,9 @@ def days(which):
     check(f"{which}: and compares with none", isinstance(found, dict) and (found["same"], found["other"]) == (["a", "b"], ["c", "d"]), (found, s.said()))
     check(f"{which}: and for what it adds up", get("/sums") == {"days": [{"day": "2026-03-01", "n": 1}, {"day": "2026-04-01", "n": 1}, {"day": None, "n": 2}], "first": "2026-03-01", "last": "2026-04-01",
           "lines": [{"title": "a", "due": "2000-01-01"}, {"title": "b", "due": "2000-01-01"}, {"title": "c", "due": "2026-03-01"}, {"title": "d", "due": "2026-04-01"}]}, (get("/sums"), s.said()))
+    # That table would keep a day of the year 10000, some as one of only zeros, and then no page could list it any more.
+    moved = [s.ask("POST", "/posts/4/made", {"day": day, "at": at, "zone": zone})[:2] for day, at, zone in (("9999-12-31", "18:59", "America/New_York"), ("9999-12-31", "19:00", "America/New_York"), ("0001-01-01", "00:00", "Asia/Tokyo"))]
+    check(f"{which}: a moment outside the years 1 to 9999 is not saved", [status for status, _ in moved] == [200, 500, 500] and moved[0][1] == "1" and get("/made") == [1767225600] * 3 + [253402300740], (moved, get("/made"), s.said()))
     mysql(which, name, "set sql_mode = ''; insert into posts (title, made, due) values ('e', '0000-00-00 00:00:00', '2026-02-00')")
     said = migrate("days", db, **there)
     check(f"{which}: migrate says what does not fit", re.findall(r"\[note\] Database `site`: (.*)", said) == [

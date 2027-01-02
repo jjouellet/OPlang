@@ -1,6 +1,7 @@
 //! MySQL and MariaDB: the way to tables that another program takes care of there.
 //! SQL text is only made of constants from the compiler. Values are always sent
 //! apart from it.
+use crate::db::{DAYS, OUTSIDE};
 use crate::json::Saved;
 use crate::key::{parse_uuid, unknown, Addresses, Uuid};
 use crate::limits::{local, Held, Place, Places, PROXIES};
@@ -97,6 +98,11 @@ impl Ask {
         for common in [true, false] {
             let mut out = (vec![], Vec::with_capacity(self.parts.len()));
             add(self.parts, given, None, common, &mut out);
+            // The database would keep such a day, some as one of only zeros, and no page
+            // could read it again.
+            if out.1.iter().any(|v| matches!(v, Arg::Day(n) if !DAYS.contains(n)) || matches!(v, Arg::Moment(n) if !DAYS.contains(&n.div_euclid(DAY)))) {
+                return Err(Fault::Ours(Stop::Invalid(OUTSIDE.into())));
+            }
             if out.1.len() <= MOST_VALUES {
                 return Ok(Filled { sizes: out.0, values: out.1, common });
             }
@@ -2018,6 +2024,13 @@ mod tests {
         let long = |many: usize| Ask { id: 0, parts: LONG }.values(&[Arg::List(&vec![n(1); many]), x]).map(|f| (f.sizes[0], f.values.len(), f.common)).map_err(|f| matches!(f, Fault::Ours(Stop::Invalid(_))));
         assert_eq!([long(32_768), long(32_769), long(65_534)], [Ok((32_768, 32_769, true)), Ok((32_769, 32_770, false)), Ok((65_534, 65_535, false))]);
         assert_eq!([long(65_535), long(100_000)], [Err(true); 2]);
+        // A day outside the years 1 to 9999 never goes there, alone or in a list.
+        let (first, last) = (parse::days(1, 1, 1), parse::days(9999, 12, 31));
+        let goes = |v: Arg| [ask.values(&[Arg::List(&[]), v, Arg::List(&[])]).is_ok(), ask.values(&[Arg::List(&[n(1), v]), x, Arg::List(&[v])]).is_ok()];
+        for (v, fine) in [(Arg::Day(first), true), (Arg::Day(last), true), (Arg::Day(first - 1), false), (Arg::Day(last + 1), false), (Arg::Moment(first * DAY), true), (Arg::Moment(last * DAY + DAY - 1), true),
+            (Arg::Moment(first * DAY - 1), false), (Arg::Moment(last * DAY + DAY), false), (Arg::Clock(DAY - 1), true), (Arg::Int(i64::MAX), true)] {
+            assert_eq!(goes(v), [fine; 2], "{v:?}");
+        }
     }
 
     /// One visitor gets half of the connections, and nothing is left of whoever is gone.

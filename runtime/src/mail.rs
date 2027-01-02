@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, timeout};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::Client;
 
 const TIME: Column = Column { sql: "timestamp with time zone", default: Some("now()"), ..PLAIN };
@@ -32,7 +33,8 @@ pub const MAIL_TABLE: Table = Table {
         Column { name: "tries", sql: "bigint", default: Some("0"), ..PLAIN },
         Column { name: "due", ..TIME },
     ],
-    indexes: &["(\"due\", \"id\")"],
+    // The second one is for new mail, and the third one for what nobody took in two days.
+    indexes: &["(\"due\", \"id\")", "(\"due\", \"id\") WHERE \"tries\" = 0", "(\"created\")"],
     ..OURS
 };
 
@@ -41,12 +43,19 @@ const MAX_TRIES: i64 = 10;
 const MAX_AGE: i64 = 2 * 24 * 60;
 /// The next one is not due any more for as long as sending it can take. If this
 /// server stops halfway, another one, or the next one, takes over then. New mail
-/// does not wait until it is due: that is only for the order.
+/// does not wait until it is due: that is only for the order. What is due comes
+/// before all of that, so these are two questions that each have an index. As
+/// one, with `OR`, the database would read all mail that waits for its next try.
 const CLAIM: &str = "UPDATE op_mail SET tries = least(tries, 1000) + 1, due = now() + interval '30 minutes' \
-     WHERE id = (SELECT id FROM op_mail WHERE (due <= now() OR tries = 0) AND created > now() - interval '2 days' \
-                 ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+     WHERE id = coalesce((SELECT id FROM op_mail WHERE due <= now() AND created > now() - interval '2 days' \
+                          ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED), \
+                         (SELECT id FROM op_mail WHERE tries = 0 AND due > now() AND created > now() - interval '2 days' \
+                          ORDER BY due, id LIMIT 1 FOR UPDATE SKIP LOCKED)) \
      RETURNING id, recipient, subject, html, created, tries";
-const WAITING: &str = "SELECT count(*) FROM (SELECT FROM op_mail WHERE (due <= now() OR tries = 0) AND created > now() - interval '2 days' LIMIT 4) m";
+const WAITING: &str = "SELECT count(*) FROM ((SELECT 1 FROM op_mail WHERE due <= now() AND created > now() - interval '2 days' LIMIT 4) \
+     UNION ALL (SELECT 1 FROM op_mail WHERE tries = 0 AND due > now() AND created > now() - interval '2 days' LIMIT 4) LIMIT 4) m";
+/// How many old ones go at a time, so that no query takes long.
+const OLD: u64 = 1000;
 /// How long a mail server may take for one step.
 const STEP: Duration = Duration::from_secs(30);
 /// And for the last one. Some look for viruses first, and whoever hangs up
@@ -453,11 +462,38 @@ impl Shared<'_> {
         Ok(new)
     }
 
+    /// Writes down what became of a mail, and asks again until the database has it,
+    /// on a new connection if this one is gone. Otherwise a mail that went out
+    /// would still be there, and go out again at its next try. Only a server that
+    /// stops gives up.
+    async fn surely(&self, db: &mut Rc<Client>, stop: &watch::Receiver<bool>, id: i64, sql: &str, with: &[&(dyn ToSql + Sync)]) -> Result<(), String> {
+        let (mut stop, mut told) = (stop.clone(), String::new());
+        loop {
+            let why = match db.execute(sql, with).await {
+                Ok(_) => return Ok(()),
+                Err(e) => format!("database: {}", crate::why(&e)),
+            };
+            // The same each second would hide what else there is to read.
+            if why != told {
+                log!("[later] what became of mail {id} is not saved yet: {}", why.escape_debug());
+                told.clone_from(&why);
+            }
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return Err(why),
+                _ = sleep(Duration::from_secs(1)) => {}
+            }
+            if let Ok(new) = self.db().await {
+                *db = new;
+            }
+        }
+    }
+
     /// Sends everything that is due. Fails if that cannot work now.
     async fn deliver(&self, stop: &watch::Receiver<bool>) -> Result<(), String> {
         let post = POST.get().ok_or("not ready")?;
         let query = |e: tokio_postgres::Error| format!("database: {}", crate::why(&e));
-        let db = self.db().await?;
+        let mut db = self.db().await?;
         let waiting: i64 = db.query_one(WAITING, &[]).await.map_err(query)?.get(0);
         // After something went wrong, one of them looks whether it works again.
         let most = if self.pause.get() > RETRY { 1 } else { TALKS };
@@ -506,9 +542,9 @@ impl Shared<'_> {
                 }
             };
             match again {
-                None => db.execute("DELETE FROM op_mail WHERE id = $1", &[&id]).await,
-                Some(wait) => db.execute("UPDATE op_mail SET due = now() + $2 * interval '1 minute' WHERE id = $1", &[&id, &(wait as f64)]).await,
-            }.map_err(query)?;
+                None => self.surely(&mut db, stop, id, "DELETE FROM op_mail WHERE id = $1", &[&id]).await?,
+                Some(wait) => self.surely(&mut db, stop, id, "UPDATE op_mail SET due = now() + $2 * interval '1 minute' WHERE id = $1", &[&id, &(wait as f64)]).await?,
+            }
             match (sent, &mut talk) {
                 (Err(Failed::Over(_)), _) => return Err("the mail server does not go on with this conversation".into()),
                 // Starts over with the next one, if the server is still there.
@@ -527,7 +563,11 @@ impl Shared<'_> {
 /// Removes mail that nobody took in all that time, or that waited for so long
 /// because the server did not run. Nobody expects it any more.
 pub(crate) async fn tidy(db: &Client) -> Result<(), tokio_postgres::Error> {
-    let old = db.execute("DELETE FROM op_mail WHERE created <= now() - interval '2 days'", &[]).await?;
+    let (mut old, mut some) = (0, OLD);
+    while some == OLD {
+        some = db.execute("DELETE FROM op_mail WHERE id IN (SELECT id FROM op_mail WHERE created <= now() - interval '2 days' ORDER BY created LIMIT $1)", &[&(OLD as i64)]).await?;
+        old += some;
+    }
     if old > 0 {
         log!("[mail] {old} did not go out in two days, and will not be tried again");
     }

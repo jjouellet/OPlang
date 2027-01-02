@@ -375,7 +375,8 @@ impl World {
                 "set-cookie" => {
                     let (cookie, more) = value.split_once(';').unwrap_or((value, ""));
                     let Some((n, v)) = cookie.split_once('=') else { continue };
-                    if v.is_empty() || more.to_ascii_lowercase().replace(' ', "").split(';').any(|m| m == "max-age=0") {
+                    // One without a value is still there, as in a browser.
+                    if more.to_ascii_lowercase().replace(' ', "").split(';').any(|m| m == "max-age=0") {
                         mine.remove(n);
                     } else {
                         mine.insert(n.into(), v.into());

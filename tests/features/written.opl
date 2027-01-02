@@ -1,0 +1,130 @@
+// What a page writes out of values, and what a step of a test sends.
+// Only `oplang test` runs this, and not tests/live.py.
+
+// ---- the same row, loaded by two queries ----
+table Pebble { name: Text max 20, color: Text max 20, index .color, .id }
+type Found { pebble: Pebble, n: Int }
+fn red_ones() -> [Pebble] uses db.read { return db.all(Pebble where .color == "red" order .id limit 10) }
+route GET "/pebbles/red" access public uses db.read { return page("Pebbles", <p>{for p in red_ones() { <i>{p.name} {p.color}</i> }}</p>) }
+// This query loads less of a row than `red_ones` does.
+route GET "/pebbles/rest" access public uses db.read {
+  let all = db.all(Pebble order .id limit 50)
+  let rest = all.without(red_ones().first()?)
+  let some = if all.has_any(red_ones()) { "some red" } else { "none red" }
+  let every = if all.has_all(red_ones()) { "all there" } else { "not all" }
+  return page("Pebbles", <p>{some}, {every}, left: {for p in rest { <i>{p.name}</i> }}</p>)
+}
+route GET "/pebbles/found" access public uses db.read {
+  let all = [Found { pebble: p, n: 1 } for p in db.all(Pebble order .id limit 50)]
+  return page("Pebbles", <p>{if all.has_any(all.take(1)) and all.without(all.first()?).len() == all.len() - 1 { "found" } else { "lost" }}</p>)
+}
+test "a row is the same row, whatever was loaded of it" {
+  db.insert(Pebble { name: "a", color: "red" })
+  db.insert(Pebble { name: "b", color: "blue" })
+  as visitor get "/pebbles/rest"
+  assert text contains "some red, all there, left: b"
+  as visitor get "/pebbles/found"
+  assert text contains "found"
+}
+
+// ---- the text of a choice ----
+enum Crew { Research as "R&D", Bold as "<b>x</b>", Ready as "it is done", Half as "50%", Plain }
+route GET "/crews" access public { return page("Crews", <ul>{for t in Crew.all() { <li><a href="/crews/one?crew={t}" title={t}>{t}</a></li> }}</ul>) }
+route GET "/crews/one" access public query { crew: Crew } { return redirect("/crews/seen?crew={query.crew}") }
+route GET "/crews/seen" access public query { crew: Crew } { return json(query.crew) }
+route GET "/crews/feed" access public { return xml(<crews>{for t in Crew.all() { <crew name={t}>{t}</crew> }}</crews>) }
+test "the text of a choice is written like any other text" {
+  as visitor get "/crews"
+  assert html contains "href=\"/crews/one?crew=R%26D\"" and html contains "title=\"R&amp;D\">R&amp;D</a>"
+  assert html contains "crew=%3Cb%3Ex%3C%2Fb%3E\"" and html contains "title=\"&lt;b&gt;x&lt;/b&gt;\">&lt;b&gt;x&lt;/b&gt;</a>"
+  assert html contains "crew=it%20is%20done\"" and html contains "crew=50%25\"" and html contains "crew=Plain\""
+  as visitor get "/crews/one?crew=50%25"
+  assert leads_to == "/crews/seen?crew=50%25"
+  as visitor get leads_to
+  assert text == "\"50%\""
+  as visitor get "/crews/one?crew=it%20is%20done"
+  as visitor get leads_to
+  assert text == "\"it is done\""
+  as visitor get "/crews/feed"
+  assert html contains "<crew name=\"R&amp;D\">R&amp;D</crew><crew name=\"&lt;b&gt;x&lt;/b&gt;\">&lt;b&gt;x&lt;/b&gt;</crew>"
+}
+
+// ---- text of several lines ----
+table Letter { body: Text max 500 }
+route GET "/letters/{id: Id<Letter>}" access public uses db.read {
+  let l = db.one(Letter where .id == id)?
+  return page("Letter", <><form method="post" action="/letters/{id}"><label>Body <textarea name="body">{l.body}</textarea></label><button>Save</button></form><pre>{l.body}</pre><pre>fixed {l.body}</pre></>)
+}
+route POST "/letters/{id: Id<Letter>}" access public form { body: Text max 500 } uses db.write {
+  db.update(Letter where .id == id set .body = form.body)
+  return redirect("/letters/{id}")
+}
+// A browser drops one line break right after `<textarea>` and `<pre>`.
+test "a line break at the start of a text stays" {
+  let l = db.insert(Letter { body: "\nsecond line" })
+  as visitor get "/letters/{l.id}"
+  assert html contains ">\n\nsecond line</textarea>" and html contains "<pre>\n\nsecond line</pre><pre>fixed \nsecond line</pre>"
+}
+
+// ---- numbers in a path ----
+route GET "/nth/{n: Int min -9 max 99}" access public { return json(n) }
+test "a number in a path has one form" {
+  as visitor get "/nth/7"
+  assert text == "7"
+  as visitor get "/nth/-7"
+  assert text == "-7"
+  as visitor get "/nth/0"
+  assert text == "0"
+  // The compiler refuses such an address where it can read it, so these come from values.
+  let odd = ["/nth/+7", "/nth/007", "/nth/-0", "/nth/7.0"]
+  as visitor get odd.get(0) ?? ""
+  assert status == 404
+  as visitor get odd.get(1) ?? ""
+  assert status == 404
+  as visitor get odd.get(2) ?? ""
+  assert status == 404
+  as visitor get odd.get(3) ?? ""
+  assert status == 404
+  let l = db.insert(Letter { body: "x" })
+  as visitor get "/letters/{l.id}"
+  assert status == 200
+  let plus = "/letters/+{l.id}"
+  as visitor get plus
+  assert status == 404
+  let zero = "/letters/0{l.id}"
+  as visitor get zero
+  assert status == 404
+}
+
+// ---- what a step of a test sends ----
+route POST "/sent" access public form { shown: Bool, tags: [Text max 9] max 3, price: Decimal<12> min 0 max 9_999_999 } {
+  let shown = if form.shown { "yes" } else { "no" }
+  return plain_text("{shown} {form.tags.len()} {form.price}")
+}
+route POST "/sent/cookie" access public form { value: Text max 20 } uses cookies {
+  cookie.set("sent", form.value, 1)
+  return json("kept")
+}
+route POST "/sent/cookie/gone" access public uses cookies {
+  cookie.remove("sent")
+  return json("gone")
+}
+route GET "/sent/cookie" access public uses request { return json(cookie.get("sent") ?? "none") }
+test "a step sends a box, a list without values, and all digits of a number" {
+  as visitor post "/sent" { shown: true, tags: [], price: 1234567.123456789012 }
+  assert text == "yes 0 1234567.123456789012"
+  as visitor post "/sent" { shown: false, tags: ["a", "b"], price: 0.100000000001 }
+  assert text == "no 2 0.100000000001"
+  as visitor post "/sent" { shown: "on", tags: "a", price: 2 }
+  assert text == "yes 1 2.000000000000"
+}
+test "a cookie without a value is still there" {
+  as visitor get "/sent/cookie"
+  assert text == "\"none\""
+  as visitor post "/sent/cookie" { value: "" }
+  as visitor get "/sent/cookie"
+  assert text == "\"\""
+  as visitor post "/sent/cookie/gone"
+  as visitor get "/sent/cookie"
+  assert text == "\"none\""
+}

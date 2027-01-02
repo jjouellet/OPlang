@@ -364,6 +364,10 @@ class Writer:
             more = s.name()
             out, found = out + [f"let {more} = {found} where {s.where(2)}"], more
         out += [f"let {s.name()} = {s.read(found)}" for _ in range(r.choice([1, 2, 3]))]
+        # Whole rows are compared, whatever each query has loaded of them.
+        if r.random() < .3:
+            rows, row = s.name(), s.name()
+            out += [f"let {rows} = db.all({found} order .id limit 9)", f"if let {row} = db.one({found} where {s.where(2)}) {{ let {s.name()} = {rows}.without({row}).len() }}"]
         return "\n  ".join(out + ["return json(1)"])
     def read(s, rows=None):
         r, num = s.r, s.r.choice(["Int", "Float", "Decimal<2>"])
@@ -372,6 +376,7 @@ class Writer:
         order = lambda: r.choice(["", " order " + ", ".join(r.sample([".n desc", ".name", ".day", ".at desc", ".price", ".kind", ".open", ".id desc"], 2))])
         day = lambda: r.choice([".day", ".at.date()", f".at.date_in({s.e('Zone', 1)})", ".at.date_in(.zone)"][:4 if s.table == "Item" else 2])
         return s.pick(lambda: f"db.count({rows}{where()})", lambda: f"db.all({rows}{where()}{order()} limit {s.e('Int', 1)}{r.choice(['', ' offset 7', ' offset ' + s.unknown('Int', 1) + ' max 5_000'])}).len()", lambda: f"db.one({rows} where {s.where(3)}).is_some()",
+            lambda: f"db.all({rows}{where()}{order()} limit 9).{r.choice(['has_any', 'has_all'])}(db.all({rows}{where()}{order()} limit 5))",
             lambda: f"db.sum({rows} {s.number(num, 2)}{where()})", lambda: f"db.avg({rows} {s.column('Int', 'Float', 'Decimal<2>', 'Int?', 'Decimal<4>?')}{where()})",
             lambda: f"db.{r.choice(['min', 'max'])}({rows} {r.choice(['.mail', s.column('Int', 'Date', 'Time', 'Text', 'Decimal<2>', 'TimeOfDay', 'Date?', 'Decimal<4>?')])}{where()})",
             lambda: f"db.group({rows} into Group {{ kind: .kind, other: .other, day: {day()}, n: count(), total: sum({s.number('Int', 2)}), cost: sum({s.number('Decimal<2>', 2)}), most: max(.rate), mean: avg(.f), first: min(.day) }}{where()}{r.choice(['', ' order .cost desc, .day'])} limit {s.e('Int', 1)})",

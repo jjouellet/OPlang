@@ -31,6 +31,10 @@ elif does == "stubborn":
 elif does == "leaves": child(rest, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); child(rest); say("done")
 elif does == "again": open("%s", "a").write("x"); time.sleep(.2)
 elif does == "killed": os.kill(os.getpid(), 9)
+elif does == "locked":
+    os.makedirs("pkg/mod/deep"); os.makedirs("shut/in"); open("pkg/mod/file", "w").write("x"); os.symlink("/etc", "pkg/link")
+    for folder, mode in ("pkg/mod/deep", 0o500), ("pkg/mod", 0o555), ("pkg", 0o555), ("shut", 0): os.chmod(folder, mode)
+    say(os.getcwd())
 elif does == "spy":
     found = 0
     for p in filter(str.isdigit, os.listdir("/proc")):
@@ -71,9 +75,9 @@ os.environ.update(APP_AGENT_PATH=AGENT, APP_AGENT_KEY=KEY, APP_QUICK_PATH=QUICK)
 
 # ---- those who start it ----
 class Worker:
-    all = []
+    all, logs = [], itertools.count()
     def __init__(self, s, run="exec", **env):
-        self.log = f"/tmp/starts-work{len(self.all)}.log"
+        self.log = f"/tmp/starts-work{next(self.logs)}.log"
         self.p = subprocess.Popen(["bash", "-c", f"{run} {APP} work"], env={**s.env, **{k: str(v) for k, v in env.items()}}, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
         self.all.append(self)
         if not until(lambda: "Starts " in self.said() or self.p.poll() is not None, 30): raise RuntimeError(self.said())
@@ -134,6 +138,11 @@ def usual():
     check("what it says is on the page while it runs", until(lambda: ">first" in ann.ask("GET", f"/runs/{id}")[1]) and line.open and ann.state(id).startswith("Working"))
     before = time.time(); check("someone stops it", ann.stop(id) == 303 and ann.over(id) == "Failed it was stopped", ann.state(id)); took = time.time() - before
     check("soon", took < 4, took); check("the page heard of it", line.news())
+    # A stop that runs before the job that starts it. The server looks at once, because the second stop of the run above starts a job.
+    early = int(s.sql("insert into run (person, model, question) select id, 'Small', 'slow' from \"user\" limit 1 returning id").split()[0])
+    s.sql(f"insert into op_job (name, input, due) values ('stop', '{{\"id\": {early}}}', now()), ('begin', '{{\"id\": {early}}}', now() + interval '3 seconds')"); ann.stop(id)
+    gone = until(lambda: s.sql("select count(*) from op_job where name in ('stop', 'begin')") == "0", 30)
+    check("a stop before it has started is not lost", gone and ann.state(early) == "Failed it was stopped" and waits(s) == 0, (gone, ann.state(early), waits(s), s.said()[-400:]))
     # How soon a line is there.
     id = ann.run("count 300"); until(lambda: ann.out(id)); seen = []
     while ann.state(id).startswith("Working") and len(seen) < 400: seen.append((time.time(), len(ann.out(id)))); time.sleep(.02)
@@ -235,11 +244,18 @@ def service():
     check("and its folder goes, soon and without a complaint", not os.path.exists(folder) and took < 8 and "[error]" not in w.said(), (took, w.said()[-500:]))
     check("it did not end well, whatever it says itself", ann.over(id) == "Failed the server that it ran on stopped", ann.state(id))
     # Many people with many runs that wait. How fast programs start depends on the computer, so the same with few comes first.
+    # Postgres counts the rows that it read without an index. Each look of this check at how many wait is one time all of them.
+    read = lambda: int(s.sql("select coalesce(sum(seq_tup_read), 0) from pg_stat_user_tables where relname = 'op_program'"))
     def hundred(rows, most):
-        s.sql(f"insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{{}}', '{{a,b,c,d}}', '{{a,b,c}}', 'p' || (i / 90) from generate_series(1, {rows}) i")
-        w = Worker(s, OP_PROGRAMS=30); start = time.time(); done = until(lambda: waits(s) <= rows - 100, most); took = time.time() - start; w.stop(); s.sql("delete from op_program"); return done, took
+        s.sql(f"insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{{}}', '{{a,b,c,d}}', '{{a,b,c}}', 'p' || (i / 90) from generate_series(1, {rows}) i; analyze op_program")
+        before, looks = read(), []
+        w = Worker(s, OP_PROGRAMS=30); start = time.time(); done = until(lambda: looks.append(1) or waits(s) <= rows - 100, most); took = time.time() - start; w.stop()
+        # What the worker read is counted when its connections are gone.
+        until(lambda: s.sql("select count(*) from pg_stat_activity where datname = current_database() and query like '%op_program%' and query not like 'SELECT EXISTS%' and query not like 'INSERT%' and pid <> pg_backend_pid()") == "0")
+        scanned = read() - before - len(looks) * rows; s.sql("delete from op_program"); return done, took, scanned
     few = hundred(100, 60); many = hundred(9000, 10 * few[1] + 10)  # one by one over all rows takes minutes
     check("many that wait do not hold up each other", few[0] and many[0], (few, many))
+    check("and taking one does not read all that wait", many[2] < 20 * 9000, (few, many))
     # Places come free all the time here, for longer than a database gets to answer.
     s.sql("insert into op_program (name, whose, args, heard, ended, starter) select 'quick', '\"x' || i || '\"', '{}', '{a,b,c,d}', '{a,b,c}', 'p' || i from generate_series(1, 9000) i")
     w = Worker(s, OP_PROGRAMS=30); time.sleep(13); w.stop(); left = s.sql("select count(*) from op_program where taken is not null")
@@ -349,6 +365,9 @@ def spied():
     id = ann.run("spy"); check("a program cannot read the settings of those who start it", ann.whole(id, 1) == ["found 1"] and migrate.poll() is None, (ann.out(id), ann.state(id), migrate.poll()))
     for p in migrate, plain: p.kill(); p.wait()
     line[0].close(); silent.close()
+    # As unpacked archives are. Only root can remove something from a folder like that, and this worker is not root.
+    id = ann.run("locked"); folder = ann.whole(id, 1)[0]; ann.over(id)
+    check("a folder that the program has closed for everyone goes too", folder.startswith("/") and until(lambda: not os.path.exists(folder)) and "[error]" not in w.said() and os.path.exists("/etc/passwd"), (folder, ann.state(id), w.said()[-400:]))
     look = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", APP, "hold", "-", "-", "/tmp/nothing-there", "/bin/true"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     check("only a worker can use what starts them", look.returncode == 1 and "only `work` starts this" in look.stderr, look)
     w.stop(); other.stop(); s.stop()

@@ -145,9 +145,13 @@ def jobs():
     busy.done(); s.sql("delete from ran; update op_job set due = now() where schedule is null")
     # What another version of the program has left.
     s.sql("insert into op_job (name, input) values ('old', '{}'), ('old', '{}'), ('note', '{\"title\": \"x\"}'); update op_job set name = 'nightly every day at 04:00:00 in Europe/Paris', due = '2090-01-01' where schedule = 'nightly'; insert into op_job (name, input, schedule) values ('gone every 5 minutes', '{}', 'gone')")
+    # And what nobody ran again after it did not work, of the program itself and of a person, from 31 days ago and from 29.
+    s.sql("insert into op_job (name, input, starter, since, due, tries) select 'gave up', '{}', who, now() - days * interval '1 day', 'infinity', 10 from (values (null), ('x')) w(who), (values (31), (29)) d(days)")
     two = [Server(FEATURES, **more), Server(FEATURES, **more)]; said = lambda: "".join(t.said() for t in two)
-    check("the next server does them, each once", until(lambda: ran("held %") == 6 and rows("count(*)", "name <> 'old'") == "1"), (ran("held %"), rows(), said()[-900:]))
+    check("the next server does them, each once", until(lambda: ran("held %") == 6 and rows("count(*)", "name not in ('old', 'gave up')") == "1"), (ran("held %"), rows(), said()[-900:]))
     check("what another version started stays", rows("count(*)", "name = 'old'") == "2" and said().count("[note] 2 jobs wait that are called old,") == 2, said()[-900:])
+    left = lambda: rows("coalesce(string_agg(coalesce(starter, 'nobody') || ' ' || round(extract(epoch from now() - since) / 86400), ', ' order by starter), '')", "name = 'gave up'")
+    check("what gave up goes after 30 days, whoever started it", until(lambda: left() == "x 29, nobody 29"), left()); s.sql("delete from op_job where name = 'gave up'")
     check("or says why it does not work", until(lambda: "did not work, and will run again in 1 minute: another version of the program started it, with something else:" in said()), said()[-900:])
     plans = s.sql("select string_agg(name || ' ' || (due < now() + interval '32 days'), ', ' order by name) from op_job where schedule is not null")
     check("and its times do not count any more", plans == "each_day every 1440 minutes true, nightly every day at 03:30:00 in America/New_York true, report every month on day 28 at 06:15:30 in Asia/Tokyo true", plans)

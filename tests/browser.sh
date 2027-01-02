@@ -23,7 +23,7 @@ docker run -d --name oplang-browser-app --init --network host -m 4g -v "$PWD":/w
   set -e
   cp -r /w/tests/browser /tmp/app
   export DATABASE_URL=postgres://postgres:test@127.0.0.1:19443/postgres?sslmode=disable
-  CARGO_TARGET_DIR=/t/browser-edit PORT=19446 oplang run /edit &
+  CARGO_TARGET_DIR=/t/browser-edit PORT=19446 oplang run /edit 2>&1 | tee /edit/said &
   CARGO_TARGET_DIR=/t/browser oplang build /tmp/app -o /tmp/server
   /tmp/server migrate
   PORT=19444 /tmp/server serve & PORT=19445 /tmp/server serve & echo $! >/tmp/second; wait' >/dev/null

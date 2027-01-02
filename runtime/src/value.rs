@@ -103,10 +103,27 @@ impl Put for f64 {
         let _ = write!(o, "{self}");
     }
 }
+// The text of a choice is the program's own, and can still have `&`, `<` or a space in it.
 impl<T: Choice> Put for T {
     fn text(&self, o: &mut Buf) {
         o.push_str(self.name())
     }
+    fn html(&self, o: &mut Buf) {
+        esc(o, self.name())
+    }
+    fn xml(&self, o: &mut Buf) {
+        esc_xml(o, self.name())
+    }
+    fn url(&self, o: &mut Buf) {
+        percent(o, self.name())
+    }
+}
+/// The number in a path, if it is written in the one usual way: `7` and `-7`, but not
+/// `+7`, `007` or `-0`. So a page has one address.
+pub fn in_path(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let usual = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (!digits.starts_with('0') || s == "0");
+    s.parse().ok().filter(|_| usual)
 }
 /// An address written into an attribute. Not usable as page text.
 pub fn put_url(o: &mut Buf, u: Url) {
@@ -361,6 +378,11 @@ pub fn ordered<'a, K, T: Copy>(cx: &Ctx<'a>, mut l: List<'a, (K, T)>, by: impl F
 pub fn sum<T: Add<Output = T> + Copy + Default>(l: &[T]) -> T {
     l.iter().fold(T::default(), |a, b| a + *b)
 }
+/// Whole numbers, of which only the sum has to fit: `[big, 1, -2]` is not too large on the way.
+#[track_caller]
+pub fn sum_whole(l: &[i64]) -> i64 {
+    i64::try_from(l.iter().map(|n| i128::from(*n)).sum::<i128>()).expect("The sum is too large for an Int.")
+}
 pub fn lowest<T: Order + Copy>(l: &[T]) -> Option<T> {
     l.iter().copied().min_by(|a, b| a.order(b))
 }
@@ -412,6 +434,34 @@ mod tests {
             assert_eq!(end(fine, true), fine);
         }
         assert_eq!(end("https://a.example//b/../", false), "https://a.example//b/%00/");
+    }
+
+    /// The text of a choice is escaped like any other text.
+    #[test]
+    fn a_choice_is_written_like_text() {
+        #[derive(Clone, Copy)]
+        struct K;
+        impl Choice for K {
+            fn name(self) -> &'static str {
+                "R&D <b> 50%"
+            }
+            fn parse(_: &str) -> Option<Self> {
+                None
+            }
+        }
+        let b = Bump::new();
+        let written = |put: fn(&K, &mut Buf)| {
+            let mut o = Buf::new_in(&b);
+            put(&K, &mut o);
+            o.into_bump_str()
+        };
+        assert_eq!([written(Put::text), written(Put::html), written(Put::xml), written(Put::url)], ["R&D <b> 50%", "R&amp;D &lt;b&gt; 50%", "R&amp;D &lt;b&gt; 50%", "R%26D%20%3Cb%3E%2050%25"]);
+    }
+
+    #[test]
+    fn a_number_in_a_path_has_one_form() {
+        assert_eq!(["0", "7", "-7", "10", "9223372036854775807", "-9223372036854775808"].map(in_path), [0, 7, -7, 10, i64::MAX, i64::MIN].map(Some));
+        assert_eq!(["", "-", "+7", "007", "00", "-0", "-07", "7.0", " 7", "7 ", "0x1", "１", "--7", "9223372036854775808"].map(in_path), [None; 14]);
     }
 
     #[test]

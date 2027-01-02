@@ -295,6 +295,10 @@ fn top(sql: &str, word: &str) -> Option<usize> {
 fn bound<'r>(before: &'r str, value: &str) -> &'r str {
     let Some(at) = before.rfind(&format!("let {value} = ")) else { return "" };
     let text = &before[at..];
+    // Next to a column of another program, a text goes without its type: `let p3 = rt::loose(cx, p2);`.
+    if let Some(of) = text.strip_prefix(&format!("let {value} = rt::loose(cx, p")).and_then(|t| t.split(')').next()).filter(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+        return bound(&before[..at], &format!("p{of}"));
+    }
     text.split_once(">(cx, ").map_or("", |t| t.1.split("); ").next().unwrap_or_default())
 }
 /// The columns of an account that the lines of a table go by, like `read by User where .is_staff`,
@@ -456,7 +460,8 @@ impl Look<'_> {
                 if all {
                     return parts.iter().all(|c| self.asks(c, same, of));
                 }
-                let more: Vec<_> = same.iter().copied().chain(parts.iter().filter_map(|c| equal(plain(c)))).collect();
+                let mut more = same.to_vec();
+                equals(cond, &mut more);
                 return parts.iter().any(|c| self.asks(c, &more, of));
             }
         }
@@ -503,6 +508,18 @@ impl Look<'_> {
             // What is not known counts as false: `NOT COALESCE(("a"."until" < $1), false)`.
             cond = cond.strip_prefix("COALESCE(").and_then(|c| c.strip_suffix(", false)")).map_or(cond, plain);
         }
+        // MySQL compares a text letter by letter as well, with the same column and the same value:
+        // `"a"."t" = $1 AND CAST(CONVERT("a"."t" USING utf8mb4) AS BINARY) <=> $1`.
+        if let Some((first, (c, v))) = cond.split_once(" AND CAST(CONVERT(").and_then(|(first, exact)| Some((first, exact.split_once(" USING utf8mb4) AS BINARY) <=> ")?))) {
+            let value = v.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if value && alone(c).is_some() && [" = ", " <=> "].iter().any(|w| first == format!("{c}{w}{v}")) {
+                cond = first;
+            }
+        }
+        // And no day is one without a value, or one of zeros: `"a"."day" IS NULL OR "a"."day" = '0000-00-00'`.
+        if let Some((c, _)) = cond.split_once(" IS NULL OR ").filter(|(c, zeros)| alone(c).is_some() && ZEROS.iter().any(|z| *zeros == format!("{c} = {z}"))) {
+            cond = &cond[..c.len() + " IS NULL".len()];
+        }
         if !cond.split('$').skip(1).all(|v| self.fixed(&format!("${v}"))) {
             return false;
         }
@@ -510,6 +527,13 @@ impl Look<'_> {
         let forms = [(" IS NOT NULL", "<>"), (" IS NULL", "="), (" IS NOT DISTINCT FROM ", "="), (" IS DISTINCT FROM ", "<>"), (" <=> ", "="), (" IN ", "="), (" <> ", "<>"), (" <= ", "<="), (" >= ", ">="), (" = ", "="), (" < ", "<"), (" > ", ">")];
         let found = forms.iter().find_map(|(form, how)| top(cond, form).map(|at| (&cond[..at], *how, &cond[at + form.len()..])));
         let (column, how, with) = found.unwrap_or((cond, "=", "true"));
+        let (column, with) = (known(column), known(with));
+        // MySQL has days of zeros, which are none: `"a"."day" > '0000-00-00'` is `.day != none`.
+        let (how, with) = match (how, ZEROS.contains(&with)) {
+            (">", true) => ("<>", ""),
+            ("=", true) => ("=", ""),
+            _ => (how, with),
+        };
         // `where 2 != .n` has the value first.
         let (column, how, with) = if !column.contains('"') && last(with).is_some() { (with, turned(how), column) } else { (column, how, with) };
         let given: Vec<&str> = with.split('$').skip(1).filter_map(|v| self.given(&format!("${v}"))).collect();
@@ -526,7 +550,7 @@ impl Look<'_> {
         if let (true, Some(_), "=" | "<>") = (inside != column, is_true, how) {
             return self.line(&if how == "=" { inside.to_owned() } else { format!("NOT ({inside})") }, of);
         }
-        if let Some(c) = last(column).filter(|_| !column.contains([' ', '('])) {
+        if let Some(c) = alone(column) {
             let same = |v: &String| match v.as_str() {
                 "none" => with.is_empty() || given.iter().any(|g| g.contains("None")),
                 "true" => is_true.is_some(),
@@ -568,7 +592,36 @@ fn plain(cond: &str) -> &str {
 fn equal(cond: &str) -> Option<(&str, &str)> {
     let (column, value) = cond.split_once(" = ")?;
     let value = value.split("::").next()?;
-    (value.strip_prefix('$')?.bytes().all(|b| b.is_ascii_digit())).then_some((last(column)?, value))
+    (value.strip_prefix('$')?.bytes().all(|b| b.is_ascii_digit())).then_some((alone(column)?, value))
+}
+/// The columns that have to be equal to a value for this to be true, also in an `and` inside
+/// an `and`: `(("a"."code" = $1) AND "a"."open") AND ...`.
+fn equals<'c>(cond: &'c str, out: &mut Vec<(&'c str, &'c str)>) {
+    let cond = plain(cond);
+    if split(cond, " OR ").len() == 1 {
+        match &split(cond, " AND ")[..] {
+            [one] => out.extend(equal(one)),
+            parts => parts.iter().for_each(|c| equals(c, out)),
+        }
+    }
+}
+/// How MySQL writes that there is no day, or no moment.
+const ZEROS: [&str; 2] = ["'0000-00-00'", "'0000-00-00 00:00:00'"];
+/// A column as the program knows it. One of another program is read as the type that the
+/// program gives it, like `"a"."day"::date`, and one in MySQL without its days of zeros:
+/// `CASE WHEN "a"."day" > '0000-00-00' THEN "a"."day" END`.
+fn known(column: &str) -> &str {
+    let types = ["bigint", "uuid", "text", "boolean", "date", "numeric", "double precision", "timestamp with time zone", "time without time zone"];
+    if let Some(c) = types.iter().find_map(|t| column.strip_suffix(t)?.strip_suffix("::")).filter(|c| c.ends_with('"')) {
+        return c;
+    }
+    let real = |z: &&str| column.strip_prefix("CASE WHEN ")?.strip_suffix(" END")?.split_once(&format!(" > {z} THEN ")).filter(|(a, b)| a == b).map(|c| c.0);
+    ZEROS.iter().find_map(real).unwrap_or(column)
+}
+/// The name of a column, if this is one column and nothing else. Between its quotes, a name
+/// can have a space: `"a"."edit code"`.
+fn alone(column: &str) -> Option<&str> {
+    last(column).filter(|_| column.split('"').step_by(2).all(|s| !s.contains([' ', '('])))
 }
 /// The name of a column, without that of its table.
 fn last(column: &str) -> Option<&str> {
@@ -650,6 +703,48 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
         let (p, made, all) = analyze(&s);
         assert!(all.is_empty(), "{all:?}");
         (p, made.rust)
+    }
+    /// What a line of a table of another program looks like in a query, in Postgres and in MySQL.
+    /// Each program is right, and is not any more once that condition says something else.
+    #[test]
+    fn reads_the_lines_of_tables_of_others() {
+        let far = "settings { there_db: SecretKey }\ndatabase there mysql settings.there_db\n";
+        let start = "table User { email: Email unique password: Password }\nenum S { Open, Hidden }\n";
+        let paper = |there: &str, line: &str| format!("table Paper existing \"papers\"{there} owned by owner {{ owner: Id<User> title: Text max 120 public: Bool = false state: S name: Text max 9 as \"the name\" day: Date? at: Time?\n  read by everyone where {line} }}\nroute GET \"/p/{{id: Id<Paper>}}\" access public uses db.read {{ return json(db.one(Paper for everyone where .id == id)?.title) }}\n");
+        let twin = |there: &str, line: &str| format!("table A existing \"a\"{there} {{ id: Int code: Text max 60 unique }}\ntable B existing \"b\"{there} {{ id: Int to_a: Id<A>? flag: Bool\n  delete by signed_in where .to_a {line} none }}\nroute POST \"/q\" access public(visitor) form {{ c: Id<A> }} uses db.write {{ return json(db.delete(B for visitor where .to_a == form.c and .flag)) }}\n");
+        let (pg, my) = (|line: &str| format!("{start}{}", paper("", line)), |line: &str| format!("{far}{start}{}", paper(" in there", line)));
+        for (text, wrong) in [
+            (pg(".public"), &[(r#"\"papers\".\"public\"::boolean"#, r#"\"papers\".\"title\"::text"#), (r#"AND \"papers\".\"public\"::boolean"#, r#"AND NOT \"papers\".\"public\"::boolean"#), (r#"\"public\"::boolean"#, r#"\"public\"::boolean or true"#)][..]),
+            (pg("not .public"), &[(r#"(NOT \"papers\".\"public\"::boolean)"#, r#"\"papers\".\"public\"::boolean"#)]),
+            (pg(".day != none"), &[(r#"\"day\"::date IS NOT NULL"#, r#"\"day\"::date IS NULL"#), (r#"\"day\"::date IS NOT NULL"#, r#"\"day\"::date::text IS NOT NULL OR true"#)]),
+            (pg(".at == none"), &[("IS NULL", "IS NOT NULL")]),
+            (pg(".name != \"x\""), &[(r#"\"the name\" <> $2"#, r#"\"the name\" = $2"#), ("rt::loose(cx, p2)", "rt::loose(cx, p1)"), (r#"\"the name\" <> $2"#, r#"\"the name\" <> $1"#)]),
+            (pg(".state == S.Open"), &[(r#"\"state\" = $2"#, r#"\"state\" <> $2"#), ("E_S::V_Open", "E_S::V_Hidden")]),
+            (my(".day != none"), &[("> '0000-00-00'", ">= '0000-00-00'"), ("> '0000-00-00'", "> '0000-00-00' OR true"), (r#"\"day\" > '0000-00-00'"#, r#"\"at\" > '0000-00-00'"#)]),
+            (my(".at == none"), &[("IS NULL OR", "IS NOT NULL OR"), ("= '0000-00-00 00:00:00'", "> '0000-00-00 00:00:00'"), ("= '0000-00-00 00:00:00'", "<> '0000-00-00 00:00:01'")]),
+            (my("not (.day == none)"), &[("(NOT (", "((")]),
+            (my(".state != S.Hidden"), &[(r#"(NOT (\"papers\".\"state\" = "#, r#"((\"papers\".\"state\" = "#), ("E_S::V_Hidden", "E_S::V_Open")]),
+            (my(".name != \"x\""), &[(r#"(NOT (\"papers\".\"the name\" = "#, r#"((\"papers\".\"the name\" = "#), (r#"CONVERT(\"papers\".\"the name\" "#, r#"CONVERT(\"papers\".\"title\" "#), (r#"AS BINARY) <=> "), Part::Value(1)"#, r#"AS BINARY) <=> "), Part::Value(0)"#), (r#"(NOT (\"papers\".\"the name\" = "#, r#"(NOT (\"papers\".\"title\" = "#)]),
+            (format!("{far}{start}{}", twin(" in there", "!=")), &[(r#"\"to_a\" = "#, r#"\"to_a\" <> "#), (r#"Part::Value(0), Part::Sql(" IS NOT NULL)")"#, r#"Part::Value(1), Part::Sql(" IS NOT NULL)")"#), (r#"(\"to_a\" = "), Part::Value(0), Part::Sql(") AND "#, r#"(\"to_a\" = "), Part::Value(0), Part::Sql(") OR "#)]),
+            (format!("{start}{}", twin("", "==")), &[(r#"\"to_a\" = $1"#, r#"\"to_a\" <> $1"#), (r#"(\"to_a\" = $1::bigint) AND"#, r#"(\"to_a\" = $1::bigint) OR"#), ("($1::bigint::bigint IS NULL)", "($2::bigint IS NULL)")]),
+        ] {
+            let s = Source::new(text.clone(), vec![("a.opl".into(), 0)], ".".into());
+            let (p, made, all) = analyze(&s);
+            assert!(all.is_empty(), "{text}: {all:?}");
+            for (from, to) in wrong {
+                let line = made.rust.lines().find(|l| l.starts_with("static Q") && l.contains(from) || !l.starts_with("static ") && from.starts_with("rt::") && l.contains(from) || from.starts_with("E_S") && l.contains(from) && l.contains("let p")).unwrap_or_else(|| panic!("{from} is not in {}", made.rust.lines().filter(|l| l.starts_with("static Q") || l.contains("let p")).collect::<Vec<_>>().join("\n")));
+                assert_ne!(check(&made.rust.replace(line, &line.replacen(from, to, 1)), &p), vec![], "{text}: {from} -> {to}");
+            }
+        }
+    }
+    /// The one who knows the code may do it, also when its column has a space in its name.
+    #[test]
+    fn a_name_can_have_a_space() {
+        let text = "table User { email: Email unique password: Password }\ntable Sheet owned by who { who: Id<User> cascade title: Text max 90 edit: Text max 60 unique as \"edit code\"\n  read, delete by .edit }\nroute POST \"/s\" form { code: Text max 60 } access public uses db.write { db.delete(Sheet with form.code where .edit == form.code) return redirect(\"/s\") }\nroute GET \"/s\" access public { return plain_text(\"x\") }\nroute POST \"/new\" access signed_in(user) uses db.write, random { if let new = db.insert(Sheet { who: user.id, title: \"t\", edit: random.token() }) { return json(new.id) } return not_found() }\n";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, made, all) = analyze(&s);
+        assert!(all.is_empty(), "{all:?}");
+        assert_ne!(check(&made.rust.replace(r#"(\"edit code\" = $1"#, r#"(\"title\" = $1"#), &p), vec![]);
     }
     /// Takes a condition out of each query, and gives each somebody else's id, and this sees all of it.
     #[test]

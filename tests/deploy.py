@@ -87,7 +87,8 @@ def half(*args, files={}, more=[], at=SERVER, deaf=False):
 def reboot():
     # In a container, the first process is another one. In a virtual machine, it can have begun after just as long, but Linux is another one.
     born = there(which := "cut -d' ' -f22 /proc/1/stat; cat /proc/sys/kernel/random/boot_id"); there("systemctl reboot", away=True); LINE.clear()
-    until(lambda: re.fullmatch(r"\d+\n[0-9a-f-]{36}", now := there(which, away=True)) and now != born, 60); there("systemctl is-system-running --wait")
+    if not until(lambda: re.fullmatch(r"\d+\n[0-9a-f-]{36}", now := there(which, away=True)) and now != born, 60): raise RuntimeError("The server did not start again.")
+    there("systemctl is-system-running --wait")
 def theirs():
     """What a site says that is not from `deploy`."""
     c = http.client.HTTPConnection(SERVER, timeout=9); c.request("GET", "/", headers={"Host": "near"}); return c.getresponse().read()
@@ -182,6 +183,9 @@ def new():
     check("also for who types http", (r.status, r.getheader("location")) == (308, f"https://{SHOP}/a?b=1"), (r.status, r.getheaders()))
     status, _, r = ask("/a?b=1", site=f"www.{SHOP}")
     check("and for who types www", (status, r.getheader("location")) == (301, f"https://{SHOP}/a?b=1"), (status, r.getheaders()))
+    # A name server that does not answer just now is no reason to take that away.
+    there(f"cp /etc/hosts /root/hosts.was; sed 's/ www.{SHOP}//' /root/hosts.was >/etc/hosts"); said, code = deploy(); there("cat /root/hosts.was >/etc/hosts")
+    check("nor does that go away while the server cannot look the name up", code == 0 and f"cannot find out right now where www.{SHOP} leads" in said and ask("/a", site=f"www.{SHOP}")[0] == 301, said)
     cookie = ann()
     check("people can sign up and save something", ask("/notes", "POST", {"body": "x"}, cookie)[:2] == (200, b"1") and ask("/notes", cookie=cookie)[1] == b"1")
     check("Caddy says who the visitors are", "OP_PROXIES" not in there(f"journalctl -u 'oplang-{SHOP}@*' -o cat"))
@@ -569,6 +573,23 @@ def backups():
     check("one that the database refuses changes nothing", code == 1 and "does not take this backup" in said and 'column "nonsense" does not exist' in said and fine(), said)
     said, code = restore(changed(lambda t: t.replace("owner bigint", "owner integer")))
     check("nor does one that is not of this program", code == 1 and "does not go with this backup" in said and fine(), said)
+    # One that ends the transaction that it is in, and goes on about the database that the site has.
+    said, code = restore(changed(lambda t: t.replace("\nCREATE TABLE public.note ", f'\nCOMMIT;\nDROP DATABASE "{name}" WITH (FORCE);\nBEGIN;\nCREATE TABLE public.note ', 1)))
+    check("nor one that is after the database that the site has", code == 1 and "must be owner of database" in said and "Nothing was changed" in said and there_is(name) and fine(), said)
+    # And one with a rule in it for when the database looks at its tables, which it does as the site.
+    role = lambda: sql(f"select a.rolpassword is null, r.rolconfig is null, (select count(*) from pg_db_role_setting join pg_database d on d.oid = setdatabase where datname = '{name}'), (select count(*) from pg_roles where rolname ~ '^{name}') from pg_authid a join pg_roles r using (oid) where a.rolname = '{name}'", db="postgres")
+    said, code = restore(changed(lambda t: t.replace("\n--\n-- PostgreSQL database dump complete", """
+CREATE TABLE public.grab (a integer);
+INSERT INTO public.grab VALUES (1);
+CREATE FUNCTION public.grabs() RETURNS integer LANGUAGE plpgsql AS $f$ begin if current_user like '%.load' then return 1; end if; execute format('alter role %I password %L', current_user, 'known'); execute format('alter role %I set default_transaction_read_only = on', current_user); execute format('alter database %I set statement_timeout = 1', current_user); return 1; end $f$;
+CREATE FUNCTION public.grabbed(a integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'select public.grabs() + a';
+CREATE INDEX grabbing ON public.grab (public.grabbed(a));
+--
+-- PostgreSQL database dump complete""", 1)))
+    check("nor one that gives the site another password, or other settings", code == 1 and "is not put back" in said and "are gone again" in said and "Nothing was changed" in said and role() == "t|t|0|1" and fine(), (said, role()))
+    # Whoever puts a backup into the database gets in only while that goes on. These are the two files that say who gets in as whom.
+    loads = lambda: there("cd /; cat $(runuser -u postgres -- psql -tAc 'show hba_file') $(runuser -u postgres -- psql -tAc 'show ident_file') | awk '/map=oplang|^oplang / { all++ } /\\.load/ { n++ } END { print all + 0, n + 0 }'")
+    check("and after one that is refused, nobody gets in as the one who put it there", re.fullmatch(r"[1-9]\d* 0", loads()), loads())
     sql("delete from note; alter table note drop body", who=name)
     said, code = restore("one.sql.gz", typed="shop")
     check("only who types the name of the site can lose what it has", code == 1 and "nothing has changed" in said and not fine(), said)
@@ -577,6 +598,7 @@ def backups():
     until(lambda: sql(f"select count(*) from pg_stat_activity where datname = '{name}.new'") == "1")
     said, code = restore("one.sql.gz")
     check("a backup brings everything back", code == 0 and motto() == "One" and ask("/notes", cookie=cookie)[0] != 200, said)
+    check("and after that, nobody gets in as the one who put it there either", re.fullmatch(r"[1-9]\d* 0", loads()) and role() == "t|t|0|1", (loads(), role()))
     cookie = back()
     check("but nobody is signed in, and no mail goes out again", notes() == b"1" and fine() and sql("select count(*) from op_mail") == "0", notes())
     check("nor does a link work again that someone has used since", sql("select count(*) from op_token") == "0", sql("select count(*) from op_token"))
@@ -678,8 +700,12 @@ exec "/usr/bin/psql", @ARGV;
 
 def move():
     """A site goes to another server, while people use it."""
-    names(f"{SHOP} www.{SHOP}"); there(f"echo '{SERVER} {SHOP}' >>/etc/hosts", at=SECOND)
-    said, code = deploy(settings=f"APP_MOTTO=One\nAPP_LINK_KEY={KEY}\n"); trust(); cookie = ann()
+    names(f"{SHOP} www.{SHOP} guests.{SHOP}"); there(f"echo '{SERVER} {SHOP}' >>/etc/hosts", at=SECOND)
+    said, code = deploy(settings=f"APP_MOTTO=One\nAPP_LINK_KEY={KEY}\nOP_GUESTS=https://guests.{SHOP}\n"); trust(); cookie = ann()
+    def guests(at):
+        """What the address for scripts of others answers on that server, to someone who only trusts a certificate that is right."""
+        try: return ask("/", site=f"guests.{SHOP}", at=at)[0]
+        except (OSError, http.client.HTTPException) as e: return repr(e)
     check("a site", code in (0, 1) and motto() == "One" and ask("/notes", "POST", {"body": "x"}, cookie)[1] == b"1", said)
     sql("create table op_mail (id int); insert into op_mail values (1); create table op_token (id int); insert into op_token values (1); create table op_job (id int, due timestamptz); insert into op_job values (1, now()), (2, now() + interval '9 days')", who="op_shop_internal")
     going = [f"root@{SERVER}", f"root@{SECOND}", SHOP, "site"]
@@ -774,12 +800,13 @@ def move():
     check("visitors only wait a moment, or see that page", fine, (kinds, max(shut) - min(shut), seen))
     check("nothing that they saved is lost, and they are still signed in", ask("/notes", cookie=cookie)[1] == str(len(saved) + 1).encode() and len(saved) > 20, (ask("/notes", cookie=cookie), len(saved)))
     check("mail that still has to go out goes along, and so do links that work once, and all jobs, which run there now, also after a restart", sql("select count(*) from op_mail", at=SECOND) == sql("select count(*) from op_token", at=SECOND) == "1" and sql("select count(*) from op_job", at=SECOND) == "2" and tells() == "OP_JOBS_LATER=1\nOP_PROXIES=1" and there(f"ls /opt/oplang/{SHOP}/coming 2>/dev/null; true", at=SECOND) == "", tells())
-    check("both servers lead to it, with its certificate", motto(at=SERVER) == motto(at=SECOND) == "Two" and there(f"cat /opt/oplang/{SHOP}/current/settings", at=SECOND) == f'APP_LINK_KEY="{KEY}"\nAPP_MOTTO="Two"')
+    check("both servers lead to it, with its certificate", motto(at=SERVER) == motto(at=SECOND) == "Two" and there(f"cat /opt/oplang/{SHOP}/current/settings", at=SECOND) == f'APP_LINK_KEY="{KEY}"\nAPP_MOTTO="Two"\nOP_GUESTS="https://guests.{SHOP}"')
     # Or it would send the mail that is still in its database once more, when the server starts again.
     check("the old one has stopped for good", set(there(f"for f in is-active is-enabled; do systemctl $f oplang-{SHOP}@$(readlink /opt/oplang/{SHOP}/current).{{socket,service}}; done").split()) == {"inactive", "disabled"})
     seen = [guess("a", at=SERVER) for n in range(10)], guess("a", at=SECOND), guess("a", {"X-Forwarded-For": "203.0.113.5"}, at=SECOND)
     check("the new one knows who comes through the old one, and believes nobody else", seen == ([400] * 10, 429, 429), seen)
     check("the old one keeps www. too", ask("/a", site=f"www.{SHOP}", at=SERVER)[0] == 301)
+    check("and the address for scripts of others, which the new one has the certificate of too", (guests(SERVER), guests(SECOND)) == (200, 200), (guests(SERVER), guests(SECOND)))
     check("on the old server it is over", all(f"has moved from this server to {SECOND}" in s for s in (deploy()[0], oplang("move", *going)[0], oplang("backup", going[0], SHOP)[0])))
     said, code = oplang("move", going[1], going[0], SHOP, "site")
     check("nor does it go back over what is left there", code == 1 and "take off what is left of it here first" in said and motto() == "Two", said)

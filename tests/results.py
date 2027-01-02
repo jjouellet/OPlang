@@ -373,7 +373,7 @@ def queries(r, table, n):
     out = []
     head = lambda i, more="": f'route GET "/{table.lower()}/{i}/{{id: Id<{table}>}}" access public uses db.read{more} {{\n  let p = db.one({table} where .id == id)?\n  '
     for i in range(n):
-        s = Asks(r, table == "Row"); (c, cf), (o, sort) = s.test(2), s.order(); kind = r.randrange(5)
+        s = Asks(r, table == "Row"); (c, cf), (o, sort) = s.test(2), s.order(); kind = r.randrange(6)
         fit = lambda rows, me, cf=cf: [x for x in rows if cf({**x, "me": me})]
         if kind < 3:
             few, skip = r.choice([3, 1000, 1000]), r.choice([0, 0, 2])
@@ -386,6 +386,14 @@ def queries(r, table, n):
                 xs = [{**x, "me": me} for x in fit(rows, me)]; ms = [x["m"] for x in xs if x["m"] is not None]
                 return {"n": len(xs), "sum": whole(sum(map(af, xs))), "money": str(rounded(sum(map(mf, xs), D(0)), 2)), "low": min(ms, default=None), "high": max([x["d"] for x in xs]).isoformat() if xs else None, "mean": sum(x["k"] for x in xs) / len(xs) if xs else None}
             out.append(("GET", text, total, "total"))
+        elif kind == 5:
+            # Two queries load different columns of the same rows, and those are still the same rows.
+            d, df = Asks(r, table == "Row").test(2)
+            text = f"type W{table}{i} {{ rest: [Id<{table}>], some: Bool, every: Bool, ns: [Int] }}\n" + head(i) + f"let a = db.all({table} where .part == 1 and ({c}) order .id limit 1000)\n  let b = db.all({table} where .part == 1 and ({d}) order .id limit 1000)\n  return json(W{table}{i} {{ rest: [x.id for x in a.without(p)], some: a.has_any(b), every: a.has_all(b), ns: [x.n for x in b] }})\n}}"
+            def whole_rows(rows, me, fit=fit, df=df):
+                a = sorted(x["id"] for x in fit(rows, me)); b = sorted((x for x in rows if df({**x, "me": me})), key=lambda x: x["id"])
+                return {"rest": [i for i in a if i != me["id"]], "some": any(x["id"] in a for x in b), "every": all(x["id"] in a for x in b), "ns": [x["n"] for x in b]}
+            out.append(("GET", text, whole_rows, "rows"))
         else:
             by = r.choice(["c", "b", "k", "m"]); a, af = s.number(1); kinds = COLS[by][0]
             text = f"type G{table}{i} {{ by: {kinds}, n: Int, sum: Int, low: Int }}\n" + head(i) + f"return json(db.group({table} into G{table}{i} {{ by: .{by}, n: count(), sum: sum({a}), low: min(.n) }} where .part == 1 and ({c}) order .n desc, .low limit 1000))\n}}"
@@ -548,6 +556,8 @@ def refused(dir):
 
 # Changes that nothing was compared for.
 left_out = [0]
+# Calculations of which the guide does not say what comes out test nothing. There are always a few: how many of all, and how many may be.
+no_result, calculations, FEW = [0], [0], 0.03
 def compare(seed, name="results"):
     """Builds one program, asks for everything in it, and gives how much that was and what is wrong."""
     r, dir = random.Random(seed), f"{HOME}/{name}"; parts, calculated, asked, changed = program(r)
@@ -577,8 +587,9 @@ def compare(seed, name="results"):
                 if (a[0], a[1]) != (200, str(x["id"])): return tried, [f"adding to {t}: {a[:2]}\n{x}"]
         for i, (t, e, f) in enumerate(calculated):
             for x in given[:10]:
+                calculations[0] += 1
                 try: want = f(x)
-                except Unsure: continue
+                except Unsure: no_result[0] += 1; continue
                 except Ends: want = Ends
                 s, text, _ = get(f"/c/{i}/{x['id']}"); tried += 1
                 got = json.loads(text).get("v") if s == 200 else Ends if s == 500 else s
@@ -636,5 +647,7 @@ if __name__ == "__main__":
         except Exception as e: raise RuntimeError(f"This happened with seed {at}") from e
         tried, n, wrong = tried + more, n + 1, [f"{at}: {w}" for w in wrong]
     for w in wrong[:int(os.environ.get("MOST", 3))]: print("FAIL", w, "\n")
-    print(f"{tried} results in {n} random programs (seed {seed}): " + (f"{len(wrong)} are wrong" if wrong else "all fine") + f", without {left_out[0]} changes that cannot be compared" * bool(left_out[0]))
-    sys.exit(bool(wrong))
+    print(f"{tried} results in {n} random programs (seed {seed}): " + (f"{len(wrong)} are wrong" if wrong else "all fine") + f", without {no_result[0]} of {calculations[0]} calculations" * bool(no_result[0]) + f", without {left_out[0]} changes" * bool(left_out[0]) + " that cannot be compared" * bool(no_result[0] or left_out[0]))
+    # What cannot be compared is not tested, and the count of results does not show that.
+    if too_many := no_result[0] > FEW * calculations[0]: print(f"FAIL {no_result[0]} of {calculations[0]} calculations cannot be compared, and that is more than {FEW:.0%}")
+    sys.exit(bool(wrong) or too_many)

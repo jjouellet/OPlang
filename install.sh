@@ -44,7 +44,12 @@ main() {
     return 0
   fi
   dir=${OPLANG_DIR:-${HOME:?}/.local/bin}
-  mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ] || stop "you cannot write in $dir. OPLANG_DIR can name another folder."
+  if ! mkdir -p "$dir" 2>/dev/null || ! [ -w "$dir" ]; then
+    [ -z "${OPLANG_UPDATES:-}" ] || stop "you cannot write in $dir, where this oplang is. Whoever put it there can update it."
+    stop "you cannot write in $dir. OPLANG_DIR can name another folder."
+  fi
+  # `mv` would put it into that folder, and say nothing.
+  [ ! -d "$dir/oplang" ] || stop "$dir/oplang is a folder. OPLANG_DIR can name another place for it."
   # Next to where it goes, so that it can take the place of the old one in a single step.
   tmp=$(mktemp -d "$dir/.oplang.XXXXXXXXXX"); trap 'rm -rf "${tmp:?}"' EXIT; trap 'exit 1' HUP INT TERM
   echo "Getting oplang $version for $kind..."

@@ -56,7 +56,11 @@ guest both "/pick.js" light and dark takes [Text]
 guest keep "/keep.js" own address
 route GET "/me" access public uses request { return plain_text(cookie.get("who") ?? "nobody") }
 route POST "/me" access public uses cookies { cookie.set("who", "ann", 9) return redirect("/cages") }
-// Only for whoever has the cookie.
+// Only for whoever has the cookie, and that can be over while a page is open.
+route GET "/mine" access public uses request, db.read {
+  return if cookie.get("who") == "ann" { page("Mine", <ul id="mine" live>{for m in db.all(Message order .id desc limit 5) { <li id="mine{m.id}">{m.text}</li> }}</ul>) } else { not_found() }
+}
+route POST "/leave" access public uses cookies { cookie.remove("who") return redirect("/plain") }
 route GET "/picture" access public uses request { return if cookie.get("who") == "ann" { redirect("/dot.svg") } else { not_found() } }
 route GET "/cages" access public {
   return page("Cages", <form method="post" action="/report"><guest is="steal" title="Attack" takes={Loot { secret: "only-this <\"&>" }} name="report"/><button>Go</button></form>)
@@ -103,12 +107,12 @@ route GET "/near" access public query { lat: Float? min -90 max 90, lng: Float? 
     <button type="button" locate="We could not find out.">Near me</button><p id="is" live>{query.lat ?? 0.0} {query.lng ?? 0.0}</p></form>)
 }
 // What copies, and times that the browser writes.
-route GET "/small" access public query { n: Int? min 0 max 9 } {
+route GET "/small" access public query { n: Int? min 0 max 9, m: Int? min 10 max 99 } {
   let then = date("2026-01-02").at(time_of_day("03:04:05"), zone("UTC"))
   return page("Small", <main><code id="key">a  b</code> <button type="button" copy="key" copied="Copied"><b>Copy</b></button>
     <input id="field" value="in a field" aria-label="Field"/> <button type="button" copy="field" copied="Copied">Copy the field</button>
-    <form action="/small" live><input name="n" type="number" value={query.n ?? 0} aria-label="N"/></form>
-    <p id="times" live>{query.n ?? 0} <time id="local" local={then}>{then.date()}</time> <time id="since" since={then}>{then.date()}</time> <time id="soon" since={then.plus_days(9_999)}>later</time></p></main>)
+    <form action="/small" live><input name="n" type="number" value={query.n ?? 0} aria-label="N"/><input name="m" type="number" min="10" aria-label="M"/></form>
+    <p id="times" live>{query.n ?? 0} {query.m ?? 0} <time id="local" local={then}>{then.date()}</time> <time id="since" since={then}>{then.date()}</time> <time id="soon" since={then.plus_days(9_999)}>later</time></p></main>)
 }
 route GET "/offline" access public { return page("Offline", <h1>No connection</h1>) }
 style """ .box { width: 500px; height: 300px } .night { color-scheme: dark; background: #111827; color: #e5e7eb } .day { color-scheme: light; background: #fff; color: #111 } .icon { color: rgb(1, 2, 3) } """

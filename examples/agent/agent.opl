@@ -8,7 +8,7 @@ program agent settings.agent_path { "AGENT_KEY": "{settings.agent_key}", "PATH":
 
 enum Model { Small, Large }
 enum RunState {
-  Waiting then Working
+  Waiting then Working or Failed
   Working then Done or Failed
   Done
   Failed
@@ -36,7 +36,8 @@ table Output {
 // These four work for the program, and not for someone who is signed in. So they say
 // `any_owner`, and which run it is about comes from the route that started them.
 job begin(id: Id<Run>) uses db.read, db.write, programs {
-  let r = db.one(Run any_owner where .id == id)?
+  // Someone can have stopped it before this runs. Then it does not wait any more, and nothing starts.
+  let r = db.one(Run any_owner where .id == id and .state == RunState.Waiting lock)?
   agent.start(r.id, ["--model={r.model}", "--print", "--", r.question], heard, ended)
   db.update(Run any_owner where .id == id and .state == RunState.Waiting set .state = RunState.Working)
 }
@@ -47,7 +48,12 @@ job ended(id: Id<Run>, how: Ended) uses db.write {
   let state = if how.ok() { RunState.Done } else { RunState.Failed }
   db.update(Run any_owner where .id == id and .state == RunState.Working set .state = state, .why = "{how.why()}\n{how.errors()}".trim())
 }
-job stop(id: Id<Run>) uses programs { agent.stop(id) }
+// `agent.stop` does nothing for a run that `begin` has not started yet. So one that still
+// waits is stopped in its row, where `begin` looks.
+job stop(id: Id<Run>) uses db.write, programs {
+  db.update(Run any_owner where .id == id and .state == RunState.Waiting set .state = RunState.Failed, .why = "it was stopped")
+  agent.stop(id)
+}
 
 fn layout(title: Text, content: Html) -> Reply {
   return page(title, <main><h1>{title}</h1>{content}</main>)
@@ -161,6 +167,19 @@ test "a run that someone stops" {
   as agent end 0
   as ann get "/runs/1"
   assert text contains "it was stopped"
+}
+
+test "a run that someone stops before it starts" {
+  let hash = password.hash("a long password")
+  let ann = db.insert(User { email: "ann@example.com", password: hash, may_run: true })?
+  let early = db.insert(Run { person: ann.id, model: Model.Small, question: "Too early" })
+  as ann post "/login" { email: "ann@example.com", password: "a long password", new: "no" }
+  as ann post "/runs/{early.id}/stop"
+  // In a test, jobs run when the agent says something. So another run lets the stop happen.
+  as ann post "/runs" { question: "What is new?", model: "Small" }
+  as agent say ["Let me see."]
+  as ann get "/runs/{early.id}"
+  assert text contains "Failed" and text contains "it was stopped"
 }
 
 test "a run whose server has stopped is over" {

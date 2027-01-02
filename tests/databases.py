@@ -106,6 +106,9 @@ route GET "/invoices" access public query { stage: Stage? } uses db.read {
   let all = db.all(Invoice into Bill { id: .id, name: .customer.name, stage: .stage, total: .total, due: .due, vip: .more } order .total limit 50)
   return json([b for b in all if query.stage == none or b.stage == query.stage])
 }
+route POST "/customers/{id: Id<Customer>}/since" access public form { day: Date, at: TimeOfDay, zone: Zone } uses db.write {
+  return json(db.update(Customer where .id == id set .since = form.day.at(form.at, form.zone)))
+}
 route GET "/invoices/paid" access public uses db.read { return json([i.total for i in db.all(Invoice where .stage == Stage.Paid order .id limit 50)]) }
 type PerStage { stage: Stage n: Int total: Decimal<2> }
 route GET "/invoices/totals" access public uses db.read { return json(db.group(Invoice into PerStage { stage: .stage, n: count(), total: sum(.total) } order .total limit 9)) }
@@ -240,6 +243,7 @@ table Bill existing "bills" in market {
   note: Text? max 10
   sent: Time?
   index .customer
+  index .due, .id
   // Left out: `data`, which is json. To use it, write a `type` for what is in there
 }
 
@@ -299,7 +303,7 @@ route POST "/" access public uses db.write { return json(db.insert(Customer { na
 MARKET_SQL = """
 create table customers (id int unsigned not null auto_increment primary key, email varchar(190) not null unique, full_name varchar(80) character set latin1 not null, `created at` datetime not null default current_timestamp,
   plan char(4), labels json not null, active tinyint(1) not null default 1, vip bit(1) not null default b'0', score float, born date, wakes time, points bigint unsigned not null default 0, before_that smallint not null default 0, secret text, key (full_name), key (plan));
-create table bills (id char(36) not null primary key, customer_id int unsigned not null, state enum('pending', 'paid', 'it''s off') not null default 'pending', total decimal(12,2) not null, due date, note varchar(10), data json, sent timestamp(6) null,
+create table bills (id char(36) not null primary key, customer_id int unsigned not null, state enum('pending', 'paid', 'it''s off') not null default 'pending', total decimal(12,2) not null, due date, note varchar(10), data json, sent timestamp(6) null, key (due, id),
   foreign key (customer_id) references customers(id) on delete cascade);
 create table words (`key` varchar(40) not null primary key, value text not null);
 create table log (at datetime(6) not null, line text not null, key (at));
@@ -562,6 +566,9 @@ route GET "/posts" access public uses db.read {
   return json([[p.title, if let o = p.out { "{o.date()}" } else { "-" }, if let d = p.due { "{d}" } else { "-" }] for p in db.all(Post order .id limit 100)])
 }
 route GET "/made" access public uses db.read { return json([p.made for p in db.all(Post order .id limit 100)]) }
+route POST "/posts/{id: Id<Post>}/made" access public form { day: Date, at: TimeOfDay, zone: Zone } uses db.write {
+  return json(db.update(Post where .id == id set .made = form.day.at(form.at, form.zone)))
+}
 route GET "/due" access public query { day: Date? } uses db.read, clock {
   let day = query.day ?? date("2026-04-01")
   return json(Found {
@@ -631,18 +638,18 @@ route POST "/seat" access public form { course: Id<Course> } uses db.read, db.wr
 }
 """
 MISDESK_SQL = """
-create table orders (id int not null auto_increment primary key, state enum('new', 'paid') not null default 'new', kinds set('a', 'b') not null);
+create table orders (id int not null auto_increment primary key, state enum('new', 'paid') not null default 'new', kinds set('a', 'b') not null, mood enum('good', '') not null default 'good', twice int as (char_length(state) * 2) virtual);
 create table docs (slug varchar(40) character set utf8mb4 collate utf8mb4_bin not null primary key);
 create table pages (id int not null auto_increment primary key, doc varchar(40) character set utf8mb4 collate utf8mb4_general_ci not null, key (doc));
 """
 MISDESK = """
 settings { desk_db: SecretKey }
 database desk mysql settings.desk_db
-table Order existing "orders" in desk { id: Int state: Text max 9 kinds: Text max 40 }
+table Order existing "orders" in desk { id: Int state: Text max 9 kinds: Text max 40 mood: Text max 9 twice: Int? }
 table Again existing "misdesk.orders" in desk { id: Int state: Text max 9 }
 table Doc existing "docs" in desk { id: Text max 40 as "slug" }
 table Page existing "pages" in desk { id: Int doc: Id<Doc> }
-route POST "/" access public form { state: Text max 9 } uses db.write { return json(db.insert(Order { state: form.state, kinds: "a" }).id) }
+route POST "/" access public form { state: Text max 9 } uses db.write { return json(db.insert(Order { state: form.state, kinds: "a", mood: "good", twice: 2 }).id) }
 route GET "/" access public uses db.read { return json([db.count(Again), db.count(Doc), db.count(Page)]) }
 """
 PHOTOS = 'table Album {{ name: Text max 40 scan: File? {} }}\nroute GET "/" access public uses db.read {{ return json(db.count(Album)) }}'
@@ -663,6 +670,7 @@ create table visits (id int not null auto_increment primary key, name varchar(40
 create table tokens (id char(36) character set utf8mb4 collate utf8mb4_bin not null primary key, name varchar(40) not null);
 create view slow as select name from visits where id = 1 and sleep(3) = 0;
 create table names (id int not null auto_increment primary key, name varchar(40) not null, key (name)); insert into names (name) values ('Ann'), ('bob'), ('ann'), ('ANN'), ('Ann'), ('carl');
+create table kinds (id int not null auto_increment primary key, kind varchar(9) not null, key (kind)); insert into kinds (kind) values ('One'), ('one'), ('Óne'), ('ONE '), ('Two');
 insert into visits (name, seen, day, points, big, flag) select concat('v', a.d % 3), '2026-01-01' + interval a.d + 10 * b.d + 100 * c.d + 1000 * d.d minute, '2026-01-01' + interval a.d + 10 * b.d + 100 * c.d + 1000 * d.d day, 5, 5, 1 from digits a, digits b, digits c, digits d;
 insert into visits (name, seen, day, points, big, flag) values ('zero', '0000-00-00 00:00:00', '0000-00-00', 0, 0, 0), ('none', null, null, 0, 0, 0), ('some', '2026-02-01', '2026-02-01', 0, 0, 0), ('late', '2026-03-01', '2026-03-01', 0, 0, 0),
   ('yes', null, null, 7, 9000000000000000000, 1), ('odd', null, null, 0, 0, 2), ('less', null, null, 0, 0, -1), ('no', null, null, 0, 0, 0);
@@ -694,6 +702,8 @@ table Visit existing "visits" in there { id: Int name: Text max 40 seen: Time? d
 table Token existing "tokens" in there { id: Uuid name: Text max 40 }
 table Slow existing "slow" in there { id: none name: Text max 40 }
 table Named existing "names" in there { id: Int name: Text max 40 index .name }
+enum Kind { One, Two }
+table Sort existing "kinds" in there { id: Int kind: Kind index .kind }
 type Ref { id: Id<Order> }
 fn ids(orders: [Ref]) -> [Id<Order>] { return [o.id for o in orders] }
 fn titles(papers: [Title]) -> [Text] { return [p.title for p in papers] }
@@ -763,6 +773,11 @@ route GET "/visits/flags" access public uses db.read {
   return json([db.count(Visit where .flag in [true] and .name in some), db.count(Visit where .flag in [false] and .name in some), db.count(Visit where any(.flag == f for f in [true]) and .name in some), db.count(Visit where .flag == true and .name in some)])
 }
 route GET "/visits/per-flag" access public uses db.read { return json(db.group(Visit into PerFlag { flag: .flag, n: count() } where .name in ["yes", "odd", "less"] order .n limit 9)) }
+route GET "/visits/by-flag" access public uses db.read {
+  let some = ["yes", "odd", "less", "no"]
+  return json([[v.name for v in db.all(Visit where .name in some order .flag, .id limit 9)], [v.name for v in db.all(Visit where .name in some order .flag desc, .id limit 9)]])
+}
+route GET "/kinds" access public uses db.read { return json([db.count(Sort where .kind == Kind.One), db.count(Sort where .kind != Kind.One), db.count(Sort where .kind in [Kind.One]), db.count(Sort where not (.kind in [Kind.One, Kind.Two]))]) }
 route POST "/visits/among" access public body { ids: [Id<Visit>] max 100_000, names: [Text max 9] max 100_000 } uses db.read { return json([db.count(Visit where .id in body.ids), db.count(Visit where .name in body.names)]) }
 route GET "/tokens" access public uses db.read { return json([t.name for t in db.all(Token order .id limit 9)]) }
 route GET "/tokens/{id: Id<Token>}" access public uses db.read { return json(db.one(Token where .id == id)?.name) }
@@ -951,7 +966,7 @@ def twice():
     check("its own accounts by another name", all(x.startswith("exit 1") for x in said) and "public.user and user are two names" in said[0] and "op_session and public.op_session are two names" in said[1] and "are two names" in s.said() and "Listening" not in s.said(), (said, s.said()))
     # The names of two schemas only look the same.
     psql(db, "create schema other; create table other.user (id int primary key, email text not null, password text not null); alter database " + db + " set search_path = other, public; create table other.op_session (user_id int not null)")
-    check("another table with the same name is fine", "are two names" not in refused("peeks", db), refused("peeks", db))
+    check("another table with the same name is fine", "are two names" not in (said := refused("peeks", db)) and "the people who sign in are now those in user, and op_session is about others" in said, said)
     links = "create extension citext; create table docs (slug text primary key); create table pages (id int primary key, doc citext not null, sheet text not null); create index on pages (doc); create index on pages (sheet);"
     said = refused("links", database(links))
     check("a link that takes two ids for the same", said.startswith("exit 1") and "pages.doc takes different texts for the same, like `A` and `a` (citext), and docs.slug does not" in said and "pages.sheet" not in said, said)
@@ -1089,6 +1104,9 @@ def theirs():
     check("ids that are texts", [get("/settings/theme"), get("/settings/no"), post("/settings", name="size", value="9"), post("/settings", name="size", value="8"), get("/settings/size")] == ["dark", 404, True, False, "9"], s.said())
     check("a view, and rows without an id", get("/busy") == [{"customer": 1, "n": 2}, {"customer": 2, "n": 1}] and post("/log", text="hello") == 1, (get("/busy"), s.said()))
     check("a new customer", [post("/customers", mail="Cat@Example.com", name="Cat"), post("/customers", mail="CAT@example.com", name="Other")] == [3, 404], s.said())
+    # That table would keep a day of the year 10000, and then no page could list it any more.
+    moved = [post("/customers/2/since", day=day, at=at, zone=zone) for day, at, zone in (("9999-12-31", "18:59", "America/New_York"), ("9999-12-31", "19:00", "America/New_York"), ("0001-01-01", "00:00", "Asia/Tokyo"))]
+    check("a moment outside the years 1 to 9999 is not saved", moved == [1, 500, 500] and get("/customers")[1]["since"] == 253402300740 and psql(db, 'select "created at" from customers where id = 2') == "9999-12-31 23:59:00", (moved, get("/customers"), s.said()))
     check("a row of ours that points to one of theirs", [post("/remarks", customer=1, text="nice"), post("/remarks", customer=99, text="who")] == [1, 404] and get("/remarks") == [{"text": "nice", "name": "Ann", "mail": "ann@example.com"}], (get("/remarks"), s.said()))
     psql(db, "delete from customers where id = 1")
     check("never keeps that from going", get("/remarks") == [{"text": "nice", "name": None, "mail": "ann@example.com"}], (get("/remarks"), s.said()))
@@ -1291,6 +1309,9 @@ def days(which):
     check(f"{which}: and compares with none", isinstance(found, dict) and (found["same"], found["other"]) == (["a", "b"], ["c", "d"]), (found, s.said()))
     check(f"{which}: and for what it adds up", get("/sums") == {"days": [{"day": "2026-03-01", "n": 1}, {"day": "2026-04-01", "n": 1}, {"day": None, "n": 2}], "first": "2026-03-01", "last": "2026-04-01",
           "lines": [{"title": "a", "due": "2000-01-01"}, {"title": "b", "due": "2000-01-01"}, {"title": "c", "due": "2026-03-01"}, {"title": "d", "due": "2026-04-01"}]}, (get("/sums"), s.said()))
+    # That table would keep a day of the year 10000, some as one of only zeros, and then no page could list it any more.
+    moved = [s.ask("POST", "/posts/4/made", {"day": day, "at": at, "zone": zone})[:2] for day, at, zone in (("9999-12-31", "18:59", "America/New_York"), ("9999-12-31", "19:00", "America/New_York"), ("0001-01-01", "00:00", "Asia/Tokyo"))]
+    check(f"{which}: a moment outside the years 1 to 9999 is not saved", [status for status, _ in moved] == [200, 500, 500] and moved[0][1] == "1" and get("/made") == [1767225600] * 3 + [253402300740], (moved, get("/made"), s.said()))
     mysql(which, name, "set sql_mode = ''; insert into posts (title, made, due) values ('e', '0000-00-00 00:00:00', '2026-02-00')")
     said = migrate("days", db, **there)
     check(f"{which}: migrate says what does not fit", re.findall(r"\[note\] Database `site`: (.*)", said) == [
@@ -1363,7 +1384,8 @@ def misdesk(which):
     mysql(which, "", "drop database if exists misdesk; create database misdesk character set utf8mb4"); mysql(which, "misdesk", MISDESK_SQL)
     said = refused("misdesk", "nowhere", DATABASE_URL="", APP_DESK_DB=f"mysql://root:test@{MYSQLS[which]}/misdesk{SENDS}")
     for part in ["orders and misdesk.orders are two names for the same table", "orders.state is an enum, and the program writes to it. There, a text like `2` is the second choice, so its type is an enum of `new`, `paid`",
-                 "orders.kinds is a set, and the program writes to it", "pages.doc takes different texts for the same, like `A` and `a` (utf8mb4_general_ci), and docs.slug does not"]:
+                 "orders.kinds is a set, which can be more than one of its choices at once, and the program writes to it", "orders.mood is an enum with an empty choice, and the program writes to it. There, a text like `2` is the second choice, and no type of a program says what this is. Leave it out",
+                 "orders.twice is worked out by the database, and the program writes to it. Leave it out", "pages.doc takes different texts for the same, like `A` and `a` (utf8mb4_general_ci), and docs.slug does not"]:
         check(f"{which}: says what would go wrong: {part[:60]}", said.startswith("exit 1") and part in said, said)
     name, db = f"databases{next(numbers)}", database(PAID_SQL)
     mysql(which, "", f"drop database if exists {name}; create database {name} character set utf8mb4"); mysql(which, name, DESK_SQL)
@@ -1466,9 +1488,11 @@ def signs(which, get, s, said):
         want = {"plus": 7 + by, "less": by - 7, "times": 7 * by, "part": cut(7, by), "rest": 7 - by * cut(7, by), "turned": -7, "big": 9000000000000000000 + by}
         check(f"{which}: working with a number that is never below 0 there, and {by}", get("/visits/worked", by=by) == [want], (get("/visits/worked", by=by), s.said()))
     check(f"{which}: anything but 0 is true", get("/visits/flags") == [3, 0, 3, 3] and get("/visits/per-flag") == [{"flag": True, "n": 3}], (get("/visits/flags"), get("/visits/per-flag"), s.said()))
+    check(f"{which}: and sorts as true, whatever the number", get("/visits/by-flag") == [["no", "yes", "odd", "less"], ["yes", "odd", "less", "no"]], (get("/visits/by-flag"), s.said()))
+    check(f"{which}: a choice that is written in another way there is another one", get("/kinds") == [1, 4, 1, 3], (get("/kinds"), said, s.said()))
     ids = [get(f"/tokens/{c}cdef00-0000-4000-8000-00000000000{n}") for c, n in (("ab", 1), ("ab", 2), ("AB", 2))]
-    check(f"{which}: a uuid in capitals, where that is another one", ids[1:] == ["small"] * 2 and (ids[0] == "big" or "tokens.id: 1 row has a uuid with capitals there" in said), (ids, said, s.said()))
-    check(f"{which}: nor links that are written in another way", all(f"{table}.paper_id: 1 row has the id of a row of papers there, but written in another way" in said for table in ("helpers", "notes")) and said.count("[note]") == 4, said)
+    check(f"{which}: a uuid in capitals, where that is another one", ids == [404, "small", "small"] and "tokens.id: 1 row has a uuid with capitals there" in said, (ids, said, s.said()))
+    check(f"{which}: nor links that are written in another way", all(f"{table}.paper_id: 1 row has the id of a row of papers there, but written in another way" in said for table in ("helpers", "notes")) and said.count("[note]") == 5, said)
 
 def many(which, post, s):
     """Lists of all the values that a program allows. A query there has room for 65,535."""
@@ -1515,7 +1539,7 @@ def accounts():
           and psql(db, f"select crypt('eve pass word', password_hash) = password_hash, crypt('eve', password_hash) = password_hash from auth.members where mail = 'eve@example.com'") == "t|f", (stored("eve"), s.said()))
     check("the address is taken", post(s, "/join", email="eve@example.com", name="Eve", password="other pass word") is False and len(signs(s, "eve@example.com", "eve pass word")) == 64, s.said())
     check("a password that bcrypt would cut off", s.ask("POST", "/join", {"email": "long@example.com", "name": "L", "password": "é" * 37})[0] == 400 and stored("long") == "", s.said())
-    check("another password ends what was open", post(s, "/password", ann, password="ann has a new one") == 1 and get(s, "/me", ann) != 200 and len(signs(s, "ann@example.com", "ann has a new one")) == 64, s.said())
+    check("another password ends what was open", post(s, "/password", ann, password="ann has a new one") == 1 and get(s, "/me", ann) == 401 and len(signs(s, "ann@example.com", "ann has a new one")) == 64, s.said())
     ann = signs(s, "ann@example.com", "ann has a new one")
     psql(db, "update auth.members set password_hash = crypt('from the other', gen_salt('bf', 5)) where mail = 'ann@example.com'")
     check("also when the other program changes it", type(get(s, "/me", ann)) is int and len(signs(s, "ann@example.com", "from the other")) == 64, s.said())
@@ -1686,7 +1710,7 @@ def waits():
     done = lambda: psql(db, "select string_agg(text, ' ' order by text) from done"); left = lambda: psql(db, "select string_agg(input->>'text', ' ' order by id) from op_job")
     check("jobs that wait are still there after a restart", codes == [200] * 3 and until(lambda: done() == "new now") and until(lambda: left() == "later never"), (codes, done(), left(), on.said()[-500:])); on.stop()
 
-CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (described, "looks", "looksaway", "found", "foundaway"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
+CHECKS = {c.__name__: (c, programs) for c, *programs in [(secret, "column"), (described, "looks", "looksaway", "found", "foundaway"), (theirs, "shop", "wrong"), (mariadb, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (mysql8, "market", "teams", "words", "mismarket", "days", "desk", "misdesk", "there"), (silent, "desk"), (isolation, "desk"), (accounts, "members", "plain", "django"),(names, "one", "two"), (twice, "one", "again", "peek", "peeks", "sessions", "links", "othertags"), (forgotten, "one", "column", "table", "more", "less"), (large, "one", "two"), (rules, "one"), (waits, "waits"), (in_parts, "sheets", "noted"), (files_stay, "photos", "nophotos", "nofiles", "droppedphotos"), (both_go, "pair", "nopair"), (later_rules, "tags", "othertags")]}
 if __name__ == "__main__":
     # `build` only makes the programs, and `run` takes the ones that are there.
     only = sys.argv[1] if sys.argv[1:] in (["build"], ["run"]) else None

@@ -145,9 +145,13 @@ def jobs():
     busy.done(); s.sql("delete from ran; update op_job set due = now() where schedule is null")
     # What another version of the program has left.
     s.sql("insert into op_job (name, input) values ('old', '{}'), ('old', '{}'), ('note', '{\"title\": \"x\"}'); update op_job set name = 'nightly every day at 04:00:00 in Europe/Paris', due = '2090-01-01' where schedule = 'nightly'; insert into op_job (name, input, schedule) values ('gone every 5 minutes', '{}', 'gone')")
+    # And what nobody ran again after it did not work, of the program itself and of a person, from 31 days ago and from 29.
+    s.sql("insert into op_job (name, input, starter, since, due, tries) select 'gave up', '{}', who, now() - days * interval '1 day', 'infinity', 10 from (values (null), ('x')) w(who), (values (31), (29)) d(days)")
     two = [Server(FEATURES, **more), Server(FEATURES, **more)]; said = lambda: "".join(t.said() for t in two)
-    check("the next server does them, each once", until(lambda: ran("held %") == 6 and rows("count(*)", "name <> 'old'") == "1"), (ran("held %"), rows(), said()[-900:]))
+    check("the next server does them, each once", until(lambda: ran("held %") == 6 and rows("count(*)", "name not in ('old', 'gave up')") == "1"), (ran("held %"), rows(), said()[-900:]))
     check("what another version started stays", rows("count(*)", "name = 'old'") == "2" and said().count("[note] 2 jobs wait that are called old,") == 2, said()[-900:])
+    left = lambda: rows("coalesce(string_agg(coalesce(starter, 'nobody') || ' ' || round(extract(epoch from now() - since) / 86400), ', ' order by starter), '')", "name = 'gave up'")
+    check("what gave up goes after 30 days, whoever started it", until(lambda: left() == "x 29, nobody 29"), left()); s.sql("delete from op_job where name = 'gave up'")
     check("or says why it does not work", until(lambda: "did not work, and will run again in 1 minute: another version of the program started it, with something else:" in said()), said()[-900:])
     plans = s.sql("select string_agg(name || ' ' || (due < now() + interval '32 days'), ', ' order by name) from op_job where schedule is not null")
     check("and its times do not count any more", plans == "each_day every 1440 minutes true, nightly every day at 03:30:00 in America/New_York true, report every month on day 28 at 06:15:30 in Asia/Tokyo true", plans)
@@ -187,6 +191,11 @@ def turns():
     codes = [start("the last one", 1), start("too much", 1), start("of someone else", 4)]
     check("a thousand that wait are enough for one person", codes == [200, 429, 200] and off.sql("select count(*) from op_job where input->>'name' = 'too much'") == "0" and off.said().count("[job] refused to start more") == 1, (codes, off.said()[-500:]))
     off.sql("update op_job set due = now() + interval '1 day'"); check("without those that are due later", start("after all", 1) == 200)
+    # A moment that is named is a little later than the one at which the request began, and still due at once.
+    def many(name, ip, days=0): return off.ask("POST", "/jobs/later/many", {"name": name, "n": 1500, "days": days}, headers={"X-Forwarded-For": f"198.51.100.{ip}"})[0]
+    count = lambda name: off.sql(f"select count(*) from op_job where input->>'name' like '{name} %'")
+    codes = [many("at once", 5), many("a week on", 6, 7), start("now", 6)]
+    check("also when one request starts them all for a moment that it names", codes == [429, 429, 200] and [count("at once"), count("a week on")] == ["0", "0"], (codes, count("at once"), count("a week on")))
     off.sql("truncate op_job"); off.sql("insert into op_job (name, input, schedule, due) values ('each_day every 1440 minutes', '{}', 'each_day', '2090-01-01')")
     new = Server(FEATURES, **more); plan = lambda: off.sql("select due < now() + interval '25 hours' from op_job where schedule = 'each_day'")
     check("a time that cannot be right is put right", until(lambda: plan() == "t") and "[note] The job each_day would only have run again in 23" in new.said(), (plan(), new.said()[-500:])); new.stop(); off.stop()
@@ -390,11 +399,12 @@ def silent_visitors():
 
 def proxies():
     s, unaware = Server(NOTES, OP_THREADS=1, OP_PROXIES=1), Server(NOTES, OP_THREADS=1)
-    def tries(server, *callers): return ["wrong" in server.ask("POST", "/login", {"email": "a@example.com", "password": "x"}, headers={"X-Forwarded-For": c})[1] for c in callers]
-    check("visitors behind a proxy count one by one", tries(s, *["198.51.100.1"] * 11, "198.51.100.2") == [True] * 10 + [False, True])
-    check("what a visitor adds does not count", tries(s, "198.51.100.3, 198.51.100.1", "8.8.8.8,198.51.100.1:80") == [False] * 2)
-    check("one network counts as one visitor", tries(s, *(f"2001:db8:0:1::{i}" for i in range(11)), "2001:db8:0:2::1") == [True] * 10 + [False, True])
-    check("nobody can hide behind a made-up proxy", tries(unaware, *(f"198.51.100.{i}" for i in range(11))) == [True] * 10 + [False])
+    # True for a try that got as far as the password, and else the status: another page without that word is no refusal.
+    def tries(server, *callers): return [status != 429 and "wrong" in text or status for status, text, _ in (server.ask("POST", "/login", {"email": "a@example.com", "password": "x"}, headers={"X-Forwarded-For": c}) for c in callers)]
+    check("visitors behind a proxy count one by one", (seen := tries(s, *["198.51.100.1"] * 11, "198.51.100.2")) == [True] * 10 + [429, True], seen)
+    check("what a visitor adds does not count", (seen := tries(s, "198.51.100.3, 198.51.100.1", "8.8.8.8,198.51.100.1:80")) == [429] * 2, seen)
+    check("one network counts as one visitor", (seen := tries(s, *(f"2001:db8:0:1::{i}" for i in range(11)), "2001:db8:0:2::1")) == [True] * 10 + [429, True], seen)
+    check("nobody can hide behind a made-up proxy", (seen := tries(unaware, *(f"198.51.100.{i}" for i in range(11)))) == [True] * 10 + [429], seen)
     check("a proxy we do not know of is mentioned once", unaware.said().count("OP_PROXIES") == 1, unaware.said())
     s.stop(); unaware.stop()
 
@@ -539,7 +549,8 @@ def own_address():
     s = Server(FEATURES, OP_THREADS=1)
     feed = lambda **h: s.ask("GET", "/feed.xml?text=a", headers=h)[1]
     check("without OP_URL, the server says so", "OP_URL is not set" in s.said() and f"<link>http://127.0.0.1:{s.port}/files/a/x</link>" in feed(), (s.said(), feed()))
-    check("a request cannot choose the address of the site", "evil" not in feed(**{"Host": "evil.example", "X-Forwarded-Host": "evil.example", "Forwarded": "host=evil.example"}))
+    status, text, _ = s.ask("GET", "/feed.xml?text=a", headers={"Host": "evil.example", "X-Forwarded-Host": "evil.example", "Forwarded": "host=evil.example"})
+    check("a request cannot choose the address of the site", status == 200 and text == feed() and "evil" not in text, (status, text))
     s.stop()
     starts = {u: subprocess.run([FEATURES, "serve"], env={**s.env, "OP_URL": u}, capture_output=True, text=True, timeout=10) for u in ("example.com", "https://example.com/blog", "https://a.b\"><script>", "")}
     check("an OP_URL that is no address is refused", all(r.returncode == 1 and "OP_URL must be" in r.stderr for r in starts.values()), starts)
@@ -563,6 +574,12 @@ def visits():
     check("visits are saved when the server stops, without anything about the visitor", code == 0 and seen == "/cages/{id}||computer|1|t\n/cages/{id}|search.example|phone|2|t", (code, seen))
     again = Server(FEATURES, db=s.db, OP_THREADS=1); again.ask("GET", "/cages/3", headers={"User-Agent": desk}); again.stop()
     check("and the next one goes on counting", again.sql("select sum(count) from opened") == "4", again.sql("select * from opened"))
+    # A page that the server keeps, and that a browser has already.
+    kept = Server(FEATURES, db=s.db, OP_THREADS=1); kim = token(kept.ask("POST", "/register", {"email": "kim@example.com", "password": "correct horse"})[2])
+    path = "/stories/" + kept.ask("POST", "/stories", {"title": "first"}, kim)[1]; kept.ask("POST", path, {"title": "open", "open": "on"}, kim)
+    tag = until(lambda: kept.ask("GET", path)[2].getheader("etag"))
+    same = [kept.ask("GET", path, headers={"User-Agent": desk, **({"If-None-Match": tag} if n else {})})[0] for n in range(4)]; kept.stop()
+    check("whoever has a kept page already is counted too", same == [200] + [304] * 3 and kept.sql("select count from opened where page = '/stories/{id}'") == "4", (tag, same, kept.sql("select * from opened")))
 
 def guests():
     s = Server(FEATURES, OP_THREADS=1)

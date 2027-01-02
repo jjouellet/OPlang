@@ -616,9 +616,13 @@ async fn one<A: App>(boss: &Boss, job: Taken) {
     boss.later(&job, &why).await;
 }
 
-/// Removes those that nobody has run again after they did not work.
+/// Removes those that nobody has run again after they did not work. Those of the program
+/// itself and those of people apart, as their indexes are, so that this does not read all
+/// that waits.
 pub(crate) async fn tidy(db: &Client) -> Result<(), tokio_postgres::Error> {
-    db.execute("DELETE FROM op_job WHERE due = 'infinity' AND since < now() - interval '30 days'", &[]).await?;
+    for whose in ["starter IS NULL", "starter IS NOT NULL"] {
+        db.execute(&format!("DELETE FROM op_job WHERE due = 'infinity' AND {whose} AND since < now() - interval '30 days'"), &[]).await?;
+    }
     Ok(())
 }
 

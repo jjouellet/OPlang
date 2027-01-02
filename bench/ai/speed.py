@@ -25,4 +25,6 @@ for turn in range(3):
                                   "-H", f"X-Forwarded-For: {address}", "-H", "X-Forwarded-Proto: https", "-H", "Accept: text/html", f"http://127.0.0.1:{port}{path}"], capture_output=True, text=True).stdout
             got.setdefault((what, name), []).append((float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1]), re.search(r"99%\s+(\S+)", out)[1], (re.search(r"Non-2xx.*", out) or [""])[0]))
 for (what, name), v in sorted(got.items()):
-    v.sort(); print(f"{what:6} {name:5} {v[1][0]:9,.0f} pages/s   ({v[0][0]:,.0f}-{v[2][0]:,.0f}), slowest 1%: {v[1][1]}  {v[1][2]}")
+    # A round of errors is a fast one, and seldom the one in the middle.
+    v.sort(); errors = [e for _, _, e in v if e]
+    print(f"{what:6} {name:5} {v[1][0]:9,.0f} pages/s   ({v[0][0]:,.0f}-{v[2][0]:,.0f}), slowest 1%: {v[1][1]}" + f"  ERRORS in {len(errors)} of {len(v)} rounds: {'; '.join(errors)}" * bool(errors))

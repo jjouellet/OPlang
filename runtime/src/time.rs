@@ -23,11 +23,16 @@ pub fn now() -> Time {
     Time(d.map(|d| d.as_micros() as i64).unwrap_or(0))
 }
 
+/// A moment that a calculation gave, if it is in those years.
+#[track_caller]
+fn inside(t: Option<i64>) -> Time {
+    Time(t.filter(|t| (FIRST_DAY * DAY..(LAST_DAY + 1) * DAY).contains(t)).expect(OUTSIDE))
+}
+
 impl Time {
     #[track_caller]
     pub fn plus_seconds(self, n: i64) -> Time {
-        let t = n.checked_mul(SECOND).and_then(|n| self.0.checked_add(n));
-        Time(t.filter(|t| (FIRST_DAY * DAY..(LAST_DAY + 1) * DAY).contains(t)).expect(OUTSIDE))
+        inside(n.checked_mul(SECOND).and_then(|n| self.0.checked_add(n)))
     }
     #[track_caller]
     pub fn plus_days(self, n: i64) -> Time {
@@ -66,8 +71,10 @@ impl Time {
         let (day, month) = (&self.date().weekday_name()[..3], &MONTHS[m as usize - 1][..3]);
         let _ = write!(o, "{day}, {d:02} {month} {y:04} {:02}:{:02}:{:02} +0000", s / 3600, s / 60 % 60, s % 60);
     }
+    /// The last day of 9999 is over in Tokyo when it still has hours to go here.
+    #[track_caller]
     pub fn date_in(self, z: Zone) -> Date {
-        Time(self.0 + z.ahead(self.0)).date()
+        inside(self.0.checked_add(z.ahead(self.0))).date()
     }
     pub fn time_in(self, z: Zone) -> TimeOfDay {
         Time(self.0 + z.ahead(self.0)).time()
@@ -116,7 +123,9 @@ impl Date {
     pub fn start(self) -> Time {
         Time(self.0 * DAY)
     }
-    /// The moment when clocks in `z` show this day and time.
+    /// The moment when clocks in `z` show this day and time. On the first day and
+    /// the last one, that can be in a year that no program has.
+    #[track_caller]
     pub fn at(self, t: TimeOfDay, z: Zone) -> Time {
         let clock = self.start().0 + t.0;
         // No zone is a whole day away from UTC, so these are on both sides of
@@ -125,7 +134,7 @@ impl Date {
         // When clocks go back, a time comes twice, and the first one counts.
         // When they go forward, one is skipped: 02:30 becomes 03:30.
         let real = [before, after].into_iter().map(|a| clock - a).filter(|t| t + z.ahead(*t) == clock);
-        Time(real.min().unwrap_or(clock - before))
+        inside(Some(real.min().unwrap_or(clock - before)))
     }
 }
 
@@ -315,13 +324,37 @@ mod tests {
             let z = Zone::known(name);
             for day in [(1, 1, 1), (1, 1, 2), (1582, 10, 15), (1850, 6, 15), (9999, 12, 30), (9999, 12, 31)].map(|(y, m, d)| Date(parse::days(y, m, d))) {
                 for clock in [0, 12 * 3600 * SECOND, DAY - 1].map(TimeOfDay) {
-                    let t = day.at(clock, z);
-                    assert_eq!((t.date_in(z), t.time_in(z)), (day, clock), "{name}");
+                    // On the first and the last day, that moment can be in a year before or
+                    // after them, and then there is none.
+                    let real = Some(day.0 * DAY + clock.0 - z.ahead(day.0 * DAY)).filter(|t| (FIRST_DAY * DAY..(LAST_DAY + 1) * DAY).contains(t));
+                    assert!(real.is_some() || [FIRST_DAY, LAST_DAY].contains(&day.0), "{name}");
+                    let t = std::panic::catch_unwind(|| day.at(clock, z)).ok();
+                    assert_eq!(t, real.map(Time), "{name}");
+                    assert!(t.is_none_or(|t| (t.date_in(z), t.time_in(z)) == (day, clock)), "{name}");
                 }
             }
             for far in [i64::MIN, i64::MAX] {
                 assert!(z.ahead(far).abs() < DAY, "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn zones_stay_in_the_years_1_to_9999_too() {
+        let (first, last) = (Date(FIRST_DAY), Date(LAST_DAY));
+        let (tokyo, ny) = (Zone::known("Asia/Tokyo"), Zone::known("America/New_York"));
+        // Tokyo was 9:18:59 ahead then, and New York will be 5 hours behind.
+        let (early, late) = (TimeOfDay::seconds(9 * 3600 + 18 * 60 + 59), TimeOfDay::seconds(19 * 3600));
+        assert_eq!((first.at(early, tokyo), last.at(late.plus_minutes(-1), ny)), (first.start(), last.start().plus_seconds(86_340)));
+        assert_eq!((first.start().date_in(tokyo), last.start().plus_seconds(86_399).date_in(ny)), (first, last));
+        assert_eq!((first.start().plus_seconds(4 * 3600 + 56 * 60 + 2).date_in(ny), last.start().plus_seconds(15 * 3600 - 1).date_in(tokyo)), (first, last));
+        let moments: [&dyn Fn() -> Time; 4] = [&|| first.at(TimeOfDay(0), tokyo), &|| first.at(TimeOfDay(early.0 - 1), tokyo), &|| last.at(late, ny), &|| last.at(TimeOfDay::seconds(23 * 3600), ny)];
+        let days: [&dyn Fn() -> Date; 3] = [&|| first.start().date_in(ny), &|| first.start().plus_seconds(4 * 3600 + 56 * 60 + 1).date_in(ny), &|| last.start().plus_seconds(15 * 3600).date_in(tokyo)];
+        for (n, f) in moments.iter().enumerate() {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "moment {n}");
+        }
+        for (n, f) in days.iter().enumerate() {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "day {n}");
         }
     }
 

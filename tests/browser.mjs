@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 const [chromeAt, S] = process.argv.slice(2), [A, B, EDIT] = [19444, 19445, 19446].map(p => `http://127.0.0.1:${p}`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // Which browser the checks are in now.
@@ -259,10 +259,10 @@ async function ready() {
   check("a chart has a bar for each number", await soon(() => within("chart", "document.querySelectorAll('rect').length === 2 && document.querySelector('table').innerText.includes('June')")));
   await p.send("Page.navigate", { url: A + "/write" });
   check("the editor shows the text", await soon(() => within("editor", "document.querySelector('[contenteditable] h2')?.textContent === 'Old'")));
-  await within("editor", `(() => { const e = document.querySelector('[contenteditable]'); e.innerHTML = '<h2>New *one*</h2><p>a <b>b</b> <i>c</i><script>x</scr' + 'ipt></p><ul><li>d</li></ul><p># e</p><table><tr><th>A</th><th>x|y</th></tr><tr><td><b>1</b></td><td></td></tr></table>'; e.dispatchEvent(new Event('input')); })()`);
+  await within("editor", `(() => { const e = document.querySelector('[contenteditable]'); e.innerHTML = '<h2>New *one*</h2><p>a <b>b</b> <i>c</i><script>x</scr' + 'ipt></p><ul><li>d</li><li></li><li>f</li></ul><p># e</p><p>1. g</p><p><b><i>h</i></b> <i>i <b>j</b></i><b>k<i>l</i></b></p><blockquote>m<br><br>n</blockquote><table><tr><th>A</th><th>x|y</th></tr><tr><td><b>1</b></td><td></td></tr></table>'; e.dispatchEvent(new Event('input')); })()`);
   await p.until("document.querySelector('[data-op-given]').value.includes('New')"); await p.run("document.querySelector('button').click()"); await p.until("document.querySelector('article')");
   const html = await p.run("document.querySelector('article').innerHTML");
-  check("and the server makes the same page out of it", html === "<h2>New *one*</h2><p>a <strong>b</strong> <em>c</em>x</p><ul><li>d</li></ul><p># e</p><table><thead><tr><th>A</th><th>x|y</th></tr></thead><tbody><tr><td><strong>1</strong></td><td></td></tr></tbody></table>", html);
+  check("and the server makes the same page out of it", html === "<h2>New *one*</h2><p>a <strong>b</strong> <em>c</em>x</p><ul><li>d</li><li></li><li>f</li></ul><p># e</p><p>1. g</p><p><strong><em>h</em></strong> <em>i <strong>j</strong></em><strong>k<em>l</em></strong></p><blockquote>m<br><br>n</blockquote><table><thead><tr><th>A</th><th>x|y</th></tr></thead><tbody><tr><td><strong>1</strong></td><td></td></tr></tbody></table>", html);
   return p;
 }
 async function people() {
@@ -282,7 +282,8 @@ async function people() {
   await p.run("document.querySelector('button').click()"); check("who does not say where they are, hears that it did not work", await p.until("document.querySelector('[data-op-said]')?.textContent === 'We could not find out.'") !== false);
   await p.send("Browser.setPermission", { permission: { name: "geolocation" }, setting: "granted", origin: A });
   await p.send("Emulation.setGeolocationOverride", { latitude: 52.5, longitude: 5.25, accuracy: 1 });
-  p.logs = p.logs.filter(l => !/403 .*\/join$/.test(l) || !(p.once = !p.once));
+  // In the same list, so that what the browser says after this is still heard.
+  p.logs.splice(0, Infinity, ...p.logs.filter(l => !/403 .*\/join$/.test(l) || !(p.once = !p.once)));
   await p.run("document.querySelector('button').click()"); check("a button fills in where someone is", await p.until("document.querySelector('#is').textContent.startsWith('52.5 5.25')") !== false, await p.run("document.body.innerText"));
   return p;
 }
@@ -371,6 +372,13 @@ async function small() {
   await p.run("window.wrote = []; new MutationObserver(all => all.forEach(m => wrote.push(m.target.textContent))).observe(document.querySelector('#local'), { childList: true, characterData: true, subtree: true })");
   await p.run("document.querySelector('[name=n]').select()"); await p.send("Input.insertText", { text: "7" });
   check("and a new page changes neither", await p.until("document.querySelector('#times').textContent.startsWith('7')") !== false && /PM$/.test(await is("local")) && /:/.test(await is("since")) && await p.run("wrote.length") === 0, await is("times"), await p.run("wrote"));
+  // Half a number, and one that only the route refuses.
+  const field = "document.querySelector('[name=m]')", sent = what => p.asked.some(a => a.includes(what)), state = () => p.run(`[window.stays, location.search, ${field}.value, document.querySelector('#times').textContent.split(' ').slice(0, 2).join('+'), document.activeElement.name].join(' ')`);
+  await p.run(`window.stays = 1; ${field}.focus()`); await p.send("Input.insertText", { text: "1" }); await sleep(600);
+  check("what a field does not take is not sent while someone types", !sent("m=1") && await p.run(`${field}.validity.rangeUnderflow`) && await state() === "1 ?n=7&m= 1 7+0 m", p.asked.slice(-3), await state());
+  await p.send("Input.insertText", { text: "5" }); check("and what it takes is", await p.until("document.querySelector('#times').textContent.startsWith('7 15 ')") !== false && await state() === "1 ?n=7&m=15 15 7+15 m", await state());
+  await p.send("Input.insertText", { text: "0" }); for (let i = 0; i < 300 && !sent("m=150"); i++) await sleep(10);
+  await sleep(500); check("what the route refuses then leaves the page as it is", sent("m=150") && await state() === "1 ?n=7&m=15 150 7+15 m", await state(), await p.run("document.body.innerText.slice(0, 200)"));
   await p.send("Page.bringToFront"); await p.send("Browser.grantPermissions", { origin: A, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
   const button = n => `document.querySelectorAll('button')[${n}]`, click = n => p.run(`${button(n)}.click()`);
   await click(0); check("a button copies a text, and says so", await p.until(`${button(0)}.textContent === 'Copied'`) !== false && await p.run("navigator.clipboard.readText()") === "a  b", await p.run("navigator.clipboard.readText()"));
@@ -396,6 +404,20 @@ async function odd() {
   // The browser itself has something to say about an answer with 503.
   return { ...p, logs: p.logs.filter(l => !l.includes("503")) };
 }
+// Someone who signs out in another tab, and then looks at this one again.
+async function left() {
+  await post(A, "/clear"); await post(A, "/say", "text=private");
+  const p = await open(A + "/"); await p.until("document.readyState === 'complete'"); await p.run(`fetch("/me", { method: "POST", redirect: "manual" }).then(() => 1)`);
+  await p.send("Page.navigate", { url: A + "/mine" }); check("a page for one person", await p.until("document.querySelector('li')?.textContent === 'private'") !== false, await p.run("document.body.innerText")); await sleep(600);
+  await p.run(`fetch("/leave", { method: "POST", redirect: "manual" }).then(() => 1)`);
+  // A page in the background has no connection, and makes a new one when someone looks.
+  const hide = on => p.run(`Object.defineProperty(document, "hidden", { value: ${on}, configurable: true }); document.dispatchEvent(new Event("visibilitychange"))`);
+  await hide(true); await hide(false);
+  check("whoever may not see a page any more does not go on seeing it", await p.until("document.readyState === 'complete' && !document.body.textContent.includes('private')", 8000) !== false, await p.run("document.body.innerText"));
+  const before = p.asked.length; await sleep(2500); check("and then nothing asks on and on", !p.asked.slice(before).some(a => !a.includes("favicon")), p.asked.slice(before));
+  // The browser itself has something to say about each answer with 404, and Firefox about a connection that is refused.
+  return { ...p, logs: p.logs.filter(l => !/404|\/mine\.$/.test(l)) };
+}
 async function edit_and_look() {
   const file = S + "/edit/a.opl", edit = (a, b) => writeFileSync(file, readFileSync(file, "utf8").replace(a, b));
   // Another browser has changed it already.
@@ -405,6 +427,13 @@ async function edit_and_look() {
   check("a change shows up by itself", ms !== false);
   edit("Version two", "Version {oops}"); await sleep(1500); check("with a mistake, the old one stays", (await (await fetch(EDIT + "/")).text()).includes("Version two"));
   edit("Version {oops}", "Version three"); check("and goes on once it is repaired", await p.until("document.body?.textContent.includes('Version three')", 30000) !== false);
+  // A version that lacks a setting would end at once, so it does not take the place of the one before either.
+  const env = S + "/edit/.env", word = () => fetch(EDIT + "/word").then(r => r.text(), () => ""), told = () => readFileSync(S + "/edit/said", "utf8").split("The version before this change goes on.").length;
+  const comes = async is => { for (const end = Date.now() + 90000; Date.now() < end; await sleep(100)) if (await is()) return true; return false; };
+  const before = told(); rmSync(env, { force: true });
+  if (!readFileSync(file, "utf8").includes("settings")) edit(/$/, 'settings { word: Text }\nroute GET "/word" access public { return plain_text(settings.word) }\n');
+  check("without a setting that it needs, the old one stays too", await comes(() => told() > before) && (await fetch(EDIT + "/").then(r => r.text(), () => "")).includes("Version three"), readFileSync(S + "/edit/said", "utf8").slice(-600));
+  writeFileSync(env, `APP_WORD=${using}\n`); check("and the new one comes once the setting is there", await comes(async () => await word() === using), await word());
   const hide = on => p.run(`Object.defineProperty(document, "hidden", { value: ${on}, configurable: true }); document.dispatchEvent(new Event("visibilitychange"))`);
   await sleep(500); await hide(true); edit("Version three", "Version four");
   // The old one ends before the new one starts, so for a moment nobody answers. That is not an answer yet.
@@ -428,7 +457,7 @@ try {
   if (!there) throw new Error(`Chrome does not answer. It ended with ${chrome.exitCode}, and said: ${chromeSaid.slice(-2000)}`);
   // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
   // `Firefox sort` does it in only that one.
-  const parts = { talk, sort, caged, pick, ready, themes, drawn, people, small, odd, edit_and_look }, asked = process.argv.slice(5), only = asked.filter(n => parts[n]);
+  const parts = { talk, sort, caged, pick, ready, themes, drawn, people, small, odd, left, edit_and_look }, asked = process.argv.slice(5), only = asked.filter(n => parts[n]);
   const browsers = ["Chrome", ...process.argv[4] === "firefox" ? ["Firefox"] : []].filter(b => asked.includes(b) || !["Chrome", "Firefox"].some(x => asked.includes(x)));
   for (const n of asked) if (!parts[n] && !browsers.includes(n)) throw new Error(`there is no part ${n}, or no such browser here`);
   if (browsers.includes("Firefox")) fox = await startFirefox();

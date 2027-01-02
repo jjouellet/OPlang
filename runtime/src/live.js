@@ -70,13 +70,14 @@ let shown = print(page);
 const here = () => location.pathname + location.search;
 let turn = 0;
 // The last one that was asked for wins, in whatever order the answers come.
-async function get(to, wanted = () => true) {
+async function get(to, wanted = () => true, stays = false) {
   const mine = ++turn, r = await ask(to, { headers: { Accept: "text/html" } });
   if (mine !== turn) return;
   const leads = r.headers.get("Op-To");
   if (leads) return location.assign(leads);
-  // Whoever may not see this any more gets to see that.
-  if (r.status < 500 && !r.ok) return location.reload();
+  // Whoever may not see this any more gets to see that. What someone is still typing
+  // can be refused too, and that is no reason to take the page away under their hands.
+  if (r.status < 500 && !r.ok && !stays) return location.reload();
   const text = await r.text();
   if (mine !== turn) return;
   if (r.ok && wanted()) show(text);
@@ -109,8 +110,12 @@ function listen() {
   line = new EventSource(here());
   // The first one comes at once, and says what is in the page by now.
   line.onmessage = e => { tries = 0; from = e.lastEventId; if (!e.data || e.data !== shown) refresh(); };
-  line.onerror = async () => {
+  line.onerror = async e => {
+    // An answer that is no connection, like the one for whoever has signed out elsewhere. The
+    // page itself then gets the same answer, and shows it.
+    const refused = e.target.readyState === 2;
     hush();
+    if (refused) refresh();
     await later(500, 1000 * 2 ** Math.min(tries++, 6));
     listen();
   };
@@ -136,13 +141,18 @@ function say(it, text) {
   out.textContent = text;
 }
 const filled = form => JSON.stringify([...new FormData(form)].map(([n, v]) => [n, typeof v === "string" ? v : v.name + v.size + v.lastModified]));
-async function search(form) {
+// The address of the page that is shown.
+let good = location.href;
+async function search(form, half = false) {
   const to = new URL(own(form).action);
   to.search = new URLSearchParams(new FormData(form));
   if (to.pathname !== location.pathname) return location.assign(to);
   history.replaceState(null, "", to);
   hush();
-  await get(here()).catch(() => {});
+  const ok = await get(here(), undefined, half).catch(() => false);
+  // Half a word can be something that the route refuses. Then the page stays, and so does its
+  // address: whoever asks for it again must not get an error for what was never shown.
+  if (ok) good = location.href; else if (ok === false && half) history.replaceState(null, "", good);
   listen();
 }
 // Some forms want a moment of work from this computer, which is a lot for a program that
@@ -214,7 +224,9 @@ page.addEventListener("input", e => {
   const form = e.target.form;
   if (!live(form) || posts(form)) return;
   clearTimeout(typing);
-  typing = setTimeout(() => search(form), 200);
+  // Half a number is often not one that the field takes, like the 1 of a 15 where 10 is the
+  // least. That is not sent, and the browser says itself what the field wants.
+  typing = setTimeout(() => own(form).noValidate || own(form).checkValidity() ? search(form, true) : e.target.reportValidity?.(), 200);
 });
 
 // ---- where someone is ----

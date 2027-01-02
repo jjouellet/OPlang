@@ -6855,6 +6855,60 @@ route POST "/me" access signed_in(user) form { kind: Text max 9 } uses db.write 
 //# OP300 a cookie that makes someone an admin
 route GET "/all" access signed_in(user) when user.admin { return json(1) }
 route POST "/me" access signed_in(user) uses db.write, request { return json(db.update(User where .id == user.id set .admin = cookie.get("a") == "1")) }
+//# OP300 a part of the path that makes someone an admin
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me/{kind: Text}" access signed_in(user) uses db.write { return json(db.update(User where .id == user.id set .admin = kind == "boss")) }
+//# OP300 a part of the path under another name, and in a function
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+fn save(user: SignedIn, name: Text) uses db.write { db.update(User where .id == user.id set .name = name) }
+route POST "/me/{name: Text}" access signed_in(user) uses db.write { let n = name save(user, n) return json(1) }
+//# ok a part of the path that has to be on a list
+route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
+route POST "/me/{name: Text}" access signed_in(user) uses db.write { if not (name in ["reader", "writer"]) { return forbidden() } return json(db.update(User where .id == user.id set .name = name)) }
+//# OP300 OP300 OP300 a header, a key in one, and a language that make someone an admin
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/a" access signed_in(user) uses db.write, request { return json(db.update(User where .id == user.id set .admin = request.header("x-a") == "1")) }
+route POST "/b" access signed_in(user) uses db.write, request { return json(db.update(User where .id == user.id set .admin = request.bearer() != none)) }
+route POST "/c" access signed_in(user) uses db.write, request { return json(db.update(User where .id == user.id set .admin = request.language([language("en"), language("nl")]) == language("nl"))) }
+//# OP300 OP300 OP300 OP300 a number, and how long a word is, how it begins and what is in it
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/a" access signed_in(user) form { n: Int min 0 max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.n > 3)) }
+route POST "/b" access signed_in(user) form { kind: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.kind.len() > 2)) }
+route POST "/c" access signed_in(user) form { kind: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.kind.trim().starts_with("bo"))) }
+route POST "/d" access signed_in(user) form { kind: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.kind contains "bo")) }
+//# OP300 OP300 OP300 OP300 whether something was sent at all, which number it is, and the name of a file
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/a" access signed_in(user) form { kind: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.kind.is_empty())) }
+route POST "/b" access signed_in(user) form { kind: Text? max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.kind != none)) }
+route POST "/c" access signed_in(user) form { kind: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = (form.kind.to_int() ?? 0) == 1)) }
+route POST "/d" access signed_in(user) form { up: Upload max 1000 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.up.name() == "boss")) }
+//# ok a word from the settings, and a number that is compared with their own
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/a" access signed_in(user) form { n: Int min 0 max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.n > user.name.len())) }
+route POST "/b" access signed_in(user) form { word: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .admin = form.word == settings.shop_name)) }
+//# ok a number that cannot be more than what is written there (alone)
+table User { email: Email unique password: Password level: Int = 0 }
+table Desk { n: Int read by User where .level >= 5 }
+route GET "/login" access public { return not_found() }
+route POST "/me" access signed_in(user) form { n: Int min 0 max 9 } uses db.write { return json(db.update(User where .id == user.id set .level = form.n.min(3))) }
+//# OP300 how long a word is, as a number that a line goes by (alone)
+table User { email: Email unique password: Password level: Int = 0 }
+table Desk { n: Int read by User where .level >= 5 }
+route GET "/login" access public { return not_found() }
+route POST "/me" access signed_in(user) form { word: Text max 9 } uses db.write { return json(db.update(User where .id == user.id set .level = form.word.len())) }
+//# OP300 a question about a cookie as well
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me" access signed_in(user) form { admin: Bool } uses db.write, request {
+  if not form.admin and cookie.get("a") == none { return forbidden() }
+  return json(db.update(User where .id == user.id set .admin = form.admin))
+}
+//# OP300 a question about a part of the path as well
+route GET "/all" access signed_in(user) when user.admin { return json(1) }
+route POST "/me/{note: Text}" access signed_in(user) form { admin: Bool } uses db.write {
+  if not form.admin and note == "" { return forbidden() }
+  return json(db.update(User where .id == user.id set .admin = form.admin))
+}
 //# OP300 a name that can change
 route GET "/all" access signed_in(user) when user.admin { return json(1) }
 route POST "/me" access signed_in(user) form { admin: Bool } uses db.write { var yes = false yes = form.admin return json(db.update(User where .id == user.id set .admin = yes)) }
@@ -6917,6 +6971,32 @@ route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write
 table Seat { n: Int }
 route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }
 route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { let n = form.name.trim().first(9) return json(db.update(User where .id == user.id set .name = n)) }
+//# OP300 a route that asks for a word in small letters
+route GET "/all" access signed_in(user) when user.name.trim().lower() == "admin" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# OP300 a route that asks how a word begins
+route GET "/all" access signed_in(user) when user.name.upper().starts_with("ADM") { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# OP300 a route that asks what is in a word
+route GET "/all" access signed_in(user) when user.name contains "adm" { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# OP300 a route that asks how long a word is
+route GET "/all" access signed_in(user) when user.name.len() > 3 { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# OP300 a route that asks for a word that is not on a list
+route GET "/all" access signed_in(user) when not (user.name in ["", "guest"]) { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# OP300 a route that gives the word to a function
+fn boss(n: Text) -> Bool { let name = n.trim() return name == "admin" }
+route GET "/all" access signed_in(user) when boss(user.name.lower()) { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# OP300 a route that asks for a word under another name
+route GET "/all" access signed_in(user) { let n = user.name.lower() if n != "admin" { return forbidden() } return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
+//# ok a route that only asks whether there is a word
+table Seat { n: Int }
+route GET "/all" access signed_in(user) when user.name.len() > 0 and user.name.trim() != "" and not (user.name in [""]) { return json(1) }
+route POST "/me" access signed_in(user) form { name: Text max 20 } uses db.write { return json(db.update(User where .id == user.id set .name = form.name)) }
 //# ok a word that is tidied up, and then has to be on a list
 table Seat { n: Int }
 route GET "/all" access signed_in(user) when user.name == "admin" { return json(1) }

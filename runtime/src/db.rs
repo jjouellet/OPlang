@@ -484,6 +484,9 @@ impl From<tokio_postgres::Error> for Stop {
         if e.source().is_some_and(|e| e.is::<Unlike>()) {
             return Stop::Invalid("A value is not allowed.".into());
         }
+        if e.source().is_some_and(|e| e.is::<Outside>()) {
+            return Stop::Invalid(OUTSIDE.into());
+        }
         match e.code().map(|c| c.code()) {
             Some("23505" | "40001" | "40P01") => Stop::Conflict,
             // What the row has now is nothing that the new choice may follow. `step` in
@@ -818,7 +821,7 @@ macro_rules! as_it_is {
     })* };
 }
 /// A day in the years 1 to 9999.
-const DAYS: std::ops::Range<i64> = parse::days(1, 1, 1)..parse::days(10_000, 1, 1);
+pub(crate) const DAYS: std::ops::Range<i64> = parse::days(1, 1, 1)..parse::days(10_000, 1, 1);
 const DAY: i64 = 86_400_000_000;
 as_it_is! {
     [] i64, |_| true;
@@ -894,11 +897,28 @@ impl<'a, T: Col<'a>> Col<'a> for &'a [T] {
     }
 }
 
+/// A day or a moment that no program can read is none that it saves or looks
+/// for. A table of another program would keep it, and then no page could list
+/// that table any more.
+#[derive(Debug)]
+struct Outside;
+pub(crate) const OUTSIDE: &str = "A date is outside the years 1 to 9999.";
+impl std::fmt::Display for Outside {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(OUTSIDE)
+    }
+}
+impl Error for Outside {}
+
 /// Numbers that Postgres counts from another moment than we do.
 macro_rules! counted {
-    ($t:ident, $raw:ty, $start:expr, $type:ident) => {
+    ($t:ident, $raw:ty, $start:expr, $type:ident, $fine:expr) => {
         impl ToSql for $t {
             fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+                let fine: fn(&Self) -> bool = $fine;
+                if !fine(self) {
+                    return Err(Box::new(Outside));
+                }
                 out.put_slice(&<$raw>::try_from(self.0 - $start)?.to_be_bytes());
                 Ok(IsNull::No)
             }
@@ -918,9 +938,9 @@ macro_rules! counted {
     };
 }
 // Microseconds and days from 2000-01-01, and microseconds from midnight.
-counted!(Time, i64, 946_684_800_000_000, TIMESTAMPTZ);
-counted!(Date, i32, 10_957, DATE);
-counted!(TimeOfDay, i64, 0, TIME);
+counted!(Time, i64, 946_684_800_000_000, TIMESTAMPTZ, |t| DAYS.contains(&t.0.div_euclid(DAY)));
+counted!(Date, i32, 10_957, DATE, |d| DAYS.contains(&d.0));
+counted!(TimeOfDay, i64, 0, TIME, |_| true);
 
 // ---- outside of requests ------------------------------------------------------
 
@@ -1016,6 +1036,20 @@ pub(crate) async fn unknown_zones(client: &Client) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table of another program would keep any day, so these never get there.
+    #[test]
+    fn days_outside_the_years_are_not_sent() {
+        let (first, last) = (parse::days(1, 1, 1), parse::days(9999, 12, 31));
+        let sent = |v: &dyn ToSql, t: Type| v.to_sql_checked(&t, &mut BytesMut::new()).map(|_| ()).map_err(|e| e.is::<Outside>());
+        for (day, fine) in [(first, Ok(())), (last, Ok(())), (first - 1, Err(true)), (last + 1, Err(true)), (i64::MAX, Err(true))] {
+            assert_eq!(sent(&Date(day), Type::DATE), fine, "{day}");
+            assert_eq!(sent(&[Some(Date(0)), Some(Date(day))].as_slice(), Type::DATE_ARRAY), fine, "{day}");
+        }
+        for (moment, fine) in [(first * DAY, Ok(())), (last * DAY + DAY - 1, Ok(())), (first * DAY - 1, Err(true)), (last * DAY + DAY, Err(true)), (i64::MIN, Err(true))] {
+            assert_eq!(sent(&Time(moment), Type::TIMESTAMPTZ), fine, "{moment}");
+        }
+    }
 
     /// What the database says of a number, a while after its answer got lost.
     #[test]

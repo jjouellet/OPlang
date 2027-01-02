@@ -3,13 +3,14 @@
 //! ends all of it when it is told to, or when the worker is gone. It also passes on what the
 //! program gets to read, and is the other end of its terminal, if it wants one.
 use crate::programs::{as_group, AS_WELL, POLITE, SWEEP};
+use rustix::fs::{openat, Mode, OFlags, CWD};
 use rustix::process::{ioctl_tiocsctty, kill_process_group, set_child_subreaper, setsid, wait, Pid, Signal, WaitOptions};
 use rustix::pty::{grantpt, ioctl_tiocgptpeer, openpt, unlockpt, OpenptFlags};
 use rustix::termios::{tcgetattr, tcsetattr, tcsetwinsize, LocalModes, OptionalActions, Winsize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -102,7 +103,7 @@ pub(crate) fn hold() -> Result<(), String> {
         }
     };
     if !keeps {
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = clear(Path::new(&folder));
     }
     // The worker listens until nobody can write there any more.
     if let Ok(nothing) = File::options().write(true).open("/dev/null") {
@@ -114,9 +115,36 @@ pub(crate) fn hold() -> Result<(), String> {
         while !ear.is_finished() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = clear(Path::new(&folder));
     }
     Ok(())
+}
+/// Removes the folder of a run. A program can leave folders in there that nobody may write
+/// in, as an unpacked archive has them, and then only root can remove what is in those. So
+/// when it does not go, their owner gets that right, and it is tried once more.
+pub(crate) fn clear(folder: &Path) -> std::io::Result<()> {
+    let gone = || std::fs::remove_dir_all(folder).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
+    gone().or_else(|_| {
+        if let Some(top) = opened(CWD, folder) {
+            open_up(top);
+        }
+        gone()
+    })
+}
+/// Never what a link leads to.
+fn opened(at: impl AsFd, name: impl rustix::path::Arg) -> Option<OwnedFd> {
+    openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok()
+}
+/// Lets the owner of a folder and of each folder in it do everything there. By what is open
+/// and not by its name, which can be something else a moment later.
+fn open_up(folder: OwnedFd) {
+    let this = format!("/proc/self/fd/{}", folder.as_raw_fd());
+    let Ok(is) = std::fs::metadata(&this) else { return };
+    let mut may = is.permissions();
+    may.set_mode(may.mode() | 0o700);
+    let _ = std::fs::set_permissions(&this, may);
+    let inside = std::fs::read_dir(&this).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    inside.filter_map(|e| opened(&folder, e.file_name())).for_each(open_up);
 }
 /// What the worker says, until it is not there any more.
 fn hear(line: UnixStream, give: &mpsc::Sender<Option<Vec<u8>>>, stop: &mpsc::Sender<News>) {
@@ -316,4 +344,33 @@ fn children() -> Vec<Pid> {
     let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     let numbers = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
     numbers.filter(|n| std::fs::read_to_string(format!("/proc/{n}/stat")).is_ok_and(|s| parent(&s) == Some(me))).filter_map(Pid::from_raw).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_nobody_may_write_in_goes_too() {
+        let top = std::env::temp_dir().join(format!("op-hold-test-{}", std::process::id()));
+        let (run, other) = (top.join("run"), top.join("other"));
+        std::fs::create_dir_all(run.join("pkg/mod/deep")).unwrap();
+        std::fs::create_dir_all(other.join("stays")).unwrap();
+        std::fs::write(run.join("pkg/mod/file"), "x").unwrap();
+        std::os::unix::fs::symlink(&other, run.join("pkg/link")).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let close = || [(other.clone(), 0o555), (run.join("pkg/mod/deep"), 0o500), (run.join("pkg/mod"), 0), (run.join("pkg"), 0o555)].map(|(p, m)| set(&p, m));
+        close();
+        open_up(opened(CWD, &run).unwrap());
+        assert_eq!([run.join("pkg"), run.join("pkg/mod"), run.join("pkg/mod/deep"), other.clone()].map(|p| mode(&p)), [0o755, 0o700, 0o700, 0o555]);
+        // A link in place of the folder itself is not followed either.
+        std::os::unix::fs::symlink(&other, top.join("link")).unwrap();
+        assert!(opened(CWD, top.join("link")).is_none());
+        close();
+        clear(&run).unwrap();
+        assert!(!run.exists() && other.join("stays").exists() && clear(&run).is_ok());
+        set(&other, 0o755);
+        clear(&top).unwrap();
+    }
 }

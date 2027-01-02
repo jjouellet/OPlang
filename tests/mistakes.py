@@ -59,13 +59,30 @@ def ways(cond):
         other = {"<": "<=", "<=": "<", ">": ">=", ">=": ">"}[m[2]]
         yield f"`{other}` for `{m[2]}`", f"if crate::planted::is(N) {{ {m[1]} {other} {m[3]} }} else {{ {cond} }}"
 
+def only_for_tests(text):
+    """The lines of what is only there for the tests: what follows `#[cfg(test)]` or `#[test]`, up to its `;` or to the end of its braces.
+    The rest of the file is not, also when it comes after that."""
+    # What is in quotes and in comments has braces too, and is no code.
+    bare = re.sub(r"""//[^\n]*|/\*.*?\*/|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\.[^']*|[^'\\])'""", lambda m: re.sub(r"[^\n]", " ", m[0]), text, flags=re.S)
+    out, depth, inside = set(), 0, False
+    for i, line in enumerate(bare.split("\n")):
+        if not inside and re.match(r"\s*#\[(cfg\(test\)|test)\]|mod tests\b", line): inside, depth = True, 0; line = re.sub(r"^\s*#\[[^\]]*\]", "", line)
+        if not inside: continue
+        out.add(i)
+        for c in line:
+            if c in "([{": depth += 1
+            elif c in ")]}": depth -= 1
+            if depth == 0 and c in ";}": inside = False; break
+    return out
+
 def plant(folder, files):
     """Finds all places, and writes one of the ways into each line. More than one in a line would be in each other's way."""
     places, r = [], random.Random(7)
     for file in files:
-        lines = open(f"{folder}/{file}", encoding="utf-8").read().split("\n")
+        text = open(f"{folder}/{file}", encoding="utf-8").read()
+        lines, tests = text.split("\n"), only_for_tests(text)
         for i, line in enumerate(lines):
-            if line.startswith("#[cfg(test)]") or line.startswith("mod tests"): break
+            if i in tests: continue
             m = re.fullmatch(r"(\s*(?:\} else )?if |\s*while |.* if )(.+?)( \{| => .*)", line)
             if not m or re.search(r"\blet\b|//|matches!\($", m[2]) or line.lstrip().startswith("//") or m[1].count('"') % 2 or (m[1].strip() not in ("if", "while", "} else if") and not m[3].startswith(" =>")): continue
             if any(m[2].count(a) != m[2].count(b) for a, b in ("()", "{}", "[]")): continue
@@ -100,10 +117,17 @@ def cargo(folder, part, *args):
             with open(path, "w", encoding="utf-8") as f: f.write("\n".join(lines))
     sys.exit("It still does not build.")
 
-def tried(run, n):
-    """Whether a run with this mistake goes wrong. One that takes forever does too."""
-    try: return run(n) != 0
-    except subprocess.TimeoutExpired: return True
+LATE = set()
+def tried(n, *runs):
+    """Whether one of these runs goes wrong with this mistake. One that takes forever does too, but a busy computer
+    makes that as well: when nothing else went wrong, it is written down, and counted apart."""
+    late = False
+    for run in runs:
+        try:
+            if run(n) != 0: return True
+        except subprocess.TimeoutExpired: late = True
+    if late: LATE.add(n)
+    return late
 
 def by_own_tests(folder, part):
     program = cargo(folder, part, "test", "--no-run", *(["--all-features"] if part == "runtime" else []))[-1]
@@ -119,7 +143,7 @@ def by_own_tests(folder, part):
         # Whatever takes far longer than that hangs. Several run at once, so it gets a lot more.
         took = time.time() - start; tests.append((only, {int(n) for n in open(reached)}, 5 + 6 * took))
         print(f"{' '.join(only)[:60]}: {took:.1f} s without a mistake, and gets to {len(tests[-1][1])} of {len(PLACES)} places", flush=True)
-    return (lambda n: any(n in reached and tried(lambda n: run(n, only, wait), n) for only, reached, wait in tests)), (lambda n: not any(n in t[1] for t in tests))
+    return (lambda n: tried(n, *[lambda n, only=only, wait=wait: run(n, only, wait) for only, reached, wait in tests if n in reached])), (lambda n: not any(n in t[1] for t in tests))
 
 def own_tests(part, how_many, seed):
     global PLACES
@@ -189,16 +213,17 @@ def servers(how_many, seed):
     with ThreadPoolExecutor(5) as ex: own = list(ex.map(lambda p: seen_by(p[0]), chosen))
     print(f"The runtime's own tests notice {sum(own)} of the {len(chosen)}", flush=True)
     start = time.time()
-    if tried(run, 0): sys.exit("The live tests fail without a mistake.")
+    if tried(0, run): sys.exit("The live tests do not end in time without a mistake." if 0 in LATE else "The live tests fail without a mistake.")
     reached = {int(n) for n in open(f"{folder}/reached")}
     print(f"live.py: {time.time() - start:.1f} s without a mistake, and gets to {len(reached)} of {len(PLACES)} places", flush=True)
-    with ThreadPoolExecutor(5) as ex: seen = list(ex.map(lambda p, own: own or p[0] in reached and tried(run, p[0]), chosen, own))
+    with ThreadPoolExecutor(5) as ex: seen = list(ex.map(lambda p, own: own or p[0] in reached and tried(p[0], run), chosen, own))
     print(f"{sum(p[0] not in reached and not o for p, o in zip(chosen, own))} of the others are where live.py never gets to")
     return chosen, seen
 
 if __name__ == "__main__":
     part, how_many, seed = [*sys.argv[1:], *["compiler", "100", "1"][len(sys.argv) - 1:]]; how_many = int(how_many)
     chosen, seen = servers(how_many, seed) if part == "server" else own_tests(part, how_many, seed)
-    left = [p for p, s in zip(chosen, seen) if not s]
+    left, late = [p for p, s in zip(chosen, seen) if not s], [p for p, s in zip(chosen, seen) if s and p[0] in LATE]
     for n, file, line, text, what in sorted(left, key=lambda p: (p[1], p[2])): print(f"{file}:{line}: {what}\n    {text}")
-    print(f"{len(chosen)} mistakes in the {part}, of {len(PLACES)} places (seed {seed}): the tests notice {sum(seen)}, and {len(left)} go unnoticed")
+    for n, file, line, text, what in sorted(late, key=lambda p: (p[1], p[2])): print(f"{file}:{line}: {what}: no test failed, but they did not end in time\n    {text}")
+    print(f"{len(chosen)} mistakes in the {part}, of {len(PLACES)} places (seed {seed}): the tests notice {sum(seen)}, {len(late)} of these only by not ending in time, and {len(left)} go unnoticed")

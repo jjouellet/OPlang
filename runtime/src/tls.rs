@@ -249,11 +249,12 @@ fn options(url: &str) -> Result<Options, String> {
         let from = url.find('@').map_or(0, |i| i + 1);
         let (start, options) = url[from..].find('?').map_or((url, ""), |i| (&url[..from + i], &url[from + i + 1..]));
         rest.push_str(start);
-        for (i, option) in options.split('&').filter(|o| !o.is_empty()).enumerate() {
+        for option in options.split('&').filter(|o| !o.is_empty()) {
             let (key, value) = option.split_once('=').unwrap_or((option, ""));
             let arena = crate::Bump::new();
             if !ours(key, crate::input::decode(&arena, value, false).unwrap_or(value).into())? {
-                rest.push(if i == 0 || !rest.contains('?') { '?' } else { '&' });
+                // A `?` in the password is not the one that starts the options.
+                rest.push(if rest.len() == start.len() { '?' } else { '&' });
                 rest.push_str(option);
             }
         }
@@ -614,12 +615,17 @@ mod tests {
             ("postgresql://a:b@h/d?options=-c%20x%3D1&sslmode=verify-full&connect_timeout=5&sslrootcert=%2Fa%20b.pem", "postgresql://a:b@h/d?options=-c%20x%3D1&connect_timeout=5", some("verify-full"), some("/a b.pem")),
             // That is a part of the password.
             ("postgres://a:b?sslmode=disable@h/d", "postgres://a:b?sslmode=disable@h/d", None, None),
+            ("postgres://a:b?c@h/d?sslmode=require&connect_timeout=5&keepalives=1", "postgres://a:b?c@h/d?connect_timeout=5&keepalives=1", some("require"), None),
+            ("postgres://a:b?c@h/d?connect_timeout=5&sslmode=require&keepalives=1", "postgres://a:b?c@h/d?connect_timeout=5&keepalives=1", some("require"), None),
+            ("postgres://h/d?sslmode=require&&connect_timeout=5", "postgres://h/d?connect_timeout=5", some("require"), None),
             ("host=h password='a sslmode=disable \\' b' sslmode = 'require' dbname=d", "host=h password='a sslmode=disable \\' b'  dbname=d", some("require"), None),
             ("sslrootcert=/x\\ y host=h", "host=h", None, some("/x y")),
             ("host=h password='a", "host=h password='a", None, None),
         ] {
             assert_eq!(taken(url), (rest.to_string(), mode, file), "{url}");
         }
+        let name = |url: &str| taken(url).0.parse::<Config>().unwrap().get_dbname().map(String::from);
+        assert_eq!(name("postgres://a:b%3Fc@h/d?sslmode=require&connect_timeout=5"), some("d"));
         let sends = |url: &str| options(url).map(|o| (o.rest, o.sends));
         assert_eq!(sends("postgres://a:b@h/d?send_password=yes&connect_timeout=5"), Ok(("postgres://a:b@h/d?connect_timeout=5".into(), true)));
         assert_eq!(sends("host=h send_password=yes user=a"), Ok(("host=h user=a".into(), true)));

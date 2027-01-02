@@ -3,7 +3,7 @@
 use crate::check::steps::in_records;
 use crate::check::{bare, env_name, people, show, Picks, Public};
 use crate::syntax::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write};
 
 /// Around a place, like ` (shop.opl:12)`, and what else can be different while a
@@ -324,6 +324,17 @@ fn others<'p>(p: &'p Program, t: &'p Table, code: &dyn Fn(&Expr) -> String, pick
         _ => None,
     });
     let mut out = vec![];
+    // What no two rows have the same of: a column, the key if whoever adds a row gives it, or
+    // some columns together. Each with how it is called here.
+    let mut alone: Vec<(Vec<&str>, String)> = t.cols.iter().filter(|c| c.unique).map(|c| (vec![&c.name[..]], format!("`{}`", c.name))).collect();
+    alone.extend((t.key.kind == Kind::Text).then(|| (vec!["id"], "key `id`".to_string())));
+    alone.extend(t.uniques.iter().map(|u| (u.iter().map(|c| &c.0[..]).collect(), u.iter().map(|c| format!("`{}`", c.0)).collect::<Vec<_>>().join(" with "))));
+    // Nobody finds one by trying that nobody can guess.
+    alone.retain(|(cols, _)| !cols.iter().any(|c| picks.is_code(t, c)));
+    // With the column that says whose a row is, only rows of the same owner are in the way.
+    let own = |cols: &[&str]| t.owner.as_ref().is_some_and(|o| cols.contains(&&o.0[..]));
+    // What was said about them already.
+    let mut found = HashSet::new();
     // Whether people get rights by being in this table.
     let list = p.tables.iter().flat_map(|o| &o.rules).any(|r| matches!(&r.by, By::Table { name, .. } if *name == t.name));
     // The columns that say who may do what, here or with what this is a list for.
@@ -416,8 +427,8 @@ fn others<'p>(p: &'p Program, t: &'p Table, code: &dyn Fn(&Expr) -> String, pick
             let sees = may.iter().any(|m| matches!(m, May::Change | May::Delete)) && !may.contains(&May::Read);
             let all = |o: &Rule| o.may.contains(&May::Read) && o.reads.is_empty() && (o.when.is_none() || matches!(o.by, By::Account(_)));
             let parted = t.name == "User" || t.rules.iter().any(|r| !r.reads.is_empty());
-            let sees = sees && !parted && !t.rules.iter().any(|o| all(o) && same(o));
-            let sees = if sees { ", and then also read it" } else { "" };
+            let also = sees && !parted && !t.rules.iter().any(|o| all(o) && same(o));
+            let sees = if also { ", and then also read it" } else { "" };
             let joins = list && may.contains(&May::Add) && !matches!(r.by, By::Table { .. } | By::Account(_)) && !matches!(&r.by, By::Column(c, _) if thing(c).is_some());
             let so = if joins {
                 ". So people can let themselves in"
@@ -427,12 +438,21 @@ fn others<'p>(p: &'p Program, t: &'p Table, code: &dyn Fn(&Expr) -> String, pick
                 ""
             };
             // One that is taken is refused, and that says that it is there.
-            let reads = |c: &str| t.rules.iter().any(|o| o.may.contains(&May::Read) && (same(o) || matches!(o.by, By::Everyone | By::SignedIn)) && (o.reads.is_empty() || o.reads.iter().any(|x| x.0 == c)));
+            // Whoever may read something of a row may know its `id`.
+            let reads = |c: &str| t.rules.iter().any(|o| o.may.contains(&May::Read) && (same(o) || matches!(o.by, By::Everyone | By::SignedIn)) && (c == "id" || o.reads.is_empty() || o.reads.iter().any(|x| x.0 == c)));
             let sets = |c: &str| may.contains(&May::Add) || may.contains(&May::Change) && r.cols.iter().any(|x| x.0 == c);
-            let taken: Vec<_> = t.cols.iter().filter(|c| parted && c.unique && sets(&c.name) && !reads(&c.name)).map(|c| format!("`{}`", c.name)).collect();
+            let owner = matches!((&r.by, &t.owner), (By::Column(c, _), Some(o)) if *c == o.0);
+            let taken: Vec<_> = alone.iter().filter(|(cols, _)| !also && !(owner && own(cols)) && cols.iter().any(|c| sets(c)) && !cols.iter().all(|c| reads(c))).map(|x| x.1.clone()).collect();
+            found.extend(taken.iter().cloned());
             let taken = if taken.is_empty() { String::new() } else { format!(". They can find out whether a {} is taken, and may not read it", listed(&taken)) };
             out.push((format!("{who} may {}{when}{sees}{so}{taken}", does(&may)), r.s.0));
         }
+    }
+    // Whoever a row belongs to adds it, and is told when one of someone else is in the way.
+    let open = |c: &str| t.rules.iter().any(|o| o.may.contains(&May::Read) && matches!(o.by, By::Everyone | By::SignedIn) && o.when.is_none() && (c == "id" || o.reads.is_empty() || o.reads.iter().any(|x| x.0 == c)));
+    let taken: Vec<_> = alone.iter().filter(|(cols, name)| t.owner.is_some() && !own(cols) && !found.contains(name) && !cols.iter().all(|c| open(c))).map(|x| x.1.clone()).collect();
+    if !taken.is_empty() {
+        out.push((format!("whoever adds one of their own can find out whether a {} is taken, and may not read it", listed(&taken)), t.s.0));
     }
     if t.owner.is_none() && t.name != "User" && t.rules.iter().all(|r| !r.may.contains(&May::Add)) {
         let hangs = t.rules.iter().any(|r| match &r.by {
@@ -648,6 +668,45 @@ fn frames(p: &Program, f: &mut dyn FnMut(&str)) {
         begins(attrs, "src").into_iter().for_each(&mut *f);
     });
 }
+/// The site that an address is on, if that is another one: `https://a.example`.
+fn other_site(address: &str) -> Option<&str> {
+    let rest = ["https://", "http://", "//"].iter().find_map(|s| address.strip_prefix(s))?;
+    let host = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&address[..address.len() - rest.len() + host])
+}
+/// What a browser loads from other sites by itself, next to frames: pictures, videos and
+/// sound in a page, and what a `style` block names. Each with the site, or nothing for an
+/// address from `url.parse`, which can be on any, and with where that is written.
+fn loaded(p: &Program, src: &str, f: &mut dyn FnMut(Option<&str>, String)) {
+    let names = |e: &Expr, m: &str| matches!(&e.k, E::Call(f, _) if matches!(&f.k, E::Field(on, n, _) if n == m && matches!(&on.k, E::Name(n) if n == "url")));
+    let parses = !each(p, &|e| names(e, "parse")).is_empty();
+    elements(p, &mut |name, attrs| {
+        for (n, _, v) in attrs.iter().filter(|a| name != "iframe" && ["src", "poster", "srcset"].contains(&a.0.as_str())) {
+            let place = format!("<{name} {n}>");
+            match v {
+                Attr::Str(parts) => {
+                    // A `srcset` has more than one address, and the others only begin where one is written.
+                    let all = parts.iter().take(if n == "srcset" { parts.len() } else { 1 }).filter_map(|p| if let Part::Lit(l) = p { Some(l) } else { None });
+                    for site in all.flat_map(|l| l.split([',', ' ', '\n']).take(if n == "srcset" { usize::MAX } else { 1 })).filter_map(other_site) {
+                        // Without a name, the rest of it comes from data.
+                        f(Some(site).filter(|s| !s.ends_with('/')), place.clone());
+                    }
+                }
+                Attr::Ex(e) if parses && !names(e, "to") => f(None, place),
+                _ => {}
+            }
+        }
+    });
+    for &(from, to) in &p.styles {
+        // CSS makes no difference between large and small letters here.
+        for (n, _) in src[from..to].to_ascii_lowercase().match_indices("url(") {
+            let inner = src[from + n + 4..to].trim_start().trim_start_matches(['"', '\'']);
+            if let Some(site) = other_site(&inner[..inner.find(['"', '\'', ')', ' ', '\n']).unwrap_or(inner.len())]) {
+                f(Some(site), "`url(...)` in a style".into());
+            }
+        }
+    }
+}
 /// In what is touched: a job that a program tells something.
 const TOLD: usize = TOUCHES.len() + 1;
 /// What these statements do with rows and jobs, and the functions that they call.
@@ -762,6 +821,12 @@ fn effects(u: &Uses, mut mail: Option<String>) -> Vec<String> {
 fn gives(p: &Program, r: &Route) -> bool {
     fn answers<'p>(body: &'p [Stmt], out: &mut Vec<&'p Expr>, named: &mut HashSet<&'p str>) {
         for s in body {
+            // What goes into a cookie goes to the visitor too.
+            crate::walk::stmt(s, &mut |e| if let E::Call(f, args) = &e.k {
+                if matches!(&f.k, E::Field(on, m, _) if m == "set" && matches!(&on.k, E::Name(n) if n == "cookie")) {
+                    out.extend(args.get(1));
+                }
+            });
             match s {
                 Stmt::Return(_, Some(e)) => out.push(e),
                 Stmt::Let { name, .. } => _ = named.insert(name),
@@ -1166,6 +1231,11 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     let mut shown = BTreeSet::new();
     frames(p, &mut |begins| shown.extend(crate::check::shown_by(begins)));
     shown.into_iter().for_each(|(begins, who)| said.entry(who, format!(": {begins}")));
+    let mut loads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    loaded(p, src, &mut |site, place| _ = loads.entry(site.unwrap_or("any site, with an address from `url.parse`").into()).or_default().insert(place));
+    for (site, places) in loads {
+        said.entry(site, format!(": {}", listed(&places.into_iter().collect::<Vec<_>>())));
+    }
     said.part("FILES THAT ANYONE CAN OPEN", None);
     said.parts.last_mut().unwrap().most = SHOWN;
     files.iter().for_each(|f| said.entry(&f.path, aside(format_args!("{} KB", f.size.div_ceil(1024)))));
@@ -1203,9 +1273,13 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     said.part("HOW SOMEONE GETS A RIGHT (every place that sets what an account is asked for, worth a human look)", None);
     rights(p, &mut said, picks.get_or_insert_with(|| Picks::new(p)), &opens, &code, &at);
     said.part("WHO ELSE MAY DO WHAT (worth a human look)", None);
-    for t in p.tables.iter().filter(|t| !t.rules.is_empty()) {
-        said.entry(&t.name, "");
-        others(p, t, &code, picks.get_or_insert_with(|| Picks::new(p))).into_iter().for_each(|(line, n)| said.line(format!("{line}{}", at(n))));
+    for t in p.tables.iter().filter(|t| t.stored) {
+        let lines = if t.rules.is_empty() && !t.can_clash() { vec![] } else { others(p, t, &code, picks.get_or_insert_with(|| Picks::new(p))) };
+        // A table without lines is only here for what its owners find out about each other.
+        if !t.rules.is_empty() || lines.iter().any(|l| l.0.contains(" is taken")) {
+            said.entry(&t.name, "");
+            lines.into_iter().filter(|l| !t.rules.is_empty() || l.0.contains(" is taken")).for_each(|(line, n)| said.line(format!("{line}{}", at(n))));
+        }
     }
     said.part("CROSSES ACCOUNTS (worth a human look)", Some("nothing"));
     for t in p.tables.iter().filter(|t| t.nobody.is_some()) {
@@ -1222,4 +1296,78 @@ pub fn explain(p: &Program, src: &str, files: &[Public], place: &dyn Fn(usize) -
     }
     show(&mut said, each(p, &|e| matches!(&e.k, E::Db(_, q) if q.any_owner.is_some())));
     said
+}
+
+#[cfg(test)]
+mod tests {
+    const START: &str = "table User { email: Email unique password: Password }\nroute GET \"/login\" access public { return not_found() }\n";
+    fn said(more: &str) -> String {
+        let s = crate::Source::new(format!("{START}{more}"), vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, all) = crate::analyze(&s);
+        assert!(all.is_empty(), "{all:?}");
+        s.explain(&p).to_string()
+    }
+
+    /// Not only a frame makes a browser ask another site for something.
+    #[test]
+    fn names_what_pages_load_from_other_sites() {
+        let all = said(
+            "style \"\"\" .a { background: url(\"https://css.example/x.png\") } \"\"\"
+route GET \"/\" access public query { to: Text max 200 } {
+  let u = url.parse(query.to)?
+  return page(\"x\", <main><img src=\"https://track.example/p.gif\" alt=\"a\"/><img src={u} alt=\"b\"/><img src={url.to(\"/login\")} alt=\"c\"/>
+    <video controls src=\"https://vid.example/a.mp4\" poster=\"https://vid.example/p.jpg\"></video>
+    <iframe src=\"https://player.vimeo.com/video/1\" title=\"v\" width=\"5\" height=\"5\"/></main>)
+}",
+        );
+        let want = "SHOWS SOMETHING OF OTHER SITES (which then see who looks at it)
+  Vimeo: https://player.vimeo.com/video/
+  any site, with an address from `url.parse`: <img src>
+  https://css.example: `url(...)` in a style
+  https://track.example: <img src>
+  https://vid.example: <video poster> and <video src>\n\n";
+        assert!(all.contains(want), "{all}");
+        let none = said("route GET \"/\" access public { return page(\"x\", <main><img src={url.to(\"/login\")} alt=\"c\"/></main>) }");
+        assert!(!none.contains("OTHER SITES"), "{none}");
+    }
+
+    /// A column that a route for everyone puts in a cookie is one that anyone can see.
+    #[test]
+    fn names_what_goes_out_in_a_cookie() {
+        let all = said(
+            "table Shop { name: Text max 50 phone: Text max 50 }
+route POST \"/c\" access public form { id: Id<Shop> } uses db.read, cookies { let s = db.one(Shop where .id == form.id)?  cookie.set(\"shop\", s.phone, 3) return redirect(\"/login\") }
+route POST \"/d\" access public form { id: Id<Shop> } uses cookies { cookie.set(\"seen\", \"{form.id}\", 3) return redirect(\"/login\") }",
+        );
+        assert!(all.contains("ANYONE CAN SEE (without an account, worth a human look)\n  Shop\n    POST /c: phone\n\n"), "{all}");
+    }
+
+    /// Whoever adds a row finds out that a value is taken, whatever makes it the only one.
+    #[test]
+    fn names_values_that_show_they_are_taken() {
+        let all = said(
+            "table Team { name: Text max 9 }
+table Gate owned by who { who: Id<User> cascade team: Id<Team> cascade word: Text max 9 unique .team, .word
+  read .team by signed_in
+  add by .who }
+table Code owned by who { id: Text min 1 max 9 who: Id<User> cascade }
+table Slug owned by who { who: Id<User> cascade name: Text max 9 unique }
+table Mine owned by who { who: Id<User> cascade name: Text max 9 unique .who, .name }
+table Open owned by who { who: Id<User> cascade name: Text max 9 unique
+  read by signed_in }
+table Link owned by who { who: Id<User> cascade code: Text max 60 unique }
+route POST \"/link\" access signed_in(user) uses db.write, random { return json(db.insert(Link { who: user.id, code: random.token() }) != none) }",
+        );
+        let lines = all.split_once("WHO ELSE MAY DO WHAT (worth a human look)\n").unwrap().1.split_once("\n\n").unwrap().0;
+        let want = "  Gate
+    everyone with an account may read only its `team` (a.opl:5)
+    the person in its `who` may add one. They can find out whether a `team` with `word` is taken, and may not read it (a.opl:6)
+  Code
+    whoever adds one of their own can find out whether a key `id` is taken, and may not read it (a.opl:7)
+  Slug
+    whoever adds one of their own can find out whether a `name` is taken, and may not read it (a.opl:8)
+  Open
+    everyone with an account may read it (a.opl:11)";
+        assert_eq!(lines, want, "{all}");
+    }
 }

@@ -356,7 +356,6 @@ Each step ended with `oplang check`, `oplang test`, and a look at `oplang explai
 | A page was only checked for status 200, and looked broken | Open every page in a browser, in a wide and a narrow window, each time that you change a style that several pages share |
 | The plan said that nobody signs in, and the compiler refused that for the part that starts programs | Write the riskiest part first, as a small program with the real access rules, and only then the plan. Ours was tried with a signed route, which is allowed, so the trial did not show it |
 | A form that should appear when a run asks something only came after loading the page again | Put `live` and the `id` on an element that is always there, and the `{if ...}` inside of it |
-| A test with `on: true` for a checkbox was refused (`OP105`) | Send what a browser sends: `on: "on"` |
 | Pages with `live` asked again all the time while a job was saving thousands of rows | Put `live` on small parts, with cheap queries. Keep how far a job is in a small table of its own |
 
 ## Before you switch the old one off

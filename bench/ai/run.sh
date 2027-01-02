@@ -33,7 +33,9 @@ END
 check() { # folder, name
   kit "$1/$2" # As it was, in case the AI changed something in it.
   if ! "$1/$2/start" >"$1/$2/start.txt" 2>&1; then echo "== $2 does not start"; tail -5 "$1/$2/start.txt"; return; fi
-  timeout 900 python3 -I "$here/hidden.py" "$1/$2" >"$1/$2/checks.txt" 2>&1 || true
+  # One that is cut off writes no results, and those of an earlier run would stand for it.
+  rm -f "$1/$2/result.json"
+  timeout 900 python3 -I "$here/hidden.py" "$1/$2" >"$1/$2/checks.txt" 2>&1 || echo "THE CHECKS DID NOT GET TO AN END (status $?)" >>"$1/$2/checks.txt"
   { echo "== $2"; cat "$1/$2/checks.txt"; } # At once, because another one is being checked too.
 }
 

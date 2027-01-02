@@ -1,8 +1,9 @@
 """Random tables with random lines about who may do what, with random people and rows. What
 a query `for user` finds, adds, changes or deletes has to be exactly what GUIDE.md says, also
 what it finds in the rows that others lead to. That is worked out here a second time, by looking
-at one row after the other, without SQL. Half of the programs have all of this in Postgres, and
-the others have everything but the accounts in MariaDB or MySQL.
+at one row after the other, without SQL. Half of the programs have all of this in Postgres, in
+every second one of those as tables that another program takes care of, and the others have
+everything but the accounts in MariaDB or MySQL.
 
   ./test                           8 seconds of this, always with the same tables
   ./test random [seconds] [seed]   new ones each time, next to the random programs"""
@@ -13,17 +14,23 @@ from multiprocessing import Pool
 from random_programs import ENV, HOME, TEXT, WORKERS, abroad, client, database, make, read, ready, run, tables as tables_in, written
 
 USERS, VERBS = [1, 2, 3, 4], ["read", "change", "add", "delete"]
-PLAIN = ("Bool", "Int", "Code")
+PLAIN = ("Bool", "Int", "Code", "Word", "Date", "Time")
+WORDS, DAY, MOMENT = ["x", "y", "z"], "2026-01-02", "2026-01-02 03:04:05"
 
 class Table:
-    """`cols` has for each column its kind, `User`, a table, `Bool`, `Int`, or `Code` for one that nobody
-    can guess, and whether it can be `none`. `which` is the kind of database that it is in, if not ours."""
+    """`cols` has for each column its kind, `User`, a table, `Bool`, `Int`, `Word` for a short text, `Date`,
+    `Time`, or `Code` for one that nobody can guess, and whether it can be `none`. `which` is the kind of
+    database that it is in, if another program takes care of it: `postgres` is ours, with the accounts."""
     def __init__(t, name, which=None): t.name, t.which, t.cols, t.owner, t.ruled, t.rules, t.unique = name, which, {}, None, False, [], None
     def guarded(t): return bool(t.owner or t.ruled or t.name == "User")
+    def away(t): return t.which not in (None, "postgres")
+    def sets(t):
+        """The columns that a form can fill. It has no field for a moment."""
+        return [c for c, (k, _) in t.cols.items() if k != "Time"]
     def links(t): return [(c, k) for c, (k, _) in t.cols.items() if k not in PLAIN]
     def roads(t):
         """The links that a query can follow. The accounts are in our database, and no query looks in two."""
-        return [(c, k) for c, k in t.links() if not t.which or k != "User"]
+        return [(c, k) for c, k in t.links() if not t.away() or k != "User"]
     def codes(t): return [c for c, (k, _) in t.cols.items() if k == "Code"]
     def person(t, c): return c in t.cols and t.cols[c][0] == "User"
     def thing(t, c): return c in t.cols and t.cols[c][0] not in ("User", *PLAIN)
@@ -34,8 +41,9 @@ class Table:
     def text(t, every):
         lines = "\n  ".join(r.text for r in t.rules) + (f"\n  unique .{t.unique[0]}, .{t.unique[1]}" if t.unique else "")
         if t.name == "User": return f"table User {{ email: Email unique password: Password flag: Bool = false num: Int = 0 extra: Int?\n  {lines} }}"
-        fields = " ".join(f"{c}: {f'Id<{k}>' if k in every else 'Text max 60 unique' if k == 'Code' else k}{'?' * empty}" for c, (k, empty) in t.cols.items())
-        return f"table {t.name}{f' existing {chr(34)}{t.name.lower()}{chr(34)} in there' if t.which else ''}{f' owned by {t.owner}' if t.owner else ''}{'' if t.guarded() else ' owned by nobody' * any(k == 'User' or k != t.name and k in every and every[k].guarded() for _, k in t.links())} {{ {'id: Int ' * bool(t.which)}{fields}\n  {lines} }}"
+        there = " in there" * t.away()
+        fields = " ".join(f"{c}: {f'Id<{k}>' if k in every else {'Code': 'Text max 60 unique', 'Word': 'Text max 9'}.get(k, k)}{'?' * empty}" for c, (k, empty) in t.cols.items())
+        return f"table {t.name}{f' existing {chr(34)}{t.name.lower()}{chr(34)}{there}' if t.which else ''}{f' owned by {t.owner}' if t.owner else ''}{'' if t.guarded() else ' owned by nobody' * any(k == 'User' or k != t.name and k in every and every[k].guarded() for _, k in t.links())} {{ {'id: Int ' * bool(t.which)}{fields}\n  {lines} }}"
 
 class Rule:
     """`by` is `everyone`, `signed_in`, `User` for accounts of some kind, a column, or a list: its table,
@@ -76,6 +84,8 @@ def condition(r, cols):
         one = r.choice(some)
     elif kind == "Bool": one = r.choice([(f".{c}", lambda x: x[c]), (f"not .{c}", lambda x: not x[c]), (f".{c} == false", lambda x: not x[c])])
     elif kind == "Int": one = r.choice([(f".{c} > {n}", lambda x: x[c] > n), (f"{n} != .{c}", lambda x: x[c] != n), (f".{c} in [1, {n}]", lambda x: x[c] in (1, n))])
+    # Always with the same text. The compiler does not work out that `== "y"` means `!= "x"`, and asks to say so.
+    elif kind == "Word": one = r.choice([(f'.{c} != "x"', lambda x: x[c] != "x"), (f'not (.{c} != "x")', lambda x: x[c] == "x")])
     else: return condition(r, cols)
     if r.random() < .7: return one[0], one[1], {c}, [{c}]
     a, b, op = one, condition(r, cols), r.choice(["and", "or"])
@@ -100,13 +110,14 @@ def draw(r, which):
         if not list and r.random() < .3: t.cols["code"] = "Code", False
         if not list and r.random() < .1: t.cols["key"] = "Code", False
         t.cols |= {"flag": ("Bool", False), "num": ("Int", False)} | ({"lvl": ("Int", True)} if r.random() < .5 else {})
+        if not list: t.cols |= {c: k for c, k in {"word": ("Word", False), "day": ("Date", True), "at": ("Time", True)}.items() if r.random() < .3}
         owners = [c for c, k in t.links() if not t.cols[c][1] and (k == "User" and not list or k in every and every[k].guarded())]
         t.owner = r.choice(owners) if owners and r.random() < (.9 if list else .75) else None
         t.ruled = r.random() < .85 or not t.owner and any(k == "User" for _, k in t.links())
         if list and "who" in t.cols and r.random() < .5: t.unique = "who", next((c for c, k in t.links() if k != "User"), "num")
         every[name] = t
     for t in every.values():
-        settable = [c for c in t.cols if c != t.owner and c not in t.codes()]
+        settable = [c for c in t.sets() if c != t.owner and c not in t.codes()]
         lists = [(l.name, p, *w[0]) for l in every.values() for p, k in l.links() if k == "User" and len(w := ways(every, t.name, l.name, p)) == 1 and l.owner == w[0][0]]
         by = ["everyone", "signed_in"] + ["User"] * 2 + [c for c, k in t.links() if k == "User" or k != t.name and every[k].guarded()] * 3 + lists * 4 + t.codes() * 5
         parts = r.random() < .3
@@ -155,7 +166,7 @@ def crowd(every, t, verb, cols):
     return min(max([many(l) for l in t.rules if lets(t, l, verb, c)], default=0) for c in each(t, verb, cols))
 def differ(t, cols):
     """Every row that makes a difference for a condition, with only these columns."""
-    of = lambda c: {"Bool": [True, False], "Int": [*range(-1, 5)]}.get(t.cols[c][0], [1]) + [None] * t.cols[c][1]
+    of = lambda c: {"Bool": [True, False], "Int": [*range(-1, 5)], "Word": WORDS}.get(t.cols[c][0], [1]) + [None] * t.cols[c][1]
     rows = [{}]
     for c in sorted(cols): rows = [{**x, c: v} for x in rows for v in of(c)]
     return rows
@@ -357,6 +368,7 @@ class World:
         kind, empty = t.cols[c]
         if empty and r.random() < .3: return None
         if kind == "Code": return f"{t.name}{c}{r.random()}"[:r.choice([60, 60, 60, 14])]
+        if kind in ("Word", "Date", "Time"): return r.choice(WORDS) if kind == "Word" else DAY if kind == "Date" else MOMENT
         return r.choice(USERS) if kind == "User" else r.random() < .5 if kind == "Bool" else r.randint(0, 3) if kind == "Int" else r.choice(list(w.rows[kind]) or [None])
     def owns(w, u, t, x):
         if t.name == "User": return x["id"] == u
@@ -482,7 +494,7 @@ def path(r, every, t, ends):
 
 def questions(r, every):
     out = []
-    kind = lambda t, c: (f"Id<{t.cols[c][0]}>" if t.cols[c][0] in every else t.cols[c][0]) + "?" * t.cols[c][1] + " min 0 max 9" * (t.cols[c][0] == "Int")
+    kind = lambda t, c: (f"Id<{t.cols[c][0]}>" if t.cols[c][0] in every else "Text" if t.cols[c][0] == "Word" else t.cols[c][0]) + "?" * t.cols[c][1] + " min 0 max 9" * (t.cols[c][0] == "Int") + " max 9" * (t.cols[c][0] == "Word")
     def ask(*a, **k): out.append(Ask(len(out), *a, **k))
     def far(t, fields):
         """A condition on another row, with the field that it needs."""
@@ -512,7 +524,7 @@ def questions(r, every):
         return f"({' or '.join(a[0] for a in all)})", [a[1:] for a in all]
     for t in every.values():
         # For these, the other half of the programs is enough.
-        if t.name == "User" and any(t.which for t in every.values()): continue
+        if t.name == "User" and any(t.away() for t in every.values()): continue
         whole = lambda c: every[c].guarded()
         near = [c for c, (k, _) in t.cols.items() if k in ("Bool", "Int")]
         # What a type gets from this row and from others, and conditions on those.
@@ -565,7 +577,7 @@ def questions(r, every):
         people = [c for c, k in t.links() if k == "User"]
         if not t.guarded() and any(whole(k) for c, k in t.links() if k != "User"):
             # Nothing says who may do what with it, but it points to something that not everyone may see.
-            cols = [c for c in t.cols if c not in t.codes()]
+            cols = [c for c in t.sets() if c not in t.codes()]
             new = ", ".join([f"{c}: form.n_{c}" for c in cols] + [f"{c}: random.token()" for c in t.codes()])
             for who in ("user", "everyone"): ask(who, t, f"{t.name} for {who} {{ {new} }}", "insert", {f"n_{c}": kind(t, c) for c in cols}, None, set=[(c, False) for c in cols], to="add")
         if t.guarded():
@@ -592,7 +604,7 @@ def questions(r, every):
                 for _ in range(2):
                     text, fields, test, looks = r.choice(filters[1:])
                     # Mostly columns of one line, because with others the compiler says no.
-                    some = r.choice([l.cols for l in t.rules if l.cols] or [list(t.cols)]) if r.random() < .7 else list(t.cols)
+                    some = r.choice([l.cols for l in t.rules if l.cols] or [t.sets()]) if r.random() < .7 else t.sets()
                     # A combination that is there already is answered with 409, which tests/live.py tries.
                     some = [c for c in some if c not in (t.unique or ()) and c not in t.codes()] or ["num" if t.unique != ("who", "num") else "flag"]
                     cols = r.sample(some, r.randint(1, len(some)))
@@ -601,14 +613,14 @@ def questions(r, every):
                     whom, fields = on(fields)
                     ask(who, t, f"{t.name}{whom}{text} set {', '.join(f'.{c} = ' + ('user.id' if c in own else f'form.n_{c}') for c in cols)}", "update", fields | new, test, set=[(c, c in own) for c in cols], to="change", looks=looks)
                 own = [c for c in people if who == "user" and r.random() < .6]
-                cols = [c for c in t.cols if c not in t.codes() and (not t.cols[c][1] or r.random() < .7)]
+                cols = [c for c in t.sets() if c not in t.codes() and (not t.cols[c][1] or r.random() < .7)]
                 new = ", ".join([f"{c}: " + ("user.id" if c in own else f"form.n_{c}") for c in cols] + [f"{c}: random.token()" for c in t.codes()])
                 ask(who, t, f"{t.name} for {who} {{ {new} }}", "insert", {f"n_{c}": kind(t, c) for c in cols if c not in own}, None, set=[(c, c in own) for c in cols], to="add")
         # What the compiler takes without `for` has to be theirs in every case.
         if t.guarded():
             for c in people:
                 mine = lambda x, u, f, c=c: x[c] == u
-                cols, code = [k for k in t.cols if k not in t.codes()], "".join(f", {k}: random.token()" for k in t.codes())
+                cols, code = [k for k in t.sets() if k not in t.codes()], "".join(f", {k}: random.token()" for k in t.codes())
                 some = [k for k in r.choice([l.cols for l in t.rules if l.cols] or [cols]) if k not in (t.unique or ())] or ["flag"]
                 new = {f"n_{k}": kind(t, k) for k in some}
                 ask("user", t, f"{t.name} where .{c} == user.id order .id limit 10_000", "all", {}, mine, plain=True)
@@ -619,7 +631,7 @@ def questions(r, every):
             loose = [(" where .flag", {}, lambda x, u, f: x["flag"], ["flag"]), (" where .id == form.id", {"id": f"Id<{t.name}>"}, lambda x, u, f: x["id"] == f["id"], [])]
             loose += [(f" where .{c} == user.id or .flag", {}, lambda x, u, f, c=c: x[c] == u or x["flag"], [c, "flag"]) for c in people]
             loose += [(f" where any(.{c} == p for p in [user.id, form.p])", {"p": "Id<User>"}, lambda x, u, f, c=c: x[c] in (u, f["p"]), [c]) for c in people]
-            cols, code = [k for k in t.cols if k not in t.codes()], "".join(f", {k}: random.token()" for k in t.codes())
+            cols, code = [k for k in t.sets() if k not in t.codes()], "".join(f", {k}: random.token()" for k in t.codes())
             (a, b, c), new = (r.choice(loose) for _ in range(3)), {f"n_{k}": kind(t, k) for k in cols}
             ask("user", t, f"{t.name}{a[0]} order .id limit 10_000", "all", *a[1:3], plain=True)
             ask("user", t, f"{t.name}{b[0]}", "delete", *b[1:3], to="delete", plain=True, looks=b[3])
@@ -690,6 +702,8 @@ THERE = "settings { there_db: SecretKey }\ndatabase there mysql settings.there_d
 def compare(dir, r, which=None):
     """Makes tables, rows and queries, and gives how many answers were compared and what was wrong."""
     every, bad = schema(r, which)
+    # From here on, `which` is another database. Tables of another program in ours are made like the others.
+    theirs, which = which == "postgres", None if which == "postgres" else which
     text = lambda every: HEAD + THERE * bool(which) + "\n".join(t.text(every) for t in every.values()) + "\n"
     os.makedirs(dir, exist_ok=True)
     if bad:
@@ -717,9 +731,10 @@ def compare(dir, r, which=None):
                 form = {}
                 for f, k in a.fields.items():
                     kind, empty = k.replace("Id<", "").replace(">", "").split(" ")[0], "?" in k
+                    if kind == "Text" and f[:2] == "n_": form[f] = r.choice(WORDS); continue
                     if kind == "Text": form[f] = r.choice([x[c] for t in every.values() for c in t.codes() for x in w.rows[t.name].values()] + ["wrong"]); continue
                     kind = kind.strip("?")
-                    form[f] = None if empty and r.random() < .3 else r.random() < .5 if kind == "Bool" else r.randint(0, 3) if kind == "Int" else r.choice(USERS if kind == "User" else [*w.rows[kind]] + [99] * (f[0] != "n"))
+                    form[f] = None if empty and r.random() < .3 else r.random() < .5 if kind == "Bool" else r.randint(0, 3) if kind == "Int" else DAY if kind == "Date" else r.choice(USERS if kind == "User" else [*w.rows[kind]] + [99] * (f[0] != "n"))
                 if any(v is None and "?" not in a.fields[f] for f, v in form.items()): continue
                 yield u, form
     # What the compiler refuses may not work for anyone, or only for whom it says.
@@ -763,12 +778,16 @@ def compare(dir, r, which=None):
     if isinstance(made, str): return tried, wrong + [made]
     name = f"rights{os.getpid()}"
     out = ["BEGIN;", f"CREATE SCHEMA {name}; SET LOCAL search_path = {name};", *made[0], *[l for l in made[1] if "FOREIGN KEY" not in l]] if not which else [f"DROP DATABASE IF EXISTS {name};", f"CREATE DATABASE {name};", f"USE {name};", *[m + ";" for m in made], "CREATE TABLE touched (id bigint);"]
+    # Such a program gives each row its number itself.
+    if theirs: out += [f'ALTER TABLE "{t.name.lower()}" ALTER COLUMN "id" ADD GENERATED BY DEFAULT AS IDENTITY;' for t in every.values() if t.which]
+    # In MySQL, no day can also be one of zeros.
+    zeros = lambda t, c, v, n: {"Date": "'0000-00-00'", "Time": "'0000-00-00 00:00:00'"}.get(t.cols[c][0]) if which and v is None and c in t.cols and n % 2 else None
     literal = lambda v: "NULL" if v is None else f"ARRAY{v}" if isinstance(v, list) else f"'{v}'" if isinstance(v, str) else str(v).lower()
     for t in every.values():
         if which and t.name == "User": continue
         for x in w.rows[t.name].values():
             if t.name == "User": x = {**x, "email": f"u{x['id']}@example.com", "password": "x"}
-            out.append(f'INSERT INTO "{t.name.lower()}" ({", ".join(f"{c}" if c == "id" else chr(34) + c + chr(34) for c in x)}){"" if which else " OVERRIDING SYSTEM VALUE"} VALUES ({", ".join(map(literal, x.values()))});')
+            out.append(f'INSERT INTO "{t.name.lower()}" ({", ".join(f"{c}" if c == "id" else chr(34) + c + chr(34) for c in x)}){"" if which else " OVERRIDING SYSTEM VALUE"} VALUES ({", ".join(zeros(t, c, v, x["id"]) or literal(v) for c, v in x.items())});')
         # That database does not say which rows a query adds, changes or deletes. So something in there writes it down.
         if which: out += [f"CREATE TRIGGER {t.name}_{does} {when} {does} ON \"{t.name.lower()}\" FOR EACH ROW INSERT INTO touched VALUES ({row}.id);" for when, does, row in [("AFTER", "INSERT", "NEW"), ("BEFORE", "UPDATE", "OLD"), ("BEFORE", "DELETE", "OLD")]]
         else: out.append(f"SELECT setval(pg_get_serial_sequence('{t.name.lower()}', 'id'), 1000) \\g /dev/null")
@@ -780,6 +799,8 @@ def compare(dir, r, which=None):
         before = code[:code.index(f'"q{a.n} ')]
         line = next(l for l in reversed(before.split("\n")) if re.search(r"&Q\d+", l) and "FROM \\\"zero\\\"" not in l and " v_mark" not in l)
         params = dict(re.findall(r"let p(\d+) = rt::(?:bind|give)::<[^(]*>\(cx, (.*?)\);(?= )", line))
+        # Next to a column of another program, a text goes without its type.
+        params |= {p: params[of] for p, of in re.findall(r"let p(\d+) = rt::loose\(cx, p(\d+)\);", line)}
         calls = calls_in(line)
         if len(CALL.findall(line)) != len(re.findall(r"&Q\d+", line)): raise RuntimeError(f"This test cannot read every query in\n{line}")
         chosen = re.search(r"[;{] (if (?!let ).*)", line)
@@ -796,6 +817,7 @@ def compare(dir, r, which=None):
                 if "v_first" in p: return form["id"]
                 if m := re.search(r"v_form\.c_(\w+)", p): return form[m[1]]
                 if m := re.search(r"&\[((?:\d+i64(?:, )?)+)\]", p): return [int(n) for n in re.findall(r"(\d+)i64", m[1])]
+                if p.strip('"') in WORDS: return p.strip('"')
                 if not (m := re.fullmatch(r"(\d+)i64|(true|false)", p)): raise RuntimeError(f"This test cannot read the value {p} in\n{line}")
                 return int(m[1]) if m[1] else m[2] == "true"
             if not loads_first(w, a, u, form): continue
@@ -874,7 +896,7 @@ def branch(choice, account):
 
 def where(n):
     """Which database the program with this number is about."""
-    return [None, "mariadb", None, "mysql"][n % 4]
+    return [None, "mariadb", "postgres", "mysql"][n % 4]
 # Queries that were refused without looking at whether they work, and all queries.
 LEFT_OUT = [0, 0]
 def work(job):

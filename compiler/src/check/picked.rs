@@ -88,8 +88,11 @@ impl<'p> Whom<'p> {
         Whom { maybe: true, sent, ..if b.me && !a.me { b } else { a } }
     }
 }
-/// How what someone sent begins.
+/// How what someone sent in a form, a body or an address begins.
 const SENT: [&str; 3] = ["form.", "body.", "query."];
+/// What says something about a value, and no more than whoever sent that value knows: how
+/// long it is, how it begins, or which number it is. Not `min` and `max`, which say up to where.
+const ABOUT: [&str; 9] = ["len", "is_empty", "is_some", "is_none", "starts_with", "ends_with", "contains", "to_int", "name"];
 /// What a name stands for, as far as it matters here.
 #[derive(Clone, Default)]
 struct Is<'p> {
@@ -111,6 +114,8 @@ struct Is<'p> {
     /// The column of whose account it is, like `user.phone`. Only for programs that
     /// send messages to one.
     col: Option<(Whom<'p>, &'p str)>,
+    /// Whether it is a part of the path, which whoever asks writes: `{role: Text}`.
+    sent: bool,
 }
 /// A value, with what the names in it stood for there.
 type Told<'p> = (&'p Expr, Rc<Place<'p>>);
@@ -282,22 +287,93 @@ fn asked(e: &Expr) -> Option<&str> {
 pub(super) fn chooses(c: &Column) -> bool {
     matches!(bare(&c.ty), Ty::Bool | Ty::Enum(_))
 }
+/// The text that this is before it is tidied up: `user.role` in `user.role.trim().lower()`.
+fn tidied(e: &Expr) -> &Expr {
+    match &e.k {
+        E::Try(e) => tidied(e),
+        E::Call(f, _) => match &f.k {
+            E::Field(on, m, _) if ["trim", "lower", "upper"].contains(&m.as_str()) => tidied(on),
+            _ => e,
+        },
+        _ => e,
+    }
+}
+/// What the names in a route or a function stand for, where a condition goes by them: the
+/// account, and columns of it, as after `let role = user.role`.
+#[derive(Default)]
+struct Meant<'p> {
+    who: &'p str,
+    cols: HashMap<&'p str, &'p str>,
+}
+impl<'p> Meant<'p> {
+    fn new(who: &'p str, body: &'p [Stmt]) -> Self {
+        let mut all = Meant { who, cols: HashMap::new() };
+        all.lets(body);
+        all
+    }
+    fn col(&self, e: &'p Expr) -> Option<&'p str> {
+        match &e.k {
+            E::Field(on, c, _) if matches!(&on.k, E::Name(n) if n == self.who) => Some(c),
+            E::Name(n) => self.cols.get(n.as_str()).copied(),
+            _ => None,
+        }
+    }
+    fn lets(&mut self, body: &'p [Stmt]) {
+        let add = |all: &mut Self, name: &'p str, e: &'p Expr| if let Some(c) = all.col(tidied(e)) {
+            all.cols.insert(name, c);
+        };
+        for s in body {
+            match s {
+                Stmt::Let { name, e, .. } => add(self, name, e),
+                Stmt::If(turns, no) => {
+                    for (c, body) in turns {
+                        if let Cond::Let(name, _, e) = c {
+                            add(self, name, e);
+                        }
+                        self.lets(body);
+                    }
+                    self.lets(no);
+                }
+                Stmt::For(_, body) => self.lets(body),
+                _ => {}
+            }
+        }
+    }
+}
 /// The columns in a condition, as `of` finds them, each with whether it is compared there
-/// with something that is written in place, like `.role == "admin"` or `.level >= 5`.
-/// That a text is not empty says nothing about who someone is.
+/// with something that is written in place, like `.role == "admin"`, `.level >= 5` or
+/// `.role.lower().starts_with("adm")`. That a text is not empty says nothing about who
+/// someone is.
 fn compared<'p>(e: &'p Expr, of: &dyn Fn(&'p Expr) -> Option<&'p str>, found: &mut dyn FnMut(&'p str, bool)) {
     fn written(e: &Expr) -> bool {
         match &e.k {
             E::Int(_) => true,
             E::Str(parts) => matches!(&parts[..], [Part::Lit(l)] if !l.is_empty()),
-            E::List(all) => all.iter().all(written),
+            // One of them can be the empty text: `not (.role in ["", "guest"])`.
+            E::List(all) => all.iter().any(written) && all.iter().all(|e| written(e) || matches!(&e.k, E::Str(parts) if parts.iter().all(|p| matches!(p, Part::Lit(_))))),
             _ => false,
         }
     }
     crate::walk::expr(e, &mut |e| match &e.k {
-        E::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::In, a, b) => {
+        E::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::In | Op::Contains, a, b) => {
             for (a, b) in [(a, b), (b, a)] {
-                if let Some(c) = of(a).filter(|_| written(b)) {
+                // How long it is says as much as the text itself, if that is more than being there.
+                let (a, says) = match &tidied(a).k {
+                    E::Call(f, _) => match &f.k {
+                        E::Field(on, m, _) if m == "len" => (tidied(on), !matches!(b.k, E::Int(0))),
+                        _ => (tidied(a), true),
+                    },
+                    _ => (tidied(a), true),
+                };
+                if let Some(c) = of(a).filter(|_| says && written(b)) {
+                    found(c, true);
+                }
+            }
+        }
+        E::Call(f, args) => {
+            if let E::Field(on, m, _) = &f.k {
+                let part = ["starts_with", "ends_with", "contains"].contains(&m.as_str()) && !args.is_empty() && args.iter().all(written);
+                if let Some(c) = of(tidied(on)).filter(|_| part) {
                     found(c, true);
                 }
             }
@@ -412,6 +488,11 @@ impl<'p> Place<'p> {
     /// What is known at the start of a route.
     fn start(all: &Rc<Parts<'p>>, r: &'p Route) -> Self {
         let mut at = Place::new(all);
+        for seg in &r.segs {
+            if let Seg::Param(p) = seg {
+                at.names.push(&p.name, Is { sent: true, ..Is::default() });
+            }
+        }
         if let Some(Access::Public(Some((n, s))) | Access::SignedIn(n, s, _)) = &r.access {
             at.person(n, *s, What::Row, "User", true, None);
         }
@@ -764,27 +845,58 @@ impl<'p> Place<'p> {
         }
     }
 
+    /// What someone sent, as it came: a field of a form, a part of the path, a header or a cookie.
+    fn sent(&self, e: &'p Expr) -> Option<String> {
+        match &e.k {
+            E::Name(n) if self.name(n).is_some_and(|i| i.sent) => Some(n.clone()),
+            E::Call(f, args) => match &f.k {
+                E::Field(on, m, _) => match (&on.k, m.as_str()) {
+                    (E::Name(n), "get") if n == "cookie" => Some(()),
+                    (E::Name(n), "header" | "language" | "bearer") if n == "request" => Some(()),
+                    _ => None,
+                }
+                .map(|()| match &args[..] {
+                    [] => format!("{}.{m}()", spelled(on).unwrap_or_default()),
+                    [a] if spelled(a).is_some() => format!("{}.{m}({})", spelled(on).unwrap_or_default(), spelled(a).unwrap_or_default()),
+                    _ => format!("{}.{m}(...)", spelled(on).unwrap_or_default()),
+                }),
+                _ => None,
+            },
+            _ => self.spell(e).filter(|s| SENT.iter().any(|k| s.starts_with(k))),
+        }
+    }
+    /// Whether a value is written in the program, so that everyone can know what to send for it.
+    fn plain(&self, e: &Expr) -> bool {
+        match &e.k {
+            E::Bool(_) | E::Int(_) | E::Float(_) | E::Str(_) | E::None => true,
+            E::Field(of, ..) => matches!(&of.k, E::Name(t) if self.all.p.choices(t).is_some()),
+            E::List(all) => all.iter().all(|e| self.plain(e)),
+            E::Call(f, args) => matches!(&f.k, E::Name(n) if n == "language") && args.iter().all(|e| self.plain(e)),
+            _ => false,
+        }
+    }
     /// What someone sent, if they choose this value with it: `form.admin`, `form.admin == true`,
-    /// `cookie.get("a") == "1"`, or that in a function. Not `if form.admin { true } else { false }`,
-    /// which is there to say that they may.
+    /// `form.years > 3`, `cookie.get("a") == "1"`, or that in a function. Not
+    /// `if form.admin { true } else { false }`, which is there to say that they may.
     fn freely(&self, e: &'p Expr, deep: u8) -> Option<String> {
-        if let Some(s) = self.spell(e).filter(|s| SENT.iter().any(|k| s.starts_with(k))) {
+        if let Some(s) = self.sent(e) {
             return Some(s);
         }
-        let written = |e: &Expr| matches!(&e.k, E::Bool(_) | E::Int(_) | E::Str(_));
         match &e.k {
             E::Not(e) | E::Try(e) => self.freely(e, deep),
-            E::Bin(Op::Eq | Op::Ne, a, b) if written(b) => self.freely(a, deep),
-            E::Bin(Op::Eq | Op::Ne, a, b) if written(a) => self.freely(b, deep),
-            E::Bin(Op::And | Op::Or | Op::Else, a, b) => self.freely(a, deep).filter(|_| written(b) || self.freely(b, deep).is_some()),
-            // The same word, tidied up, or in a text with nothing else.
-            E::Call(f, _) if matches!(&f.k, E::Field(_, m, _) if ["trim", "lower", "upper", "first", "replace"].contains(&m.as_str())) => if let E::Field(on, ..) = &f.k { self.freely(on, deep) } else { None },
+            E::Bin(Op::And | Op::Or | Op::Else, a, b) => self.freely(a, deep).filter(|_| self.plain(b) || self.freely(b, deep).is_some()),
+            // Compared with what is written here, it is still their choice.
+            E::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::In | Op::Contains, a, b) if self.plain(b) => self.freely(a, deep),
+            E::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::In | Op::Contains, a, b) if self.plain(a) => self.freely(b, deep),
+            // The same word, tidied up, or something about it, or in a text with nothing else.
+            E::Call(f, args) if matches!(&f.k, E::Field(_, m, _) if ["trim", "lower", "upper", "first", "replace"].contains(&m.as_str()) || ABOUT.contains(&m.as_str()) && args.iter().all(|a| self.plain(a))) => {
+                if let E::Field(on, ..) = &f.k { self.freely(on, deep) } else { None }
+            }
             E::Str(parts) => {
                 let mut all = parts.iter().filter(|p| !matches!(p, Part::Lit(l) if l.trim().is_empty())).map(|p| if let Part::Ex(e) = p { self.freely(e, deep) } else { None });
                 let first = all.next()??;
                 all.all(|x| x.is_some()).then_some(first)
             }
-            E::Call(f, _) if matches!(&f.k, E::Field(on, m, _) if m == "get" && matches!(&on.k, E::Name(n) if n == "cookie")) => Some("cookie.get(...)".into()),
             E::Name(_) | E::Call(..) if deep < DEEP => {
                 let was = self.was(e).iter().find_map(|(e, at)| at.freely(e, deep + 1));
                 was.or_else(|| self.ends(e)?.into_iter().find_map(|(e, at)| at.freely(e, deep + 1)))
@@ -804,14 +916,14 @@ impl<'p> Place<'p> {
             }
             _ => {
                 let mut found = false;
-                crate::walk::expr(e, &mut |e| found |= matches!(e.k, E::Field(..) | E::Name(_)) && (self.spell(e).is_some_and(|s| s == said) || self.freely(e, 0).is_some_and(|s| s == said)));
+                crate::walk::expr(e, &mut |e| found |= matches!(e.k, E::Field(..) | E::Name(_) | E::Call(..)) && (self.spell(e).is_some_and(|s| s == said) || self.freely(e, 0).is_some_and(|s| s == said)));
                 found
             }
         }
     }
     fn has_sent(&self, e: &'p Expr) -> bool {
         let mut found = false;
-        crate::walk::expr(e, &mut |e| found |= self.spell(e).is_some_and(|s| SENT.iter().any(|k| s.starts_with(k))));
+        crate::walk::expr(e, &mut |e| found |= self.sent(e).is_some());
         found
     }
 
@@ -1378,31 +1490,42 @@ impl<'p> Picks<'p> {
         at.person(who, s, What::Row, "User", true, None);
         self.picks(&at, e, true, 0)
     }
-    /// The columns of `who` that a condition asks for, also in a function that it calls.
-    fn asks_of(&self, e: &'p Expr, who: &str, out: &mut Vec<&'p str>) {
-        self.asks_in(e, who, &mut HashSet::new(), out);
+    /// The columns of an account that a condition asks for, also under another name, and in
+    /// a function that it calls.
+    fn asks_of(&self, e: &'p Expr, names: &Meant<'p>, out: &mut Vec<&'p str>) {
+        self.asks_in(e, names, &mut HashSet::new(), out);
     }
-    /// `seen` is the same as in `looks_into`.
-    fn asks_in(&self, e: &'p Expr, who: &str, seen: &mut HashSet<(&'p str, &'p str)>, out: &mut Vec<&'p str>) {
-        let of = |e: &'p Expr| match &e.k {
-            E::Field(on, c, _) if matches!(&on.k, E::Name(n) if n == who) => Some(c.as_str()),
-            _ => None,
-        };
+    /// `seen` has the functions that this was in already, with the parameter that is the
+    /// account, or a column of it.
+    fn asks_in(&self, e: &'p Expr, names: &Meant<'p>, seen: &mut HashSet<(&'p str, &'p str, &'p str)>, out: &mut Vec<&'p str>) {
         let bool_or_enum = |c: &str| self.column(c).is_some_and(chooses);
-        compared(e, &of, &mut |c, fixed| if fixed || bool_or_enum(c) { out.push(c) });
+        compared(e, &|e| names.col(e), &mut |c, fixed| if fixed || bool_or_enum(c) { out.push(c) });
         crate::walk::expr(e, &mut |e| {
             let E::Call(f, args) = &e.k else { return };
             let E::Name(n) = &f.k else { return };
             let Some(f) = self.all.funcs.get(n.as_str()) else { return };
-            for (param, _) in f.params.iter().zip(args).filter(|(_, a)| matches!(&a.k, E::Name(n) if n == who)) {
-                if !seen.insert((&f.name, &param.0)) {
-                    continue;
-                }
-                for s in &f.body {
-                    // Only what it gives back is known to matter.
-                    if let Stmt::Return(_, Some(e)) = s {
-                        self.asks_in(e, &param.0, seen, out);
+            let (mut inside, mut new) = (Meant::default(), false);
+            for (param, a) in f.params.iter().zip(args) {
+                match (&a.k, names.col(tidied(a))) {
+                    (E::Name(n), _) if n == names.who => {
+                        inside.who = &param.0;
+                        new |= seen.insert((&f.name, &param.0, ""));
                     }
+                    (_, Some(c)) => {
+                        inside.cols.insert(&param.0, c);
+                        new |= seen.insert((&f.name, &param.0, c));
+                    }
+                    _ => {}
+                }
+            }
+            if !new {
+                return;
+            }
+            inside.lets(&f.body);
+            for s in &f.body {
+                // Only what it gives back is known to matter.
+                if let Stmt::Return(_, Some(e)) = s {
+                    self.asks_in(e, &inside, seen, out);
                 }
             }
         });
@@ -1467,8 +1590,8 @@ impl<'p> Picks<'p> {
         for (_, c, ..) in self.own_choices().into_iter().filter(|x| x.0 == name) {
             let looks = self.all.p.routes.iter().find(|r| {
                 let Some(Access::SignedIn(who, ..)) = &r.access else { return false };
-                let mut asked = vec![];
-                asking(&r.body, &mut |e| self.asks_of(e, who, &mut asked));
+                let (mut asked, names) = (vec![], Meant::new(who, &r.body));
+                asking(&r.body, &mut |e| self.asks_of(e, &names, &mut asked));
                 asked.contains(&c)
             });
             out.extend(looks.map(|r| format!("everyone chooses their own `.{c}` here, and `{} {}` asks for it", r.method, r.path)).filter(|s| !out.contains(s)));
@@ -1938,9 +2061,9 @@ impl<'p> Gen<'p> {
         let mut decides: HashMap<&'p str, String> = HashMap::new();
         for r in &self.p.routes {
             let Some(Access::SignedIn(who, _, when)) = &r.access else { continue };
-            let mut asked = vec![];
-            when.iter().for_each(|e| picks.asks_of(e, who, &mut asked));
-            refusing(&r.body, &mut |e| picks.asks_of(e, who, &mut asked));
+            let (mut asked, names) = (vec![], Meant::new(who, &r.body));
+            when.iter().for_each(|e| picks.asks_of(e, &names, &mut asked));
+            refusing(&r.body, &mut |e| picks.asks_of(e, &names, &mut asked));
             for c in asked {
                 // Someone's age or their points are often what they say themselves.
                 if picks.column(c).is_some_and(|c| *bare(&c.ty) != Ty::Int) {

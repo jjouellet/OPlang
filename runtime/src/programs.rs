@@ -62,18 +62,40 @@ pub const PROGRAMS_TABLE: Table = Table {
         // Which try this is, for one that goes on where another was lost.
         Column { name: "tries", sql: "bigint", default: Some("1"), ..PLAIN },
     ],
-    indexes: &["(\"starter\")"],
+    // For the next one to take: what runs, what waits of one person, and what waits of all
+    // people or of the program itself, in the order in which it came.
+    indexes: &[
+        "(\"starter\")", "(\"starter\") WHERE \"taken\" IS NOT NULL", "(\"starter\", \"id\") WHERE \"taken\" IS NULL",
+        "(\"id\") WHERE \"taken\" IS NULL AND \"starter\" IS NOT NULL", "(\"id\") WHERE \"taken\" IS NULL AND \"starter\" IS NULL",
+    ],
     uniques: &["\"name\", \"whose\""],
     ..OURS
 };
 
-/// Whoever has the fewest that run comes first. Those are counted once, and not again for
-/// each one that waits.
-const TAKE: &str = "WITH busy AS (SELECT starter, count(*) AS n FROM op_program WHERE taken IS NOT NULL GROUP BY starter) \
-     UPDATE op_program SET taken = now(), seen = now() WHERE id = (\
-     SELECT p.id FROM op_program p LEFT JOIN busy ON busy.starter IS NOT DISTINCT FROM p.starter \
-     WHERE p.taken IS NULL AND p.name = ANY($1) AND (p.starter IS NULL OR p.starter <> ALL($2)) \
-     ORDER BY coalesce(busy.n, 0), p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED) RETURNING id, name, args, starter, called, files, whose, parts";
+macro_rules! waits {
+    ($whose:literal) => {
+        concat!("(SELECT id FROM op_program WHERE taken IS NULL AND name = ANY($1) AND ", $whose, " ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)")
+    };
+}
+/// Whoever has the fewest that run comes first, and of those whoever waits longest.
+///
+/// That must not take longer with every one that waits. So this first looks for the one that
+/// waits longest of someone who has nothing that runs: of people, where it passes over those
+/// of the few who have, which are a hundred each at most, and of the program itself. If there
+/// is nobody like that, it takes the first of each who has something that runs, and of those
+/// the one with the fewest. Each of these finds its one by an index of its own, in the order
+/// that it needs. What it has locked and does not take is free again at once.
+///
+/// What runs is asked for as a time between two others, because then Postgres expects few
+/// rows also when it has not counted them yet, and does not read the whole table.
+const TAKE: &str = concat!(
+    "WITH busy AS (SELECT starter, count(*) AS n FROM op_program WHERE taken BETWEEN '-infinity' AND 'infinity' GROUP BY starter) \
+     UPDATE op_program SET taken = now(), seen = now() WHERE id = coalesce((SELECT id FROM (SELECT id FROM ",
+    waits!("starter IS NOT NULL AND starter <> ALL($2) AND starter <> ALL(ARRAY(SELECT starter FROM busy WHERE starter IS NOT NULL))"), " people UNION ALL SELECT id FROM ",
+    waits!("starter IS NULL AND NOT EXISTS (SELECT FROM busy WHERE starter IS NULL)"), " own) first ORDER BY id LIMIT 1), \
+     (SELECT w.id FROM busy CROSS JOIN LATERAL (SELECT id FROM ", waits!("starter = busy.starter"), " one UNION ALL SELECT id FROM ", waits!("starter IS NULL AND busy.starter IS NULL"), " own) w \
+     WHERE busy.starter IS NULL OR busy.starter <> ALL($2) ORDER BY busy.n, w.id LIMIT 1)) RETURNING id, name, args, starter, called, files, whose, parts"
+);
 /// What is new for those that run. Each worker knows how many lines it has passed on already.
 const LOOK: &str = "SELECT p.id, p.stop, p.closed, p.input[m.had + 1:] FROM op_program p JOIN unnest($1::bigint[], $2::int[]) m(id, had) ON m.id = p.id";
 const SIGN: &str = "UPDATE op_program p SET seen = now() FROM unnest($1::bigint[], $2::int[]) m(id, had) WHERE m.id = p.id RETURNING p.id, p.stop, p.closed, p.input[m.had + 1:]";
@@ -911,7 +933,10 @@ async fn one(boss: &Boss, p: &Runs, run: &Run, args: &[String], files: &[(String
     }
     // `hold` does that itself, unless someone has ended it by force.
     if let Ok(folder) = folder {
-        let _ = tokio::task::spawn_blocking(|| std::fs::remove_dir_all(folder)).await;
+        let left = folder.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::hold::clear(&folder)).await {
+            log!("[error] program {} {}: its folder {} could not be removed, so what it left there stays: {e}", run.name, run.id, left.display());
+        }
     }
     let errors = tail.text(&what.keys);
     if made.is_empty() {

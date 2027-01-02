@@ -66,8 +66,7 @@ def attempt(slot, body):
     if os.path.exists(f"{d}/result.json"):
         os.remove(f"{d}/result.json")
     subprocess.run([sys.executable, "-I", f"{HERE}/hidden.py", d], capture_output=True, text=True, timeout=600)
-    failed = [f"{x['kind']} {x['name']}" for x in json.load(open(f"{d}/result.json")) if not x["ok"]]
-    return "goes online. Checks that fail: " + ("; ".join(failed) or "NONE")
+    return [f"{x['kind']} {x['name']}" for x in json.load(open(f"{d}/result.json")) if not x["ok"]]
 
 
 def work(slot):
@@ -77,7 +76,8 @@ def work(slot):
         except queue.Empty:
             return
         try:
-            out[title] = attempt(slot, body)
+            got = attempt(slot, body)
+            out[title] = got if isinstance(got, str) else "goes online. Checks that fail: " + ("; ".join(f for f in got if f not in clean) or "NONE")
         except Exception as e:
             out[title] = f"DID NOT GET TO AN END: {type(e).__name__} {str(e)[:200]}"
 
@@ -86,6 +86,15 @@ slots = [f"plant_{lang}{i}" for i in range(3)]
 for i, s in enumerate(slots):
     if not os.path.isdir(f"{folder}/{s}"):
         subprocess.run([f"{HERE}/run.sh", "new", folder, s, lang, str((8130 if lang == "ts" else 8140) + i)], check=True, stdout=subprocess.DEVNULL)
+# What fails without a mistake says nothing about a mistake.
+try:
+    clean = attempt(slots[0], "")
+except Exception as e:
+    clean = f"DID NOT GET TO AN END: {type(e).__name__} {str(e)[:200]}"
+if isinstance(clean, str):
+    subprocess.run([f"{folder}/{slots[0]}/stop"], capture_output=True)
+    sys.exit(f"Without a mistake: {clean}")
+print("Without a mistake, these checks fail, and are left out below: " + ("; ".join(clean) or "NONE"))
 threads = [threading.Thread(target=work, args=[s]) for s in slots]
 [t.start() for t in threads]
 [t.join() for t in threads]

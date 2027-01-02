@@ -69,7 +69,7 @@ put(f"{BIN}/id", "#!/bin/bash\necho ${ID:-1000}\n", 0o755)
 def gets(*args, **env):
     asked = oplang(*args, APP_B_KEY="hunter2", DATABASE_URL="x", **env)[2]; of = lambda what: [b for a, b in zip(asked, asked[1:]) if a == what]
     return of("-v"), of("--network"), of("-e"), of("--cap-drop"), of("--cap-add")
-r = {a: gets(*a.split()) for a in ("check", "check shop", "check --json shop", "explain shop", "changes", "guide", "practices", "migrating", "version", "help", "nonsense")}; r["changes"] = r["check"]
+r = {a: gets(*a.split()) for a in ("check", "check shop", "check --json shop", "explain shop", "changes", "guide", "practices", "migrating", "version", "help", "nonsense")}; del r["changes"]  # It needs git, and comes below.
 check("what only reads a program gets no settings, no network, and nothing to write to", all(v == ([f"{WORK}:/work:ro"], ["none"], [], ["ALL"], []) for v in r.values()), r)
 r = [gets(*a) for a in (["check", "--fix", "shop"], ["check", "shop", "--fix"])]
 check("only --fix changes the program", r == [([f"{WORK}:/work"], ["none"], [], ["ALL"], [])] * 2, r)
@@ -177,8 +177,9 @@ check("only for what is in it, and never for keys, or for a backup that someone 
 put(f"{BIN}/ssh", f"""#!/bin/bash
 echo "$*" >>"{W}/ssh"
 # Someone broke into it. What this script asks for comes back as it is, and the rest is for who reads along.
-[ -z "$EVIL" ] || case "$*" in -G* | *"-O exit"*) ;; *look* | *mktemp* | *save* | *keys* | *reach* | *busy*) printf %s "$EVIL" >&2 ;; *) printf %s "$EVIL"; printf %s "$EVIL" >&2 ;; esac
-case "$*" in
+all="$*"; all=${{all//"{W}"/}}; all=${{all//oplang.??????????/}}  # A folder with a name by chance can have one of these words in it.
+[ -z "$EVIL" ] || case "$all" in -G* | *"-O exit"*) ;; *look* | *mktemp* | *save* | *keys* | *reach* | *busy*) printf %s "$EVIL" >&2 ;; *) printf %s "$EVIL"; printf %s "$EVIL" >&2 ;; esac
+case "$all" in
   -G*) echo "hostname ${{ADDRESS:-192.0.2.7}}" ;;
   *look*) echo "Hello from a file that talks too much"; echo "oplang ${{WHO:-0 x86_64}}"; exit ${{LOOK:-0}} ;;
   *mktemp*) tar -tzf - >"{W}/sent"; echo "Hello again"; echo "${{SENT:-/var/tmp/oplang.abcDEF1234}}" ;;
@@ -301,6 +302,9 @@ covers = re.search(r"(?ms)^unseen=\(.*?^\}", open(f"{REPOSITORY}/tool/run.sh", e
 r = subprocess.run(["bash", "-c", covers + "\nwhile IFS= read -r line; do cover; printf '%s\\n' \"$line\"; done"], input="\n".join(lines) + "\n", capture_output=True, encoding="utf-8", env={"PATH": os.environ["PATH"]}, timeout=LONG)
 bad = [f"{ord(a):x}" for l, m in zip(lines, r.stdout.split("\n")) for a, b in zip(l, m) if b != ("?" if ord(a) in unseen else a)]
 check("the scripts take out what the compiler calls unseen, and nothing else", not bad and [len(l) for l in r.stdout.split("\n")] == [*map(len, lines), 0], (bad[:20], len(bad), r.stderr[:300]))
+# Some terminals take one of these bytes for a command, also when it is no part of a character.
+r = subprocess.run(["bash", "-c", covers + "\nwhile IFS= read -r line; do cover; printf '%s\\n' \"$line\"; done"], input="\udc9b2J a\n\udce2\udc82 b\nx \udcc2\udcc2\udc9b\nall is well é €\n", capture_output=True, encoding="utf-8", errors="surrogateescape", env={"PATH": os.environ["PATH"]}, timeout=LONG)
+check("and what is no text at all", r.stdout == "?2J a\n?? b\nx ???\nall is well é €\n", ascii(r.stdout))
 wrong = lambda said: hidden.findall(said) + [l for l in said.splitlines() if "evil" in l and not l.startswith("me@server: ")]
 for does, args, env in [("deploy", ["shop"], {}), ("deploy", ["shop"], {"LOOK": "1"}), ("deploy", ["shop"], {"PUT": "1"}), ("deploy", ["shop"], {"WHO": "0 evil\x1b[2J"}), ("backup", ["kept/again.sql.gz"], {}), ("restore", [], {}), ("restore", ["0123abcd"], {}), ("remove", [], {})]:
     said = deploy(*server, *args, does=does, typed="shop.example\n", EVIL=EVIL, **env)[0]
@@ -347,6 +351,7 @@ def changes(*args, at=".", does="changes", **env):
     if os.path.exists(f"{W}/run"): os.remove(f"{W}/run")
     r = subprocess.run([f"{PROJECT}/oplang", does, *args], cwd=f"{WORK}/{at}", capture_output=True, text=True, errors="replace", input="", env={"PATH": f"{W}/real:{os.environ['PATH']}", "HOME": W, "TMPDIR": f"{W}/tmp", **env}, timeout=LONG); changes.end = r.returncode
     asked = open(f"{W}/run").read().split("\0")[:-1] if os.path.exists(f"{W}/run") else []
+    changes.asked = asked[:asked.index("oplang")] if asked else []
     files = {os.path.relpath(f"{d}/{n}", OLD): open(f"{d}/{n}", "rb").read() for d, _, all in os.walk(OLD) for n in all}
     return r.stdout + r.stderr, asked[asked.index("oplang") + 1:] if asked else None, files
 def git(*args, at=WORK, **more): return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "init.defaultBranch=main", *args], cwd=at, check=True, capture_output=True, text=True, **more).stdout.strip()
@@ -357,6 +362,8 @@ put(f"{WORK}/shop/a.opl", "third")
 now, before = {"a.opl": b"second", "in side/b.opl": b"b", "public/img/a\nb.png": b"p"}, {"a.opl": b""}
 said, given, files = changes("shop")
 check("compared with the last commit, and only what is a part of the program", given == ["changes", "/old", "shop"] and files == now and re.match(r'Compared with [0-9a-f]+ of \d{4}-\d\d-\d\d, "second"\n', said), (said, given, files))
+r = [[b for a, b in zip(changes.asked, changes.asked[1:]) if a == what] for what in ("-v", "--network", "-e", "--cap-drop")]
+check("it gets no settings, no network, and nothing to write to either", len(r[0]) == 2 and {v[-3:] for v in r[0]} == {":ro"} and r[1:] == [["none"], [], ["ALL"]], r)
 for args, at, want in [(["shop", "HEAD~1"], ".", before), (["HEAD~1"], "shop", before), ([], "shop", now), (["shop/a.opl", "HEAD~1"], ".", before), ([".", "main"], "shop", now)]:
     said, given, files = changes(*args, at=at)
     check(f"changes {' '.join(args)} in {at}", changes.end == 0 and files == want and given and given[:2] == ["changes", "/old"], (said, given, files))
@@ -489,6 +496,8 @@ NET, HOME = f"{W}/net", f"{W}/home"
 put(f"{NET}/bin/curl", f"""#!/bin/bash
 echo "$*" >>"{NET}/asked"; o= was=; for a; do [ "$was" != -o ] || o=$a; was=$a; done
 case "$*" in *"--proto =https"*) ;; *) exit 9 ;; esac
+# What follows to another address must not do so without encryption either.
+case "$*" in -*L*) case "$*" in *"--proto-redir =https"*) ;; *) exit 9 ;; esac ;; esac
 case $a in
   */releases/latest) printf %s "$NEWEST" ;;
   https://api.github.com/*) printf '[\\n  {{\\n    "tag_name": "v0.3.1-preview.12",\\n  }}, {{\\n    "tag_name": "v0.3.0",\\n  }}\\n]' ;;
@@ -507,7 +516,7 @@ def release(version, says=None, sums=None):
 at_github = "https://github.com/labboy0276/OPlang/releases/tag/v"
 def install(*args, script=f"{REPOSITORY}/install.sh", dir=f"{HOME}/.local/bin", newest="0.3.0", **env):
     r = subprocess.run(["sh", script, *args], cwd=W, capture_output=True, text=True, env={"PATH": f"{NET}/bin:{os.environ['PATH']}", "HOME": HOME, "OPLANG_DIR": dir, "NEWEST": at_github + newest, **env})
-    there = open(f"{dir}/oplang").read() if os.path.exists(f"{dir}/oplang") else ""
+    there = open(f"{dir}/oplang").read() if os.path.isfile(f"{dir}/oplang") else ""
     return r.returncode, r.stdout + r.stderr, re.findall(r'version\) echo "oplang (.*?)"', there), [n for n in (os.listdir(dir) if os.path.isdir(dir) else []) if n != "oplang"]
 whole = open(f"{REPOSITORY}/install.sh").read()
 half = []
@@ -515,6 +524,8 @@ for part in range(1, 12): put(f"{W}/half.sh", whole[:len(whole) * part // 12]); 
 check("half of the installer does nothing", half == [([], [])] * 11 and not os.path.exists(f"{NET}/asked"), half)
 release("0.3.0"); release("0.2.1"); release("0.3.1-preview.12"); release("0.4.0", sums="0" * 64); release("0.5.0", says="0.4.9")
 r = install(); check("it installs the newest release, and says what else to do", r[0] == 0 and r[2:] == (["0.3.0"], []) and "export PATH=" in r[1] and "To take it off again: rm " in r[1], r)
+os.makedirs(f"{W}/taken/oplang"); r = install(dir=f"{W}/taken"); check("a folder with its name is not for it", r[0] == 1 and "is a folder" in r[1] and os.listdir(f"{W}/taken/oplang") == [] == r[3], r)
+r = [install(dir="/dev/null/x", **e)[:2] for e in ({}, {"OPLANG_UPDATES": "0.2.9"})]; check("where nobody can write, it says what helps", [c for c, _ in r] == [1, 1] and "OPLANG_DIR can name another folder" in r[0][1] and "OPLANG_DIR" not in r[1][1] and "Whoever put it there" in r[1][1], r)
 check("which can run", os.access(f"{HOME}/.local/bin/oplang", os.X_OK))
 r = install("0.4.0"); check("what is not what was put there changes nothing", r[0] == 1 and "nothing has changed" in r[1] and r[2:] == (["0.3.0"], []), r)
 r = install("0.5.0"); check("and neither does one that says something else", r[0] == 1 and "nothing has changed" in r[1] and r[2:] == (["0.3.0"], []), r)
@@ -550,14 +561,14 @@ def at_terminal(**env):
     p = subprocess.Popen([f"{W}/installed/oplang", "build", "site"], cwd=WORK, stdin=screen, stdout=screen, stderr=screen, env={"PATH": f"{NET}/bin:{BIN}:{os.environ['PATH']}", "HOME": HOME, "GIT": "128", **env}); os.close(screen); out = all_of(main, p); end = time.time() + 5
     newest = f"{HOME}/.local/share/oplang/newest"
     while time.time() < end and "NEWEST" in env and not (os.path.exists(newest) and env["NEWEST"].endswith("v" + (open(newest).read().strip() or "-"))): time.sleep(0.05)
-    return "there is oplang 0.3.0, and this is 0.2.9" in out.decode(), os.path.exists(f"{NET}/asked")
+    return bool(re.search("there is oplang .*, and this is 0.2.9", out.decode())), os.path.exists(f"{NET}/asked")
 newest = f"{HOME}/.local/share/oplang/newest"
 installed("build", "site", path=f"{NET}/bin:{BIN}:{os.environ['PATH']}"); check("where nobody looks, nothing asks for a newer one", not os.path.exists(newest))
 off = at_terminal(OPLANG_NO_UPDATES="1"), at_terminal(CI="true"); check("nor when that is switched off", off == ((False, False),) * 2 and not os.path.exists(newest), off)
 r = at_terminal(NEWEST=at_github + "0.3.0"), at_terminal(NEWEST=at_github + "0.3.0"); check("a person hears of it the next time, and GitHub is asked once a day", r == ((False, True), (True, False)), r)
 seen = []
 for there in ("0.2.9", "0.2.8", "0.1.99", "0.2.10", "1.0.0", "0.3.0", "x; id", ""): put(newest, there); seen.append(at_terminal()[0])
-check("only of a newer one", seen == [False, False, False, False, False, True, False, False], seen)
+check("only of a newer one", seen == [False, False, False, True, True, True, False, False], seen)
 for a, b, want in [("0.2.10", "0.2.9", 0), ("1.0.0", "0.9.9", 0), ("0.2.9", "0.2.9", 1), ("0.2.8", "0.2.9", 1), ("0.2.9", "0.2.9-preview.3", 0), ("0.2.8", "0.2.9-preview.3", 1), ("0.9.0", "1.0.0", 1), ("0.10.0", "0.9.9", 0)]:
     r = subprocess.run(["bash", "-c", f"{re.search('(?ms)^newer[(][)] {.*?^}', open(f'{REPOSITORY}/tool/alone.sh').read())[0]}; newer {a} {b}"]); check(f"{a} is {'' if want == 0 else 'not '}newer than {b}", r.returncode == want, r)
 

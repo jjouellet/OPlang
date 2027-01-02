@@ -1066,8 +1066,11 @@ fn d(t: Text) -> Int {{ {row(lambda i: f"let x = {i} if t.len() > x {{ return x 
 def database(name):
     """Something that stands in for cargo, and an empty database."""
     os.makedirs(HOME + "/no-cargo", exist_ok=True)
-    with open(HOME + "/no-cargo/cargo", "w") as f: f.write("#!/bin/sh\nexit 1\n")
-    os.chmod(HOME + "/no-cargo/cargo", 0o755)
+    # Three scripts share it, and run at the same time. While one writes it, no other can start it, and while one
+    # runs it, no other can write it. So it is made once, under another name, and gets this name when it is whole.
+    if not os.path.exists(stand_in := HOME + "/no-cargo/cargo"):
+        with open(mine := f"{stand_in}.{os.getpid()}", "w") as f: f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(mine, 0o755); os.replace(mine, stand_in)
     for _ in range(100):
         if run(["psql", "-qd", "postgres", "-c", f"drop database if exists {name}", "-c", f"create database {name}", "-c", f"\\c {name}", "-c", "create extension citext"], env=ENV).returncode == 0: return
         time.sleep(.3)

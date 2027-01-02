@@ -1,0 +1,37 @@
+// What `migrate` puts into a new database. tests/live.sh runs it.
+settings { owner: Email }
+table User { email: Email unique password: Password name: Text max 50 admin: Bool = false }
+enum State { Draft then Live Live then Draft }
+table Page {
+  title: Text max 100
+  path: Text max 50 unique
+  state: State = State.Draft
+  by: Id<User>
+  read by everyone where .state == State.Live
+}
+// Only for these rows. The unique path of one that is there already stops all of it.
+fn add(title: Text, path: Text, by: Id<User>) -> Id<Page>? uses db.write {
+  let made = db.insert(Page any_owner { title: title, path: path, state: State.Live, by: by })?
+  return made.id
+}
+first_rows {
+  let owner = db.insert(User { email: settings.owner, password: password.none(), name: "Owner", admin: true })?
+  for title in ["About", "Contact"] { add(title, title.lower(), owner.id)? }
+  db.insert(Page { title: "Not yet", path: "later", by: owner.id })?
+}
+route GET "/" access public uses db.read {
+  return page("Pages", <ul>{for p in db.all(Page for everyone order .path limit 50) { <li>{p.title}</li> }}</ul>)
+}
+route GET "/login" access public { return page("Sign in", <p>Ask for a link.</p>) }
+route GET "/admin" access signed_in(user) when user.admin { return page("Admin", <p>Hello {user.name}</p>) }
+test "a new site has pages" {
+  first_rows
+  as ann get "/"
+  assert text contains "About Contact" and not (text contains "Not yet")
+  as ann get "/admin"
+  assert leads_to == "/login"
+}
+test "other tests do not" {
+  as ann get "/"
+  assert not (text contains "About")
+}

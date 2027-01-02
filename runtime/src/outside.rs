@@ -482,7 +482,11 @@ mod tests {
                     Ok(c) => break c.unwrap(),
                     Err(_) => {
                         let open = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
-                        most = most.max(open.matches(&format!("0200C0:{:04X} 02 ", works.port())).count());
+                        // While other tests open and close theirs, the kernel can list one twice.
+                        // Each has an address of its own on this side.
+                        let to = format!("0200C0:{:04X} 02 ", works.port());
+                        let ours: std::collections::HashSet<&str> = open.lines().filter(|l| l.contains(&to)).filter_map(|l| l.split_whitespace().nth(1)).collect();
+                        most = most.max(ours.len());
                     }
                 }
             };

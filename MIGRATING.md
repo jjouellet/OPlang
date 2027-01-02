@@ -22,6 +22,7 @@ The part about [Node](#node), and the one about [files](#from-files-and-sqlite),
 | There | Here |
 | --- | --- |
 | A migration, a model, `$casts`, `$fillable` | One `table`. `migrate` makes and changes it, and `oplang run` does that by itself. There is no `down()` |
+| A seeder for what every site needs, like `RolesSeeder` | `first_rows`. Made-up rows from a factory belong in a test |
 | `belongsTo`, `with('author')` | `Id<User>`, and `.author.name` in the query. A query inside a loop is refused |
 | `Order::where(...)->paginate()` | `db.all(Order where ... order ... limit 50)`. Every list has a limit |
 | `selectRaw`, `groupBy`, `DB::raw` | `db.count`, `db.sum` and `db.group`. For a figure that these cannot make, work it out when the row is saved, and keep it in a column |

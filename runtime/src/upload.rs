@@ -142,6 +142,34 @@ impl<'a> Upload<'a> {
     }
 }
 
+/// A picture of one white dot, for tests.
+const DOT: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00:~\x9bU\x00\x00\x00\x0aIDATx\x9cc\xf8\x0f\x00\x01\x01\x01\x00\xb18\xf6\x14\x00\x00\x00\x00IEND\xaeB`\x82";
+/// A file that a visitor has in a test.
+pub fn sample_file<'a>(name: &'a str, text: &'a str) -> Upload<'a> {
+    Upload { name, kind: kind(text.as_bytes()), data: text.as_bytes() }
+}
+/// The same for a picture.
+pub fn sample_image(name: &str) -> Upload<'_> {
+    Upload { name, kind: kind(DOT), data: DOT }
+}
+/// A form with files in it, as a browser sends it, and what its `Content-Type` is.
+pub(crate) fn form_with(fields: &[(&str, &str)], files: Files<'_>) -> (Vec<u8>, String) {
+    // What is in such a form can be anything, and this never is.
+    let mark = format!("op-{}", crate::auth::hex(&crate::auth::random::<16>()));
+    let quoted = |name: &str| name.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
+    let mut out = vec![];
+    for (name, value) in fields {
+        out.extend_from_slice(format!("--{mark}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{value}\r\n", quoted(name)).as_bytes());
+    }
+    for (name, u) in files {
+        out.extend_from_slice(format!("--{mark}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n", quoted(name), quoted(u.name), u.kind).as_bytes());
+        out.extend_from_slice(u.data);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{mark}--\r\n").as_bytes());
+    (out, format!("multipart/form-data; boundary={mark}"))
+}
+
 /// What separates the parts, from `multipart/form-data; boundary=x`.
 fn boundary(kind: &str) -> Option<&str> {
     let (kind, more) = kind.split_once(';')?;
@@ -424,6 +452,19 @@ mod tests {
     use super::*;
     use crate::testing;
 
+    /// A test sends its files as a browser does.
+    #[test]
+    fn sends_files() {
+        testing(|cx| {
+            let files = [("a\"b", sample_file("x\"y.csv", "1\r\n--op-\r\n2")), ("pic", sample_image("cat.png"))];
+            let (body, kind) = form_with(&[("title", "é\r\n")], &files);
+            let (fields, back) = cx.form_of(cx.arena.alloc_slice_copy(&body), boundary(&kind).unwrap()).unwrap();
+            assert_eq!(fields, [("title", "é\r\n")]);
+            let of: Vec<_> = back.iter().map(|(n, u)| (*n, u.name(), u.kind(), u.data)).collect();
+            assert_eq!(of, [("a%22b", "x\"y.csv", ANY, files[0].1.data), ("pic", "cat.png", "image/png", DOT)]);
+            assert!(in_image(files[1].1).is_ok() && in_image(files[0].1).is_err());
+        });
+    }
     #[test]
     fn takes_forms_apart() {
         let body = "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\na\r\n--bb\r\n--b\r\ncontent-disposition: form-data; name=\"f\"; filename=\"C:\\x\\a%22;=\u{202e}b.png\"\r\nContent-Type: text/html\r\n\r\n\u{89}PNG\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"g\"; filename=\"\"\r\n\r\n\r\n--b--\r\n";

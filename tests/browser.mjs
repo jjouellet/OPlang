@@ -1,30 +1,149 @@
-// What tests/browser.sh starts, in a real browser. Usage: browser.mjs chrome folder
+// What tests/browser.sh starts, in real browsers. Usage: browser.mjs chrome folder firefox parts
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
+import net from "node:net";
 import { readFileSync, writeFileSync } from "node:fs";
 const [chromeAt, S] = process.argv.slice(2), [A, B, EDIT] = [19444, 19445, 19446].map(p => `http://127.0.0.1:${p}`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Which browser the checks are in now.
+let using = "Chrome";
 const chrome = spawn(chromeAt, ["--headless=new", "--remote-debugging-port=19447", `--user-data-dir=${S}/chrome`, "--no-first-run", "--disable-gpu", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeSaid = "";
 chrome.stderr.on("data", d => chromeSaid = (chromeSaid + d).slice(-9000));
-let bad = 0, all = 0; const check = (name, ok, ...more) => { all++; if (!ok) { bad++; console.log("FAIL", name, ...more); } };
+let bad = 0, all = 0; const check = (name, ok, ...more) => { all++; if (!ok) { bad++; console.log("FAIL", `${using}:`, name, ...more); } };
+// Whoever does not answer at all has to be named. Otherwise this only stops at the limit of tests/browser.sh, and nobody knows why.
+let doing = "";
+// A WebSocket of our own, with only what these checks use of one. That of Node 22 takes the mask of
+// each message from 16386 random bytes, four at a time, and four does not divide that: from the 4098th
+// message of a program on, over all its connections, the mask is zero. Chrome reads such a message.
+// Firefox ends the connection for it, without a word, and every new one with the next message.
+function socket(url) {
+  const to = new URL(url), key = randomBytes(16).toString("base64"), tcp = net.connect(+to.port, to.hostname), me = { send: text => frame(1, Buffer.from(text)), close: () => { if (over) return; frame(8, Buffer.from([3, 232])); over = true; tcp.destroySoon(); me.onclose?.({ code: 1000, reason: "" }); } };
+  let had = Buffer.alloc(0), open = false, over = false, parts = [];
+  const end = (code, reason = "") => { if (over) return; over = true; tcp.destroy(); me.onclose?.({ code, reason }); };
+  const broke = why => { me.onerror?.({ message: why }); end(1006, why); };
+  function frame(kind, body) {
+    if (over) return;
+    const n = body.length, size = n < 126 ? [n] : n < 65536 ? [126, n >> 8, n & 255] : [127, 0, 0, 0, 0, n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255];
+    let mask; do mask = randomBytes(4); while (!mask.readUInt32BE());
+    const out = Buffer.concat([Buffer.from([128 | kind, 128 | size[0], ...size.slice(1)]), mask, body]);
+    for (let i = 0, at = out.length - n; i < n; i++) out[at + i] ^= mask[i & 3];
+    tcp.write(out);
+  }
+  function frames() {
+    while (!over && had.length >= 2) {
+      let n = had[1] & 127, at = 2;
+      if (n === 126) { if (had.length < 4) return; n = had.readUInt16BE(2); at = 4; } else if (n === 127) { if (had.length < 10) return; n = Number(had.readBigUInt64BE(2)); at = 10; }
+      // No browser masks what it sends, and nothing here asks for what the three other bits are for.
+      if (had[0] & 112 || had[1] & 128) return broke("a message that a browser does not send");
+      if (had.length < at + n) return;
+      const kind = had[0] & 15, last = had[0] & 128, body = had.subarray(at, at + n); had = had.subarray(at + n);
+      if (kind === 8) return end(n >= 2 ? body.readUInt16BE(0) : 1005, body.subarray(2).toString());
+      if (kind === 9) frame(10, body);
+      if (kind > 2) continue;
+      // A long one can come in pieces.
+      parts.push(body); if (last) { const whole = Buffer.concat(parts).toString(); parts = []; me.onmessage?.({ data: whole }); }
+    }
+  }
+  tcp.on("connect", () => tcp.write(`GET ${to.pathname}${to.search} HTTP/1.1\r\nHost: ${to.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`));
+  tcp.on("data", more => {
+    had = Buffer.concat([had, more]);
+    if (open) return frames();
+    const at = had.indexOf("\r\n\r\n"); if (at < 0) return;
+    const head = had.subarray(0, at).toString("latin1").toLowerCase(), fits = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64").toLowerCase();
+    if (!head.startsWith("http/1.1 101 ") || !head.includes(`sec-websocket-accept: ${fits}`)) return broke(`there is no WebSocket: ${head.slice(0, 200)}`);
+    had = had.subarray(at + 4); open = true; me.onopen?.();
+    // Whoever waited for this has not said yet where the messages go.
+    setImmediate(frames);
+  });
+  tcp.on("error", e => broke(e.message)); tcp.on("close", () => end(1006, "the other side hung up"));
+  return me;
+}
+// Until it is open. One that does not open says so here, and nobody waits for it.
+const opened = (ws, who) => new Promise((yes, no) => { ws.onopen = yes; ws.onerror = e => no(new Error(`no connection to ${who}: ${e.message}`)); });
+// What was asked of a browser, by number, until it has answered.
+function questions(ws, who) {
+  let n = 0, gone = false; const waits = new Map(), end = why => { gone = true; for (const w of waits.values()) w.no(Object.assign(new Error(`${who} is gone: ${why}`), { late: true, gone })); waits.clear(); };
+  ws.onclose = e => end(`its connection was closed, ${e.code} ${e.reason}`); ws.onerror = e => end(`its connection broke, ${e.message ?? ""}`);
+  const ask = (method, params) => new Promise((yes, no) => {
+    if (gone) return no(Object.assign(new Error(`${who} is gone, before ${method}`), { late: true }));
+    const id = ++n, late = setTimeout(() => { waits.delete(id); no(Object.assign(new Error(`${who} gave no answer in 60 s to ${method} ${JSON.stringify(params).slice(0, 400)}`), { late: true })); }, 60000);
+    waits.set(id, { yes: d => { clearTimeout(late); waits.delete(id); yes(d); }, no: e => { clearTimeout(late); no(e); } });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  return { ask, got: d => waits.get(d.id)?.yes(d) };
+}
+const fetch = (to, how = {}) => globalThis.fetch(to, { signal: AbortSignal.timeout(20000), ...how });
 const post = (at, path, body = "") => fetch(at + path, { method: "POST", body, redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" } });
-async function open(url) {
+const until = run => async (e, ms = 3000) => { const from = performance.now(); while (performance.now() - from < ms) { if (await run(e)) return Math.round(performance.now() - from); await sleep(10); } return false; };
+const open = url => using === "Chrome" ? openChrome(url) : openFirefox(url);
+async function openChrome(url) {
   const t = await (await fetch(`http://127.0.0.1:19447/json/new?${encodeURIComponent(url)}`, { method: "PUT" })).json();
-  const ws = new WebSocket(t.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  let n = 0; const waits = new Map(), logs = [], asked = [];
-  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) waits.get(d.id)?.(d.result ?? d.error);
+  const ws = socket(t.webSocketDebuggerUrl); await opened(ws, "a page in Chrome");
+  const all = questions(ws, "Chrome"), logs = [], asked = [];
+  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) all.got(d);
     else if (d.method === "Runtime.exceptionThrown") logs.push(d.params.exceptionDetails.exception?.description ?? "?");
     else if (d.method === "Log.entryAdded") logs.push(`${d.params.entry.text} ${d.params.entry.url ?? ""}`);
     else if (d.method === "Network.requestWillBeSent") asked.push(d.params.request.method + " " + d.params.request.url); };
-  const send = (method, params = {}) => new Promise(r => { waits.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); });
+  const send = async (method, params = {}) => { const d = await all.ask(method, params); return d.result ?? d.error; };
   for (const d of ["Runtime", "Log", "Network", "Page"]) await send(d + ".enable");
   const run = async e => (await send("Runtime.evaluate", { expression: e, awaitPromise: true, returnByValue: true })).result?.value;
-  const until = async (e, ms = 3000) => { const from = performance.now(); while (performance.now() - from < ms) { if (await run(e)) return Math.round(performance.now() - from); await sleep(10); } return false; };
-  return { send, run, until, logs, asked };
+  return { send, run, until: until(run), logs, asked };
+}
+
+// Firefox speaks WebDriver BiDi, and not the language of Chrome. This does for it what the
+// checks ask of Chrome.
+let fox;
+async function startFirefox() {
+  // Without these two, nobody can read what a page has copied, or say how dark the computer is.
+  writeFileSync(S + "/firefox/user.js", 'user_pref("dom.events.testing.asyncClipboard", true);\nuser_pref("intl.accept_languages", "en-US");\n');
+  const it = spawn("firefox", ["--headless", "--no-remote", "--remote-debugging-port=19449", "--profile", S + "/firefox", "about:blank"], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: "1" } });
+  let said = ""; it.stderr.on("data", d => said = (said + d).slice(-9000));
+  for (const end = Date.now() + 60000; !said.includes("BiDi listening") && Date.now() < end && it.exitCode === null;) await sleep(50);
+  if (!said.includes("BiDi listening")) { it.kill(); throw new Error(`Firefox does not answer. It ended with ${it.exitCode}, and said: ${said.slice(-2000)}`); }
+  const ws = socket("ws://127.0.0.1:19449/session"), tabs = new Map(); await opened(ws, "Firefox");
+  const all = questions(ws, "Firefox");
+  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) return all.got(d);
+    const at = d.params?.context ?? d.params?.source?.context, tab = tabs.get(at); if (!tab) return;
+    if (d.method === "log.entryAdded" && d.params.level === "error") tab.logs.push(d.params.text);
+    if (d.method === "network.beforeRequestSent") tab.asked.push(d.params.request.method + " " + d.params.request.url); };
+  const ask = async (method, params = {}) => { const d = await all.ask(method, params); if (d.type === "error") throw new Error(`${method}: ${d.error}: ${d.message}`); return d.result; };
+  // A page that goes away in between has no answer, as in Chrome.
+  const run = async (context, e) => { const d = await ask("script.evaluate", { target: { context }, expression: `(async () => JSON.stringify(await (0, eval)(${JSON.stringify(e)})))()`, awaitPromise: true }).catch(e => { if (e.late) throw e; }); return d?.result?.type === "string" ? JSON.parse(d.result.value) : undefined; };
+  await ask("session.new", { capabilities: {} }); await ask("session.subscribe", { events: ["log.entryAdded", "network.beforeRequestSent"] });
+  const settings = (await ask("browsingContext.getTree", { "moz:scope": "chrome" })).contexts[0].context;
+  const dark = on => ask("script.evaluate", { target: { context: settings }, expression: `Services.prefs.setIntPref("layout.css.prefers-color-scheme.content-override", ${on ? 0 : 1})`, awaitPromise: false });
+  // How it ended is known a moment later.
+  return { it, ask, run, tabs, dark, last: async () => { await sleep(1000); return `Firefox ended with ${it.exitCode ?? it.signalCode ?? "nothing yet"}, and said: ${said.slice(-6000)}`; } };
+}
+// One tab at a time comes to the front. When two want that at once, Firefox 161 sometimes never answers one of them.
+let front = Promise.resolve();
+const inFront = make => { const mine = front.then(make); front = mine.catch(() => {}); return mine; };
+async function openFirefox(url) {
+  const { ask, tabs, dark } = fox, context = await inFront(async () => { const { context } = await ask("browsingContext.create", { type: "tab" }); await ask("browsingContext.activate", { context }); return context; }), contexts = [context], tab = { logs: [], asked: [] }; tabs.set(context, tab);
+  const keys = { ArrowUp: "\uE013", ArrowDown: "\uE015" }, type = actions => ask("input.performActions", { context, actions: [{ type: "key", id: "keys", actions }] });
+  const press = key => [{ type: "keyDown", value: key }, { type: "keyUp", value: key }];
+  const does = {
+    "Input.insertText": p => type([...p.text].flatMap(press)),
+    "Input.dispatchKeyEvent": p => { if (p.modifiers !== 1 || !keys[p.key]) throw new Error(`no such key here: ${p.key}`); return type([{ type: "keyDown", value: "\uE00A" }, ...press(keys[p.key]), { type: "keyUp", value: "\uE00A" }]); },
+    // Whoever leaves before the styles are there makes Firefox say that they failed. So a page gets to its end first.
+    "Page.navigate": async p => { await until(run)("document.readyState === 'complete'"); return ask("browsingContext.navigate", { context, url: p.url, wait: "interactive" }); },
+    "Page.reload": () => ask("browsingContext.reload", { context, wait: "interactive" }),
+    "Page.bringToFront": () => inFront(() => ask("browsingContext.activate", { context })),
+    "Browser.setPermission": p => ask("permissions.setPermission", { descriptor: p.permission, state: p.setting, origin: p.origin }),
+    "Browser.grantPermissions": () => {},
+    "Emulation.setGeolocationOverride": p => ask("emulation.setGeolocationOverride", { coordinates: p, contexts }),
+    "Emulation.setTimezoneOverride": p => ask("emulation.setTimezoneOverride", { timezone: p.timezoneId, contexts }),
+    "Emulation.setEmulatedMedia": p => dark(p.features[0].value === "dark"),
+  };
+  const send = async (method, params = {}) => { if (!does[method]) throw new Error(`nothing does ${method} in Firefox`); return does[method](params); }, run = e => fox.run(context, e);
+  // Going there can fail, and then a check says so.
+  await ask("browsingContext.navigate", { context, url, wait: "interactive" }).catch(() => {});
+  return { send, run, until: until(run), ...tab, close: () => ask("browsingContext.close", { context }) };
 }
 async function talk() {
-  await post(A, "/say", "text=first");
+  await post(A, "/clear"); await post(A, "/say", "text=first");
   // Someone who is there already. When nobody is, the server begins to listen to others, and then asks once more.
   await fetch(A + "/", { headers: { accept: "text/event-stream" } }); await sleep(600);
   const p = await open(A + "/"); await p.until("document.readyState === 'complete'"); await sleep(600);
@@ -95,7 +214,8 @@ async function caged() {
   check("it gets what the page gives it, whatever is in there", out.got === 'only-this <"&>', out.got);
   check("it does not hear at which address the page is", out.from === A + "/", out.from);
   for (const n of ["page", "cookies", "storage", "site", "post", "picture of the site", "fetch", "socket", "picture", "top", "camera", "worker"]) check(`a script in a cage: ${n}`, out[n] === "refused", out[n]);
-  check("a script in a cage: popup", out.popup === "null", out.popup);
+  // A browser can also refuse it with an error.
+  check("a script in a cage: popup", ["null", "refused"].includes(out.popup), out.popup);
   await sleep(700); check("nothing got out", !hits.length, hits);
   check("the page is still there", await p.run("location.pathname") === "/cages");
   check("and nothing was saved in the name of the visitor", !(await (await fetch(A + "/")).text()).includes("stolen"));
@@ -106,30 +226,20 @@ async function caged() {
   evil.close();
   return p;
 }
-// The same script in Firefox. A relay in front of the site sees what it says it could do.
-async function firefox() {
-  const hits = [], asked = [], evil = http.createServer((q, r) => { hits.push(q.url); r.setHeader("access-control-allow-origin", "*"); r.end("evil"); }).listen(19448, "127.0.0.1");
-  const relay = http.createServer((q, r) => {
-    asked.push(q.url);
-    q.pipe(http.request({ host: "127.0.0.1", port: 19444, path: q.url, method: q.method, headers: q.headers }, a => { r.writeHead(a.statusCode, a.headers); a.pipe(r); }).on("error", () => r.destroy()));
-  }).listen(19449, "127.0.0.1");
-  const it = spawn("firefox", ["--headless", "--no-remote", "--profile", S + "/firefox", "http://127.0.0.1:19449/spy"], { stdio: "ignore" });
-  const told = await (async () => { for (let i = 0; i < 600; i++) { const u = asked.find(u => u.startsWith("/spy?report=")); if (u) return new URL(u, A).searchParams.get("report"); await sleep(100); } })();
-  await sleep(1500); it.kill(); evil.close(); relay.close(); evil.closeAllConnections(); relay.closeAllConnections();
-  const out = JSON.parse(told ?? "{}");
-  check("Firefox: the script runs", out.got === "only-this", asked);
-  check("Firefox: it does not hear at which address the page is", out.from === "http://127.0.0.1:19449/", out.from);
-  for (const n of ["page", "cookies", "storage", "site", "post", "picture of the site", "fetch", "socket", "picture", "top", "camera", "worker"]) check(`Firefox: ${n}`, out[n] === "refused", out[n]);
-  check("Firefox: popup", out.popup === "null", out.popup); check("Firefox: nothing got out", !hits.length, hits);
-}
 // What is in a cage can only be looked at from there.
 async function within(name, expression, nth = 0) {
-  const all = (await (await fetch("http://127.0.0.1:19447/json")).json()).filter(t => t.type === "iframe" && t.url.includes(`/_op/guest/${name}?`));
+  const is = url => url.includes(`/_op/guest/${name}?`);
+  if (using === "Firefox") {
+    const all = [], look = c => { if (is(c.url)) all.push(c.context); c.children?.forEach(look); };
+    (await fox.ask("browsingContext.getTree")).contexts.forEach(look);
+    return all[nth] && fox.run(all[nth], expression);
+  }
+  const all = (await (await fetch("http://127.0.0.1:19447/json")).json()).filter(t => t.type === "iframe" && is(t.url));
   if (!all[nth]) return;
-  const ws = new WebSocket(all[nth].webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  const got = new Promise(r => ws.onmessage = m => r(JSON.parse(m.data).result?.result?.value));
-  ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
-  const v = await got; ws.close(); return v;
+  // One that goes away in between has no answer.
+  const ws = socket(all[nth].webSocketDebuggerUrl); if (!await opened(ws, "a frame in Chrome").then(() => true, () => false)) return;
+  const all_of = questions(ws, "a frame in Chrome"); ws.onmessage = m => all_of.got(JSON.parse(m.data));
+  const v = await all_of.ask("Runtime.evaluate", { expression, returnByValue: true }).then(d => d.result?.result?.value, e => { if (!e.gone) throw e; }); ws.close(); return v;
 }
 const soon = async f => { for (let i = 0; i < 100; i++) { const v = await f(); if (v) return v; await sleep(50); } };
 async function ready() {
@@ -176,13 +286,16 @@ async function people() {
   await p.run("document.querySelector('button').click()"); check("a button fills in where someone is", await p.until("document.querySelector('#is').textContent.startsWith('52.5 5.25')") !== false, await p.run("document.body.innerText"));
   return p;
 }
-// The second server ends here, so this comes last.
-async function offline() {
-  const p = await open(B + "/chart"); await p.until("navigator.serviceWorker?.controller", 10000);
+// The second server ends here, so this comes last, and is for all browsers at once.
+async function offline(browsers) {
+  const pages = [];
+  for (using of browsers) { const p = await open(B + "/chart"); await p.until("navigator.serviceWorker?.controller", 10000); pages.push(p); }
   execFileSync("docker", ["exec", "oplang-browser-app", "bash", "-c", "kill -9 $(cat /tmp/second)"]);
-  await p.send("Page.navigate", { url: B + "/board" });
-  check("without a connection, there is a page for that", await p.until("document.querySelector('h1')?.textContent === 'No connection'") !== false, await p.run("document.body.innerText"));
-  return p;
+  for (const [i, p] of pages.entries()) {
+    using = browsers[i]; await p.send("Page.navigate", { url: B + "/board" }).catch(() => {});
+    check("without a connection, there is a page for that", await p.until("document.querySelector('h1')?.textContent === 'No connection'") !== false, await p.run("document.body.innerText"));
+    fine("offline", p.logs);
+  }
 }
 async function pick() {
   await post(A, "/clear"); for (const t of ["ann", "bob"]) await post(A, "/say", "text=" + t);
@@ -219,11 +332,13 @@ async function themes() {
     await p.send("Page.reload"); await p.until("document.readyState === 'complete'"); await sleep(600);
     const lines = await both("lines"), bars = await both("chart"), texts = await both("editor"), pick = await both("pick");
     check(`a chart is as dark as what it is in, on a ${system} computer`, lines.join() === "rgb(203, 213, 225) rgb(59, 130, 246) true,rgb(51, 65, 85) rgb(37, 99, 235) false" && bars.join() === lines.join(), lines, bars);
-    check(`and so is the editor, on a ${system} computer`, texts.join() === "rgb(0, 0, 0)  false,rgb(255, 255, 255)  true", texts);
+    // What the browser itself takes for white letters.
+    const white = using === "Chrome" ? "rgb(255, 255, 255)" : "rgb(251, 251, 254)";
+    check(`and so is the editor, on a ${system} computer`, texts.join() === `rgb(0, 0, 0)  false,${white}  true`, texts);
     check(`a script of someone else has dark letters, on a ${system} computer`, pick.every(l => l.startsWith("rgb(0, 0, 0)")), pick);
     // Its frame is white then, so that they can be read. This is the same script.
     const own = await both("both");
-    check(`unless the program says that it has colors for both, on a ${system} computer`, own[0].startsWith("rgb(0, 0, 0)") && own[1].startsWith("rgb(255, 255, 255)"), own);
+    check(`unless the program says that it has colors for both, on a ${system} computer`, own[0].startsWith("rgb(0, 0, 0)") && own[1].startsWith(white), own);
     check("the name of each line is in the picture", await within("lines", "[...document.querySelectorAll('svg text')].filter(t => t.textContent.startsWith('Shop')).map(t => t.getBoundingClientRect()).filter(b => b.right <= innerWidth && b.bottom < innerHeight / 3).length") === 6);
     if (process.env.PICTURES) writeFileSync(`${process.env.PICTURES}/${system}.png`, Buffer.from((await p.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
   }
@@ -283,6 +398,8 @@ async function odd() {
 }
 async function edit_and_look() {
   const file = S + "/edit/a.opl", edit = (a, b) => writeFileSync(file, readFileSync(file, "utf8").replace(a, b));
+  // Another browser has changed it already.
+  if (!readFileSync(file, "utf8").includes("Version one")) { edit(/Version \w+/, "Version one"); for (let i = 0; i < 300 && !(await fetch(EDIT + "/").then(r => r.text(), () => "")).includes("Version one"); i++) await sleep(100); }
   const p = await open(EDIT + "/"); check("the page", await p.until("document.body?.textContent.includes('Version one')") !== false, await p.run("document.body.innerHTML"));
   await sleep(500); edit("Version one", "Version two"); let ms = await p.until("document.body?.textContent.includes('Version two')", 30000);
   check("a change shows up by itself", ms !== false);
@@ -298,20 +415,26 @@ async function edit_and_look() {
   await hide(false); check("until somebody does", await p.until("document.body?.textContent.includes('Version four')", 10000) !== false);
   return p;
 }
+function fine(part, logs) {
+  // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
+  // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.
+  const odd = logs.filter(l => !/^An iframe which has both allow-scripts and allow-same-origin .*\/_op\/guest\/map\?|Content.Security.Policy|400 \(|ERR_|example\.com|\/favicon\.ico$/.test(l));
+  check(`${part}: the browser has nothing to complain about`, !odd.length, odd);
+}
 try {
   // Without this, the first part would fail with an error that says nothing about Chrome.
   let there = false;
   for (const end = Date.now() + 60000; !there && Date.now() < end && chrome.exitCode === null;) try { there = (await fetch("http://127.0.0.1:19447/json/version")).ok; } catch { await sleep(50); }
   if (!there) throw new Error(`Chrome does not answer. It ended with ${chrome.exitCode}, and said: ${chromeSaid.slice(-2000)}`);
   // `sort sort sort` tries only that, so often. Moves that come quickly need luck to go wrong.
-  const only = process.argv.slice(5).map(n => ({ talk, sort, caged, pick, ready, themes, drawn, people, small, odd, edit_and_look })[n]);
-  for (const part of only.length ? only : [talk, sort, caged, pick, ready, themes, drawn, people, small, odd, edit_and_look, offline]) {
-    const { logs } = await part();
-    // Only what was tried on purpose, like a script that is not ours, and the icon that Chrome asks for by itself.
-    // Chrome also warns that our own map has the origin of the site. It has, and may do less for it.
-    const odd = logs.filter(l => !/^An iframe which has both allow-scripts and allow-same-origin .*\/_op\/guest\/map\?|Content Security Policy|400 \(|ERR_|example\.com|\/favicon\.ico$/.test(l));
-    check(`${part.name}: the browser has nothing to complain about`, !odd.length, odd);
+  // `Firefox sort` does it in only that one.
+  const parts = { talk, sort, caged, pick, ready, themes, drawn, people, small, odd, edit_and_look }, asked = process.argv.slice(5), only = asked.filter(n => parts[n]);
+  const browsers = ["Chrome", ...process.argv[4] === "firefox" ? ["Firefox"] : []].filter(b => asked.includes(b) || !["Chrome", "Firefox"].some(x => asked.includes(x)));
+  for (const n of asked) if (!parts[n] && !browsers.includes(n)) throw new Error(`there is no part ${n}, or no such browser here`);
+  if (browsers.includes("Firefox")) fox = await startFirefox();
+  for (using of browsers) for (const name of only.length ? only : Object.keys(parts)) {
+    doing = `in ${name}`; const p = await parts[name](); fine(name, p.logs); await p.close?.();
   }
-  if (process.argv[4] === "firefox" && !only.length) await firefox();
-} catch (e) { check("the test itself", false, e); } finally { chrome.kill(); await sleep(300); }
+  doing = "in offline"; if (!asked.length) await offline(browsers);
+} catch (e) { check("the test itself", false, doing, e, e.gone && using === "Firefox" ? await fox.last() : ""); } finally { chrome.kill(); fox?.it.kill(); await sleep(300); }
 console.log(`${all - bad} of ${all} checks in a browser passed`); process.exit(bad ? 1 : 0);

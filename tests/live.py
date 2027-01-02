@@ -1,5 +1,5 @@
 """Attacks the running example apps. Usage: live.py notes_port features_port tracker_port blog_port"""
-import base64, concurrent.futures, glob, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
+import base64, concurrent.futures, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, token
 from client import Holding, Line, until
@@ -184,9 +184,9 @@ with concurrent.futures.ThreadPoolExecutor(60) as ex:
 guessed = sum("wrong" in t.result()[1] for t in tries)
 check("parallel guessing is limited too", guessed == 10, guessed)
 check("guessing holds no transactions", open_tx == 0, open_tx)
+def server(file, how="r"): return open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/{file}", how)
 def memory():
-    pid = next(p for p in glob.glob("/proc/[0-9]*") if open(p + "/cmdline").read().startswith(f"/tmp/t{NOTES}\0serve"))
-    return int(next(l for l in open(pid + "/status") if l.startswith("VmHWM")).split()[1]) // 1024
+    return int(next(l for l in server("status") if l.startswith("VmHWM")).split()[1]) // 1024
 for i in range(300):
     b = f"name=a&email=gone{i}@example.com&password=correcthorse"
     with socket.create_connection(("127.0.0.1", NOTES)) as c:
@@ -195,7 +195,6 @@ for i in range(300):
 print("peak memory after 300 abandoned sign-ups:", memory(), "MB")
 check("hanging up does not pile up memory", memory() < 400, f"{memory()} MB")
 # A password that another program stored can ask for more memory or work than ours: PHP for 64 MB and 3 rounds.
-def server(file, how="r"): return open(f"/proc/{open(f'/tmp/t{NOTES}.pid').read().strip()}/{file}", how)
 def most():
     """The most memory that it had since the last time, in MB. It gives back what a password took as soon as that is done."""
     had = int(next(l for l in server("status") if l.startswith("VmHWM")).split()[1]) // 1024
@@ -283,7 +282,15 @@ until(lambda: sql(f"select count(*) from pg_stat_activity where datname = 't{FEA
 check("nothing left behind", "undone" not in feat("GET", "/items/all")[1] and "crashed" not in feat("GET", "/items/all")[1])
 check("same route works after", feat("POST", "/crash", {"by": 0})[1] == "0")
 check("overflow is an error", feat("GET", "/overflow?n=9999999999")[0] == 500)
+crashes = open(f"/tmp/t{FEATURES}.log").read()
+where = lambda what: re.findall(rf"\[error\] {what}.*: the handler panicked: (\w+\.opl):(\d+): ", crashes)
+def line(file, n): return open(f"tests/features/{file}").read().split("\n")[int(n) - 1]
+check("the log says which line of the program crashed", where("GET /overflow") and all("query.n" in line(*w) for w in where("GET /overflow")) and where("POST /crash"), where("(GET|POST)"))
 check("also where the compiler could have known", [feat("GET", f"/never?n={n}")[0] for n in (0, 1)] == [500, 500])
+answers = [feat("GET", f"/overflow/{n}?n=9999999999")[0] for n in range(8)]
+crashes = open(f"/tmp/t{FEATURES}.log").read()
+found = {n: [f"CRASH {n}" in line(*w) for w in where(f"GET /overflow/{n}")] for n in range(1, 7)}
+check("also in an `else if` and in an attribute", answers == [200, *[500] * 6, 200] and all(f == [True] for f in found.values()), (answers, found, where("GET /overflow/")))
 # These databases sort text like people do, as most do outside of Docker.
 sql("insert into word (text, low) values ('b', 'x'), ('B', null), ('a', 'X'), ('Zoe', '-x'), ('_', 'x'), ('-a', null), ('été', 'y'), ('A b', 'Y')", FEATURES)
 check("this database has another order of its own", sql("select string_agg(t, ' ' order by t) from unnest('{b,B,a,_}'::text[]) t", FEATURES) == "_ a b B")
@@ -601,10 +608,10 @@ check("a job gets what it was given", until(lambda: ran("everything")) == want, 
 job("tries", name="t done", how="done")
 check("a job runs, and what it started too", until(lambda: ran("t done went on") is not None) and ran("t done") == "done" and waits("t done") == waits("t done went on") == "", waits("t done"))
 sql("insert into ran (name) values ('taken')", FEATURES)
-for how, why in {"later": r'not \"ready\"\nyet', "crash": "the handler panicked", "taken": "this conflicts with a change that already happened"}.items():
+for how, why in {"later": re.escape(r'not \"ready\"\nyet'), "crash": r"the handler panicked: jobs\.opl:\d+: attempt to add with overflow", "taken": "this conflicts with a change that already happened"}.items():
     job("tries", name=f"t {how}", how=how)
     check(f"undone and tried again: {how}", until(lambda: waits(f"t {how}") == "1 1") and ran(f"t {how}") is None and ran(f"t {how} went on") is None and waits(f"t {how} went on") == "", waits(f"t {how}"))
-    check(f"and the log says why: {how}", until(lambda: any(l.startswith("[job] tries ") and l.endswith(f"did not work, and will run again in 1 minute: {why}") for l in about("tries"))), about("tries"))
+    check(f"and the log says why: {how}", until(lambda: any(re.fullmatch(rf"\[job\] tries .*did not work, and will run again in 1 minute: {why}", l) for l in about("tries"))), about("tries"))
 job("tries", name="t nothing", how="nothing")
 check("something that is not there ends it", until(lambda: about("is over, because something is not there")) and ran("t nothing") is None and waits("t nothing") == "", waits("t nothing"))
 sql("update op_job set tries = 3 where input->>'name' = 't later'; update op_job set tries = 9 where input->>'name' = 't taken'", FEATURES)

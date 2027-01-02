@@ -66,5 +66,6 @@ impl App for Hand {
     }
 }
 fn main() -> std::process::ExitCode {
-    rt::main::<Hand>()
+    // There is no `.opl` file that a crash could be in.
+    rt::main::<Hand>(&rt::Made { files: &[], lines: &[] })
 }

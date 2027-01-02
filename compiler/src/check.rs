@@ -16,6 +16,7 @@ mod guests;
 pub use guests::shown_by;
 mod jobs;
 mod programs;
+mod lines;
 mod loads;
 mod news;
 pub(crate) mod picked;
@@ -251,6 +252,8 @@ pub(crate) struct Gen<'p> {
     copies: (Vec<(spoken::Id<'p>, Span)>, Vec<spoken::Id<'p>>),
     /// The values in pages that are markup themselves.
     markup: HashSet<Span>,
+    /// Where the statement or the part of a page begins that is being made.
+    from: usize,
     /// The route that the last `action` leads to.
     action: Option<&'p Route>,
     /// Whether a part of a page changes by itself.
@@ -757,6 +760,10 @@ impl<'p> Gen<'p> {
     /// Whether this is a test, and a query that no test asks: they only add rows.
     pub fn not_in_tests(&self, op: &str) -> bool {
         self.ret == Ret::Test && !(self.adds && op == "insert")
+    }
+    /// Whether this is in `first_rows`.
+    pub fn for_new(&self) -> bool {
+        self.here == Some(loads::Place::First)
     }
     pub fn use_effect(&mut self, e: &'static str, s: Span) {
         self.used.entry(e).or_insert(s);
@@ -1806,6 +1813,16 @@ impl<'p> Gen<'p> {
     }
 
     fn stmt(&mut self, s: &'p Stmt) -> String {
+        let at = match s {
+            Stmt::Let { s, .. } | Stmt::Rows(_, s, ..) | Stmt::Set(_, s, _) | Stmt::Return(s, _) => s.0,
+            Stmt::If(all, _) => all.first().map_or(0, |c| c.0.value().s.0),
+            Stmt::For(l, _) => l.over.s.0,
+            Stmt::Ex(e) => e.s.0,
+        };
+        self.from = at;
+        lines::from(at) + &self.stmt_code(s)
+    }
+    fn stmt_code(&mut self, s: &'p Stmt) -> String {
         match s {
             Stmt::Let { name, s, ty, e, var } => {
                 let (mut t, c) = match ty {
@@ -1869,9 +1886,9 @@ impl<'p> Gen<'p> {
             },
             Stmt::If(all, no) => {
                 let mut out = String::new();
-                for (c, yes) in all {
+                for (i, (c, yes)) in all.iter().enumerate() {
                     let (open, y) = self.cond(c, |g| g.block(yes));
-                    _ = write!(out, "{open} {{\n{y}}} else ");
+                    _ = write!(out, "{} {{\n{y}}} else ", later(i, c, open));
                 }
                 out + &format!("{{\n{}}}\n", self.block(no))
             }
@@ -1920,7 +1937,11 @@ impl<'p> Gen<'p> {
                     _ => Some("This value is not used."),
                 };
                 if let Some(m) = ignored {
-                    self.err("OP107", m, e.s);
+                    let test = self.ret == Ret::Test;
+                    let d = self.err("OP107", m, e.s);
+                    if test && m.starts_with("This can fail") {
+                        d.help = Some("Or end it with a `?`, like `db.insert(...)?`. Then all of it stops here when that happens.".into());
+                    }
                 }
                 format!("let _ = {c};\n")
             }
@@ -2273,12 +2294,12 @@ impl<'p> Gen<'p> {
                         self.err("OP507", format!("A `live` part is found by its `id`, {why}."), s).help = Some(if turns { format!("Give each its own, like `id=\"{id}-{{item.id}}\"`.") } else { "Give one of them another `id`.".into() });
                     }
                 }
-                let old = std::mem::replace(&mut self.xml, xml);
+                let (old, from) = (std::mem::replace(&mut self.xml, xml), self.from);
                 self.nodes(nodes, &o, &mut c, &mut lit);
-                self.xml = old;
+                (self.xml, self.from) = (old, from);
                 flush(&o, &mut c, &mut lit);
                 let t = if xml { Ty::Xml } else { Ty::Html };
-                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}(rt::done({o})) }}");
+                let code = format!("{{ let mut {o} = cx.buf(); {c} {t:?}(rt::done({o})){} }}", lines::from(from));
                 (t, code)
             }
             E::Db(op, q) => self.db(op, q, e.s),
@@ -2932,6 +2953,16 @@ impl<'p> Gen<'p> {
                 self.visit(a);
                 return bad;
             }
+            "sample_file" | "sample_image" if self.ret == Ret::Test && !self.for_new() => {
+                let file = n == "sample_file";
+                let a = self.args(n, if file { &[Ty::Text, Ty::Text] } else { &[Ty::Text] }, a, s).unwrap_or_default();
+                return (if file { Ty::Upload } else { Ty::Image }, format!("rt::{n}({})", a.join(", ")));
+            }
+            "sample_file" | "sample_image" => {
+                self.err("OP101", format!("`{n}` makes up a file for a test, so it only works in the lines of a `test`."), s);
+                self.visit(a);
+                return bad;
+            }
             "try_later" => {
                 self.err("OP105", "`try_later` ends a job, so it only works after `return` in one.", s).help =
                     Some("Write `return try_later(\"why\")` in the job itself. A function that it calls can say by what it gives back whether that is needed.".into());
@@ -3200,6 +3231,10 @@ impl<'p> Gen<'p> {
             self.use_effect(e, s);
         }
         let name = format!("{ns}.{m}");
+        if code == "hash" && self.for_new() {
+            self.err("OP302", "A password that is written here is the same for every site with this program, and everyone who sees the program knows it.", s).help =
+                Some("Give the account `password.none()`, with which nobody can sign in, and an address of a setting, like `email: settings.owner`. Whoever reads the mail of that address then asks for a new password.".into());
+        }
         // What someone types is a text in a test, because nobody types it there.
         let sig = if code == "hash" && self.ret == Ret::Test { &[Ty::Text][..] } else { sig };
         let Some(a) = (if code == "mail" { self.sends(|g| g.args(&name, sig, a, s)) } else { self.args(&name, sig, a, s) }) else { return (ret, String::new()) };
@@ -4022,6 +4057,7 @@ impl<'p> Gen<'p> {
             match n {
                 Node::Text(t) => lit.push_str(t),
                 Node::Ex(e) => {
+                    self.from = e.s.0;
                     let (t, v) = self.expr(e, None);
                     if matches!(t, Ty::Html | Ty::Err) {
                         self.markup.insert(e.s);
@@ -4030,6 +4066,7 @@ impl<'p> Gen<'p> {
                         self.not_in_a_drawing(e);
                     }
                     flush(o, c, lit);
+                    c.push_str(&lines::from(e.s.0));
                     let kind = if self.xml { "xml" } else { "html" };
                     if t == if self.xml { Ty::Xml } else { Ty::Html } {
                         _ = writeln!(c, "{{ let t = {v}; {o}.push_str(t.0); }}");
@@ -4043,14 +4080,16 @@ impl<'p> Gen<'p> {
                 Node::For(l, kids) => {
                     let (each, it) = self.iter(l);
                     flush(o, c, lit);
+                    c.push_str(&lines::from(l.over.s.0));
                     let (v, body) = self.looped(l, each, |g| g.inner(kids, o));
                     _ = write!(c, "for {v} in {it} {{ cx.tick();\n{body}}}\n");
                 }
                 Node::If(all, no) => {
                     flush(o, c, lit);
-                    for (cond, yes) in all {
+                    c.push_str(&all.first().map_or(String::new(), |a| lines::from(a.0.value().s.0)));
+                    for (i, (cond, yes)) in all.iter().enumerate() {
                         let (open, y) = self.cond(cond, |g| g.inner(yes, o));
-                        _ = write!(c, "{open} {{\n{y}}} else ");
+                        _ = write!(c, "{} {{\n{y}}} else ", later(i, cond, open));
                     }
                     let n = self.scoped(|g| g.inner(no, o));
                     _ = write!(c, "{{\n{n}}}\n");
@@ -4198,7 +4237,7 @@ impl<'p> Gen<'p> {
             if n == "local" || n == "since" {
                 match v {
                     Attr::Ex(e) if name == "time" && !kids.is_empty() && attrs.iter().filter(|a| ["local", "since", "datetime"].contains(&a.0.as_str())).count() == 1 => {
-                        let at = self.want(e, &Ty::Time);
+                        let at = lines::from(e.s.0) + &self.want(e, &Ty::Time);
                         _ = write!(lit, " data-op-time=\"{n}\" datetime=\"");
                         flush(o, c, lit);
                         _ = writeln!(c, "cx.live(); {o}.push_str(({at}).iso(cx));");
@@ -4259,7 +4298,7 @@ impl<'p> Gen<'p> {
                 match v {
                     Attr::Str(p) => self.link(p, *ns, if post { "POST" } else { "GET" }, n, o, c, lit),
                     Attr::Ex(e) => {
-                        let v = self.want(e, &Ty::Url);
+                        let v = lines::from(e.s.0) + &self.want(e, &Ty::Url);
                         flush(o, c, lit);
                         _ = writeln!(c, "{{ let t = {v}; rt::put_url(&mut {o}, t); }}");
                     }
@@ -4277,6 +4316,7 @@ impl<'p> Gen<'p> {
                 }
                 Attr::Ex(e) => {
                     let (t, v) = self.expr(e, None);
+                    let v = lines::from(e.s.0) + &v;
                     if t == Ty::Bool && FLAGS.contains(&format!(" {n} ")) {
                         flush(o, c, lit);
                         _ = writeln!(c, "if {v} {{ {o}.push_str(\" {n}\"); }}");
@@ -4350,7 +4390,7 @@ impl<'p> Gen<'p> {
         let (t, v) = self.expr(e, None);
         if self.printable(&t, e.s, "an attribute") {
             flush(o, c, lit);
-            _ = writeln!(c, "{{ let t = {v}; Put::{}(&t, &mut {o}); }}", if self.xml { "xml" } else { "html" });
+            _ = writeln!(c, "{{ let t = {}{v}; Put::{}(&t, &mut {o}); }}", lines::from(e.s.0), if self.xml { "xml" } else { "html" });
         }
     }
     /// `srcset="/small.jpg 480w, /large.jpg 1200w"`
@@ -4472,6 +4512,7 @@ impl<'p> Gen<'p> {
                 }
                 Part::Ex(e) => {
                     let (t, v) = self.expr(e, None);
+                    let v = lines::from(e.s.0) + &v;
                     // The name of the parameter that this is the value of, like `&tag=`.
                     let name = before.rfind(['?', '&']).map(|n| &before[n + 1..]).filter(|n| !in_path && n.len() > 1 && n.find('=') == Some(n.len() - 1));
                     before = "";
@@ -4760,6 +4801,10 @@ impl AddressPath {
         }
     }
 }
+/// An `else if` has a line of its own. That of the first `if` is there already.
+fn later(i: usize, c: &Cond, open: String) -> String {
+    if i == 0 { open } else { open.replacen("if ", &format!("if {}", lines::from(c.value().s.0)), 1) }
+}
 fn flush(o: &str, c: &mut String, lit: &mut String) {
     if !lit.is_empty() {
         _ = writeln!(c, "{o}.push_str({lit:?});");
@@ -4840,6 +4885,8 @@ fn is_file(c: &Column) -> bool {
     let t = bare(&c.ty);
     matches!(if let Ty::List(t) = t { t } else { t }, Ty::Upload | Ty::Image)
 }
+/// How a test makes up a file.
+const SAMPLES: &str = "Make one up: `sample_file(\"prices.csv\", \"desk;100\")` has a name and a text, and `sample_image(\"cat.png\")` is a small picture.";
 /// A text without any values in it.
 pub(crate) fn literal(e: &Expr) -> Option<&str> {
     match &e.k {
@@ -5070,6 +5117,9 @@ fn settle_all(p: &mut Program, src: &str) {
         r.input.iter_mut().flat_map(|i| &mut i.cols).for_each(|c| settle(&mut c.ty, &enums));
         stmts(&mut r.body, &enums);
     }
+    for (s, _) in p.first.iter_mut().flat_map(|f| &mut f.1) {
+        stmts(std::slice::from_mut(s), &enums);
+    }
     for c in p.tests.iter_mut().flat_map(|t| &mut t.1) {
         if let Check::Do(s, _) = c {
             stmts(std::slice::from_mut(s), &enums);
@@ -5193,7 +5243,7 @@ fn structure(name: &str, cols: &[Column], id: Option<Ty>, equal: bool) -> String
     s + "}\n"
 }
 
-pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String) -> (Made, Vec<Diag>) {
+pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize) -> String, within: &dyn Fn(usize) -> String) -> (Made, Vec<Diag>) {
     settle_all(p, src);
     let p = &*p;
     let mut by_path: HashMap<_, Paths> = HashMap::new();
@@ -5233,6 +5283,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         full: false,
         xml: false,
         markup: HashSet::new(),
+        from: 0,
         action: None,
         live: false,
         keeps: p.routes.iter().any(|r| matches!(Gen::keeps(r), Some(Ok(())))),
@@ -5332,11 +5383,15 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
     g.indexes();
     g.spoken();
     g.suggested();
+    let first = g.first_rows(within);
     g.dispatch(&mut out);
+    out.push_str(&first.0);
 
     // The rows that a test adds, and the people that it makes up, are not in the program
     // that goes online. That one is built without all of this.
     const ONLY_TESTS: &str = "#[cfg(debug_assertions)]\n";
+    // What a test knows of the page that it opened last.
+    const SEEN: [(&str, Ty, &str); 4] = [("status", Ty::Int, "0i64"), ("text", Ty::Text, "\"\""), ("html", Ty::Text, "\"\""), ("leads_to", Ty::Text, "\"\"")];
     let (mut names, mut turns, mut bodies) = (String::new(), String::new(), String::new());
     for (i, (name, lines)) in p.tests.iter().enumerate() {
         g.ret = Ret::Test;
@@ -5347,7 +5402,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         let first = lines.iter().find_map(|a| if let Check::Step { s, .. } | Check::Say { s, .. } | Check::End { s, .. } | Check::Lost { s, .. } = a { Some(*s) } else { None });
         if let Some(s) = first {
             b.push_str("let w = w.as_mut().expect(\"a test that opens pages has a server\");\n");
-            for (n, ty, none) in [("status", Ty::Int, "0i64"), ("text", Ty::Text, "\"\""), ("html", Ty::Text, "\"\""), ("leads_to", Ty::Text, "\"\"")] {
+            for (n, ty, none) in SEEN {
                 let v = g.declare(n, s, ty, false);
                 _ = writeln!(b, "let mut {v} = {none};");
             }
@@ -5361,7 +5416,14 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
                 Check::Assert(e) => {
                     at(e.s, &one_line(src, &p.comments, e.s));
                     let c = g.want(e, &Ty::Bool);
-                    _ = writeln!(b, "if !({c}) {{ return Err(rt::untrue()); }}");
+                    let (mut asked, mut sought) = (vec![], vec![]);
+                    crate::walk::expr(e, &mut |e| match &e.k {
+                        E::Name(n) if SEEN.iter().any(|s| s.0 == n) => asked.push(n),
+                        E::Str(parts) => sought.extend(parts.iter().filter_map(|p| if let Part::Lit(l) = p { Some(l) } else { None })),
+                        _ => {}
+                    });
+                    let why = if first.is_none() || asked.is_empty() { "untrue()".into() } else { format!("unlike(&rt::Seen {{ status: v_status, text: v_text, html: v_html, leads_to: v_leads_to }}, &{asked:?}, &{sought:?})") };
+                    _ = writeln!(b, "if !({c}) {{ return Err(rt::{why}); }}");
                 }
                 Check::Step { who, method, to, fields, s } => {
                     at(*s, &one_line(src, &p.comments, (s.0, to.s.1)));
@@ -5376,6 +5438,17 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
                 Check::End { who, code, with, s } => {
                     at(*s, &one_line(src, &p.comments, (s.0, code.s.1)));
                     g.ends(who, code, with, *s, &mut b);
+                    unseen = Some(*s);
+                }
+                Check::First(s) => {
+                    at(*s, "first_rows");
+                    if p.first.is_none() {
+                        g.err("OP101", "This program has no `first_rows`.", *s);
+                    } else if !std::ptr::eq(a, &lines[0]) {
+                        g.err("OP204", "`first_rows` is the first line of a test, because these rows only come into an empty database.", *s);
+                    } else if first.is_some() {
+                        b.push_str("w.first_rows::<Program>()?;\n");
+                    }
                     unseen = Some(*s);
                 }
                 Check::Lost { who, s } => {
@@ -5416,6 +5489,7 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
         _ = write!(out, "{ONLY_TESTS}const TESTS: &'static [(&'static str, bool)] = &[{names}];\n{ONLY_TESTS}async fn test<'a>(cx: &'a Ctx<'a>, n: usize, w: &mut Option<rt::World>) -> Result<(), String> {{ match n {{ {turns}_ => Ok(()) }} }}\n");
     }
     out.push_str("}\n");
+    out.push_str(&first.1);
     out.push_str(&bodies);
     for (i, (text, whole, steps)) in g.patterns.iter().enumerate() {
         _ = writeln!(out, "static P{i}: LazyLock<Pattern> = LazyLock::new(|| rt::pattern({text:?}, {whole}, {steps}));");
@@ -5476,7 +5550,8 @@ pub fn check(p: &mut Program, src: &str, files: &[Public], place: &dyn Fn(usize)
             out.push_str(&checker(&name, &t.cols));
         }
     }
-    out.push_str("fn main() -> std::process::ExitCode { rt::main::<Program>() }\n");
+    let (mut out, made) = lines::taken(&out, within);
+    _ = writeln!(out, "static MADE: rt::Made = {made};\nfn main() -> std::process::ExitCode {{ rt::main::<Program>(&MADE) }}");
     g.unneeded();
     g.diags.sort_by_key(|d| d.span);
     g.diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
@@ -5646,6 +5721,10 @@ impl<'p> Gen<'p> {
         let takes = |n: &str| input.and_then(|i| i.1).filter(|i| sends(i)).and_then(|i| i.cols.iter().find(|c| c.called() == n));
         let json = input.is_some_and(|i| i.1.is_some_and(|i| i.kind == "body"));
         b.push_str(if json { "let mut all = cx.buf();\n" } else { "let mut all: Vec<(&str, &str)> = vec![];\n" });
+        let files = input.and_then(|i| i.1).is_some_and(|i| sends(i) && i.cols.iter().any(is_file));
+        if files {
+            b.push_str("let mut files: Vec<(&str, Upload)> = vec![];\n");
+        }
         let mut given = HashSet::new();
         for (n, at, e) in fields {
             if let Some((r, i)) = input {
@@ -5655,7 +5734,17 @@ impl<'p> Gen<'p> {
                     continue;
                 };
                 if is_file(c) {
-                    self.err("OP506", "A test cannot send a file.", *at);
+                    let (t, v) = self.expr(e, None);
+                    let sent = match &t {
+                        Ty::Upload | Ty::Image => format!("files.push(({n:?}, {v}));"),
+                        Ty::List(i) if matches!(**i, Ty::Upload | Ty::Image | Ty::Never) => format!("files.extend(({v}).iter().map(|u| ({n:?}, *u)));"),
+                        Ty::Err => String::new(),
+                        _ => {
+                            self.err("OP105", format!("`{n}` is a file, this is {}.", show(&t)), e.s).help = Some(SAMPLES.into());
+                            String::new()
+                        }
+                    };
+                    _ = writeln!(b, "{sent}");
                     continue;
                 }
                 if json {
@@ -5683,7 +5772,7 @@ impl<'p> Gen<'p> {
         if let Some((r, Some(i))) = input.filter(|i| i.1.is_some_and(&sends)) {
             // JSON has to say more than a form, where a list that is empty is not there.
             let needed = |c: &Column| if json { !matches!(c.ty, Ty::Opt(_)) } else { needed(c) };
-            for c in i.cols.iter().filter(|c| needed(c) && !is_file(c) && !fields.iter().any(|f| f.0 == c.called())) {
+            for c in i.cols.iter().filter(|c| needed(c) && !fields.iter().any(|f| f.0 == c.called())) {
                 self.err("OP506", format!("`{} {}` also needs `{}`.", r.method, r.path, c.called()), s);
             }
         }
@@ -5691,8 +5780,50 @@ impl<'p> Gen<'p> {
             Some(Access::SignedBy { how, header, time, key: Expr { k: E::Field(_, n, _), .. }, .. }) => signer(how, *header, time.as_deref()).map(|by| format!("Some((Signer::{by}, {:?}))", env_name(n))),
             _ => None,
         });
-        let (sent, signer) = (if json { "Json" } else { "Form" }, signer.unwrap_or("None".into()));
-        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, Sends::{sent}(&all), {signer}).await?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
+        let (sent, signer) = (if json { "Json(&all)" } else if files { "Files(&all, &files)" } else { "Form(&all)" }, signer.unwrap_or("None".into()));
+        _ = writeln!(b, "let seen = w.step(cx, {who:?}, {method:?}, &o, Sends::{sent}, {signer}).await?; (v_status, v_text, v_html, v_leads_to) = (seen.status, seen.text, seen.html, seen.leads_to); }}");
+    }
+
+    /// What `migrate` puts into a new database: for the rest of `impl App`, and a function.
+    fn first_rows(&mut self, place: &dyn Fn(usize) -> String) -> (String, String) {
+        let (p, src) = (self.p, self.src);
+        let Some((s, lines)) = &p.first else { return Default::default() };
+        (self.ret, self.writes, self.names, self.here) = (Ret::Test, true, Names::default(), Some(loads::Place::First));
+        let mut b = String::new();
+        for (line, s) in lines {
+            _ = writeln!(b, "at = {:?};", format!("{}: {}", place(s.0), one_line(src, &p.comments, *s).chars().take(200).collect::<String>()));
+            self.adds = true;
+            let code = self.stmt(line);
+            self.adds = false;
+            b.push_str(&code);
+            for (e, s) in std::mem::take(&mut self.used).into_iter().filter(|u| u.0 != "secrets" && !IN_TESTS.contains(&u.0)) {
+                self.err("OP204", format!("`first_rows` cannot use `{e}`. It only works out values and adds rows, and nobody visits the site yet."), s);
+            }
+        }
+        // All that they fill, also in functions, and whether they ask for a setting.
+        let (mut next, mut seen, mut tables, mut settings) = (lines.iter().map(|l| &l.0).collect::<Vec<_>>(), HashSet::new(), vec![], false);
+        while let Some(line) = next.pop() {
+            crate::walk::stmt(line, &mut |e| match &e.k {
+                E::Name(n) if n == "settings" => settings = true,
+                E::Call(c, _) => if let E::Name(n) = &c.k {
+                    next.extend(self.by_func.get(n.as_str()).filter(|f| seen.insert(&f.name)).iter().flat_map(|f| &f.body));
+                },
+                E::Db(op, q) if op == "insert" => tables.extend(self.table(&q.table).filter(|t| t.stored).map(|t| (t, e.s))),
+                _ => {}
+            });
+        }
+        if tables.is_empty() {
+            self.err("OP204", "This adds no rows.", *s).help = Some("Add some, like `db.insert(Page { title: \"Welcome\" })`, or leave out `first_rows`.".into());
+        }
+        if let Some((t, s)) = tables.iter().find(|t| t.0.theirs || t.0.place.is_some()) {
+            self.err("OP204", format!("Another program takes care of `{}`, so this one does not put the first rows in it.", t.name), *s);
+        }
+        let mut names: Vec<String> = tables.iter().map(|t| t.0.sql()).collect();
+        names.sort();
+        names.dedup();
+        let code = format!("async fn first<'a>(cx: &'a Ctx<'a>) -> Result<(), String> {{\nlet mut at = \"\";\nlet done: Result<(), Stop> = async {{\n{b}Ok(())\n}}.await;\ndone.map_err(|why| rt::ended(at, why))\n}}\n");
+        self.done(&code);
+        (format!("const FIRST: &'static [&'static str] = &{names:?};\nconst FIRST_ASKS: bool = {settings};\nasync fn first<'a>(cx: &'a Ctx<'a>) -> Result<(), String> {{ first(cx).await }}\n"), code)
     }
 
     /// Tests run without a server, so a setting without a default has no value
@@ -6074,6 +6205,9 @@ impl<'p> Gen<'p> {
         }
         if !p.programs.is_empty() {
             tables.push_str("rt::PROGRAMS_TABLE,\n");
+        }
+        if p.first.is_some() {
+            tables.push_str("rt::FIRST_TABLE,\n");
         }
         // Only the database can say whether these go with a table of someone else.
         let theirs = p.tables.iter().any(|t| t.theirs && t.place.is_none());

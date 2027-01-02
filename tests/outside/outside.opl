@@ -386,3 +386,18 @@ test "a body of numbers" {
   as ann post "/mixed" { id: "17".to_id(Photo)?, price: 1_001, other: 7.25 }
   assert status == 400
 }
+test "files in forms and in rows" {
+  let one = db.insert(Photo { title: "From a row", file: sample_image("a.png") })
+  as ann get "/photos/{one.id}/file"
+  assert status == 200
+  as ann post "/photos" { title: "Sent", picture: sample_image("b.png") }
+  assert text contains "\"b.png\",\"image/png\""
+  as ann get "/photos"
+  assert html contains "alt=\"From a row\"" and html contains "alt=\"Sent\""
+  as ann post "/photos" { title: "No picture", picture: sample_file("b.png", "only text") }
+  assert status == 400
+  as ann post "/photos/{one.id}" { picture: sample_file("two.txt", "x") }
+  assert status == 400
+  as ann post "/papers" { papers: [sample_file("a.txt", "one"), sample_file("b.txt", "two")] }
+  assert text contains "a.txt/" and text contains "/two"
+}

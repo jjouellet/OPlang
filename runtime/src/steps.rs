@@ -2,6 +2,7 @@
 //! visitors who each have their own cookies.
 use crate::server::App;
 use crate::tls::Database;
+use crate::upload::{form_with, Files};
 use crate::{Bump, Ctx, Pool, Req, SecretKey, Signer, Stop};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -31,6 +32,8 @@ pub struct World {
 /// What someone sends: the fields of a form, or of an object in JSON, without its braces.
 pub enum Sends<'a> {
     Form(&'a [(&'a str, &'a str)]),
+    /// A form with files in it.
+    Files(&'a [(&'a str, &'a str)], Files<'a>),
     Json(&'a str),
 }
 /// How a service signs that, and the setting with its key.
@@ -82,6 +85,29 @@ pub(crate) fn run<A: App>(n: usize, pages: bool) -> Result<(), String> {
         waiting(&cx, A::test(&cx, n, &mut w)).await
     })
 }
+/// Puts in what a new site starts with, all of it or nothing, and only once. Gives whether it
+/// did: false if someone had put something in there before, and None if this was done earlier.
+pub(crate) async fn first<A: App>(to: Database) -> Result<Option<bool>, String> {
+    // What a connection does beside this goes into such a set, also when it ends.
+    tokio::task::LocalSet::new().run_until(added::<A>(to)).await
+}
+async fn added<A: App>(to: Database) -> Result<Option<bool>, String> {
+    let (parts, _) = hyper::Request::post("/").body(()).map_err(|e| e.to_string())?.into_parts();
+    let (req, arena, pool) = (Req::new(parts, [127, 0, 0, 1].into(), None), Bump::new(), Pool::new(to, 1, 0, 1, 0));
+    let cx = Ctx::new(&arena, &req, &pool);
+    let failed = |why: Stop| ended("the first rows", why);
+    // Another `migrate` at the same moment waits here for the end of this one.
+    if cx.own("INSERT INTO op_first (what) VALUES ('rows') ON CONFLICT DO NOTHING RETURNING id", &[]).await.map_err(failed)?.is_empty() {
+        return Ok(None);
+    }
+    let some: Vec<String> = A::FIRST.iter().map(|t| format!("EXISTS (SELECT FROM {t})")).collect();
+    let there: bool = cx.own(&format!("SELECT {}", some.join(" OR ")), &[]).await.map_err(failed)?[0].get(0);
+    if !there {
+        waiting(&cx, A::first(&cx)).await.map_err(|why| format!("the first rows could not be added, so none of them is there. {why}"))?;
+    }
+    cx.end(true, WAIT).await.map_err(failed)?;
+    Ok(Some(!there))
+}
 /// Waiting for the database or a page is no work of a loop, as in `guarded`.
 async fn waiting<T>(cx: &Ctx<'_>, f: impl Future<Output = T>) -> T {
     let mut f = std::pin::pin!(f);
@@ -94,6 +120,42 @@ async fn waiting<T>(cx: &Ctx<'_>, f: impl Future<Output = T>) -> T {
 /// An `assert` that is not true. The line says the rest.
 pub fn untrue() -> Stop {
     Stop::Internal(String::new())
+}
+/// How much of a page such a line has.
+const SHOWN: usize = 300;
+/// The same for one about a page, with what that has instead. `asked` are the names that the
+/// `assert` has, and `sought` the texts in it.
+pub fn unlike(seen: &Seen, asked: &[&str], sought: &[&str]) -> Stop {
+    if seen.status == 0 {
+        return Stop::Internal("no page has been opened before this".into());
+    }
+    let asks = |name: &str| asked.contains(&name);
+    let mut all = vec![format!("status {}", seen.status)];
+    if asks("leads_to") || !seen.leads_to.is_empty() {
+        all.push(format!("leads_to {:?}", seen.leads_to));
+    }
+    // A page that refuses something says why.
+    if asks("text") || seen.status >= 400 && !asks("html") {
+        all.push(format!("text {}", around(seen.text, sought)));
+    }
+    if asks("html") {
+        all.push(format!("html {}", around(seen.html, sought)));
+    }
+    Stop::Internal(format!("the answer has {}", all.join(", ")))
+}
+/// A long page is cut to the part that is most like one of the texts that it should have.
+fn around(page: &str, sought: &[&str]) -> String {
+    if page.chars().count() <= SHOWN {
+        return format!("{page:?}");
+    }
+    // The longest beginning of one that is somewhere on the page.
+    let begins = |t: &&str| t.char_indices().map(|(n, c)| n + c.len_utf8()).take(SHOWN).filter_map(|n| page.find(&t[..n]).map(|at| (n, at))).last();
+    let at = sought.iter().filter_map(begins).filter(|f| f.0 > 2).max_by_key(|f| f.0).map_or(0, |f| f.1);
+    // Some of what is before it too.
+    let before = page[..at].chars().count().saturating_sub(SHOWN / 3);
+    let part: String = page.chars().skip(before).take(SHOWN).collect();
+    let (open, close) = (if before > 0 { "... " } else { "" }, if before + SHOWN < page.chars().count() { " ..." } else { "" });
+    format!("{open}{part:?}{close}")
 }
 /// A `?` after something that is not there.
 pub fn nothing() -> Stop {
@@ -164,7 +226,8 @@ impl World {
         };
         let said = || std::fs::read_to_string(&log).unwrap_or_default().trim().to_string();
         let ready = || -> Result<Child, String> {
-            if database.is_some() && !to_log("migrate")?.status().map_err(|e| e.to_string())?.success() {
+            // A test starts with an empty database, unless it says `first_rows`.
+            if database.is_some() && !to_log("migrate")?.arg("tables").status().map_err(|e| e.to_string())?.success() {
                 return Err(said());
             }
             let mut server = to_log("serve")?.spawn().map_err(|e| e.to_string())?;
@@ -189,6 +252,11 @@ impl World {
         }
     }
 
+    /// What a new site has in its database, put there as on a real server.
+    pub fn first_rows<A: App>(&self) -> Result<(), Stop> {
+        let done = command::<A>(&self.own, "migrate", self.port, self.database.as_ref()).output().map_err(|e| Stop::Internal(e.to_string()))?;
+        if done.status.success() { Ok(()) } else { Err(Stop::Internal(String::from_utf8_lossy(&done.stderr).trim().into())) }
+    }
     /// Someone asks for a page, or sends a form.
     pub async fn step<'a>(&mut self, cx: &Ctx<'a>, who: &'static str, method: &str, to: &str, sends: Sends<'_>, signed: Signed) -> Result<Seen<'a>, Stop> {
         // The server only sees rows once they are saved.
@@ -243,8 +311,8 @@ impl World {
         if !to.starts_with('/') || to.contains(|c: char| c.is_control() || c == ' ') {
             return Err(format!("`{to}` is not an address of this site"));
         }
-        let mut form = crate::Buf::new_in(cx.arena);
-        let kind = match sends {
+        let (mut form, mut body) = (crate::Buf::new_in(cx.arena), vec![]);
+        let kind: String = match sends {
             Sends::Form(fields) => {
                 for (name, value) in fields {
                     if !form.is_empty() {
@@ -254,13 +322,21 @@ impl World {
                     form.push('=');
                     crate::value::percent(&mut form, value);
                 }
-                "application/x-www-form-urlencoded"
+                "application/x-www-form-urlencoded".into()
+            }
+            Sends::Files(fields, files) => {
+                let (all, kind) = form_with(fields, files);
+                body = all;
+                kind
             }
             Sends::Json(fields) => {
                 form.extend(["{", fields, "}"]);
-                "application/json"
+                "application/json".into()
             }
         };
+        if body.is_empty() {
+            body = form.as_bytes().to_vec();
+        }
         let mine = self.all.entry(who).or_default();
         let cookies: Vec<String> = mine.iter().map(|(n, v)| format!("{n}={v}")).collect();
         let mut ask = format!("{method} {to} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: text/html\r\n", self.port);
@@ -268,17 +344,17 @@ impl World {
             ask += &format!("Cookie: {}\r\n", cookies.join("; "));
         }
         if method != "GET" {
-            ask += &format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", form.len());
+            ask += &format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", body.len());
         }
         if let Some((by, key)) = signed {
             let key = self.made_up.iter().find(|s| s.0 == key).ok_or_else(|| format!("{key} has no value in a test"))?.1;
-            by.sign(SecretKey(key), form.as_bytes()).iter().for_each(|(name, value)| ask += &format!("{name}: {value}\r\n"));
+            by.sign(SecretKey(key), &body).iter().for_each(|(name, value)| ask += &format!("{name}: {value}\r\n"));
         }
         let send = |work: &str| {
-            let ask = format!("{ask}{work}\r\n{form}");
+            let ask = [format!("{ask}{work}\r\n").as_bytes(), &body].concat();
             let mut s = TcpStream::connect(("127.0.0.1", self.port))?;
             s.set_read_timeout(Some(WAIT))?;
-            s.write_all(ask.as_bytes())?;
+            s.write_all(&ask)?;
             let mut out = vec![];
             s.read_to_end(&mut out).map(|_| out)
         };
@@ -406,6 +482,23 @@ mod tests {
             let said = ended("a.opl:1: x", why);
             assert!(said.strip_prefix("a.opl:1: x: ").is_some_and(|w| w.len() > 5), "{said}");
         }
+    }
+    /// An `assert` about a page says what that has instead.
+    #[test]
+    fn what_the_page_has_instead() {
+        let long = format!("{}Total: 12 in all{}", "a ".repeat(400), " z".repeat(400));
+        let say = |seen: Seen, asked: &[&str], sought: &[&str]| ended("x", unlike(&seen, asked, sought));
+        let seen = |status, text, leads_to| Seen { status, text, html: "<p>", leads_to };
+        assert_eq!(say(seen(200, "1 \"shop\"", ""), &["text"], &["2 shops"]), r#"x: the answer has status 200, text "1 \"shop\"""#);
+        assert_eq!(say(seen(303, "", "/login"), &["status"], &[]), r#"x: the answer has status 303, leads_to "/login""#);
+        assert_eq!(say(seen(400, "Too long", ""), &["status"], &[]), r#"x: the answer has status 400, text "Too long""#);
+        assert_eq!(say(seen(404, "Nothing", ""), &["html", "leads_to"], &[]), r#"x: the answer has status 404, leads_to "", html "<p>""#);
+        assert_eq!(say(seen(0, "", ""), &["text"], &[]), "x: no page has been opened before this");
+        let near = around(&long, &["zz", "Total: 13"]);
+        assert!(near.contains("Total: 12 in all") && near.starts_with("... \"a ") && near.ends_with("z\" ...") && near.chars().count() < SHOWN + 20, "{near}");
+        // Without anything like it, the beginning. Letters of several bytes stay whole.
+        assert!(around(&long, &["q", ""]).starts_with("\"a a"));
+        assert!(around(&"é".repeat(400), &["éa"]).starts_with("\"é"));
     }
     #[test]
     fn what_a_person_reads() {

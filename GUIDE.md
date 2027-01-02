@@ -667,7 +667,7 @@ You only write the word `live`. OPlang brings the one script that this takes, an
 - It goes by the columns that the page reads, and by the rows where a query asks for them with `==`: in a page with `db.all(Message where .room == id ...)`, a message in another room asks nobody again. When a route changes or deletes a row and only says its `.id`, nobody knows its room, so then the pages of all rooms ask again. Writing `where .id == id and .room == room` avoids that.
 - It notices what this program saves, on every server with the same database. It does not notice what another program changes in the tables, what another service would answer now, or that time goes by.
 - **`live` on a form with `method="post"`:** it is sent without loading a new page. The route stays as it is. `return redirect(...)` to the page where they are empties the form and brings the `live` parts up to date, and one to another page goes there. The message of `bad_request("...")` appears in the form, and what they typed stays.
-- **`live` on another form:** the `live` parts change while someone types, and the address goes along. The `action` has to be the page itself. For another page, leave out `live`.
+- **`live` on another form:** the `live` parts change while someone types, and the address goes along. The `action` has to be the page itself. For another page, leave out `live`. Half a word can be something that the route refuses. Then the page stays as it is until they type on. Give a field the `min`, `max` or `required` that the route has, and the browser says what it wants.
 - **`sortable="tasks"`** on a list lets people drag its items, or move them with Alt and the arrow keys. It goes inside a `live` form with `method="post"`, which is sent after every move. The route takes a list with that name, in the new order: `form { tasks: [Id<Task>] max 200 }`. Each item is directly in the list, and has its own value directly in it:
 
 ```
@@ -848,7 +848,7 @@ route POST "/language" access public form { to: Language } uses cookies {
 
 - `request.language([...])` gives the one of these languages that the visitor's browser likes best, or else the first. Someone who asks for `nl-BE` gets `nl`.
 - `request.header("user-agent")` is a `Text?`, and `request.bearer()` a `Secret?`: the key in `Authorization: Bearer ...`, to check with `settings.api_key.equals(key)`. A visitor can send any header, so none of the others says who someone is.
-- `cookie.set(name, text, days)` keeps up to 3500 bytes for up to 400 days, `cookie.get(name)` is a `Text?`, and there is `cookie.remove(name)`. Only this site gets them. People can change what is in them, so what they must not change belongs in the database. An answer that is an error sets no cookies. `oplang explain` lists every cookie and how long it stays.
+- `cookie.set(name, text, days)` keeps up to 3500 bytes for up to 400 days, `cookie.get(name)` is a `Text?`, and there is `cookie.remove(name)`. The bytes are counted as they are written in the cookie: a letter of English, a digit and `-` `_` `.` `~` count once, and every other byte three times. So a space counts 3, an `é` 6, and a text that is longer gets status 400. Only this site gets them. People can change what is in them, so what they must not change belongs in the database. An answer that is an error sets no cookies. `oplang explain` lists every cookie and how long it stays.
 - The names of headers and cookies are written in place, in small letters.
 
 ## Accounts

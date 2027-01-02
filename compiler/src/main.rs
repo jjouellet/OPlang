@@ -816,7 +816,7 @@ fn state(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
     out
 }
 /// Builds a program and brings its database up to date. Gives what starts it, or `None`
-/// if the database says no.
+/// if its settings or the database say no.
 fn ready(s: &Source, made: &Made, programs: bool) -> Result<Option<Ready>, String> {
     // For a program, an empty setting is one that is not there.
     let local = settings_here(&s.root, |n| std::env::var_os(n).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))?;
@@ -830,7 +830,9 @@ fn ready(s: &Source, made: &Made, programs: bool) -> Result<Option<Ready>, Strin
         c.arg(what).envs(local.iter().map(|(n, v)| (n, v)));
         c
     };
-    if (made.stores || made.away) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
+    // One whose settings are missing or wrong would end at once, and by then the version before it has stopped.
+    let fits = command("check").stdout(std::process::Stdio::null()).status().map_err(|e| e.to_string())?.success();
+    if !fits || (made.stores || made.away) && !command("migrate").status().map_err(|e| e.to_string())?.success() {
         return Ok(None);
     }
     let work = match std::env::var_os("OPLANG_PROGRAMS").map(PathBuf::from) {

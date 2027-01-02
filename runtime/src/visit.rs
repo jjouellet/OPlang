@@ -7,7 +7,8 @@ use crate::{decode, parse_language, Ctx, Language, Secret, SecretKey, Stop};
 /// How the names of our cookies start. Browsers then only take them over HTTPS,
 /// and never let another part of a domain set them.
 const OURS: &str = "__Host-";
-/// Most bytes in the value of a cookie. Browsers stop at 4,096 for all of it.
+/// Most bytes in the value of a cookie, as it is written there: what `percent` changes counts
+/// three times. Browsers stop at 4,096 for all of it.
 const MAX_COOKIE: usize = 3500;
 /// Browsers do not keep a cookie for longer than this.
 const MAX_DAYS: i64 = 400;

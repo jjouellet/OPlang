@@ -25,8 +25,8 @@ function line(node) {
 }
 // A `|` in a cell would end it.
 const cells = row => "| " + [...row.cells].map(c => line(c).replace(/\s+/g, " ").trim().replace(/\|/g, "\\|")).join(" | ") + " |";
-// At the start of a line, these would begin something else.
-const start = t => t.replace(/^(#{1,3} |- |> |\d+\. |\|)/gm, "\\$1");
+// At the start of a line, these would begin something else. A `\` in front of a digit would stay, so a number gets it after.
+const start = t => t.replace(/^(#{1,3} |- |> |\|)/gm, "\\$1").replace(/^(\d+)(\. )/gm, "$1\\$2");
 function read(from) {
   const out = []; let loose = "";
   const end = () => { if (loose.trim()) out.push(start(loose.trim())); loose = ""; };

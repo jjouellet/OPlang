@@ -825,7 +825,8 @@ async fn finish<'a, A: App>(cx: &'a Ctx<'a>) -> Out {
             failed(500, WRONG)
         }
     };
-    if A::VISITS.is_some() && out.status() == 200 && *cx.method() == Method::GET && out.headers().get(header::CONTENT_TYPE).is_some_and(|k| k == HTML) {
+    // Whoever has a kept page already only hears that it is the same, and has opened it all the same.
+    if A::VISITS.is_some() && matches!(out.status().as_u16(), 200 | 304) && *cx.method() == Method::GET && out.headers().get(header::CONTENT_TYPE).is_some_and(|k| k == HTML) {
         crate::visits::seen(cx.route.get(), cx.req);
     }
     let h = out.headers_mut();

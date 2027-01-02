@@ -568,6 +568,12 @@ def visits():
     check("visits are saved when the server stops, without anything about the visitor", code == 0 and seen == "/cages/{id}||computer|1|t\n/cages/{id}|search.example|phone|2|t", (code, seen))
     again = Server(FEATURES, db=s.db, OP_THREADS=1); again.ask("GET", "/cages/3", headers={"User-Agent": desk}); again.stop()
     check("and the next one goes on counting", again.sql("select sum(count) from opened") == "4", again.sql("select * from opened"))
+    # A page that the server keeps, and that a browser has already.
+    kept = Server(FEATURES, db=s.db, OP_THREADS=1); kim = token(kept.ask("POST", "/register", {"email": "kim@example.com", "password": "correct horse"})[2])
+    path = "/stories/" + kept.ask("POST", "/stories", {"title": "first"}, kim)[1]; kept.ask("POST", path, {"title": "open", "open": "on"}, kim)
+    tag = until(lambda: kept.ask("GET", path)[2].getheader("etag"))
+    same = [kept.ask("GET", path, headers={"User-Agent": desk, **({"If-None-Match": tag} if n else {})})[0] for n in range(4)]; kept.stop()
+    check("whoever has a kept page already is counted too", same == [200] + [304] * 3 and kept.sql("select count from opened where page = '/stories/{id}'") == "4", (tag, same, kept.sql("select * from opened")))
 
 def guests():
     s = Server(FEATURES, OP_THREADS=1)

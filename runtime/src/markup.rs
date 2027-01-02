@@ -18,24 +18,24 @@ pub fn markup<'a>(cx: &Ctx<'a>, text: &str) -> Html<'a> {
             o.push_str("</code></pre>");
         } else if let Some((level, rest)) = [("### ", "h4"), ("## ", "h3"), ("# ", "h2")].into_iter().find_map(|(sign, to)| Some((to, line.strip_prefix(sign)?))) {
             wrap(&mut o, level, |o| words(o, rest, 0));
-        } else if let Some(kind) = item(line).map(|i| i.0) {
+        } else if let Some(kind) = item(line).map(|i| i.0).or_else(|| list(line).filter(|k| lines.peek().is_some_and(|l| item(l).is_some_and(|i| i.0 == *k)))) {
             let mut next = Some(line);
             wrap(&mut o, kind, |o| {
-                while let Some((_, rest)) = next.and_then(item).filter(|i| i.0 == kind) {
-                    wrap(o, "li", |o| words(o, rest, 0));
-                    next = lines.next_if(|l| item(l).is_some_and(|i| i.0 == kind));
+                while let Some(l) = next {
+                    wrap(o, "li", |o| words(o, item(l).map_or("", |i| i.1), 0));
+                    next = lines.next_if(|l| item(l).map(|i| i.0).or_else(|| list(l)) == Some(kind));
                 }
             });
-        } else if line.starts_with("> ") {
+        } else if line.starts_with("> ") || line == ">" && lines.peek().is_some_and(|l| l.starts_with("> ")) {
             let mut next = Some(line);
             wrap(&mut o, "blockquote", |o| {
                 let mut first = true;
-                while let Some(rest) = next.and_then(|l| l.strip_prefix("> ")) {
+                while let Some(rest) = next.and_then(quoted) {
                     if !std::mem::take(&mut first) {
                         o.push_str("<br>");
                     }
                     words(o, rest, 0);
-                    next = lines.next_if(|l| l.starts_with("> "));
+                    next = lines.next_if(|l| quoted(l).is_some());
                 }
             });
         } else if let Some(n) = lines.peek().and_then(|next| columns(line, next)) {
@@ -77,11 +77,21 @@ fn wrap(o: &mut Buf, name: &str, inner: impl FnOnce(&mut Buf)) {
 }
 /// Which list a line belongs to, and what it says there.
 fn item(l: &str) -> Option<(&'static str, &str)> {
-    if let Some(rest) = l.strip_prefix("- ") {
-        return Some(("ul", rest));
+    let (sign, rest) = l.split_once(' ')?;
+    Some((list(sign)?, rest))
+}
+/// Which list begins with this sign. A line that is only the sign is an item without text when it
+/// stands next to other items, and a word when it stands alone.
+fn list(sign: &str) -> Option<&'static str> {
+    if sign == "-" {
+        return Some("ul");
     }
-    let (n, rest) = l.split_once(". ")?;
-    ((1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).then_some(("ol", rest))
+    let n = sign.strip_suffix('.')?;
+    ((1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).then_some("ol")
+}
+/// What a line of a quote says. One without text is only one next to others.
+fn quoted(l: &str) -> Option<&str> {
+    l.strip_prefix("> ").or((l == ">").then_some(""))
 }
 /// How many columns a table has that begins with this line, if the next one is the `|---|---|`
 /// that makes it one.
@@ -127,6 +137,34 @@ fn closing(t: &str, sign: &str) -> Option<usize> {
         here
     }).map(|f| f.0)
 }
+/// How many `*` stand here together, up to four: a line can be full of them.
+fn stars(t: &str) -> usize {
+    t.bytes().take(4).take_while(|b| *b == b'*').count()
+}
+/// Whether a `*` in there still waits for its end.
+fn begun(t: &str) -> bool {
+    let mut skip = false;
+    t.chars().filter(|&c| {
+        let here = !skip && c == '*';
+        skip = !skip && c == '\\';
+        here
+    }).count() % 2 == 1
+}
+/// Where the `*` is that ends what one `*` began. The two of a `**` in between belong together.
+fn single(t: &str) -> Option<usize> {
+    let (mut at, mut strong) = (0, false);
+    while let Some(n) = closing(&t[at..], "*") {
+        at += n;
+        match stars(&t[at..]) {
+            2 => strong = !strong,
+            // The first two end the `**`, and more than three begin the next thing.
+            3.. if strong => return Some(at + 2),
+            _ => return Some(at),
+        }
+        at += 2;
+    }
+    None
+}
 /// `**strong**`, `*other*`, `` `code` `` and `[a link](https://example.com)`.
 fn words(o: &mut Buf, mut t: &str, deep: usize) {
     // Once nothing closes one of them, nothing further on does. So a line full of them
@@ -146,16 +184,22 @@ fn words(o: &mut Buf, mut t: &str, deep: usize) {
             continue;
         }
         let no_link = |k: usize| k == 3 && refused.is_some_and(|r| r < t.len());
+        // `***a**b*` is a `*` with a `**` in it: what comes first after them ends the last of the three.
+        let sign = sign.map(|k| if k == 0 && t.starts_with("***") && closing(&t[3..], "*").is_some_and(|n| stars(&t[3 + n..]) == 2) { 1 } else { k });
         let Some(kind) = sign.filter(|k| open[*k] && deep < 3 && !no_link(*k)) else {
             esc(o, &t[..1]);
             t = &t[1..];
             continue;
         };
         let (from, end) = [(2, "**"), (1, "*"), (1, "`"), (1, "](")][kind];
-        let Some(n) = closing(&t[from..], end) else {
+        let Some(mut n) = (if kind == 1 { single(&t[from..]) } else { closing(&t[from..], end) }) else {
             open[kind] = false;
             continue;
         };
+        // `**a *b***` and `***a***`: the first of three or more ends the `*` inside.
+        if kind == 0 && stars(&t[from + n..]) >= 3 && begun(&t[from..from + n]) {
+            n += 1;
+        }
         let (inner, rest) = (&t[from..from + n], &t[from + n + end.len()..]);
         match kind {
             _ if inner.is_empty() => {
@@ -221,6 +265,12 @@ mod tests {
             ("[a](https://b.c/?d=1&e) [f](/g)", "<p><a rel=\"nofollow ugc\" href=\"https://b.c/?d=1&amp;e\">a</a> <a rel=\"nofollow ugc\" href=\"/g\">f</a></p>"),
             ("[a [b](x y) [c](/d)", "<p>[a [b](x y) <a rel=\"nofollow ugc\" href=\"/d\">c</a></p>"), ("[a](/b [c](/d)", "<p>[a](/b <a rel=\"nofollow ugc\" href=\"/d\">c</a></p>"),
             ("** ** é*", "<p><strong> </strong> é*</p>"),
+            ("***a*** **b *c*** *d **e*** ***f**g* ***h*i** **j***k* *l***m**", "<p><strong><em>a</em></strong> <strong>b <em>c</em></strong> <em>d <strong>e</strong></em> <em><strong>f</strong>g</em> <strong><em>h</em>i</strong> <strong>j</strong><em>k</em> <em>l</em><strong>m</strong></p>"),
+            ("*a **b** c*", "<p><em>a <strong>b</strong> c</em></p>"), (r"**a \*b***", "<p><strong>a *b</strong>*</p>"), ("**a***", "<p><strong>a</strong>*</p>"),
+            ("*a **b*****c*d*** **e *f*****g** **h*****i*** *j****k*** ***l****m*", "<p><em>a <strong>b</strong></em><strong>c<em>d</em></strong> <strong>e <em>f</em></strong><strong>g</strong> <strong>h</strong><strong><em>i</em></strong> <em>j</em><strong><em>k</em></strong> <strong><em>l</em></strong><em>m</em></p>"),
+            ("- a\n-\n- b\n\n-\n- c\n\n1. d\n2.\n\n-\ne\n-", "<ul><li>a</li><li></li><li>b</li></ul><ul><li></li><li>c</li></ul><ol><li>d</li><li></li></ol><p>-<br>e<br>-</p>"),
+            ("> a\n>\n> b\n\n>\n> c\n>\n\n>\nd", "<blockquote>a<br><br>b</blockquote><blockquote><br>c<br></blockquote><p>&gt;<br>d</p>"),
+            (r"1\. a", "<p>1. a</p>"), ("1.\n2", "<p>1.<br>2</p>"),
             ("a\n| A | *B* |\n|---|:-:|\n| 1 | `x\\|y` | 3 |\n|\n| [l](/a) |\nb", "<p>a</p><table><thead><tr><th>A</th><th><em>B</em></th></tr></thead><tbody><tr><td>1</td><td><code>x|y</code></td></tr><tr></tr><tr><td><a rel=\"nofollow ugc\" href=\"/a\">l</a></td></tr></tbody></table><p>b</p>"),
             ("|a|\n|-|", "<table><thead><tr><th>a</th></tr></thead></table>"), ("|a|b|\n|-|", "<p>|a|b|<br>|-|</p>"), ("| a |\n| b |", "<p>| a |<br>| b |</p>"), ("|\n|", "<p>|<br>|</p>"),
             (r"|a\\|b|
@@ -245,7 +295,7 @@ mod tests {
         // whole builds run at the same time.
         let computed = || std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap() / 1_000_000;
         let from = computed();
-        for sign in ["*", "**", "`", "[", "[a](", "*a **b ", "\\"] {
+        for sign in ["*", "**", "`", "[", "[a](", "*a **b ", "\\", "***a", "***a**", "*a**", "**a*"] {
             is(&sign.repeat(200_000 / sign.len()));
             // What closes them all stands at the very end, and is not a link.
             for end in ["](x y)", "](/a b)", " )", ")", "](/a"] {

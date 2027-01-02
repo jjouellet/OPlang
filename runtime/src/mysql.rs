@@ -547,6 +547,8 @@ impl Fault {
             1690 if reads => Stop::Internal(format!("database: {}", self.why())),
             1264 | 1690 | 3819 | 4025 => not("A value is too large or not allowed."),
             1153 | 1406 => not("A value is too long."),
+            // MariaDB says this as well of a text that is too long, when it ends in the middle of a letter.
+            1366 if words.starts_with("Incorrect string value") => not("A value is too long or not allowed."),
             // `kept` in the compiler makes this, for the limits of a new value.
             1292 if words.contains("'op_limit ") => {
                 let name = words.split("'op_limit ").nth(1).and_then(|w| w.split(' ').next()).unwrap_or_default();
@@ -1579,6 +1581,8 @@ struct Found {
     fillable: bool,
     /// How texts in there are compared, like `utf8mb4_general_ci`.
     letters: String,
+    /// Whether the database works it out from other columns, so nobody can write to it.
+    made: bool,
 }
 impl Found {
     /// What an enum can be, or each thing in a set.
@@ -1643,7 +1647,7 @@ impl Found {
 }
 const IS_IT: &str = "table_schema = COALESCE(?, DATABASE()) AND table_name = ?";
 const COLUMNS: &str = "SELECT column_name, data_type, column_type, is_nullable = 'YES', column_default IS NOT NULL OR is_nullable = 'YES' OR extra LIKE '%auto_increment%' OR extra LIKE '%GENERATED%', \
-     extra LIKE '%auto_increment%', COALESCE(numeric_scale, 0), privileges LIKE '%select%', privileges LIKE '%insert%', COALESCE(collation_name, '') FROM information_schema.columns WHERE ";
+     extra LIKE '%auto_increment%', COALESCE(numeric_scale, 0), privileges LIKE '%select%', privileges LIKE '%insert%', COALESCE(collation_name, ''), extra LIKE '%STORED GENERATED%' OR extra LIKE '%VIRTUAL GENERATED%' FROM information_schema.columns WHERE ";
 const INDEXES: &str = "SELECT index_name, non_unique = 0, COALESCE(column_name, '') FROM information_schema.statistics WHERE ";
 
 /// What does not go with the program, and what would only be better in another way.
@@ -1660,7 +1664,7 @@ async fn compare(conn: &mut Conn, away: &Away, by_words: bool) -> Result<(Vec<St
         };
         let yes = |s: &String| s == "1";
         let all: Vec<Found> = ask(COLUMNS, " ORDER BY ordinal_position").await?.into_iter().map(|c| Found {
-            null: yes(&c[3]), filled: yes(&c[4]), counts: yes(&c[5]), readable: yes(&c[7]), fillable: yes(&c[8]), name: c[0].clone(), ty: c[1].to_lowercase(), whole: c[2].clone(), decimals: c[6].clone(), letters: c[9].clone(),
+            null: yes(&c[3]), filled: yes(&c[4]), counts: yes(&c[5]), readable: yes(&c[7]), fillable: yes(&c[8]), name: c[0].clone(), ty: c[1].to_lowercase(), whole: c[2].clone(), decimals: c[6].clone(), letters: c[9].clone(), made: yes(&c[10]),
         }).collect();
         // Each index, with its columns in their order.
         let mut indexes: Vec<(String, bool, Vec<String>)> = vec![];
@@ -1756,9 +1760,16 @@ fn judge(t: &Table, all: &[Found], indexes: &[(String, bool, Vec<String>)], kind
             problems.push(format!("{table}.{} is never empty, so its type is `{says}`", c.name));
         }
         let (there, ours) = (f.choices(), c.choices);
-        if c.writes && !there.is_empty() && ours.is_empty() {
+        if c.writes && f.made {
+            problems.push(format!("{table}.{} is worked out by the database, and the program writes to it. Leave it out of what the program adds and changes", c.name));
+        }
+        // An enum of a program is one of its choices, and each of them has a name.
+        let unlike = if f.ty == "set" { Some("a set, which can be more than one of its choices at once") } else { there.iter().any(String::is_empty).then_some("an enum with an empty choice") };
+        if let (true, Some(what), true) = (c.writes, unlike, ours.is_empty()) {
+            problems.push(format!("{table}.{} is {what}, and the program writes to it. There, a text like `2` is the second choice, and no type of a program says what this is. Leave it out of what the program adds and changes", c.name));
+        } else if c.writes && !there.is_empty() && ours.is_empty() {
             let all: Vec<_> = there.iter().take(20).map(|l| format!("`{l}`")).collect();
-            problems.push(format!("{table}.{} is {}, and the program writes to it. There, a text like `2` is the second choice, so its type is an enum of {}: `enum State {{ Paid as \"paid\" }}`", c.name, if f.ty == "set" { "a set" } else { "an enum" }, all.join(", ")));
+            problems.push(format!("{table}.{} is an enum, and the program writes to it. There, a text like `2` is the second choice, so its type is an enum of {}: `enum State {{ Paid as \"paid\" }}`", c.name, all.join(", ")));
         }
         if !there.is_empty() && !ours.is_empty() {
             let list = |all: Vec<&str>| all.iter().map(|l| format!("`{l}`")).collect::<Vec<_>>().join(", ");
@@ -1823,7 +1834,7 @@ pub(crate) async fn tables(all: &[Away], keys: Vec<Option<SecretKey<'_>>>) -> Re
         for c in ask("SELECT table_name, column_name, data_type, column_type, is_nullable = 'YES', COALESCE(numeric_scale, 0), privileges LIKE '%select%', COALESCE(collation_name, ''), COALESCE(character_maximum_length, 0) \
              FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position").await? {
             let Some(i) = at(&there, &c[0]) else { continue };
-            let f = Found { name: c[1].clone(), ty: c[2].to_lowercase(), whole: c[3].clone(), null: c[4] == "1", filled: true, counts: false, decimals: c[5].clone(), readable: c[6] == "1", fillable: true, letters: c[7].clone() };
+            let f = Found { name: c[1].clone(), ty: c[2].to_lowercase(), whole: c[3].clone(), null: c[4] == "1", filled: true, counts: false, decimals: c[5].clone(), readable: c[6] == "1", fillable: true, letters: c[7].clone(), made: false };
             // As an id, that is a uuid. Anywhere else, it is a text.
             let says = f.suits().into_iter().find(|s| s != "Uuid").filter(|s| s != "JSON" && s.strip_prefix("Decimal<").is_none_or(|n| n.trim_end_matches('>').parse::<u32>().is_ok_and(|n| n <= 12)));
             let labels = if f.ty == "enum" { f.choices() } else { vec![] };
@@ -2205,7 +2216,7 @@ mod tests {
 
     #[test]
     fn columns() {
-        let found = |ty: &str, whole: &str| Found { letters: String::new(), name: "x".into(), ty: ty.into(), whole: whole.into(), decimals: "2".into(), null: false, filled: false, counts: false, readable: true, fillable: true };
+        let found = |ty: &str, whole: &str| Found { letters: String::new(), name: "x".into(), ty: ty.into(), whole: whole.into(), decimals: "2".into(), null: false, filled: false, counts: false, readable: true, fillable: true, made: false };
         assert_eq!(found("enum", "enum('a','it''s','','b,c','d'',''e','f''')").choices(), ["a", "it's", "", "b,c", "d','e", "f'"]);
         assert_eq!(found("varchar", "varchar(9)").choices(), Vec::<String>::new());
         for (ty, whole, sql, fits) in [("tinyint", "tinyint(1)", "boolean", true), ("tinyint", "tinyint(4) unsigned", "bigint", true), ("bit", "bit(1)", "boolean", true), ("bit", "bit(8)", "boolean", false), ("decimal", "decimal(12,2)", "numeric(38,2)", true),
@@ -2227,6 +2238,10 @@ mod tests {
         assert_eq!([stop(1062, "Duplicate entry 'Ann' for key 'x'", false), stop(1213, "", false), stop(1205, "", true), stop(3024, "", true)], ["conflict", "conflict", "busy", "busy"]);
         assert_eq!(stop(1292, "Truncated incorrect INTEGER value: 'op_step Draft'", false), "conflict");
         assert_eq!([stop(1406, "", false), stop(1452, "", false), stop(3854, "Cannot convert string 'Ann' from utf8mb4 to latin1", true)], ["A value is too long.", "This refers to something that does not exist or is still in use.", "A value is not allowed."]);
+        assert_eq!([stop(1366, "Incorrect string value: '\\xF0\\x9F\\x90\\xB1' for column `a`.`t`.`big` at row 1", false), stop(1366, "Incorrect integer value: 'x' for column 'n' at row 1", false)], ["A value is too long or not allowed.", "A value is not allowed."]);
+        // A total that is too large is no row that `migrate` could count.
+        assert!(matches!(crate::key::unknown("a total"), Stop::Internal(why) if why.contains("a total is too large for its type, or has something")));
+        assert!(matches!(crate::key::unknown("t.c"), Stop::Internal(why) if why.starts_with("t.c has something")));
         // For the log, without what is in a row or came from a visitor.
         assert_eq!(stop(1690, "BIGINT value is out of range in '(5 + 7)'", true), "database: 1690 a value does not fit");
         assert_eq!(stop(1146, "Table 'a.b' doesn't exist", true), "database: 1146 Table 'a.b' doesn't exist");

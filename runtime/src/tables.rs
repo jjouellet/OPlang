@@ -158,6 +158,8 @@ pub(crate) fn write(all: &[There], place: Option<&str>) -> String {
             Some((c, kind)) => format!("id: {kind}{}{}", if *kind == "Text" { long(c) } else { String::new() }, if c.name == "id" { String::new() } else { format!(" as \"{}\"", c.name) }),
             None => "id: none".into(),
         });
+        // An index can go by the id as well, like `index .name, .id`.
+        called.extend(key.iter().map(|k| (k.0.name.as_str(), "id".to_owned(), false)));
         for c in &t.columns {
             if key.is_some_and(|k| k.0.name == c.name) {
                 continue;
@@ -215,10 +217,13 @@ pub(crate) fn write(all: &[There], place: Option<&str>) -> String {
         // Those of which all columns are here. A list has no order.
         let of = |on: &[String]| on.iter().map(|c| called.iter().find(|n| n.0 == c && !n.2).map(|n| format!(".{}", n.1))).collect::<Option<Vec<_>>>().map(|c| c.join(", "));
         let mut said = BTreeSet::new();
-        for on in t.uniques.iter().chain(key.is_none().then_some(&t.key)).filter(|u| u.len() > 1) {
+        let with_id = |on: &&Vec<String>| key.is_some_and(|k| on.contains(&k.0.name));
+        for on in t.uniques.iter().chain(key.is_none().then_some(&t.key)).filter(|u| u.len() > 1 && !with_id(u)) {
             lines.extend(of(on).filter(|o| said.insert(o.clone())).map(|o| format!("unique {o}")));
         }
-        for on in t.indexes.iter().filter(|i| !i.is_empty() && !t.uniques.iter().chain([&t.key]).any(|u| u.starts_with(i))) {
+        // With the id in it, something unique says no more than an index.
+        let covers = |i: &Vec<String>| t.uniques.iter().filter(|u| !with_id(u)).chain([&t.key]).any(|u| u.starts_with(i));
+        for on in t.indexes.iter().chain(t.uniques.iter().filter(with_id)).filter(|i| !i.is_empty() && !covers(i)) {
             lines.extend(of(on).filter(|o| said.insert(o.clone())).map(|o| format!("index {o}")));
         }
         out.push_str(&enums);
@@ -328,5 +333,15 @@ mod tests {
         // One with a double quote in it stays a text, with all that it can be.
         let want = ["enum UserRowState { Paid as \"paid\", ItsOff as \"it's off\" }", "table UserRow existing \"users\" in shop {", "id: Int", "state: UserRowState", "mood: Text", "}", "", ""];
         assert_eq!(lines, want, "{said}");
+    }
+    #[test]
+    fn an_index_can_go_by_the_id() {
+        let col = |name: &str, says: &str| Col { name: name.into(), sql: "text".into(), says: Some(says.into()), readable: true, ..Col::default() };
+        let on = |all: &[&[&str]]| all.iter().map(|i| i.iter().map(|c| c.to_string()).collect()).collect::<Vec<Vec<String>>>();
+        let t = There { name: "notes".into(), kept: true, columns: vec![col("no", "Int"), col("name", "Text"), col("day", "Date")], key: vec!["no".into()], uniques: on(&[&["day", "no"]]), indexes: on(&[&["name", "no"], &["no", "day"], &["no"], &["day"]]), ..There::default() };
+        let said = write(&[t], None);
+        let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| l.starts_with("index") || l.starts_with("unique") || l.starts_with("id")).collect();
+        // An index by the id alone is there anyway, and what is unique with the id is an index.
+        assert_eq!(lines, ["id: Int as \"no\"", "index .name, .id", "index .id, .day", "index .day", "index .day, .id"], "{said}");
     }
 }

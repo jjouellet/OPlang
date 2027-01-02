@@ -198,7 +198,9 @@ pub fn loose<'a, T: Loosen<'a>>(cx: &Ctx<'a>, v: T) -> T::Out {
 
 /// Nothing of what is there goes into the message, because that goes into the log.
 pub(crate) fn unknown(at: &str) -> Stop {
-    Stop::Internal(format!("{at} has something in some row that this program has no value for. `migrate` says how many of those there are"))
+    // A total can also be more than its type holds, and then no row is wrong.
+    let large = if at == "a total" { "is too large for its type, or " } else { "" };
+    Stop::Internal(format!("{at} {large}has something in some row that this program has no value for. `migrate` says how many of those there are"))
 }
 /// Reads from a table that somebody else takes care of. No rule of ours says what
 /// can be in there.

@@ -53,7 +53,7 @@ route POST "/tasks"
 
 - All `.opl` files in the folder are one program. There are no imports. Names are global. Every file is whole on its own: nothing starts in one file and ends in the next. A file that is a link to somewhere outside the folder is refused.
 - Pictures and other fixed files go in the folder `public` next to them, see Files for everyone.
-- Top-level items: `table`, `type`, `enum`, `settings`, `database`, `service`, `fn`, `route`, `job`, `style`, `test`, and `drop table`. Order does not matter.
+- Top-level items: `table`, `type`, `enum`, `settings`, `database`, `service`, `fn`, `route`, `job`, `style`, `test`, `first_rows`, and `drop table`. Order does not matter.
 - Types and enum choices start uppercase, everything else lowercase. Comments are `// ...`. No semicolons.
 - Characters that nobody can see are refused, also in texts and comments, because with them a program can look different from what it does. Where a page needs one, write it like `&shy;` or `&#8203;`. Emoji and languages that are written with a joiner (U+200C, U+200D) or a variation selector stay as they are, because there it follows a character that English is not written with: `"❤️"` is fine, and a joiner after `admin` is not.
 
@@ -241,6 +241,24 @@ drop table Visitor                             // was a table
 - **What the program does not mention any more** stays in the database, also the files in such a column, and `migrate` says so. `drop .old_notes` in a table, or `drop table Visitor`, takes it out with everything that is in it. Here you write the name that the database has: for a column that was `heading: Text as "title"`, that is `drop .title`. For a name that cannot be written like that, `drop .notes as "Old Notes"`. Nothing but a backup brings it back, so only write `drop` after asking the person.
 - **The type** of a column that is there stays. For another one, make a new column, and let a route fill it for the rows that are there.
 - `migrate` builds an index while people go on saving, however large the table is.
+
+### What a new site starts with
+
+Rows that have to be there before anyone comes, like the first pages, the kinds of products, or the account of the owner, go in `first_rows`. `migrate` adds them, so `oplang run`, `demo` and `deploy` do too:
+
+```
+settings { owner: Email }
+first_rows {
+  let ann = db.insert(User { email: settings.owner, password: password.none(), name: "Ann", admin: true })?
+  for title in ["About", "Contact"] { db.insert(Page { by: ann.id, title: title, path: title.lower() })? }
+}
+```
+
+- **It happens once**, and all of it or nothing. When one of the tables that it fills has rows already, `migrate` says so and adds nothing, now and later. Rows that someone removes do not come back, and what is changed here later changes nothing in a database that has them. So for an app that people use already, this is not the way to add more: make a page for that.
+- A program has one `first_rows`. What works in there is what works before a page in a test: `let`, `var`, `if`, `for`, `db.insert` without `for` or `any_owner`, and calls. Nobody visits the site yet, so there is no mail, no job and no session. It can read settings, and then `migrate` needs those too. It cannot hold files: put those in `public`.
+- **Never a password.** It would be the same wherever the program runs, and everyone who sees the program knows it. So `password.hash` is refused there. Give the account `password.none()`, and an address of a setting. That person then asks for a new password, and only who reads that mail can choose it.
+- It is for what belongs to the site. Made-up people and orders, to see how a page looks, belong in a test.
+- A test starts with an empty database. One that begins with the line `first_rows` has these rows.
 
 ### Tables of other programs
 
@@ -945,7 +963,7 @@ route POST "/email/confirm" access signed_in(me) form { token: Text max 100, ema
 - Answer the same whether or not there is an account, as `/forgot` does.
 - Someone who comes back by a link on another site, such as after paying there, is still signed in.
 
-For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`. Where nobody can sign up, put the address of the first one into the settings, and let `/forgot` add that account if it is not there yet, with `password: password.none(), admin: true`. Only who reads that mail can choose its password.
+For admins, add `admin: Bool = false` to `User`, and write `when user.admin` after `access`. Someone has to make the first one in the database: `update "user" set admin = true where email = 'ann@example.com'`. Where nobody can sign up, put the address of the first one into the settings, and add that account in `first_rows`, with `password: password.none(), admin: true`. Then `/forgot` sends the link to it, and only who reads that mail can choose its password.
 
 ## Settings and secret keys
 
@@ -966,7 +984,7 @@ settings {
 - On the server the name is `APP_` and then the name in capitals. An empty value counts as not set. When something is missing or wrong, the program says what, and does not start. So tell the person which names to set, and what they are for.
 - `oplang run` also reads them from a file `.env` next to the `.opl` files, with lines like `APP_SUPPORT=ann@example.com`. That file has to stay out of git. `HOST` in there only counts when it is an address of the computer itself. To let others in your network in, say it on the command line: `HOST=0.0.0.0 oplang run`.
 - `oplang deploy you@server example.com <folder>` puts a program online, with its database and HTTPS, and later updates it there. Its settings come from a file `.env.example.com`, which also stays out of git. `oplang backup`, `restore`, `move` and `remove` save a site there, put a backup back, take it to another server and take it off. All of these change a real server or hold what people have saved, so only run them when the person asks for it and says which server and domain. `restore` and `remove` want the domain typed before they take anything away: leave that to the person.
-- Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
+- Without `deploy`, `oplang build` makes one program. Run it with `migrate`, which makes and updates the tables and adds the `first_rows`, and then with `serve`. Next to these settings it needs `DATABASE_URL`, where its Postgres is, `OP_URL` when it gives out whole addresses, and for mail what is in Mail. HTTPS comes from a proxy in front of it.
 - A test does not see the server, so there a setting has its default. For one without, let the function take the value as a parameter. In a test that opens pages, it has a value that was made up. The address of a `service` is `https://test.invalid` then.
 
 A `SecretKey` has 16 to 200 characters, unless it has a `min` or `max` of its own. A longer one also needs that `max` on the `Secret` field that it is compared with. It cannot be shown, logged, saved or compared with `==`, and it is never optional and has no default. The only place that it can be sent to is a service, in a header, see Other services. Never write a key in the code, not even in a comment, and never ask a person to tell you one: say that they can make it with `openssl rand -hex 32`. A function or route that reads a key needs `uses secrets`. There are three things to do with one there:
@@ -1344,9 +1362,11 @@ test "a note is only for who wrote it" {
 ```
 
 - `as ann` is a visitor with a name that you make up. Each has a browser of their own, which keeps its cookies until the end of the test.
-- Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. A name that is a word of the language, or that has other signs in it, goes in quotes: `"type": "paid"`. Files cannot be sent.
+- Then `get`, `post`, `put`, `patch` or `delete`, an address, and the fields of the form in braces. They have to be those of the route. A list sends each of its values. A `Secret` is written as a text. A name that is a word of the language, or that has other signs in it, goes in quotes: `"type": "paid"`.
+- A file is made up with `sample_file("notes.txt", "what is in it")`, or with `sample_image("cat.png")`, which is a picture of one dot: `as ann post "/photos" { title: "Cat", picture: sample_image("cat.png") }`. A list takes several: `papers: [sample_file("a.txt", "a"), sample_file("b.txt", "b")]`. Send a `sample_file` to a field that wants an `Image` to see that it is refused. Both only exist in tests, also for a row: `db.insert(Photo { title: "Cat", file: sample_image("cat.png") })`.
 - For a route with `body`, the same braces send JSON. The values are then of the types that the route has: `as shop post "/hooks/stripe" { "type": "paid", data: EventData { object: Checkout { order: order.id } } }`. For a route with `signed_by`, the test signs what it sends, as the service would, with a key that was made up.
 - After that, `status` is the number of the answer, `text` is what a person reads on the page, with one space wherever there are some, `html` is all of it, and `leads_to` is where a redirect goes, or `""`. Nothing follows a redirect by itself: `as ann get leads_to`.
+- When an `assert` about a page is not true, the test says what the page has instead: `notes.opl:57: status == 303: the answer has status 400, text "Title must be at most 80 characters."` Of a long page that is the part that looks most like the text in the `assert`.
 - Every test begins with an empty database, so the first row of a table has the id 1. `oplang test` makes that database, and never uses the one in `DATABASE_URL`. There is no way to other services there, mail is not sent, and jobs do not run by themselves. No program of the server ever starts: see below. In programs with tables of another program, only tests of functions work: a test that opens a page or adds a row fails there and says why.
 
 **What a program of the server says** is made up by the test, after a page has asked for the run:
@@ -1419,7 +1439,8 @@ path      = '"' { "/" ( text | "{" name ":" kind { limit } "}" ) } '"' ;  (* a k
 access    = "access" ( "public" [ "(" name ")" ] | "signed_in" "(" name ")" [ "when" expr ] | "signed_by" "(" ( name | string [ "," string ] ) "," expr ")" ) ;
 input     = ( "query" | "form" | "body" ) ( Name | "{" { field } "}" ) ;
 style     = "style" '"""' css '"""' ;
-test      = "test" string "{" { "assert" expr | statement
+first     = "first_rows" "{" { statement } "}" ;    (* no `return` *)
+test      = "test" string "{" [ "first_rows" ] { "assert" expr | statement
             | "as" name ( "get" | "post" | "put" | "patch" | "delete" ) expr [ "{" [ sent { "," sent } ] "}" ]
             | "as" name "say" expr
             | "as" name "end" expr [ "{" sent { "," sent } "}" ]

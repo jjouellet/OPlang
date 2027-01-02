@@ -373,6 +373,10 @@ put(f"{WORK}/shop/later.opl", "later"); git("add", "-f", "shop/later.opl"); git(
 right = [*(number[:n] for n in (4, 7, 12, 40)), short.upper(), f"v1-2-g{short}", "topic", "origin/main", "refs/heads/beef", "HEAD~1", "@~1", "main~1", f"{later and git('rev-parse', 'HEAD')[:8]}^"]
 r = {a: changes("shop", a)[1:] for a in right}
 check("a commit can be named in many ways", not [a for a, (given, files) in r.items() if not given or files != now], r)
+# What is in a file has a number too, and that can begin in the same way.
+same = next(t for t in map(str, itertools.count()) if hashlib.sha1(f"blob {len(t)}\0{t}".encode()).hexdigest().startswith(number[:4]))
+git("hash-object", "-w", "--stdin", input=same); said, given, files = changes("shop", number[:4])
+check("also when a file has a number that begins like that of the commit", given and files == now, said)
 for name in (short, f"v1-2-g{short}", "topic", "origin/main"): git("tag", name, "HEAD")
 r = {a: (changes("shop", a), changes.end)[:2] for a in (short, f"{short}~0", f"{short}^{{}}", f"v1-2-g{short}", "topic", "topic~0", "origin/main", "beef")}
 check("where something else has that name, nothing is compared", not [a for a, ((said, given, _), end) in r.items() if end != 1 or given or not re.search("looks like the number of a commit|more than one thing is called", said)], r)

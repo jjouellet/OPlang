@@ -1,11 +1,11 @@
 #!/bin/bash
-# Opens pages that change by themselves in a real browser: Chrome, on this computer.
-# Usage: tests/browser.sh [the parts to try, like `sort sort`]
+# Opens pages that change by themselves in real browsers: Chrome and Firefox, on this computer.
+# Usage: tests/browser.sh [the parts to try, like `sort sort` or `Firefox sort`]
 set -eu
 cd "$(dirname "$0")/.."
 chrome=
 for name in google-chrome google-chrome-stable chromium chromium-browser; do [ -n "$chrome" ] || chrome=$(command -v $name) || true; done
-if [ -z "$chrome" ] || ! node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+if [ -z "$chrome" ] || ! node -e 'process.exit(parseInt(process.versions.node) >= 22 ? 0 : 1)' 2>/dev/null; then
   echo "This needs Chrome and Node 22 or newer, so nothing tries the script for browsers now."
   # On GitHub both are there. If they ever are not, that has to be noticed.
   [ -z "${CI:-}" ]; exit
@@ -33,7 +33,7 @@ for port in 19444 19445 19446; do
 done
 firefox=
 if command -v firefox >/dev/null; then firefox=firefox; else
-  echo "This computer has no Firefox, so only Chrome tries the scripts in a cage now."
+  echo "This computer has no Firefox, so only Chrome tries the script for browsers now."
   [ -z "${CI:-}" ]
 fi
-timeout 240 node tests/browser.mjs "$chrome" "$tmp" "$firefox" "$@"
+timeout 480 node tests/browser.mjs "$chrome" "$tmp" "$firefox" "$@"

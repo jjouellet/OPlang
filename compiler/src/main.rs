@@ -65,7 +65,7 @@ path is a folder of .opl files or a single file. The default is this folder.
 ";
 
 /// The runtime is built in, so the compiler works from any folder.
-const RUNTIME: [(&str, &str); 53] = [
+const RUNTIME: [(&str, &str); 54] = [
     ("Cargo.toml", include_str!("../../runtime/Cargo.toml")),
     ("src/lib.rs", include_str!("../../runtime/src/lib.rs")),
     ("src/address.rs", include_str!("../../runtime/src/address.rs")),
@@ -84,6 +84,7 @@ const RUNTIME: [(&str, &str); 53] = [
     ("src/hold.rs", include_str!("../../runtime/src/hold.rs")),
     ("src/programs.rs", include_str!("../../runtime/src/programs.rs")),
     ("src/auth.rs", include_str!("../../runtime/src/auth.rs")),
+    ("src/crash.rs", include_str!("../../runtime/src/crash.rs")),
     ("src/db.rs", include_str!("../../runtime/src/db.rs")),
     ("src/decimal.rs", include_str!("../../runtime/src/decimal.rs")),
     ("src/file.rs", include_str!("../../runtime/src/file.rs")),
@@ -331,7 +332,7 @@ fn analyze(s: &Source) -> (Program, Made, Vec<Diag>) {
     let mut made = Made::default();
     // Otherwise the rest of the program would only produce confusing follow-ups.
     if !all.iter().chain(&s.problems).any(|d| d.code == "OP001") {
-        let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at));
+        let (rust, more) = check::check(&mut p, &s.text, &s.public, &|at| s.line(at), &|at| s.within(at));
         made = rust;
         p.seen = std::mem::take(&mut made.seen);
         p.answers = std::mem::take(&mut made.answers);
@@ -360,14 +361,25 @@ impl Source {
     /// (file, line, column), counting from 1.
     fn place(&self, at: usize) -> (&Path, usize, usize) {
         let at = self.text.floor_char_boundary(at);
+        let (path, line, start) = self.row(at);
+        (path, line, self.text[start..at].chars().count() + 1)
+    }
+    /// The file, the line in it, and where that begins. The column takes longer in a long line.
+    fn row(&self, at: usize) -> (&Path, usize, usize) {
         let (path, start) = &self.files[self.files.partition_point(|f| f.1 <= at).max(1) - 1];
         let line = self.lines.partition_point(|l| *l <= at);
         let above = self.lines.partition_point(|l| l < start);
-        (path, line - above, self.text[self.lines[line - 1]..at].chars().count() + 1)
+        (path, line - above, self.lines[line - 1])
     }
     fn line(&self, at: usize) -> String {
-        let (f, l, _) = self.place(at);
+        let (f, l, _) = self.row(at);
         format!("{}:{l}", name(f))
+    }
+    /// The same, from the folder of the program on: this goes into a program that other
+    /// people get, and where it was made is nobody's business.
+    fn within(&self, at: usize) -> String {
+        let (f, l, _) = self.row(at);
+        format!("{}:{l}", name(f.strip_prefix(&self.root).unwrap_or(f)))
     }
     fn explain(&self, p: &Program) -> explain::Said {
         explain::explain(p, &self.text, &self.public, &|at| self.line(at))
@@ -3060,6 +3072,20 @@ route GET \"/login\" access public {{ return not_found() }}"));
             assert_eq!(said.contains("takes the `--` after it"), says, "{args}: {said}");
         }
     }
+    /// A right counts however many functions are between it and the route.
+    #[test]
+    fn explains_a_right_that_is_asked_for_far_away() {
+        let far: String = (0..9).map(|n| format!("fn f{n}(u: User, n: Int) -> Bool {{ return f{}(u, n) and f{}(u, n) }}\n", n + 1, n + 1)).collect();
+        let text = format!("table User {{ email: Email unique password: Password admin: Bool = false }}
+{far}fn f9(u: User, n: Int) -> Bool {{ return n > 1 and u.admin }}
+route GET \"/login\" access public {{ return not_found() }}
+route GET \"/a\" access signed_in(user) when f0(user, 1) {{ return json(1) }}");
+        let s = Source::new(text, vec![("a.opl".into(), 0)], ".".into());
+        let (p, _, wrong) = analyze(&s);
+        assert!(wrong.is_empty(), "{}", wrong.iter().map(|d| s.show(d)).collect::<String>());
+        let said = s.explain(&p).to_string();
+        assert!(said.contains("User.admin, which GET /a asks for"), "{said}");
+    }
     /// What `check` cannot know to be wrong, and a person can see.
     #[test]
     fn explains_what_to_look_at() {
@@ -3100,6 +3126,17 @@ WHAT CAN BECOME WHAT
     POST /work/{id: Id<Work>} (a.opl:20) changes it
 
 PAGES", "
+HOW SOMEONE GETS A RIGHT (every place that sets what an account is asked for, worth a human look)
+  User.role, which a line in User asks for
+    a new account has `Role.New`
+    POST /owner (a.opl:11) sets `Role.Owner`, for signed-in users
+  User.boss, which POST /boss/{id: Id<User>} and a line in User ask for
+    a new account has `false`
+    POST /boss/{id: Id<User>} (a.opl:10) sets `true`, for signed-in users when user.boss
+  User.confirmed, which a line in User asks for
+    a new account has `false`
+    POST /confirm (a.opl:15) sets `true`, for signed-in users
+
 WHO ELSE MAY DO WHAT (worth a human look)
   User
     whoever has an account with `.role == Role.Owner`, which anyone can get with POST /owner, may read it (a.opl:2)

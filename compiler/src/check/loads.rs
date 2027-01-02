@@ -97,6 +97,7 @@ pub(super) enum Place {
     Route(usize),
     Func(String),
     Test(usize),
+    First,
 }
 
 impl<'p> Gen<'p> {

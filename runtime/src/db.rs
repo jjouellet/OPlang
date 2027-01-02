@@ -703,7 +703,6 @@ impl<'a> Ctx<'a> {
         self.rows(q, p).await?.first().map(|r| read(self.arena, r)).transpose()
     }
     /// One of our own queries, together with all else that this saves.
-    #[cfg(feature = "jobs")]
     pub(crate) async fn own(&self, sql: &str, p: &[Param<'_>]) -> Result<Vec<Row>, Stop> {
         Ok(self.conn().await?.conn.client.query(sql, p).await?)
     }

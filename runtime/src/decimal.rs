@@ -16,6 +16,7 @@ const fn unit(n: u32) -> i128 {
 }
 
 /// `a / b`, rounded to a whole number. Halves go away from zero.
+#[track_caller]
 fn divide(a: i128, b: i128) -> i128 {
     let (whole, rest) = (a / b, (a % b).abs());
     whole + if rest >= b.abs() - rest { a.signum() * b.signum() } else { 0 }
@@ -23,23 +24,28 @@ fn divide(a: i128, b: i128) -> i128 {
 
 impl<const N: u32> Decimal<N> {
     /// The same number with more decimals.
+    #[track_caller]
     pub fn to<const M: u32>(self) -> Decimal<M> {
         Decimal(self.0 * unit(M - N))
     }
+    #[track_caller]
     pub fn round<const M: u32>(self) -> Decimal<M> {
         if M >= N { self.to() } else { Decimal(divide(self.0, unit(N - M))) }
     }
     /// The compiler makes sure that `R` is `N + M`.
+    #[track_caller]
     pub fn times<const M: u32, const R: u32>(self, by: Decimal<M>) -> Decimal<R> {
         Decimal(self.0 * by.0)
     }
     /// Keeps `R` decimals. Only for what cannot be zero.
+    #[track_caller]
     pub fn divide<const M: u32, const R: u32>(self, by: Decimal<M>) -> Decimal<R> {
         Decimal(if R + M >= N { divide(self.0 * unit(R + M - N), by.0) } else { divide(self.0, by.0 * unit(N - R - M)) })
     }
     /// The same for what can be zero. Then there is no answer.
+    #[track_caller]
     pub fn over<const M: u32, const R: u32>(self, by: Decimal<M>) -> Option<Decimal<R>> {
-        (by.0 != 0).then(|| self.divide(by))
+        if by.0 == 0 { None } else { Some(self.divide(by)) }
     }
     /// The Float that is closest.
     pub fn to_float(self) -> f64 {
@@ -48,12 +54,14 @@ impl<const N: u32> Decimal<N> {
     }
 }
 impl Decimal<0> {
+    #[track_caller]
     pub fn to_int(self) -> i64 {
         self.0.try_into().expect("this number is too large for an Int")
     }
 }
 /// Rounds like the database does: it goes by the 15 digits that every Float
 /// holds, so 1.005 becomes 1.01, although the Float is a little less than that.
+#[track_caller]
 pub fn float_to_decimal<const N: u32>(f: f64) -> Decimal<N> {
     assert!(f.is_finite(), "this number is too large for a Decimal");
     let text = format!("{f:.14e}");
@@ -80,18 +88,21 @@ pub fn parse_decimal<const N: u32>(s: &str) -> Option<Decimal<N>> {
 
 impl<const N: u32> Add for Decimal<N> {
     type Output = Self;
+    #[track_caller]
     fn add(self, o: Self) -> Self {
         Decimal(self.0 + o.0)
     }
 }
 impl<const N: u32> Sub for Decimal<N> {
     type Output = Self;
+    #[track_caller]
     fn sub(self, o: Self) -> Self {
         Decimal(self.0 - o.0)
     }
 }
 impl<const N: u32> Neg for Decimal<N> {
     type Output = Self;
+    #[track_caller]
     fn neg(self) -> Self {
         Decimal(-self.0)
     }

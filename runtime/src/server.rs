@@ -143,6 +143,13 @@ pub trait App: 'static {
     fn error_page<'a>(_: &'a Ctx<'a>, _status: i64, _message: &'a str) -> Option<Reply<'a>> {
         None
     }
+    /// The tables that get their first rows from `first`, as SQL, and whether that asks for settings.
+    const FIRST: &'static [&'static str] = &[];
+    const FIRST_ASKS: bool = false;
+    /// Adds what a new site starts with. Fails with the line that did not work, and why.
+    fn first<'a>(_: &'a Ctx<'a>) -> impl Future<Output = Result<(), String>> {
+        async { Ok(()) }
+    }
     /// The names of its tests, and whether each of them opens pages. The program that
     /// goes online has none.
     const TESTS: &'static [(&'static str, bool)] = &[];
@@ -489,7 +496,7 @@ pub(crate) async fn guarded<T>(cx: &Ctx<'_>, held: &mut Held, limit: Duration, f
                 end.as_mut().poll(c).map(|_| Err(Stop::Busy))
             }
             Ok(p) => p,
-            Err(_) => Poll::Ready(Err(Stop::Internal("the handler panicked".into()))),
+            Err(_) => Poll::Ready(Err(Stop::Internal(crate::crash::last()))),
         }
     })
     .await
@@ -1243,6 +1250,13 @@ fn run<A: App>() -> Result<(), String> {
     if command == "tables" {
         return list::<A>();
     }
+    let how = std::env::args().nth(2);
+    // Before anything is changed.
+    if command == "migrate" && A::FIRST_ASKS && how.as_deref() != Some("tables") {
+        let all = Settings::new(std::env::vars_os());
+        A::settings(&all);
+        all.done()?;
+    }
     if ["serve", "check", "work", "due"].contains(&&*command) {
         let all = Settings::new(std::env::vars_os());
         A::settings(&all);
@@ -1279,8 +1293,15 @@ fn run<A: App>() -> Result<(), String> {
         crate::db::notice_silence(&mut database.config);
         let mut client = main.block_on(crate::connect(&database))?;
         if command == "migrate" {
-            let how = std::env::args().nth(2);
             main.block_on(crate::db::while_there(&database, crate::migrate(&mut client, A::NEEDS, how.as_deref())))?;
+            if !A::FIRST.is_empty() && how.as_deref() != Some("tables") {
+                let added = main.block_on(crate::db::while_there(&database, crate::steps::first::<A>(database.clone())))?;
+                match added {
+                    Some(true) => say!("The first rows are in the database."),
+                    Some(false) => log!("[note] There are rows already in {}, so `first_rows` adds nothing, now and later.", A::FIRST.join(" or ").replace('"', "")),
+                    None => {}
+                }
+            }
             more.iter().flatten().for_each(|n| log!("[note] {n}."));
             say!("The database is up to date.");
             return Ok(());
@@ -1673,8 +1694,7 @@ fn settings_of_the_server_have_a_range() {
 
 fn test<A: App>() -> Result<(), String> {
     // What crashed, for the line that says which test it was.
-    static WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    std::panic::set_hook(Box::new(|p| *WHY.lock().unwrap_or_else(|e| e.into_inner()) = p.payload_as_str().unwrap_or("").into()));
+    crate::crash::quiet();
     // Only the defaults, so that a test gives the same on every computer.
     A::settings(&Settings::new([]));
     if !cfg!(debug_assertions) {
@@ -1683,7 +1703,7 @@ fn test<A: App>() -> Result<(), String> {
     let tests = A::TESTS;
     let mut failed = 0;
     for (n, (name, pages)) in tests.iter().enumerate() {
-        let r = catch_unwind(AssertUnwindSafe(|| crate::steps::run::<A>(n, *pages))).unwrap_or_else(|_| Err(format!("crashed: {}", WHY.lock().unwrap_or_else(|e| e.into_inner()))));
+        let r = catch_unwind(AssertUnwindSafe(|| crate::steps::run::<A>(n, *pages))).unwrap_or_else(|_| Err(format!("crashed: {}", crate::crash::why())));
         match r {
             Ok(()) => say!("pass  {name}"),
             Err(e) => {
@@ -1699,7 +1719,8 @@ fn test<A: App>() -> Result<(), String> {
     Ok(())
 }
 
-pub fn main<A: App>() -> std::process::ExitCode {
+pub fn main<A: App>(made: &'static crate::Made) -> std::process::ExitCode {
+    crate::crash::listen(made);
     match run::<A>() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

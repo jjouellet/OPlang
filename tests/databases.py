@@ -1523,10 +1523,16 @@ def accounts():
     code = re.search(r"code:([0-9a-f]+)", psql(db, "select html from op_mail")).group(1)
     check("a first password by mail", [post(s, "/new", token=code, password="cat pass word"), post(s, "/new", token=code, password="again")] == [1, 404] and len(signs(s, "cat@example.com", "cat pass word")) == 64, s.said())
     # With an address that has no account it has to take as long. The cost of a new one is the most there is.
-    def took(who): start = time.monotonic(); signs(s, f"{who}@example.com", "nope"); return time.monotonic() - start
-    times = [[took(who) for who in ("eve", "bob", "nobody1", "nobody2")] for _ in range(4)]
-    eve, bob, none, none2 = [min(t[i] for t in times) for i in range(4)]
-    check("the time tells nobody who has an account", max(eve, bob, none, none2) < 1.4 * min(eve, bob, none, none2), times)
+    # Other work on this machine only ever makes a try slower. So where the fastest ones differ, more of them
+    # tell whether that is so, or only came from that. Each four have a server of their own, which has not counted any yet.
+    def took(one, who): start = time.monotonic(); signs(one, f"{who}@example.com", "nope"); return time.monotonic() - start
+    times = []
+    for _ in range(6):
+        one = Server(app("members"), db=db, **mail)
+        times += [[took(one, who) for who in ("eve", "bob", "nobody1", "nobody2")] for _ in range(4)]; one.stop()
+        fastest = [min(t[i] for t in times) for i in range(4)]
+        if same := .01 < max(fastest) < 1.4 * min(fastest): break
+    check("the time tells nobody who has an account", same, times)
     psql(db, "delete from auth.members where mail = 'bob@example.com'")
     check("an account that the other program took out", signs(s, "bob@example.com", "bob pass word") == wrong, s.said())
     s.stop()

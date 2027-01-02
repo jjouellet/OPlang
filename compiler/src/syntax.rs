@@ -88,6 +88,8 @@ pub enum Check {
     Lost { who: String, s: Span },
     /// Something that comes before that, like `db.insert(Note { ... })`.
     Do(Stmt, Span),
+    /// `first_rows`: what a new site has in its database.
+    First(Span),
 }
 
 #[derive(Debug, Clone)]
@@ -669,6 +671,8 @@ pub struct Program {
     pub funcs: Vec<Func>,
     pub routes: Vec<Route>,
     pub tests: Vec<(String, Vec<Check>)>,
+    /// `first_rows { ... }`: what `migrate` puts into a new database.
+    pub first: Option<(Span, Vec<(Stmt, Span)>)>,
     /// Where the text of each `style` block is.
     pub styles: Vec<Span>,
     /// `drop table Draft`: tables that it had, by their names in the database, which
@@ -747,7 +751,7 @@ enum T {
     End,
 }
 
-const ITEMS: [&str; 15] = ["table", "type", "enum", "settings", "service", "program", "database", "guest", "visits", "fn", "job", "route", "style", "test", "drop"];
+const ITEMS: [&str; 16] = ["first_rows", "table", "type", "enum", "settings", "service", "program", "database", "guest", "visits", "fn", "job", "route", "style", "test", "drop"];
 const WEEK: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const RESERVED: [&str; 21] = [
     "let", "var", "if", "else", "for", "in", "return", "match", "true", "false", "none", "and", "or", "not", "contains",
@@ -1321,6 +1325,22 @@ impl<'s> Parser<'s> {
                 (self.pos, self.at) = (from + n + 3, (from + n, from + n + 3));
                 self.next();
             }
+            "first_rows" => {
+                let s = (self.prev - "first_rows".len(), self.prev);
+                self.expect("{")?;
+                let mut all = vec![];
+                while !self.eat("}") {
+                    if !self.works() {
+                        let f = self.found();
+                        return self.fail(format!("Expected something that adds rows or gets them ready, like `db.insert(...)` or `let`, found {f}."));
+                    }
+                    all.push(self.ready()?);
+                }
+                if p.first.is_some() {
+                    self.diag("OP102", "A program has one `first_rows`.", s, Some("Put all of them in one. They are added in the order in which they are there."), None);
+                }
+                p.first = Some((s, all));
+            }
             _ => {
                 let name = self.plain("a test name")?;
                 self.expect("{")?;
@@ -1328,6 +1348,12 @@ impl<'s> Parser<'s> {
                 while !self.eat("}") {
                     if self.eat("assert") {
                         asserts.push(Check::Assert(self.expr()?));
+                        continue;
+                    }
+                    if self.is("first_rows") {
+                        let s = self.at;
+                        self.next();
+                        asserts.push(Check::First(s));
                         continue;
                     }
                     if !self.eat("as") {
@@ -1381,24 +1407,31 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    /// A line of a test that gets something ready: a value, or rows.
-    fn before_a_page(&mut self) -> P<Check> {
-        let from = self.at;
-        let next = self.src[from.1..].trim_start();
-        let begins = match &self.tok {
+    /// Whether a line starts here that works something out or adds rows, and not with a
+    /// word that nobody knows.
+    fn works(&self) -> bool {
+        let next = self.src[self.at.1..].trim_start();
+        match &self.tok {
             T::Id(n) if ["let", "var", "const", "if", "for"].contains(&n.as_str()) => true,
-            // `db.insert(...)`, `add(...)` and `n = 1`, and not a word that nobody knows.
+            // `db.insert(...)`, `add(...)` and `n = 1`.
             T::Id(n) => n != "return" && next.starts_with(['.', '(', '=']),
             _ => false,
-        };
-        if !begins {
+        }
+    }
+    fn ready(&mut self) -> P<(Stmt, Span)> {
+        let (from, known) = (self.at.0, self.rows.len());
+        let done = self.stmt()?;
+        self.rows.truncate(known);
+        Ok((done, (from, self.prev)))
+    }
+    /// A line of a test that gets something ready: a value, or rows.
+    fn before_a_page(&mut self) -> P<Check> {
+        if !self.works() {
             let f = self.found();
             return self.fail(format!("Expected `assert`, someone who opens a page, like `as ann get \"/\"`, or something that comes before that, like `let` or `db.insert(...)`, found {f}."));
         }
-        let known = self.rows.len();
-        let done = self.stmt()?;
-        self.rows.truncate(known);
-        Ok(Check::Do(done, (from.0, self.prev)))
+        let (done, s) = self.ready()?;
+        Ok(Check::Do(done, s))
     }
 
     /// `(id: Id<Order>, day: Date)`

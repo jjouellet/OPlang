@@ -23,6 +23,7 @@ prepare tests/features t19202 & b=$!
 prepare examples/tracker t19203 & c=$!
 prepare examples/blog t19204 & d=$!
 prepare tests/outside outside & e=$!
+prepare tests/first first & i=$!
 # An app that starts programs, with a second file for what the example does not do.
 (rm -rf /tmp/with-more && cp -r examples/agent /tmp/with-more && cp tests/starts/*.opl /tmp/with-more && prepare /tmp/with-more agent) & h=$!
 # Tests that go wrong in all the ways that they can.
@@ -45,7 +46,7 @@ test "right" { for n in ["a", "b"] { db.insert(Shop { name: n })? } as ann get "
 END
 CARGO_TARGET_DIR=$base-wrong oplang test /tmp/wrong >/tmp/wrong.log 2>&1 & g=$!
 CARGO_TARGET_DIR=$base python3 tests/databases.py build & f=$!
-wait $a; wait $b; wait $c; wait $d; wait $e; wait $f; wait $h
+wait $a; wait $b; wait $c; wait $d; wait $e; wait $f; wait $h; wait $i
 wait $g && { echo "FAIL tests that go wrong pass"; exit 1; }
 for port in 19201 19202 19203 19204; do
   db=t$port
@@ -61,14 +62,38 @@ for port in 19201 19202 19203 19204; do
   timeout 30 bash -c "until curl -s -o /dev/null http://127.0.0.1:$port/; do sleep 0.05; done" || { echo "FAIL the server on port $port did not start"; cat /tmp/t$port.log; exit 1; }
 done
 expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', got '$2'"; exit 1; }; }
-expect "a test says where it ended, and why" "$(grep -v '^error' /tmp/wrong.log | sed 's|/tmp/wrong/||')" 'FAIL  false: a.opl:4: text contains "2 shops"
+expect "a test says where it ended, and why" "$(grep -v '^error' /tmp/wrong.log | sed 's|/tmp/wrong/||')" 'FAIL  false: a.opl:4: text contains "2 shops": the answer has status 200, text "x 1 shops"
 FAIL  taken: a.opl:5: db.insert(Shop { name: "a" })?: something here has to be unique, and is taken already
 FAIL  too long: a.opl:8: db.insert(Shop { name: name })?: name must be at most 9 characters.
 FAIL  nothing: a.opl:11: let n = first([])?: there is nothing before the `?`
 FAIL  nothing in an assert: a.opl:12: first([])? == 1: there is nothing before the `?`
-FAIL  too large: crashed: attempt to multiply with overflow
+FAIL  too large: crashed: a.opl:13: attempt to multiply with overflow
 pass  right
 1 passed, 6 failed'
+# The first rows come once, all together or not at all, and not where something is already.
+# The others are for tests/features, and `migrate` would say that this one has no such settings.
+first() { env -u APP_LINK_KEY -u APP_JOB_KEY DATABASE_URL=postgres://postgres:test@127.0.0.1:$PGPORT/first "$@" 2>&1; }
+there() { psql -d first -qtAXc "select string_agg(title || ' ' || state, ', ' order by path) from page" -c "select string_agg(email || ' ' || admin, ', ') from \"user\"" | tr '\n' ';'; }
+psql -qc "drop database if exists first" -c "create database first" 2>/dev/null
+expect "what the first rows ask for is said before anything happens" "$(first env -u APP_OWNER /tmp/first migrate | tail -1; psql -d first -qtAXc "select count(*) from pg_class where relname = 'page'")" "  APP_OWNER is required.
+0"
+expect "tables without rows" "$(first env -u APP_OWNER /tmp/first migrate tables; there)" "The database is up to date.
+;;"
+psql -d first -qc "alter table page add constraint no check (title <> 'Contact')"
+expect "first rows that do not fit" "$(first /tmp/first migrate | grep -c 'so none of them is there. first.opl:19: for title in'; there)" "1
+;;"
+psql -d first -qc "alter table page drop constraint no"
+(first /tmp/first migrate add >/tmp/first.1 & first /tmp/first migrate >/tmp/first.2; wait $!)
+expect "first rows, with two at the same moment" "$(cat /tmp/first.1 /tmp/first.2 | grep -c 'The first rows are in'; there)" "1
+About Live, Contact Live, Not yet Draft;rich@example.com true;"
+psql -d first -qc 'delete from page; delete from "user"'
+expect "they do not come back" "$(first /tmp/first migrate; there)" "The database is up to date.
+;;"
+psql -d first -qc "delete from op_first; insert into \"user\" (email, password, name) values ('a@example.com', '-', 'a')"
+expect "nor to someone who is there already" "$(first /tmp/first migrate | grep -c 'already in page or user'; there)" "1
+;a@example.com false;"
+expect "where a program was made stays there" "$(grep -ac '/tmp/src-first' /tmp/first; grep -aq 'first.opl' /tmp/first && echo there)" "0
+there"
 # The rows of a test, and its people, are not in the program that goes online. The last
 # word says that this search finds them where they are. An older build can be there too.
 expect "a program that goes online has no tests" "$(for p in t19202 outside; do grep -aciE 'sample-(ann|one|claim|boss)' /tmp/$p; done | tr '\n' ' ')$(find $base-t19202/debug -maxdepth 1 -type f -executable | xargs cat | grep -aqiE 'sample-ann' && echo found)" "0 0 found"

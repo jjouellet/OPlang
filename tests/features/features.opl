@@ -142,6 +142,27 @@ route GET "/memory" access public query { n: Int min 0 max 1_000_000_000 } {
   return json(big.len())
 }
 route GET "/overflow" access public query { n: Int min 0 max 9_999_999_999 } { return json(query.n * query.n) }
+// Each of these crashes at the line that has `CRASH` in it.
+route GET "/overflow/{at: Int min 0 max 9}" access public query { n: Int min 0 max 9_999_999_999 } {
+  var seen = ""
+  if at == 0 {
+    seen = "0"
+  } else if at == 1 and query.n * query.n > 0 { // CRASH 1
+    seen = "1"
+  }
+  let part = <p>
+    {seen}
+    {if at == 7 { <b>{query.n}</b> }
+     else if at == 2 and query.n * query.n > 0 { <i>CRASH 2 {seen}</i> }}
+  </p>
+  return page("Lines", <div>
+    {part}
+    <a href="/overflow?n={if at == 3 { query.n * query.n } else { 1 }}">CRASH 3</a>
+    <b title={if at == 4 { query.n * query.n } else { 1 }}>CRASH 4</b>
+    <b title="n {if at == 5 { query.n * query.n } else { 1 }}">CRASH 5</b>
+    <button type="button" disabled={at == 6 and query.n * query.n > 0}>CRASH 6</button>
+  </div>)
+}
 // Rust sees that these cannot work. They still have to build, and fail when they run.
 fn never(n: Int) -> Int { return if n == 0 { -9_223_372_036_854_775_807 - 2 } else { 9_223_372_036_854_775_807 + 1 } }
 route GET "/never" access public query { n: Int min 0 max 1 } { return json(never(query.n)) }

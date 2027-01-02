@@ -236,7 +236,14 @@ async fn look(client: &impl GenericClient, tables: &[Table]) -> Result<Vec<Found
     Ok(ask(client, tables, COLUMNS).await?.iter().map(found).collect())
 }
 /// Tables of the runtime, which no program can name.
-const RUNTIME: [&str; 6] = [SESSIONS, "op_token", "op_file", "op_mail", "op_job", "op_program"];
+const RUNTIME: [&str; 7] = [SESSIONS, "op_token", "op_file", "op_mail", "op_job", "op_program", FIRST_TABLE.name];
+/// Says with one row that the program has put in its first rows, or that it does not have
+/// to. So they do not come back when someone removes all of them.
+pub const FIRST_TABLE: Table = Table {
+    name: "op_first",
+    columns: &[Column { name: "what", unique: true, ..PLAIN }, Column { name: "since", sql: "timestamp with time zone", default: Some("now()"), ..PLAIN }],
+    ..OURS
+};
 /// Two names for one table would get around what the program says about it: with
 /// `existing "public.user"`, everyone could be allowed to read its own accounts.
 async fn twice(client: &impl GenericClient, tables: &[Table], gone: &[&str]) -> Result<Option<String>, tokio_postgres::Error> {
@@ -866,9 +873,9 @@ async fn remove(client: &Client, index: &str) -> Result<(), String> {
 /// that takes them out.
 pub async fn migrate(client: &mut Client, needs: &Needs, how: Option<&str>) -> Result<(), String> {
     let only_add = match how {
-        None => false,
+        None | Some("tables") => false,
         Some("add") => true,
-        Some(other) => return Err(format!("there is no `migrate {other}`. Use `migrate`, or `migrate add`, which leaves what an older version of the program needs.")),
+        Some(other) => return Err(format!("there is no `migrate {other}`. Use `migrate`, or `migrate add`, which leaves what an older version of the program needs, or `migrate tables`, which leaves out the `first_rows`.")),
     };
     wait_turn(client).await?;
     let done = work(client, needs, only_add).await;

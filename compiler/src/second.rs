@@ -618,9 +618,10 @@ fn known(column: &str) -> &str {
     let real = |z: &&str| column.strip_prefix("CASE WHEN ")?.strip_suffix(" END")?.split_once(&format!(" > {z} THEN ")).filter(|(a, b)| a == b).map(|c| c.0);
     ZEROS.iter().find_map(real).unwrap_or(column)
 }
-/// The name of a column, if this is one column and nothing else.
+/// The name of a column, if this is one column and nothing else. Between its quotes, a name
+/// can have a space: `"a"."edit code"`.
 fn alone(column: &str) -> Option<&str> {
-    last(column).filter(|_| !column.contains([' ', '(']))
+    last(column).filter(|_| column.split('"').step_by(2).all(|s| !s.contains([' ', '('])))
 }
 /// The name of a column, without that of its table.
 fn last(column: &str) -> Option<&str> {
@@ -709,7 +710,7 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
     fn reads_the_lines_of_tables_of_others() {
         let far = "settings { there_db: SecretKey }\ndatabase there mysql settings.there_db\n";
         let start = "table User { email: Email unique password: Password }\nenum S { Open, Hidden }\n";
-        let paper = |there: &str, line: &str| format!("table Paper existing \"papers\"{there} owned by owner {{ owner: Id<User> title: Text max 120 public: Bool = false state: S name: Text max 9 day: Date? at: Time?\n  read by everyone where {line} }}\nroute GET \"/p/{{id: Id<Paper>}}\" access public uses db.read {{ return json(db.one(Paper for everyone where .id == id)?.title) }}\n");
+        let paper = |there: &str, line: &str| format!("table Paper existing \"papers\"{there} owned by owner {{ owner: Id<User> title: Text max 120 public: Bool = false state: S name: Text max 9 as \"the name\" day: Date? at: Time?\n  read by everyone where {line} }}\nroute GET \"/p/{{id: Id<Paper>}}\" access public uses db.read {{ return json(db.one(Paper for everyone where .id == id)?.title) }}\n");
         let twin = |there: &str, line: &str| format!("table A existing \"a\"{there} {{ id: Int code: Text max 60 unique }}\ntable B existing \"b\"{there} {{ id: Int to_a: Id<A>? flag: Bool\n  delete by signed_in where .to_a {line} none }}\nroute POST \"/q\" access public(visitor) form {{ c: Id<A> }} uses db.write {{ return json(db.delete(B for visitor where .to_a == form.c and .flag)) }}\n");
         let (pg, my) = (|line: &str| format!("{start}{}", paper("", line)), |line: &str| format!("{far}{start}{}", paper(" in there", line)));
         for (text, wrong) in [
@@ -717,13 +718,13 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
             (pg("not .public"), &[(r#"(NOT \"papers\".\"public\"::boolean)"#, r#"\"papers\".\"public\"::boolean"#)]),
             (pg(".day != none"), &[(r#"\"day\"::date IS NOT NULL"#, r#"\"day\"::date IS NULL"#), (r#"\"day\"::date IS NOT NULL"#, r#"\"day\"::date::text IS NOT NULL OR true"#)]),
             (pg(".at == none"), &[("IS NULL", "IS NOT NULL")]),
-            (pg(".name != \"x\""), &[(r#"\"name\" <> $2"#, r#"\"name\" = $2"#), ("rt::loose(cx, p2)", "rt::loose(cx, p1)"), (r#"\"name\" <> $2"#, r#"\"name\" <> $1"#)]),
+            (pg(".name != \"x\""), &[(r#"\"the name\" <> $2"#, r#"\"the name\" = $2"#), ("rt::loose(cx, p2)", "rt::loose(cx, p1)"), (r#"\"the name\" <> $2"#, r#"\"the name\" <> $1"#)]),
             (pg(".state == S.Open"), &[(r#"\"state\" = $2"#, r#"\"state\" <> $2"#), ("E_S::V_Open", "E_S::V_Hidden")]),
             (my(".day != none"), &[("> '0000-00-00'", ">= '0000-00-00'"), ("> '0000-00-00'", "> '0000-00-00' OR true"), (r#"\"day\" > '0000-00-00'"#, r#"\"at\" > '0000-00-00'"#)]),
             (my(".at == none"), &[("IS NULL OR", "IS NOT NULL OR"), ("= '0000-00-00 00:00:00'", "> '0000-00-00 00:00:00'"), ("= '0000-00-00 00:00:00'", "<> '0000-00-00 00:00:01'")]),
             (my("not (.day == none)"), &[("(NOT (", "((")]),
             (my(".state != S.Hidden"), &[(r#"(NOT (\"papers\".\"state\" = "#, r#"((\"papers\".\"state\" = "#), ("E_S::V_Hidden", "E_S::V_Open")]),
-            (my(".name != \"x\""), &[(r#"(NOT (\"papers\".\"name\" = "#, r#"((\"papers\".\"name\" = "#), (r#"CONVERT(\"papers\".\"name\" "#, r#"CONVERT(\"papers\".\"title\" "#), (r#"AS BINARY) <=> "), Part::Value(1)"#, r#"AS BINARY) <=> "), Part::Value(0)"#), (r#"(NOT (\"papers\".\"name\" = "#, r#"(NOT (\"papers\".\"title\" = "#)]),
+            (my(".name != \"x\""), &[(r#"(NOT (\"papers\".\"the name\" = "#, r#"((\"papers\".\"the name\" = "#), (r#"CONVERT(\"papers\".\"the name\" "#, r#"CONVERT(\"papers\".\"title\" "#), (r#"AS BINARY) <=> "), Part::Value(1)"#, r#"AS BINARY) <=> "), Part::Value(0)"#), (r#"(NOT (\"papers\".\"the name\" = "#, r#"(NOT (\"papers\".\"title\" = "#)]),
             (format!("{far}{start}{}", twin(" in there", "!=")), &[(r#"\"to_a\" = "#, r#"\"to_a\" <> "#), (r#"Part::Value(0), Part::Sql(" IS NOT NULL)")"#, r#"Part::Value(1), Part::Sql(" IS NOT NULL)")"#), (r#"(\"to_a\" = "), Part::Value(0), Part::Sql(") AND "#, r#"(\"to_a\" = "), Part::Value(0), Part::Sql(") OR "#)]),
             (format!("{start}{}", twin("", "==")), &[(r#"\"to_a\" = $1"#, r#"\"to_a\" <> $1"#), (r#"(\"to_a\" = $1::bigint) AND"#, r#"(\"to_a\" = $1::bigint) OR"#), ("($1::bigint::bigint IS NULL)", "($2::bigint IS NULL)")]),
         ] {
@@ -735,6 +736,15 @@ route GET "/g/{id: Id<Folder>}" access signed_in(user) uses db.read { let f = db
                 assert_ne!(check(&made.rust.replace(line, &line.replacen(from, to, 1)), &p), vec![], "{text}: {from} -> {to}");
             }
         }
+    }
+    /// The one who knows the code may do it, also when its column has a space in its name.
+    #[test]
+    fn a_name_can_have_a_space() {
+        let text = "table User { email: Email unique password: Password }\ntable Sheet owned by who { who: Id<User> cascade title: Text max 90 edit: Text max 60 unique as \"edit code\"\n  read, delete by .edit }\nroute POST \"/s\" form { code: Text max 60 } access public uses db.write { db.delete(Sheet with form.code where .edit == form.code) return redirect(\"/s\") }\nroute GET \"/s\" access public { return plain_text(\"x\") }\nroute POST \"/new\" access signed_in(user) uses db.write, random { if let new = db.insert(Sheet { who: user.id, title: \"t\", edit: random.token() }) { return json(new.id) } return not_found() }\n";
+        let s = Source::new(text.into(), vec![("a.opl".into(), 0)], ".".into());
+        let (p, made, all) = analyze(&s);
+        assert!(all.is_empty(), "{all:?}");
+        assert_ne!(check(&made.rust.replace(r#"(\"edit code\" = $1"#, r#"(\"title\" = $1"#), &p), vec![]);
     }
     /// Takes a condition out of each query, and gives each somebody else's id, and this sees all of it.
     #[test]

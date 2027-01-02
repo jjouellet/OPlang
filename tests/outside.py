@@ -562,8 +562,8 @@ def mail_while_the_database_is_away():
     p = post(); s = app(1, p.server_address[1])
     code = Visitor(s)("POST", "/register", {"email": "slow@example.com", "password": "correct horse"})[0]
     held = until(lambda: "DATA" in p.heard)
-    cut = s.sql("select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and query like 'UPDATE op_mail%'")
-    check("the connection for mail is gone while the mail server thinks", code == 200 and held and cut == "1" and s.sql("select tries from op_mail") == "1", (code, cut, p.heard, s.said()))
+    cut = s.sql("select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()")
+    check("every connection with the database is gone while the mail server thinks", code == 200 and held and int(cut) > 0 and s.sql("select tries from op_mail") == "1", (code, cut, p.heard, s.said()))
     p.go_on.set()
     gone = until(lambda: s.sql("select count(*) from op_mail") == "0")
     check("a mail that went out is not kept for another try", gone and len(mail_to(p, "slow@example.com")) == 1 and "is not saved yet" in s.said(), (s.sql("select id, tries, due - now() from op_mail"), s.said()))

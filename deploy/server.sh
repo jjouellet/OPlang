@@ -322,21 +322,27 @@ address() { echo "DATABASE_URL=postgres://$name@%2Fvar%2Frun%2Fpostgresql:$(sql 
 # Gives a file of Postgres the content of file $2, all of it or nothing, also when the
 # power fails. As the user of Postgres, who has that folder: a link in there could lead root anywhere.
 rewrite() { same "$2" "$1" || (cd / && runuser -u postgres -- sh -c 'rm -f "$1.oplang" && cp -p "$1" "$1.oplang" && cat >"$1.oplang" && sync "$1.oplang" && mv "$1.oplang" "$1"' sh "$1") <"$2"; }
-# Lets all users of this site in as the one who has its database. With `out`, there is
-# no such site any more.
+# Lets all users of this site in as the one who has its database. With `loading`, also as
+# the one who puts a backup into its new database: only while that goes on, so every other
+# call takes that away again. With `out`, there is no such site any more.
 let_in() {
-  local each people rules all workers
+  local each people rules all workers who was
   people=$(sql 'show ident_file') rules=$(sql 'show hba_file')
+  [ -n "$people" ] && [ -n "$rules" ] || return 1
   if [ "${1:-}" = out ]; then
     sed "/^oplang [^ ]* $name\$/d; /^oplang [^ ]* ${loader//./\\.}\$/d" "$people" >people
   else
-    # The first one ends a last line that has no end.
-    { sed '$a\' "$people"; for each in "$name $name" "$(user a) $name" "$(user b) $name" "$(user a) $loader" "$(user b) $loader"; do grep -qx "oplang $each" "$people" || echo "oplang $each"; done; } >people
+    who=("$name $name" "$(user a) $name" "$(user b) $name")
+    [ "${1:-}" != loading ] || who+=("$(user a) $loader" "$(user b) $loader")
+    # The last one ends a last line that has no end.
+    sed -e "/^oplang [^ ]* ${loader//./\\.}\$/d" -e '$a\' "$people" >people
+    for each in "${who[@]}"; do grep -qx "oplang $each" people || echo "oplang $each" >>people; done
   fi
   # Each site has a line of its own, for its own databases. One for all of them, as in
   # older versions, has to name a group. Before Postgres 15, a site could put anyone into
   # that, such as `postgres`, who then got in nowhere.
-  # No role of a site has a dot in its name, so these are the ones that put a backup into its new database.
+  # No role of a site has a dot in its name, so these are the ones that put a backup into its new
+  # database just now. Of another site, they are left from a restore that was cut off, until that site comes by again.
   all=$(sed -n -e 's/^oplang [^ ]* \(op_[^ .]*\)$/local \1,\1.new,\1.before \1 peer map=oplang/p' -e 's/^oplang [^ ]* \(op_[^ .]*\)\.load$/local \1.new \1.load peer map=oplang/p' people | sort -u)
   # What starts programs has a password. By its user, those programs would get in too, and with any
   # database they could give it another password.
@@ -350,7 +356,11 @@ let_in() {
   } >rules
   rewrite "$people" people
   rewrite "$rules" rules
+  was=$(sql 'select pg_conf_load_time()')
   sql 'select pg_reload_conf()' >/dev/null
+  # Postgres reads them a moment later, and the one who loads comes at once. Whoever gets in
+  # after it has read them is told a new time.
+  [ "${1:-}" != loading ] || for each in {1..50}; do [ "$(sql 'select pg_conf_load_time()')" = "$was" ] || break; sleep 0.1; done
 }
 # Puts what was saved into a new database, next to the one that the site has, and
 # lets them change places if the program works with it. What the site had stays until
@@ -386,13 +396,13 @@ load() {
   [ ! -e "$home/coming" ] || drop "$before"
   ! exists "$before" || fail "what $domain had before its last restore is still here, and nobody has got it yet. Run this again, which gets it first."
   say "Putting it into the database..."
-  let_in
+  let_in loading
   role_was=$(role_is) set_was=$(set_to)
   drop "$next"
   sql "drop role if exists \"$loader\""
   sql "create role \"$loader\" login"
   database "$next" "$loader"
-  spoiled() { rm -f "${home:?}/other"; drop "$next"; sql "drop role if exists \"$loader\""; unchanged all || true; fail "$1, for the reason above. Nothing was changed."; }
+  spoiled() { rm -f "${home:?}/other"; drop "$next"; sql "drop role if exists \"$loader\""; let_in || true; unchanged all || true; fail "$1, for the reason above. Nothing was changed."; }
   # After this word, psql takes only what is for the database. Newer backups say a word of
   # their own for that, at their head and at their end, but that is known to whoever wrote
   # them.
@@ -408,6 +418,8 @@ load() {
   # From here on it is a database of the site. This runs nothing that is in there.
   sql "reassign owned by \"$loader\" to \"$name\"; drop owned by \"$loader\"" "$next" || spoiled "the database does not give this backup to the site"
   sql "alter database \"$next\" owner to \"$name\"; alter database \"$next\" reset all; drop role \"$loader\"" || spoiled "the database does not give this backup to the site"
+  # Nobody loads any more, so nobody gets in as that one.
+  let_in
   # The program can be newer than what was saved. Where SELinux is on, systemd
   # reads nothing in /var/tmp.
   other=$home/other

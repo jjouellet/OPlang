@@ -587,6 +587,9 @@ CREATE INDEX grabbing ON public.grab (public.grabbed(a));
 --
 -- PostgreSQL database dump complete""", 1)))
     check("nor one that gives the site another password, or other settings", code == 1 and "is not put back" in said and "are gone again" in said and "Nothing was changed" in said and role() == "t|t|0|1" and fine(), (said, role()))
+    # Whoever puts a backup into the database gets in only while that goes on. These are the two files that say who gets in as whom.
+    loads = lambda: there("cd /; cat $(runuser -u postgres -- psql -tAc 'show hba_file') $(runuser -u postgres -- psql -tAc 'show ident_file') | awk '/map=oplang|^oplang / { all++ } /\\.load/ { n++ } END { print all + 0, n + 0 }'")
+    check("and after one that is refused, nobody gets in as the one who put it there", re.fullmatch(r"[1-9]\d* 0", loads()), loads())
     sql("delete from note; alter table note drop body", who=name)
     said, code = restore("one.sql.gz", typed="shop")
     check("only who types the name of the site can lose what it has", code == 1 and "nothing has changed" in said and not fine(), said)
@@ -595,6 +598,7 @@ CREATE INDEX grabbing ON public.grab (public.grabbed(a));
     until(lambda: sql(f"select count(*) from pg_stat_activity where datname = '{name}.new'") == "1")
     said, code = restore("one.sql.gz")
     check("a backup brings everything back", code == 0 and motto() == "One" and ask("/notes", cookie=cookie)[0] != 200, said)
+    check("and after that, nobody gets in as the one who put it there either", re.fullmatch(r"[1-9]\d* 0", loads()) and role() == "t|t|0|1", (loads(), role()))
     cookie = back()
     check("but nobody is signed in, and no mail goes out again", notes() == b"1" and fine() and sql("select count(*) from op_mail") == "0", notes())
     check("nor does a link work again that someone has used since", sql("select count(*) from op_token") == "0", sql("select count(*) from op_token"))

@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 chrome=
 for name in google-chrome google-chrome-stable chromium chromium-browser; do [ -n "$chrome" ] || chrome=$(command -v $name) || true; done
-if [ -z "$chrome" ] || ! node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+if [ -z "$chrome" ] || ! node -e 'process.exit(parseInt(process.versions.node) >= 22 ? 0 : 1)' 2>/dev/null; then
   echo "This needs Chrome and Node 22 or newer, so nothing tries the script for browsers now."
   # On GitHub both are there. If they ever are not, that has to be noticed.
   [ -z "${CI:-}" ]; exit

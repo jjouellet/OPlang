@@ -1,6 +1,8 @@
 // What tests/browser.sh starts, in real browsers. Usage: browser.mjs chrome folder firefox parts
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
+import net from "node:net";
 import { readFileSync, writeFileSync } from "node:fs";
 const [chromeAt, S] = process.argv.slice(2), [A, B, EDIT] = [19444, 19445, 19446].map(p => `http://127.0.0.1:${p}`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -12,6 +14,54 @@ chrome.stderr.on("data", d => chromeSaid = (chromeSaid + d).slice(-9000));
 let bad = 0, all = 0; const check = (name, ok, ...more) => { all++; if (!ok) { bad++; console.log("FAIL", `${using}:`, name, ...more); } };
 // Whoever does not answer at all has to be named. Otherwise this only stops at the limit of tests/browser.sh, and nobody knows why.
 let doing = "";
+// A WebSocket of our own, with only what these checks use of one. That of Node 22 takes the mask of
+// each message from 16386 random bytes, four at a time, and four does not divide that: from the 4098th
+// message of a program on, over all its connections, the mask is zero. Chrome reads such a message.
+// Firefox ends the connection for it, without a word, and every new one with the next message.
+function socket(url) {
+  const to = new URL(url), key = randomBytes(16).toString("base64"), tcp = net.connect(+to.port, to.hostname), me = { send: text => frame(1, Buffer.from(text)), close: () => { if (over) return; frame(8, Buffer.from([3, 232])); over = true; tcp.destroySoon(); me.onclose?.({ code: 1000, reason: "" }); } };
+  let had = Buffer.alloc(0), open = false, over = false, parts = [];
+  const end = (code, reason = "") => { if (over) return; over = true; tcp.destroy(); me.onclose?.({ code, reason }); };
+  const broke = why => { me.onerror?.({ message: why }); end(1006, why); };
+  function frame(kind, body) {
+    if (over) return;
+    const n = body.length, size = n < 126 ? [n] : n < 65536 ? [126, n >> 8, n & 255] : [127, 0, 0, 0, 0, n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255];
+    let mask; do mask = randomBytes(4); while (!mask.readUInt32BE());
+    const out = Buffer.concat([Buffer.from([128 | kind, 128 | size[0], ...size.slice(1)]), mask, body]);
+    for (let i = 0, at = out.length - n; i < n; i++) out[at + i] ^= mask[i & 3];
+    tcp.write(out);
+  }
+  function frames() {
+    while (!over && had.length >= 2) {
+      let n = had[1] & 127, at = 2;
+      if (n === 126) { if (had.length < 4) return; n = had.readUInt16BE(2); at = 4; } else if (n === 127) { if (had.length < 10) return; n = Number(had.readBigUInt64BE(2)); at = 10; }
+      // No browser masks what it sends, and nothing here asks for what the three other bits are for.
+      if (had[0] & 112 || had[1] & 128) return broke("a message that a browser does not send");
+      if (had.length < at + n) return;
+      const kind = had[0] & 15, last = had[0] & 128, body = had.subarray(at, at + n); had = had.subarray(at + n);
+      if (kind === 8) return end(n >= 2 ? body.readUInt16BE(0) : 1005, body.subarray(2).toString());
+      if (kind === 9) frame(10, body);
+      if (kind > 2) continue;
+      // A long one can come in pieces.
+      parts.push(body); if (last) { const whole = Buffer.concat(parts).toString(); parts = []; me.onmessage?.({ data: whole }); }
+    }
+  }
+  tcp.on("connect", () => tcp.write(`GET ${to.pathname}${to.search} HTTP/1.1\r\nHost: ${to.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`));
+  tcp.on("data", more => {
+    had = Buffer.concat([had, more]);
+    if (open) return frames();
+    const at = had.indexOf("\r\n\r\n"); if (at < 0) return;
+    const head = had.subarray(0, at).toString("latin1").toLowerCase(), fits = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64").toLowerCase();
+    if (!head.startsWith("http/1.1 101 ") || !head.includes(`sec-websocket-accept: ${fits}`)) return broke(`there is no WebSocket: ${head.slice(0, 200)}`);
+    had = had.subarray(at + 4); open = true; me.onopen?.();
+    // Whoever waited for this has not said yet where the messages go.
+    setImmediate(frames);
+  });
+  tcp.on("error", e => broke(e.message)); tcp.on("close", () => end(1006, "the other side hung up"));
+  return me;
+}
+// Until it is open. One that does not open says so here, and nobody waits for it.
+const opened = (ws, who) => new Promise((yes, no) => { ws.onopen = yes; ws.onerror = e => no(new Error(`no connection to ${who}: ${e.message}`)); });
 // What was asked of a browser, by number, until it has answered.
 function questions(ws, who) {
   let n = 0, gone = false; const waits = new Map(), end = why => { gone = true; for (const w of waits.values()) w.no(Object.assign(new Error(`${who} is gone: ${why}`), { late: true, gone })); waits.clear(); };
@@ -30,7 +80,7 @@ const until = run => async (e, ms = 3000) => { const from = performance.now(); w
 const open = url => using === "Chrome" ? openChrome(url) : openFirefox(url);
 async function openChrome(url) {
   const t = await (await fetch(`http://127.0.0.1:19447/json/new?${encodeURIComponent(url)}`, { method: "PUT" })).json();
-  const ws = new WebSocket(t.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
+  const ws = socket(t.webSocketDebuggerUrl); await opened(ws, "a page in Chrome");
   const all = questions(ws, "Chrome"), logs = [], asked = [];
   ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) all.got(d);
     else if (d.method === "Runtime.exceptionThrown") logs.push(d.params.exceptionDetails.exception?.description ?? "?");
@@ -52,7 +102,7 @@ async function startFirefox() {
   let said = ""; it.stderr.on("data", d => said = (said + d).slice(-9000));
   for (const end = Date.now() + 60000; !said.includes("BiDi listening") && Date.now() < end && it.exitCode === null;) await sleep(50);
   if (!said.includes("BiDi listening")) { it.kill(); throw new Error(`Firefox does not answer. It ended with ${it.exitCode}, and said: ${said.slice(-2000)}`); }
-  const ws = new WebSocket("ws://127.0.0.1:19449/session"), tabs = new Map(); await new Promise((r, no) => { ws.onopen = r; ws.onerror = no; });
+  const ws = socket("ws://127.0.0.1:19449/session"), tabs = new Map(); await opened(ws, "Firefox");
   const all = questions(ws, "Firefox");
   ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) return all.got(d);
     const at = d.params?.context ?? d.params?.source?.context, tab = tabs.get(at); if (!tab) return;
@@ -186,9 +236,9 @@ async function within(name, expression, nth = 0) {
   }
   const all = (await (await fetch("http://127.0.0.1:19447/json")).json()).filter(t => t.type === "iframe" && is(t.url));
   if (!all[nth]) return;
-  const ws = new WebSocket(all[nth].webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-  const all_of = questions(ws, "a frame in Chrome"); ws.onmessage = m => all_of.got(JSON.parse(m.data));
   // One that goes away in between has no answer.
+  const ws = socket(all[nth].webSocketDebuggerUrl); if (!await opened(ws, "a frame in Chrome").then(() => true, () => false)) return;
+  const all_of = questions(ws, "a frame in Chrome"); ws.onmessage = m => all_of.got(JSON.parse(m.data));
   const v = await all_of.ask("Runtime.evaluate", { expression, returnByValue: true }).then(d => d.result?.result?.value, e => { if (!e.gone) throw e; }); ws.close(); return v;
 }
 const soon = async f => { for (let i = 0; i < 100; i++) { const v = await f(); if (v) return v; await sleep(50); } };

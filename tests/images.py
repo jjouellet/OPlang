@@ -1,9 +1,15 @@
 """Looks for known holes in the Docker images that this project uses: the one with Rust, which
 builds every program, and the one with Postgres, for tests and ./demo. Neither of them gets to
 a server. It asks osv.dev, which hears the names and versions of what is in there, and nothing
-else. It fails when there is something to do: a newer build of the pinned image, while the one
-that is pinned has a hole that is closed by now. Usage: images.py, from the folder of the project"""
-import collections, concurrent.futures, json, re, subprocess, sys, urllib.request
+else. It fails when there is something to do: a newer build of the pinned image, or one that is
+pinned by its whole version and older than six weeks, while the one that is pinned has a hole that is closed by now.
+Usage: images.py, from the folder of the project"""
+import collections, concurrent.futures, datetime, json, re, subprocess, sys, urllib.request
+
+# A tag with a whole version gets no newer build once there is a newer version, and then the question for a newer build
+# finds nothing for ever. Rust has a new version every six weeks. A tag like `postgres:17-alpine` does get newer builds,
+# and until there is one, there is nothing to do.
+DAYS = 42
 
 def ask(where, what=None):
     data = None if what is None else json.dumps(what).encode()
@@ -48,7 +54,10 @@ for name, its, where in (("Rust", rust, "the Dockerfile"), ("Postgres", postgres
     knows(system); many, some = closed(system, all)
     print(f"{name} ({system}, {len(all)} packages): {many} known holes, and {sum(map(len, some.values()))} of them are closed in a newer package")
     for (n, v), ids in sorted(some.items()): print(f"  {n} {v}: {', '.join(ids)}")
+    days = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(docker("image", "inspect", image, "--format", "{{.Created}}").strip()[:19] + "+00:00")).days
     if newest[its[1]] != its[2]:
         print(f"  There is a newer build of this image: {its[1]}@{newest[its[1]]}")
         if some: todo = True; print(f"  Put it into {where}, and run ./test.")
+    elif some and days > DAYS and re.search(r":\d+\.\d+\.\d+", its[1]):
+        todo = True; print(f"  This build is {days} days old, and {its[1]} has no newer one. Look for a newer version of the image, put it into {where}, and run ./test.")
 sys.exit(1 if todo else 0)

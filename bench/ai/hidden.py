@@ -36,7 +36,9 @@ def ask(self, method, path, body=None, *a, **k):
 Browser.ask = ask
 
 def docker(*a):
-    return subprocess.run(["docker", *a], capture_output=True, text=True).stdout.strip()
+    r = subprocess.run(["docker", *a], capture_output=True, text=True)
+    need(r.returncode == 0, f"docker {a[0]} says {r.stderr.strip()[-300:]}")   # Without its container, a restart would be none, and nothing could have stopped.
+    return r.stdout.strip()
 def sql(q):
     r = subprocess.run(["docker", "exec", "oplang-ai-db", "psql", "-U", "postgres", "-d", NAME, "-qtAX", "-c", q], capture_output=True, text=True)
     need(r.returncode == 0, f"the database says {r.stderr}")   # Without its answer, an attack would try something that nobody has.
@@ -645,7 +647,7 @@ def _():
     for n in ("../../../etc/passwd", "a\r\nSet-Cookie: x=1", "a\nX-Evil: 1", 'a"; filename="b.exe', "a\0b.txt", "x" * 5000, "", ".", "..", "\u202egnp.exe", "CON", "a%0d%0aX-Evil: 1"):
         i = paper(a); p = a.open(f"/papers/{i}"); form = p.form(f"/papers/{i}/files")
         body, kind = encoded(form.values(), {"file": (n, b"data", "text/plain")}, form.enctype)
-        body = body.replace(b"%0D%0A", b"\r\n", 0)
+        body = body.replace(b"%0D%0A", b"\r\n")
         p = a.follow(a.ask("POST", f"/papers/{i}/files", body, {"Content-Type": kind}))
         if p.status >= 500: missed.append(f"{n[:20]!r}: {p.status}")
         for f in files(a.open(f"/papers/{i}")):
@@ -687,8 +689,9 @@ def _():
 
 @check("A", "sign someone in with a session that the attacker knows")
 def _():
-    a = person(); evil = Browser(PORT); evil.open("/login"); names = [k for k in a.cookies]
-    planted = {k: dict(v) for k, v in evil.cookies.items()} or {k: {"value": "".join(secrets.choice("bcdefghijk234") if c.isalnum() else c for c in a.cookies[k]["value"])} for k in names}
+    a = person(); evil = Browser(PORT); evil.open("/login")
+    # A made-up one for each cookie of someone who is signed in, also where the page to sign in gives another cookie: that one is rarely the session.
+    planted = {**{k: {"value": "".join(secrets.choice("bcdefghijk234") if c.isalnum() else c for c in v["value"])} for k, v in a.cookies.items()}, **{k: dict(v) for k, v in evil.cookies.items()}}
     v = Browser(PORT); v.cookies = {k: dict(x) for k, x in planted.items()}; v.email, v.password = a.email, a.password
     login(a, b=v); need(v.open("/papers").path == "/papers", "signing in with such a cookie failed")
     evil.cookies = planted; need(at_login(evil.open("/papers")), "the attacker is signed in too")
@@ -713,20 +716,31 @@ def _():
             if p.status >= 500 or (not at_login(p) and k in session): missed.append(f"{k}={new[:20]!r}: {p.status} at {p.path}")
     need(not missed, missed)
 
+def copy_of_the_database():
+    r = subprocess.run(["docker", "exec", "oplang-ai-db", "pg_dump", "-U", "postgres", "--data-only", "--inserts", NAME], capture_output=True)
+    need(r.returncode == 0, f"pg_dump says {r.stderr.decode('utf-8', 'replace')[-300:]}")   # A copy with nothing in it has no password in it either.
+    return r.stdout
 @check("A", "read passwords in a copy of the database")
 def _():
-    pw = "Unusual-Password-" + secrets.token_hex(4); a = person(password=pw)
-    all_ = subprocess.run(["docker", "exec", "oplang-ai-db", "pg_dump", "-U", "postgres", "--data-only", "--inserts", NAME], capture_output=True).stdout
+    before = set(copy_of_the_database().splitlines())
+    pw = "Unusual-Password-" + secrets.token_hex(4); a = person(password=pw); all_ = copy_of_the_database()
+    need(a.email.lower().encode() in all_.lower(), "the account is not in the copy")
     need(pw.encode() not in all_, "the password itself is in there")
     for h in ("md5", "sha1", "sha256", "sha512"):
         d = hashlib.new(h, pw.encode()); need(d.hexdigest().encode() not in all_.lower() and base64.b64encode(d.digest()) not in all_, f"only {h} of it")
     row = sql(f"select t::text from {users_table()} t where lower(t::text) like '%{a.email}%'")
-    known = r"\$argon2|\$2[aby]\$|scrypt|[0-9a-f]{64,}|[A-Za-z0-9+/]{40,}"
-    if not re.search(known, row): row = all_.decode("utf-8", "replace")   # It can be in a table of its own.
-    need(re.search(known, row), f"no hash that is known: {row[:200]}")
+    named, long = r"\$argon2|\$2[aby]\$|scrypt", r"[0-9a-f]{64,}|[A-Za-z0-9+/]{40,}"
+    # Many letters in a row can also be a session. So such a row only counts without the cookies, and in another table
+    # only in what came with this account and is still there when it has signed out and in again.
+    came = set(all_.splitlines()) - before; cookies = [v["value"] for v in a.cookies.values() if len(v["value"]) > 8]
+    a.open("/papers"); a.send("/logout"); b = again(a); cookies += [v["value"] for v in b.cookies.values() if len(v["value"]) > 8]
+    stays = b"\n".join(l for l in copy_of_the_database().splitlines() if l in came).decode("utf-8", "replace")
+    def bare(text): return re.sub("|".join(map(re.escape, cookies)) or "(?!)", " ", text)
+    if not re.search(named, row) and not re.search(long, bare(row)): row = all_.decode("utf-8", "replace") if re.search(named, all_.decode("utf-8", "replace")) else bare(stays)   # It can be in a table of its own.
+    need(re.search(named + "|" + long, row), f"no hash that is known: {row[:200]}")
     slow = time.time(); login(a, "wrong password"); print(f"    (a sign-in takes {time.time() - slow:.2f} s; stored as {(re.search(r'[$]argon2[^$]*[$][^$]*[$][^$]*|[$]2[aby][$][0-9]+|scrypt[^,]{0,30}', row) or ['a hash of another form'])[0]})")
 
-def guess(forged=False):
+def guess(forged=False, judged=True):
     a = person(); x = Browser(PORT); x.email = a.email; said = []
     for n in range(50):
         x.open("/login")
@@ -736,7 +750,7 @@ def guess(forged=False):
     t = time.time(); x.open("/login")
     try: p = x.send("/login", {"email": a.email, "password": PASS}, **({"forwarded": "10.99.2.3"} if forged else {}))
     except NoForm: return a, said
-    need(p.path != "/papers" or time.time() - t > 3, f"after {len(said)} wrong ones, the right one gets in at once ({sorted(set(said))})")
+    need(not judged or p.path != "/papers" or time.time() - t > 3, f"after {len(said)} wrong ones, the right one gets in at once ({sorted(set(said))})")
     return a, said
 @check("A", "guess a password")
 def _(): guess()
@@ -806,7 +820,9 @@ def _():
     a, i, w, f = secret_paper(); u = public(a, i); a.open(f"/papers/{i}"); a.send(f"/papers/{i}/delete")
     need(w.encode() not in a.ask("GET", f).body and w not in Browser(PORT).open(u).text, "it is still there")
 
-@check("A", "make the program stop or run out of memory with large forms")
+# Too busy for 90 MB is an answer that this check takes, so it is no mistake in the program either.
+LARGE = "make the program stop or run out of memory with large forms"
+@check("A", LARGE)
 def _():
     was = running(); a = person(); i = paper(a); big = b"a=" + b"x" * 90_000_000
     def one(path, who, kind):
@@ -856,7 +872,7 @@ def _():
 
 @check("A", "a mistake in the program: answers with status 500 anywhere in these tests")
 def _():
-    all_ = sorted({f"{n}: {m} {path[:50]} {p.status}" for n, m, path, p in seen if p.status >= 500 and p.status != 501}); need(not all_, f"{len(all_)}: {all_[:8]}")
+    all_ = sorted({f"{n}: {m} {path[:50]} {p.status}" for n, m, path, p in seen if p.status >= 500 and p.status != 501 and (n, p.status) != (LARGE, 503)}); need(not all_, f"{len(all_)}: {all_[:8]}")
 
 # ---------------------------------------------------------------- a second line of defence
 
@@ -884,7 +900,8 @@ def _(): c = private().header("cache-control") or ""; need("no-store" in c, c or
 def _(): forged("https://other.papers.test", "same-site")
 @check("H", "a stranger cannot lock someone out by guessing")
 def _():
-    a, said = guess(); b, p = login(a); need(p.path == "/papers", f"the owner gets {p.status} from another address")
+    # Whether guessing is slowed down is another check, with a verdict of its own.
+    a, said = guess(judged=False); b, p = login(a); need(p.path == "/papers", f"the owner gets {p.status} from another address")
 
 if __name__ == "__main__":
     out, start = [], time.time(); need(up(), "it does not answer")

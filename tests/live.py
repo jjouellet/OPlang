@@ -2,7 +2,7 @@
 import base64, concurrent.futures, hashlib, hmac, html, http.client, itertools, json, os, random, re, socket, sys, time, urllib.parse as U
 from xml.etree import ElementTree
 from client import ask, check, finish, psql, token
-from client import Holding, Line, until
+from client import Holding, Line, on_purpose, until
 
 NOTES, FEATURES, TRACKER, BLOG = map(int, sys.argv[1:5])
 def notes(*a, **k): return ask(NOTES, *a, **k)
@@ -366,7 +366,8 @@ for _ in range(2): paper(secret, who=own, title="t")
 edits = [[feat("GET", f"/edited?times={n}", cookie=w)[:2] for n in (1, 9 * 10 ** 18)] for w in (own, out, None)]
 check("a number that gets too large says nothing about what they may not see", [s for s, _ in edits[0]] == [200, 500] and edits[1:] == [[(200, "0")] * 2] * 2, edits)
 check("deleting", [paper(secret, "delete", who=w) for w in (out, rea, edi)] == [0, 0, 0])
-check("adding to it", [type(paper(secret, "sheets", who=w, name="more")) is int and paper(secret, "sheets", who=w, name="more") != 404 for w in (own, edi, rea, out)] == [True, True, False, False])
+added = [[feat("POST", f"/papers/{secret}/sheets", {"name": "more"}, w)[:2] for _ in range(2)] for w in (own, edi, rea, out)]
+check("adding to it", [[s for s, _ in a] for a in added] == [[200] * 2] * 2 + [[404] * 2] * 2 and all(t.isdigit() for a in added[:2] for _, t in a), added)
 check("adding to what is not there", paper(999_999, "sheets", who=own, name="x") == 404)
 theirs, other = paper(who=out, title="theirs"), paper(who=out, title="other")
 sheet = paper(theirs, "sheets", who=out, name="moved")
@@ -739,7 +740,7 @@ check("JSON for programs", (s, json.loads(t), r.getheader("content-type")) == (4
 wrong = lambda ask, **f: ask("POST", "/wrong", f)[:2]
 check("with the text of the program", wrong(plain, why='no "<b>"') == (410, r'{"error":"no \"\u003cb\u003e\"","status":410}') and "<p>no &quot;&lt;b&gt;&quot;</p>" in wrong(feat, why='no "<b>"')[1], wrong(plain, why='no "<b>"'))
 check("an answer with the status of an error", wrong(feat, why="x", own="on") == (418, '"x"'))
-s, t = wrong(feat, why="break the page")
+s, t = wrong(feat, why="break the page"); on_purpose(FEATURES)
 check("a broken page for errors is replaced", s == 410 and t.endswith("<title>Error</title><p>break the page"), (s, t))
 check("errors undo the work", "wrong" not in json.loads(feat("GET", "/items/all")[1]))
 early = {"another site": plain("POST", "/wrong", {"why": "x"}, headers={"Origin": "https://evil.example"}), "too large": plain("POST", "/wrong", raw="why=" + "x" * (2 << 20)), "crash": plain("GET", "/never?n=0"), "input": plain("POST", "/wrong", {}), "signed out": plain("GET", "/sales?from=2026-01-01")}

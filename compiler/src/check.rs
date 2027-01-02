@@ -3801,7 +3801,7 @@ impl<'p> Gen<'p> {
                     ("concat", vec![t.clone()], t.clone(), "rt::concat(cx, {s}, {0})"),
                 ];
                 if matches!(**i, Int | Float | Decimal(_)) {
-                    v.push(("sum", vec![], (**i).clone(), if **i == Float { "rt::finite(rt::sum({s}))" } else { "rt::sum({s})" }));
+                    v.push(("sum", vec![], (**i).clone(), match **i { Float => "rt::finite(rt::sum({s}))", Int => "rt::sum_whole({s})", _ => "rt::sum({s})" }));
                 }
                 if matches!(**i, Int | Float | Decimal(_) | Time | Date | TimeOfDay | Text | Email) {
                     v.push(("min", vec![], opt((**i).clone()), "rt::lowest({s})"));

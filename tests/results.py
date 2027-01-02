@@ -556,6 +556,8 @@ def refused(dir):
 
 # Changes that nothing was compared for.
 left_out = [0]
+# Calculations of which the guide does not say what comes out test nothing. There are always a few: how many of all, and how many may be.
+no_result, calculations, FEW = [0], [0], 0.03
 def compare(seed, name="results"):
     """Builds one program, asks for everything in it, and gives how much that was and what is wrong."""
     r, dir = random.Random(seed), f"{HOME}/{name}"; parts, calculated, asked, changed = program(r)
@@ -585,8 +587,9 @@ def compare(seed, name="results"):
                 if (a[0], a[1]) != (200, str(x["id"])): return tried, [f"adding to {t}: {a[:2]}\n{x}"]
         for i, (t, e, f) in enumerate(calculated):
             for x in given[:10]:
+                calculations[0] += 1
                 try: want = f(x)
-                except Unsure: continue
+                except Unsure: no_result[0] += 1; continue
                 except Ends: want = Ends
                 s, text, _ = get(f"/c/{i}/{x['id']}"); tried += 1
                 got = json.loads(text).get("v") if s == 200 else Ends if s == 500 else s
@@ -644,5 +647,7 @@ if __name__ == "__main__":
         except Exception as e: raise RuntimeError(f"This happened with seed {at}") from e
         tried, n, wrong = tried + more, n + 1, [f"{at}: {w}" for w in wrong]
     for w in wrong[:int(os.environ.get("MOST", 3))]: print("FAIL", w, "\n")
-    print(f"{tried} results in {n} random programs (seed {seed}): " + (f"{len(wrong)} are wrong" if wrong else "all fine") + f", without {left_out[0]} changes that cannot be compared" * bool(left_out[0]))
-    sys.exit(bool(wrong))
+    print(f"{tried} results in {n} random programs (seed {seed}): " + (f"{len(wrong)} are wrong" if wrong else "all fine") + f", without {no_result[0]} of {calculations[0]} calculations" * bool(no_result[0]) + f", without {left_out[0]} changes" * bool(left_out[0]) + " that cannot be compared" * bool(no_result[0] or left_out[0]))
+    # What cannot be compared is not tested, and the count of results does not show that.
+    if too_many := no_result[0] > FEW * calculations[0]: print(f"FAIL {no_result[0]} of {calculations[0]} calculations cannot be compared, and that is more than {FEW:.0%}")
+    sys.exit(bool(wrong) or too_many)

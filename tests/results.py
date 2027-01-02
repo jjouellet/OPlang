@@ -373,7 +373,7 @@ def queries(r, table, n):
     out = []
     head = lambda i, more="": f'route GET "/{table.lower()}/{i}/{{id: Id<{table}>}}" access public uses db.read{more} {{\n  let p = db.one({table} where .id == id)?\n  '
     for i in range(n):
-        s = Asks(r, table == "Row"); (c, cf), (o, sort) = s.test(2), s.order(); kind = r.randrange(5)
+        s = Asks(r, table == "Row"); (c, cf), (o, sort) = s.test(2), s.order(); kind = r.randrange(6)
         fit = lambda rows, me, cf=cf: [x for x in rows if cf({**x, "me": me})]
         if kind < 3:
             few, skip = r.choice([3, 1000, 1000]), r.choice([0, 0, 2])
@@ -386,6 +386,14 @@ def queries(r, table, n):
                 xs = [{**x, "me": me} for x in fit(rows, me)]; ms = [x["m"] for x in xs if x["m"] is not None]
                 return {"n": len(xs), "sum": whole(sum(map(af, xs))), "money": str(rounded(sum(map(mf, xs), D(0)), 2)), "low": min(ms, default=None), "high": max([x["d"] for x in xs]).isoformat() if xs else None, "mean": sum(x["k"] for x in xs) / len(xs) if xs else None}
             out.append(("GET", text, total, "total"))
+        elif kind == 5:
+            # Two queries load different columns of the same rows, and those are still the same rows.
+            d, df = Asks(r, table == "Row").test(2)
+            text = f"type W{table}{i} {{ rest: [Id<{table}>], some: Bool, every: Bool, ns: [Int] }}\n" + head(i) + f"let a = db.all({table} where .part == 1 and ({c}) order .id limit 1000)\n  let b = db.all({table} where .part == 1 and ({d}) order .id limit 1000)\n  return json(W{table}{i} {{ rest: [x.id for x in a.without(p)], some: a.has_any(b), every: a.has_all(b), ns: [x.n for x in b] }})\n}}"
+            def whole_rows(rows, me, fit=fit, df=df):
+                a = sorted(x["id"] for x in fit(rows, me)); b = sorted((x for x in rows if df({**x, "me": me})), key=lambda x: x["id"])
+                return {"rest": [i for i in a if i != me["id"]], "some": any(x["id"] in a for x in b), "every": all(x["id"] in a for x in b), "ns": [x["n"] for x in b]}
+            out.append(("GET", text, whole_rows, "rows"))
         else:
             by = r.choice(["c", "b", "k", "m"]); a, af = s.number(1); kinds = COLS[by][0]
             text = f"type G{table}{i} {{ by: {kinds}, n: Int, sum: Int, low: Int }}\n" + head(i) + f"return json(db.group({table} into G{table}{i} {{ by: .{by}, n: count(), sum: sum({a}), low: min(.n) }} where .part == 1 and ({c}) order .n desc, .low limit 1000))\n}}"

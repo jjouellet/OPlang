@@ -106,11 +106,13 @@ struct Var {
 #[derive(Clone, Copy, PartialEq)]
 enum Number {
     Whole(i64),
-    Part(f64),
+    /// One with a fraction, as a Float has it, and as a Decimal has it: without the
+    /// point, and how many decimals. `0.1 + 0.2 - 0.3` is only a zero for a Decimal.
+    Part(f64, Option<(i128, u32)>),
 }
 impl Number {
     fn is_zero(self) -> bool {
-        matches!(self, Number::Whole(0)) || matches!(self, Number::Part(n) if n == 0.0)
+        matches!(self, Number::Whole(0)) || matches!(self, Number::Part(n, _) if n == 0.0)
     }
 }
 /// Routes, by the parts of their paths.
@@ -1591,7 +1593,7 @@ impl<'p> Gen<'p> {
     pub fn always(&self, e: &Expr) -> Option<i64> {
         match self.number_of(e)? {
             Number::Whole(n) => Some(n),
-            Number::Part(_) => None,
+            Number::Part(..) => None,
         }
     }
     /// The number that `e` is, if the program itself has it: `60 * 60`, or a name
@@ -1600,11 +1602,11 @@ impl<'p> Gen<'p> {
         use Number::*;
         Some(match &e.k {
             E::Int(n) => Whole(*n),
-            E::Float(n) => Part(n.parse().ok()?),
+            E::Float(n) => Part(n.parse().ok()?, n.split_once('.').and_then(|(whole, part)| Some((format!("{whole}{part}").parse().ok()?, u32::try_from(part.len()).ok()?)))),
             E::Name(n) => return self.find(n)?.number,
             E::Neg(x) => match self.number_of(x)? {
                 Whole(n) => Whole(n.checked_neg()?),
-                Part(n) => Part(-n),
+                Part(n, exact) => Part(-n, exact.map(|(n, places)| (-n, places))),
             },
             E::Bin(op @ (Op::Add | Op::Sub | Op::Mul), a, b) => match (self.number_of(a)?, self.number_of(b)?) {
                 (Whole(a), Whole(b)) => Whole(match op {
@@ -1613,12 +1615,19 @@ impl<'p> Gen<'p> {
                     _ => a.checked_mul(b)?,
                 }),
                 (a, b) => {
-                    let [a, b] = [a, b].map(|n| match n { Whole(n) => n as f64, Part(n) => n });
-                    Part(match op {
-                        Op::Add => a + b,
-                        Op::Sub => a - b,
-                        _ => a * b,
-                    })
+                    let [(a, x), (b, y)] = [a, b].map(|n| match n { Whole(n) => (n as f64, Some((i128::from(n), 0))), Part(n, exact) => (n, exact) });
+                    let ((x, d), (y, e)) = (x?, y?);
+                    let both = |to: u32, n: i128, has: u32| n.checked_mul(10i128.checked_pow(to - has)?);
+                    let (float, exact) = match op {
+                        Op::Add => (a + b, (both(d.max(e), x, d)?.checked_add(both(d.max(e), y, e)?)?, d.max(e))),
+                        Op::Sub => (a - b, (both(d.max(e), x, d)?.checked_sub(both(d.max(e), y, e)?)?, d.max(e))),
+                        _ => (a * b, (x.checked_mul(y)?, d + e)),
+                    };
+                    // What only one of the two takes for a zero, can be one.
+                    if (float == 0.0) != (exact.0 == 0) {
+                        return None;
+                    }
+                    Part(float, Some(exact))
                 }
             },
             _ => return None,
@@ -3876,6 +3885,10 @@ impl<'p> Gen<'p> {
             self.visit(a);
             return (Err, String::new());
         };
+        // These compare the values of the list, so two of the same row have to be loaded alike.
+        if let (List(i), "has_any" | "has_all" | "without") = (&t, m) {
+            self.as_a_whole(i, false);
+        }
         let Some(args) = self.args(m, sig, a, s) else { return (ret.clone(), String::new()) };
         // One pass over the template, so text inside an argument is never
         // mistaken for a placeholder.
@@ -4360,6 +4373,11 @@ impl<'p> Gen<'p> {
             }
             return;
         }
+        // A browser leaves out a line break that comes right after these two. So one goes
+        // before a value, which then keeps its own.
+        if matches!(name, "textarea" | "pre") && matches!(kids.first(), Some(Node::Ex(_) | Node::For(..) | Node::If(..))) {
+            lit.push('\n');
+        }
         let around = self.drawn;
         if around != Some(false) && (around.is_some() || drawn) {
             self.drawn = Some(drawn);
@@ -4567,7 +4585,7 @@ impl<'p> Gen<'p> {
             // In a test, the first row of a table is always number 1.
             let fits = |r: &Route| r.segs.len() == segs.len() && r.segs.iter().zip(&segs).all(|(r, (text, values))| match r {
                 Seg::Lit(l) => l == text,
-                Seg::Param(p) => !values.is_empty() || !matches!(p.ty, Ty::Id(_) | Ty::Int) && !text.is_empty() || text.parse::<i64>().is_ok(),
+                Seg::Param(p) => !values.is_empty() || !matches!(p.ty, Ty::Id(_) | Ty::Int) && !text.is_empty() || path_number(text).is_some(),
             });
             found = self.p.routes.iter().filter(|r| r.method == method && fits(r)).collect();
         }
@@ -4839,7 +4857,7 @@ fn goes_to(r: &Route, segs: &[(String, Vec<Ty>)]) -> bool {
         (Seg::Param(Param { ty: Ty::Text, .. }), _) => true,
         (Seg::Param(Param { ty: Ty::Int, limits, .. }), []) => {
             let end = |l: &Option<String>| l.as_ref().and_then(|n| n.parse::<i64>().ok());
-            text.parse::<i64>().is_ok_and(|n| end(&limits.min).is_none_or(|min| min <= n) && end(&limits.max).is_none_or(|max| n <= max))
+            path_number(text).is_some_and(|n| end(&limits.min).is_none_or(|min| min <= n) && end(&limits.max).is_none_or(|max| n <= max))
         }
         (Seg::Param(Param { ty, .. }), [v]) => text == "\0" && (ty == v || *v == Ty::Err),
         _ => false,
@@ -5033,6 +5051,11 @@ fn sorts(v: &Attr) -> Option<&str> {
         },
         _ => None,
     }
+}
+/// The number in a path, as the server reads it: `7` and `-7`, but not `+7`, `007` or `-0`.
+fn path_number(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    text.parse().ok().filter(|_| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (!digits.starts_with('0') || text == "0"))
 }
 /// Where a form has a button that fills in where someone is.
 fn locates(nodes: &[Node]) -> Option<Span> {
@@ -5760,12 +5783,27 @@ impl<'p> Gen<'p> {
                     continue;
                 }
             }
+            // A Float has fewer digits than a Decimal can have, so those go as they are written.
+            let written = match &e.k {
+                E::Float(n) => Some(n.clone()),
+                E::Neg(x) => if let E::Float(n) = &x.k { Some(format!("-{n}")) } else { None },
+                _ => None,
+            };
+            if let Some(digits) = written.filter(|_| takes(n).is_some_and(|c| matches!(bare(&c.ty), Ty::Decimal(_)))) {
+                _ = writeln!(b, "all.push(({n:?}, {digits:?}));");
+                continue;
+            }
             let (t, v) = self.expr(e, None);
             let (each, item) = match &t {
                 Ty::List(i) => (format!("for t in {v}.iter().copied()"), (**i).clone()),
                 t => (format!("for t in [{v}]"), t.clone()),
             };
-            if self.printable(&item, e.s, "a field") {
+            if t == Ty::Bool && input.is_none_or(|_| takes(n).is_some_and(|c| *bare(&c.ty) == Ty::Bool)) {
+                // What a box sends that is checked. One that is not sends nothing.
+                _ = writeln!(b, "if {v} {{ all.push(({n:?}, \"on\")); }}");
+            } else if t == Ty::List(Box::new(Ty::Never)) {
+                // A list without values sends nothing.
+            } else if self.printable(&item, e.s, "a field") {
                 _ = writeln!(b, "{each} {{ let mut o = cx.buf(); Put::text(&t, &mut o); all.push(({n:?}, o.into_bump_str())); }}");
             }
         }
@@ -6264,18 +6302,18 @@ impl<'p> Gen<'p> {
                         let is = match ty {
                             Ty::Text => format!("!p{n}.is_empty()"),
                             _ if other => format!("rt::in_id::<{}>(p{n}).is_ok()", rust(ty)),
-                            _ => format!("p{n}.parse::<i64>().is_ok()"),
+                            _ => format!("rt::in_path(p{n}).is_some()"),
                         };
                         when.push(match limit(ty, limits, &Limits::default(), "v") {
                             None => is,
                             Some(fits) if *ty == Ty::Text => format!("{is} && {{ let v: &str = p{n}; {fits}.is_ok() }}"),
-                            Some(fits) => format!("p{n}.parse::<i64>().is_ok_and(|v| {fits}.is_ok())"),
+                            Some(fits) => format!("rt::in_path(p{n}).is_some_and(|v| {fits}.is_ok())"),
                         });
                         pat.push(format!("p{n}"));
                         if other {
                             _ = write!(parse, "let p{n} = rt::in_id::<{}>(p{n}).map_err(|_| Stop::NotFound)?; ", rust(ty));
                         } else if *ty != Ty::Text {
-                            _ = write!(parse, "let p{n}: i64 = p{n}.parse().map_err(|_| Stop::NotFound)?; ");
+                            _ = write!(parse, "let p{n} = rt::in_path(p{n}).ok_or(Stop::NotFound)?; ");
                         }
                         _ = write!(args, ", p{n}");
                     }

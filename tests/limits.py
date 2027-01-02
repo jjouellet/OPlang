@@ -187,6 +187,11 @@ def turns():
     codes = [start("the last one", 1), start("too much", 1), start("of someone else", 4)]
     check("a thousand that wait are enough for one person", codes == [200, 429, 200] and off.sql("select count(*) from op_job where input->>'name' = 'too much'") == "0" and off.said().count("[job] refused to start more") == 1, (codes, off.said()[-500:]))
     off.sql("update op_job set due = now() + interval '1 day'"); check("without those that are due later", start("after all", 1) == 200)
+    # A moment that is named is a little later than the one at which the request began, and still due at once.
+    def many(name, ip, days=0): return off.ask("POST", "/jobs/later/many", {"name": name, "n": 1500, "days": days}, headers={"X-Forwarded-For": f"198.51.100.{ip}"})[0]
+    count = lambda name: off.sql(f"select count(*) from op_job where input->>'name' like '{name} %'")
+    codes = [many("at once", 5), many("a week on", 6, 7), start("now", 6)]
+    check("also when one request starts them all for a moment that it names", codes == [429, 429, 200] and [count("at once"), count("a week on")] == ["0", "0"], (codes, count("at once"), count("a week on")))
     off.sql("truncate op_job"); off.sql("insert into op_job (name, input, schedule, due) values ('each_day every 1440 minutes', '{}', 'each_day', '2090-01-01')")
     new = Server(FEATURES, **more); plan = lambda: off.sql("select due < now() + interval '25 hours' from op_job where schedule = 'each_day'")
     check("a time that cannot be right is put right", until(lambda: plan() == "t") and "[note] The job each_day would only have run again in 23" in new.said(), (plan(), new.said()[-500:])); new.stop(); off.stop()

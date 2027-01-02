@@ -225,9 +225,11 @@ impl<'p> Gen<'p> {
         }
         let Some(args) = args else { return none };
         sig.iter().for_each(|t| self.as_a_whole(t, true));
+        // Those that are due when this one is count: a moment that is named is a little
+        // later than `now()`, and one request could start any number for it.
         let add = self.query(format!(
             "INSERT INTO op_job (name, input, starter, due) SELECT $1, $2::text::jsonb, $3, greatest($4::timestamptz, now()) \
-             WHERE $5 OR (SELECT count(*) FROM (SELECT FROM op_job WHERE starter = $3 AND due <= now() LIMIT {MOST_WAITING}) waits) < {MOST_WAITING}"
+             WHERE $5 OR (SELECT count(*) FROM (SELECT FROM op_job WHERE starter = $3 AND due <= greatest($4::timestamptz, now()) LIMIT {MOST_WAITING}) waits) < {MOST_WAITING}"
         ));
         let (mut types, mut values, mut json) = (String::new(), String::new(), String::new());
         for (i, ((name, _, t), a)) in f.params.iter().zip(&args).enumerate() {
